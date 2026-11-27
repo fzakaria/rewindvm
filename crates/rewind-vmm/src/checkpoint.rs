@@ -288,8 +288,11 @@ impl Machine {
             self.dev.ram.mark_page(page as usize);
         }
 
-        // The vCPU, the interrupt controllers and the monitor's state, and
-        // a dirty log that starts afresh from the checkpoint's memory.
+        // The vCPU, the interrupt controllers and the monitor's state. The
+        // dirty log is not read again: it was emptied above, and it names
+        // only the guest's writes, which the pages written back and the
+        // state set here are not. The log starts afresh from the
+        // checkpoint's memory as it stands.
         let checkpoint = &self.checkpoints.taken[id.0];
         let (cpu, irqchips, devices, io, switches, idle) = (
             checkpoint.cpu.clone(),
@@ -303,7 +306,6 @@ impl Machine {
         self.dev.io = io;
         self.dev.switches = switches;
         self.dev.idle = idle;
-        self.dirty_pages()?;
         self.checkpoints.since.clear();
         self.checkpoints.anchor = Some(id);
         Ok(())
@@ -380,10 +382,11 @@ impl Machine {
         crate::snapshot::read_pages(ram, &read, pages)?;
         self.origin = Origin::Restored(new.into_iter().map(|(i, h)| (i, *h)).collect());
 
-        // The checkpoints were over the old origin; the dirty log starts
-        // afresh from the keyframe's memory.
+        // The checkpoints were over the old origin. The dirty log, emptied
+        // above, starts afresh from the keyframe's memory without another
+        // read: it names only the guest's writes, and the pages written
+        // here are the monitor's.
         self.checkpoints = Checkpoints::default();
-        crate::read_dirty_log(&self.vm, self.dev.ram.len())?;
         self.apply_state(&last.cpu, &last.irqchips, &last.devices)?;
         self.resume_records(trace, last.devices.step)?;
         Ok(())

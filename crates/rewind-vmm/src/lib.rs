@@ -2225,4 +2225,90 @@ mod machine_tests {
         assert_eq!(again, Outcome::Paused, "at step {}", m.step());
         assert_eq!(m.step(), IDLE_STEP);
     }
+
+    /// The page the tests below write as the monitor does, far from the
+    /// idle guest's code, and the bytes they write there.
+    const SCRATCH_PAGE: u32 = 0x40;
+    const SCRATCH_AT: u64 = SCRATCH_PAGE as u64 * PAGE_SIZE as u64;
+    const KEPT_BYTE: u8 = 0xa5;
+    const LATER_BYTE: u8 = 0x5a;
+
+    /// Writes `byte` at the start of the scratch page and names the page
+    /// as written since the machine's last checkpoint, as the dirty log
+    /// does for a page the guest wrote.
+    fn write_scratch(m: &mut Machine, byte: u8) {
+        m.dev.ram.write(SCRATCH_AT, &[byte]).unwrap();
+        m.checkpoints.since.insert(SCRATCH_PAGE);
+    }
+
+    /// The byte at the start of the scratch page.
+    fn scratch(m: &Machine) -> u8 {
+        let mut byte = [0];
+        m.read_physical(SCRATCH_AT, &mut byte).unwrap();
+        byte[0]
+    }
+
+    /// A rewind's own writes into memory are not the guest's, so the
+    /// dirty log does not name them: the log is empty once a rewind has
+    /// written a page back, and no page counts as written since the
+    /// checkpoint. A rewind reads the log once, before it writes pages
+    /// back, and relies on this to leave the log clear for the run that
+    /// follows. The idle guest runs its timer step, the scratch page is
+    /// written and a checkpoint taken, and the page is written again. A
+    /// rewind to the checkpoint must put the checkpoint's byte back and
+    /// leave the dirty log with no page to name. Needs /dev/kvm; without
+    /// one the test says so and passes.
+    #[test]
+    fn a_rewind_leaves_the_dirty_log_empty() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut m, KEPT_BYTE);
+        let kept = m.checkpoint().unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+
+        m.rewind(kept, &NoPages).unwrap();
+        assert_eq!(scratch(&m), KEPT_BYTE);
+        assert!(m.checkpoints.since.is_empty());
+        assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
+        assert!(m.checkpoints.since.is_empty());
+    }
+
+    /// A restore in place writes pages as a rewind does, and leaves the
+    /// dirty log as empty: the log is read once, before the pages are
+    /// written. The idle guest runs its timer step with the scratch page
+    /// written, and a full keyframe is taken. A machine restored from the
+    /// keyframe has the page written again and is put back at the
+    /// keyframe in place, which must put the keyframe's byte back and
+    /// leave the dirty log with no page to name. Needs /dev/kvm; without
+    /// one the test says so and passes.
+    #[test]
+    fn a_restore_in_place_leaves_the_dirty_log_empty() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut recorded, KEPT_BYTE);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        drop(recorded);
+
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+
+        m.restore_in_place(&[&keyframe], &pages, &[]).unwrap();
+        assert_eq!(scratch(&m), KEPT_BYTE);
+        assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
+        assert!(m.checkpoints.since.is_empty());
+    }
 }
