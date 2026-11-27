@@ -457,6 +457,7 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.inspect = false;
+        self.dev.idle = false;
         self.dev.input_sent = false;
         self.dev.timer_armed_at = None;
         self.work = None;

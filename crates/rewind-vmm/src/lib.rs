@@ -2069,4 +2069,160 @@ mod machine_tests {
                 .unwrap_or_else(|e| panic!("{model:?}: {e:#}"));
         }
     }
+
+    /// The pages of a machine no keyframe restored: none, so a read of
+    /// one is a failure of the test.
+    struct NoPages;
+
+    impl snapshot::Pages for NoPages {
+        fn put_all(&mut self, _pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+            bail!("the test stores no pages")
+        }
+        fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+            bail!("the test reads no pages")
+        }
+    }
+
+    /// A keyframe's pages kept in memory, each under a hash that is its
+    /// place in the order the pages were put, counted from 1 so that no
+    /// page's hash is the zero page's.
+    #[derive(Default)]
+    struct PagesInMemory(Vec<Vec<u8>>);
+
+    /// The bytes of a hash that hold a page's place.
+    const PLACE_BYTES: usize = 8;
+
+    impl snapshot::Pages for PagesInMemory {
+        fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+            let mut hashes = Vec::new();
+            for page in pages {
+                if page.iter().all(|&byte| byte == 0) {
+                    hashes.push(snapshot::ZERO_PAGE);
+                    continue;
+                }
+                self.0.push(page.to_vec());
+                let mut hash = snapshot::ZERO_PAGE;
+                hash[..PLACE_BYTES].copy_from_slice(&(self.0.len() as u64).to_le_bytes());
+                hashes.push(hash);
+            }
+            Ok(hashes)
+        }
+        fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+            let mut place = [0u8; PLACE_BYTES];
+            place.copy_from_slice(&hash[..PLACE_BYTES]);
+            let place = u64::from_le_bytes(place) as usize;
+            out.copy_from_slice(&self.0[place - 1]);
+            Ok(())
+        }
+    }
+
+    /// The step at which the idle guest disarms the timer, and the step
+    /// of its first idle exit.
+    const TIMER_STEP: u64 = 1;
+    const IDLE_STEP: u64 = 2;
+
+    /// A machine about to run a guest that goes idle for good: real-mode
+    /// code that disarms the timer once, an exit that leaves the guest
+    /// runnable, and then writes the idle port in a loop, with no timer
+    /// armed and nothing to wake the guest.
+    fn idle_guest(config: &Config) -> Machine {
+        // Where the guest's code is, a page the real-mode vCPU reaches
+        // with a code segment based at 0.
+        const CODE_AT: u64 = 0x1000;
+        // The reserved flag, the only one set, which KVM wants set.
+        const RFLAGS_RESERVED: u64 = 0x2;
+
+        let mut m = Machine::create(config, DirtyLog::On).unwrap();
+
+        // mov dx, PORT_TIMER; out dx, al, which writes the 0 the vCPU
+        // starts with in al and so disarms the timer; mov dx, PORT_IDLE;
+        // out dx, al; jmp back to the second out.
+        let [timer_low, timer_high] = pv::PORT_TIMER.to_le_bytes();
+        let [idle_low, idle_high] = pv::PORT_IDLE.to_le_bytes();
+        let code = [
+            0xba, timer_low, timer_high, 0xee, 0xba, idle_low, idle_high, 0xee, 0xeb, 0xfd,
+        ];
+        m.dev.ram.write(CODE_AT, &code).unwrap();
+        let mut sregs = m.vcpu.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        m.vcpu.set_sregs(&sregs).unwrap();
+        let regs = kvm_bindings::kvm_regs {
+            rip: CODE_AT,
+            rflags: RFLAGS_RESERVED,
+            ..Default::default()
+        };
+        m.vcpu.set_regs(&regs).unwrap();
+        m
+    }
+
+    /// A machine paused right after an idle exit with no timer armed and
+    /// then rewound to a checkpoint from before the exit runs on from the
+    /// checkpoint: the idle exit belongs to a step the rewind undid, so
+    /// the machine must not stop as stalled before the guest runs again.
+    /// The machine takes a checkpoint after the idle guest's timer step,
+    /// runs to the end of the next step, the first idle exit, and is
+    /// rewound to the checkpoint. A second run to that step must pause
+    /// there again. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn a_rewind_forgets_the_idle_exit_of_a_step_after_the_checkpoint() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+
+        assert_eq!(
+            m.run(Some(TIMER_STEP), &mut Ignore).unwrap(),
+            Outcome::Paused
+        );
+        let before_idle = m.checkpoint().unwrap();
+        let first = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(first, Outcome::Paused);
+        assert_eq!(m.step(), IDLE_STEP);
+
+        m.rewind(before_idle, &NoPages).unwrap();
+        assert_eq!(m.step(), TIMER_STEP);
+        let again = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(again, Outcome::Paused, "at step {}", m.step());
+        assert_eq!(m.step(), IDLE_STEP);
+    }
+
+    /// A machine paused right after an idle exit with no timer armed and
+    /// then put at an earlier keyframe in place runs on from the
+    /// keyframe, as a machine newly restored from that keyframe does. The
+    /// idle guest runs its timer step and a full keyframe is taken. A
+    /// machine restored from the keyframe runs to the first idle exit, is
+    /// put back at the keyframe in place, and must pause at the idle
+    /// exit's step again instead of stopping as stalled at the
+    /// keyframe's. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn a_restore_in_place_forgets_the_idle_exit_of_a_step_after_the_keyframe() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        drop(recorded);
+
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        let first = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(first, Outcome::Paused);
+        assert_eq!(m.step(), IDLE_STEP);
+
+        m.restore_in_place(&[&keyframe], &pages, &[]).unwrap();
+        assert_eq!(m.step(), TIMER_STEP);
+        let again = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(again, Outcome::Paused, "at step {}", m.step());
+        assert_eq!(m.step(), IDLE_STEP);
+    }
 }
