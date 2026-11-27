@@ -238,7 +238,7 @@ impl Machine {
     pub fn restored_pages(&self) -> Option<&[(u32, [u8; 32])]> {
         match &self.origin {
             Origin::Restored(pages) => Some(pages),
-            Origin::Boot => None,
+            Origin::Boot(_) => None,
         }
     }
 
@@ -273,6 +273,18 @@ impl Machine {
         let line = self.checkpoints.tree.line(Some(id));
         for page in back {
             let source = self.checkpoints.tree.source(&line, page);
+            let at = page as usize * PAGE_SIZE;
+
+            // A page the origin had as zero is zeroed where it is. A guest
+            // writes many such pages, each one it uses for the first time,
+            // and reading one from the origin would copy 4 KiB of zeros
+            // twice and keep them for as long as the machine lives.
+            if source == Source::Origin && self.zero_at_origin(page) {
+                self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].fill(0);
+                self.dev.ram.mark_page(page as usize);
+                continue;
+            }
+
             if source == Source::Origin {
                 self.read_origin_page(page, pages)?;
             }
@@ -283,7 +295,6 @@ impl Machine {
             let contents = kept
                 .get(page)
                 .expect("the page is kept where its source says");
-            let at = page as usize * PAGE_SIZE;
             self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].copy_from_slice(contents);
             self.dev.ram.mark_page(page as usize);
         }
@@ -390,6 +401,16 @@ impl Machine {
         self.apply_state(&last.cpu, &last.irqchips, &last.devices)?;
         self.resume_records(trace, last.devices.step)?;
         Ok(())
+    }
+
+    /// Whether the machine's origin had page `page` as zero: boot did not
+    /// write the page, or the keyframes the machine was restored from
+    /// hold no contents for the page.
+    fn zero_at_origin(&self, page: Page) -> bool {
+        match &self.origin {
+            Origin::Boot(wrote) => wrote.binary_search(&page).is_err(),
+            Origin::Restored(hashes) => hashes.binary_search_by_key(&page, |(p, _)| *p).is_err(),
+        }
     }
 
     /// Keeps page `page` as the machine's origin had it, once: from the

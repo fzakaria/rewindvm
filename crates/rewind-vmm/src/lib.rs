@@ -435,8 +435,10 @@ impl Drop for Machine {
 
 /// Where a machine's memory started.
 pub(crate) enum Origin {
-    /// Boot wrote the kernel, its command line and page tables into it.
-    Boot,
+    /// Boot wrote the kernel, its command line and page tables into it:
+    /// the number of each page boot wrote, in page order. Every other
+    /// page was zero.
+    Boot(Vec<u32>),
     /// Keyframes held its pages: each non-zero page's number and the hash
     /// of its contents, in page order.
     Restored(Vec<(u32, [u8; 32])>),
@@ -579,7 +581,7 @@ impl Machine {
             int3s: debug::Int3s::default(),
             deadline: None,
             last_exit: std::time::Instant::now(),
-            origin: Origin::Boot,
+            origin: Origin::Boot(Vec::new()),
             checkpoints: checkpoint::Checkpoints::default(),
             branch_stop: None,
             crossing: None,
@@ -596,6 +598,11 @@ impl Machine {
     pub fn boot(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         let mut m = Self::create(config, dirty_log)?;
         let entry = m.write_boot(BootInto::Ram)?;
+
+        // Boot's writes are the only ones the new memory has, so the pages
+        // written so far are the pages boot wrote.
+        let wrote = m.dev.ram.written_pages();
+        m.origin = Origin::Boot(wrote.into_iter().map(|page| page as u32).collect());
 
         cpu::setup_msrs(&m.vcpu)?;
         cpu::setup_sregs(&m.vcpu)?;
@@ -2310,5 +2317,71 @@ mod machine_tests {
         assert_eq!(scratch(&m), KEPT_BYTE);
         assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
         assert!(m.checkpoints.since.is_empty());
+    }
+
+    /// A rewind puts a page back as zero when the machine's origin had
+    /// the page as zero, without asking the origin for the page's
+    /// contents. The machine here has no kernel to boot, so a rewind that
+    /// made boot's writes again to read the page would fail. The idle
+    /// guest runs its timer step and a checkpoint is taken, and the
+    /// scratch page, which nothing wrote before, is written. A rewind to
+    /// the checkpoint must succeed and leave the page zero. Needs
+    /// /dev/kvm; without one the test says so and passes.
+    #[test]
+    fn a_rewind_zeroes_a_page_boot_did_not_write() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        let kept = m.checkpoint().unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+
+        m.rewind(kept, &NoPages).unwrap();
+        assert_eq!(scratch(&m), 0);
+    }
+
+    /// A rewind of a machine restored from a keyframe tells the pages the
+    /// keyframe holds from the pages it had as zero: the first get the
+    /// keyframe's contents back and the second are zeroed. The idle guest
+    /// runs its timer step with the scratch page written, and a full
+    /// keyframe is taken. A machine restored from the keyframe takes a
+    /// checkpoint, and then has the scratch page and the page after it,
+    /// which the keyframe had as zero, both written. A rewind to the
+    /// checkpoint must put the keyframe's byte back in the scratch page
+    /// and leave the page after it zero. Needs /dev/kvm; without one the
+    /// test says so and passes.
+    #[test]
+    fn a_rewind_tells_a_keyframes_pages_from_its_zero_pages() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut recorded, KEPT_BYTE);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        drop(recorded);
+
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        let kept = m.checkpoint().unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+        let zero_page = SCRATCH_PAGE + 1;
+        let zero_at = SCRATCH_AT + PAGE_SIZE as u64;
+        m.dev.ram.write(zero_at, &[LATER_BYTE]).unwrap();
+        m.checkpoints.since.insert(zero_page);
+
+        m.rewind(kept, &pages).unwrap();
+        assert_eq!(scratch(&m), KEPT_BYTE);
+        let mut byte = [LATER_BYTE];
+        m.read_physical(zero_at, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
     }
 }
