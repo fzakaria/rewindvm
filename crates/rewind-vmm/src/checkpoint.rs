@@ -91,11 +91,13 @@ impl Tree {
         pages
     }
 
-    /// Where page `page` of checkpoint `target` comes from: the nearest
-    /// checkpoint up its line that wrote it, else the origin.
-    fn source(&self, target: CheckpointId, page: Page) -> Source {
-        self.line(Some(target))
-            .into_iter()
+    /// Where page `page` comes from for the checkpoint whose line of
+    /// parents is `line`, as [`Tree::line`] gives it: the nearest
+    /// checkpoint up the line that wrote the page, else the origin. The
+    /// caller makes the line, once for all the pages of a rewind.
+    fn source(&self, line: &[CheckpointId], page: Page) -> Source {
+        line.iter()
+            .copied()
             .find(|id| self.written[id.0].contains(&page))
             .map_or(Source::Origin, Source::Checkpoint)
     }
@@ -268,8 +270,9 @@ impl Machine {
         back.extend(self.shared_page());
         let target_shared = self.checkpoints.taken[id.0].devices.shared;
         back.extend(target_shared.map(|s| (s as usize / PAGE_SIZE) as Page));
+        let line = self.checkpoints.tree.line(Some(id));
         for page in back {
-            let source = self.checkpoints.tree.source(id, page);
+            let source = self.checkpoints.tree.source(&line, page);
             if source == Source::Origin {
                 self.read_origin_page(page, pages)?;
             }
@@ -547,16 +550,20 @@ mod tests {
     }
 
     /// A page's contents come from the nearest checkpoint up the target's
-    /// line that wrote it, and from the origin when none did.
+    /// line that wrote it, and from the origin when none did. The line is
+    /// made once for each target and asked about several pages, as a
+    /// rewind asks.
     #[test]
     fn a_page_comes_from_the_nearest_checkpoint_that_wrote_it() {
         let mut tree = Tree::default();
         let a = tree.add(None, pages(&[1, 2]));
         let b = tree.add(Some(a), pages(&[2]));
         let other = tree.add(Some(a), pages(&[3]));
-        assert_eq!(tree.source(b, 2), Source::Checkpoint(b));
-        assert_eq!(tree.source(b, 1), Source::Checkpoint(a));
-        assert_eq!(tree.source(b, 3), Source::Origin);
-        assert_eq!(tree.source(other, 3), Source::Checkpoint(other));
+        let line = tree.line(Some(b));
+        assert_eq!(tree.source(&line, 2), Source::Checkpoint(b));
+        assert_eq!(tree.source(&line, 1), Source::Checkpoint(a));
+        assert_eq!(tree.source(&line, 3), Source::Origin);
+        let line = tree.line(Some(other));
+        assert_eq!(tree.source(&line, 3), Source::Checkpoint(other));
     }
 }
