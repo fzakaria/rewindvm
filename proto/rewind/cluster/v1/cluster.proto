@@ -43,6 +43,7 @@ service ClusterService {
   rpc StepClock(StepClockRequest) returns (ClusterTimeResponse);
   rpc SetClockDrift(SetClockDriftRequest) returns (ClusterTimeResponse);
   rpc DiskStats(NodeRequest) returns (JsonResponse);
+  rpc SetDiskFaults(SetDiskFaultsRequest) returns (ClusterTimeResponse);
   rpc SendInput(SendInputRequest) returns (ClusterTimeResponse);
   rpc SendHid(SendHidRequest) returns (ClusterTimeResponse);
   rpc Logs(LogsRequest) returns (LogsResponse);
@@ -52,13 +53,16 @@ service ClusterService {
   rpc Files(FilesRequest) returns (JsonResponse);
   rpc Screenshot(ScreenshotRequest) returns (JsonResponse);
 
-  // In-session snapshots & branching.
+  // In-session snapshots, fast in-RAM checkpoints & branching.
   rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
   rpc SaveSnapshot(SaveSnapshotRequest) returns (SaveSnapshotResponse);
   rpc Restore(RestoreRequest) returns (SnapshotResponse);
+  rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
+  rpc Rewind(RewindRequest) returns (RewindResponse);
 
-  // Recorded cluster management, replay, fork, and file-path bulk exports.
+  // Recorded cluster management, replay, fork, exploration, and file-path bulk exports.
   rpc RunSpec(RunSpecRequest) returns (JsonResponse);
+  rpc Explore(ExploreRequest) returns (JsonResponse);
   rpc ListClusters(Empty) returns (JsonResponse);
   rpc ShowCluster(OptionalClusterRequest) returns (JsonResponse);
   rpc RemoveClusters(RemoveClustersRequest) returns (RemoveClustersResponse);
@@ -440,6 +444,50 @@ message SaveSnapshotResponse {
 
 message RestoreRequest {
   string snapshot = 1;
+}
+
+message SetDiskFaultsRequest {
+  string node = 1;
+  uint64 seed = 2;
+  uint64 read_latency_us = 3;
+  uint64 write_latency_us = 4;
+  uint64 flush_latency_us = 5;
+  uint64 jitter_us = 6;
+  uint32 partial_flush_on_crash_ppm = 7;
+  uint32 torn_write_on_crash_ppm = 8;
+  uint32 io_error_ppm = 9;
+}
+
+message CheckpointRequest {
+  optional string name = 1;
+}
+
+message CheckpointResponse {
+  string checkpoint = 1;
+  uint64 cluster_ns = 2;
+  uint64 cluster_step = 3;
+}
+
+message RewindRequest {
+  string checkpoint = 1;
+  // Optional JSON-encoded BranchConfig (seed, schedule, fault_window,
+  // jitter_ns, nemesis, buggify_enabled, link_overrides, disk_faults).
+  optional string branch_json = 2;
+}
+
+message RewindResponse {
+  string checkpoint = 1;
+  uint64 cluster_ns = 2;
+  uint64 cluster_step = 3;
+  uint64 pages_rewritten = 4;
+}
+
+message ExploreRequest {
+  // JSON-encoded exploration request: either `spec_path` or inline cluster
+  // `nodes`/`network` spec, plus `branches`, `warm_ms`, `depth_ms`,
+  // `branch_factor`, `frontier`, `seed`, `jobs`, `nemesis`, `buggify`,
+  // `jitter_ms`/`jitter_us`, `disk_faults`, `all`, `record_failure`, etc.
+  string params_json = 1;
 }
 
 message FinishRequest {

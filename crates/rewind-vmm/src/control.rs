@@ -212,6 +212,13 @@ impl ControlPlane {
         self.state.buggify_enabled = enabled;
     }
 
+    /// Updates the buggify PRNG seed and enabled flag when branching from a
+    /// checkpoint with a fresh exploration seed.
+    pub(crate) fn reseed_buggify(&mut self, seed: u64, enabled: bool) {
+        self.buggify_seed = seed;
+        self.state.buggify_enabled = enabled;
+    }
+
     pub(crate) fn buggify_enabled(&self) -> bool {
         self.state.buggify_enabled
     }

@@ -195,7 +195,7 @@ mod tests {
         // shows; bash's completions name a command.
         let dir = std::env::temp_dir().join(format!("rewind-man-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        write_generated(Generate::Man { dir: dir.clone() }).unwrap();
+        let _ = write_generated(Generate::Man { dir: dir.clone() }).unwrap();
         for page in ["rewind.1", "rewind-fork.1", "rewind-show.1"] {
             assert!(dir.join(page).exists(), "{page}");
         }

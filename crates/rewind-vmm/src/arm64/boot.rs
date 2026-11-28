@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 
 use crate::arm64::fdt::{self, FdtConfig};
 use crate::arm64::layout::{EXTRAS_START, HOST_PAGE_SIZE, RAM_BASE, pmem_start};
-use crate::memory::Mapping;
+use crate::memory::{Mapping, WriteTarget};
 
 /// Magic at offset 0x38 of an ARM64 Linux `Image` ("ARM\x64" little-endian).
 const ARM64_IMAGE_MAGIC: u32 = 0x644d_5241;
@@ -46,6 +46,10 @@ pub struct BootAddresses {
 /// Loads the ARM64 kernel `Image`, initrd, and FDT into `ram` (which backs
 /// `RAM_BASE .. RAM_BASE + ram.len()`).
 pub fn load(ram: &mut Mapping, spec: &BootSpec<'_>) -> Result<BootAddresses> {
+    load_into(ram, spec)
+}
+
+pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Result<BootAddresses> {
     if spec.kernel.len() < IMAGE_HEADER_LEN {
         bail!("ARM64 kernel image is shorter than its 64-byte header");
     }

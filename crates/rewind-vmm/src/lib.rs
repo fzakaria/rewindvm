@@ -11,6 +11,7 @@
 //! the guest stops, reporting each record the guest emits to an
 //! [`Observer`] along with the step it arrived on.
 
+pub mod affinity;
 #[cfg(target_arch = "aarch64")]
 pub mod arm64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -90,7 +91,7 @@ pub fn process_alive(pid: u32) -> bool {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use layout::*;
 #[cfg(target_arch = "aarch64")]
-use layout::RAM_BASE;
+use layout::{PAGE_SIZE, RAM_BASE};
 use memory::Mapping;
 use pv::{Clock, GuestExit, Schedule};
 pub use rewind_trace::machine::{
@@ -319,13 +320,6 @@ impl DirtyLog {
             DirtyLog::Off => 0,
         }
     }
-}
-
-/// Where boot's writes go: the machine's RAM, or memory of their own.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BootInto {
-    Ram,
-    Scratch,
 }
 
 /// Whether a step adds the per-exit quantum: an exit does, a step the
@@ -663,9 +657,13 @@ impl Machine {
         // MMIO hole too when the RAM goes above it (`ram_span`). The guest
         // never touches the hole, so it costs no host memory.
         let ram = Mapping::anonymous(ram_span(config.mem_bytes) as usize)?;
-        // Huge pages make restores faster where the host has them; RAM
-        // works the same without, so a refusal is no error.
-        let _advice = ram.prefer_huge_pages();
+        // Huge pages speed up `DirtyLog::Off` runs where KVM maps RAM in 2 MiB
+        // pages. Under `DirtyLog::On`, KVM splits RAM to 4 KiB anyway, while
+        // `MADV_HUGEPAGE` under Linux's default `defrag=madvise` forces
+        // synchronous direct memory compaction on anonymous faults.
+        if dirty_log == DirtyLog::Off {
+            let _advice = ram.prefer_huge_pages();
+        }
         for (slot, (start, len)) in ram_slots(ram.len()) {
             // SAFETY: the mapping outlives the VM (both live in Machine, and
             // the VM is dropped first), nothing else maps this range, and
@@ -768,7 +766,7 @@ impl Machine {
                 fb_region,
                 disk: config
                     .disk_mib
-                    .map(|mib| std::sync::Arc::new(std::sync::Mutex::new(crate::disk::VirtualDisk::new(mib)))),
+                    .map(|mib| std::sync::Arc::new(std::sync::Mutex::new(disk::VirtualDisk::new(mib)))),
                 net_rx_ring: None,
                 net_rx_slots: 0,
                 tx_queue: std::collections::VecDeque::new(),
@@ -805,7 +803,8 @@ impl Machine {
     /// `DirtyLog::Off`; see [`DirtyLog`].
     pub fn boot(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         let mut m = Self::create(config, dirty_log)?;
-        let entry = m.write_boot(BootInto::Ram)?;
+        let entry = m.write_boot_ram()?;
+        m.checkpoints.boot_written = Some(m.dev.ram.clone_written_bitmap());
 
         cpu::setup_msrs(&m.vcpu)?;
         cpu::setup_sregs(&m.vcpu)?;
@@ -815,13 +814,10 @@ impl Machine {
         Ok(m)
     }
 
-    /// Writes what boot puts in memory, the kernel, its command line and
-    /// page tables, into the machine's RAM, or into memory of its own that
-    /// a rewind reads the boot's pages from, which it returns. Returns the
-    /// kernel's entry point.
-    pub(crate) fn write_boot(&mut self, into: BootInto) -> Result<u64> {
-        let kernel = std::fs::read(&self.config.kernel)
-            .with_context(|| format!("reading {}", self.config.kernel.display()))?;
+    /// Writes what boot puts in memory (the kernel, initrd, command line, and
+    /// page tables) into guest RAM and returns the kernel's entry point.
+    fn write_boot_ram(&mut self) -> Result<u64> {
+        let kernel = memory::read_file_cached(&self.config.kernel)?;
         let spec = boot::BootSpec {
             kernel: &kernel,
             initrd: &self.config.initrd,
@@ -831,20 +827,28 @@ impl Machine {
             extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
             fb: self.config.fb,
         };
-        let write = |ram: &mut Mapping| -> Result<u64> {
-            let entry = boot::load(ram, &spec)?;
-            boot::write_tables(ram)?;
-            Ok(entry)
+        let entry = boot::load_into(&mut self.dev.ram, &spec)?;
+        boot::write_tables_into(&mut self.dev.ram)?;
+        Ok(entry)
+    }
+
+    /// Reconstructs a single `PAGE_SIZE` origin page as boot wrote it, without
+    /// allocating a full-RAM scratch copy.
+    pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        let kernel = memory::read_file_cached(&self.config.kernel)?;
+        let spec = boot::BootSpec {
+            kernel: &kernel,
+            initrd: &self.config.initrd,
+            cmdline: &self.config.cmdline,
+            seed: self.config.seed,
+            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
+            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
+            fb: self.config.fb,
         };
-        match into {
-            BootInto::Ram => write(&mut self.dev.ram),
-            BootInto::Scratch => {
-                let mut ram = Mapping::anonymous(self.dev.ram.len())?;
-                let entry = write(&mut ram)?;
-                self.checkpoints.booted = Some(ram);
-                Ok(entry)
-            }
-        }
+        let mut target = memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
+        boot::load_into(&mut target, &spec)?;
+        boot::write_tables_into(&mut target)?;
+        Ok(())
     }
 
     /// Reads and clears KVM's dirty log for guest RAM.
@@ -948,11 +952,11 @@ impl Machine {
         self.dev.cluster_mode = enabled;
     }
 
-    pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<crate::disk::VirtualDisk>>) {
+    pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>) {
         self.dev.disk = Some(disk);
     }
 
-    pub fn disk_stats(&self) -> Option<crate::disk::DiskStats> {
+    pub fn disk_stats(&self) -> Option<disk::DiskStats> {
         self.dev
             .disk
             .as_ref()
@@ -1767,12 +1771,22 @@ impl Devices {
         self.ram.read(off, buf)
     }
 
-    /// Writes guest RAM at guest physical address `gpa`.
+    /// Writes guest RAM at guest physical address `gpa`, recording touched
+    /// pages in `monitor_dirty_pages` so checkpoints and in-place restores
+    /// never miss monitor DMA / RX / shared-page writes.
     pub(crate) fn ram_write(&mut self, gpa: u64, buf: &[u8]) -> Result<()> {
         let Some(off) = gpa.checked_sub(RAM_BASE) else {
             bail!("guest physical address {gpa:#x} is below RAM_BASE");
         };
-        self.ram.write(off, buf)
+        self.ram.write(off, buf)?;
+        if !buf.is_empty() {
+            let first = (off as usize) / PAGE_SIZE;
+            let last = ((off as usize).saturating_add(buf.len() - 1)) / PAGE_SIZE;
+            for p in first..=last {
+                self.monitor_dirty_pages.push(p);
+            }
+        }
+        Ok(())
     }
 
     /// Stops the machine as stalled when the guest's last exit said
@@ -1861,48 +1875,63 @@ impl Devices {
                 ]);
                 let len = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) as usize;
 
-                let status = if let Some(disk_arc) = self.disk.clone() {
+                let (status, delay_ns) = if let Some(disk_arc) = self.disk.clone() {
                     let mut disk = disk_arc
                         .lock()
                         .map_err(|_| anyhow::anyhow!("virtual disk lock poisoned"))?;
-                    match op {
-                        pv::BLK_OP_FLUSH => {
-                            disk.flush();
-                            pv::BLK_STATUS_OK
-                        }
-                        pv::BLK_OP_READ => {
-                            if len == 0 || len > pv::BLK_IO_MAX {
-                                pv::BLK_STATUS_IOERR
-                            } else {
-                                let mut buf = vec![0u8; len];
-                                if disk.read_sectors(sector, &mut buf) {
-                                    drop(disk);
-                                    self.ram_write(buf_gpa, &buf)?;
-                                    pv::BLK_STATUS_OK
-                                } else {
+                    let base_us = match op {
+                        pv::BLK_OP_FLUSH => disk.faults().flush_latency_us,
+                        pv::BLK_OP_READ => disk.faults().read_latency_us,
+                        pv::BLK_OP_WRITE | pv::BLK_OP_WRITE_FUA => disk.faults().write_latency_us,
+                        _ => 0,
+                    };
+                    let delay_ns = disk.sample_io_delay_ns(base_us);
+                    if disk.should_fail_io() {
+                        (pv::BLK_STATUS_IOERR, delay_ns)
+                    } else {
+                        let st = match op {
+                            pv::BLK_OP_FLUSH => {
+                                disk.flush();
+                                pv::BLK_STATUS_OK
+                            }
+                            pv::BLK_OP_READ => {
+                                if len == 0 || len > pv::BLK_IO_MAX {
                                     pv::BLK_STATUS_IOERR
+                                } else {
+                                    let mut buf = vec![0u8; len];
+                                    if disk.read_sectors(sector, &mut buf) {
+                                        drop(disk);
+                                        self.ram_write(buf_gpa, &buf)?;
+                                        pv::BLK_STATUS_OK
+                                    } else {
+                                        pv::BLK_STATUS_IOERR
+                                    }
                                 }
                             }
-                        }
-                        pv::BLK_OP_WRITE | pv::BLK_OP_WRITE_FUA => {
-                            if len == 0 || len > pv::BLK_IO_MAX {
-                                pv::BLK_STATUS_IOERR
-                            } else {
-                                let mut buf = vec![0u8; len];
-                                self.ram.read_gpa(buf_gpa, &mut buf)?;
-                                let fua = op == pv::BLK_OP_WRITE_FUA;
-                                if disk.write_sectors(sector, &buf, fua) {
-                                    pv::BLK_STATUS_OK
-                                } else {
+                            pv::BLK_OP_WRITE | pv::BLK_OP_WRITE_FUA => {
+                                if len == 0 || len > pv::BLK_IO_MAX {
                                     pv::BLK_STATUS_IOERR
+                                } else {
+                                    let mut buf = vec![0u8; len];
+                                    self.ram.read_gpa(buf_gpa, &mut buf)?;
+                                    let fua = op == pv::BLK_OP_WRITE_FUA;
+                                    if disk.write_sectors(sector, &buf, fua) {
+                                        pv::BLK_STATUS_OK
+                                    } else {
+                                        pv::BLK_STATUS_IOERR
+                                    }
                                 }
                             }
-                        }
-                        _ => pv::BLK_STATUS_IOERR,
+                            _ => pv::BLK_STATUS_IOERR,
+                        };
+                        (st, delay_ns)
                     }
                 } else {
-                    pv::BLK_STATUS_IOERR
+                    (pv::BLK_STATUS_IOERR, 0)
                 };
+                if delay_ns > 0 {
+                    self.clock.now = self.clock.now.saturating_add(delay_ns);
+                }
                 self.ram_write(req_gpa + 4, &status.to_le_bytes())?;
             }
             pv::PORT_TIMER => {

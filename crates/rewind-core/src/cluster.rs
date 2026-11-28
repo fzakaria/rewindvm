@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, Write};
 use std::net::Ipv4Addr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +24,7 @@ use rewind_trace::ending::ExitStatus;
 use rewind_trace::manifest::{MANIFEST, MANIFEST_VERSION, Manifest, RunId, RunOutcome, Source, Spec};
 use rewind_trace::schedule::StallMax;
 use rewind_trace::stop::Stop as TraceStop;
-use rewind_trace::verdict::{Reason, Verdict};
+use rewind_trace::verdict::{FailedAssertion, Reason, Verdict};
 use rewind_trace::{Event, EventKind, Trace, TraceWriter};
 use rewind_vmm::cluster::{
     Cluster, ClusterConfig, ClusterKeyframe, ClusterNodeConfig, ClusterObserver, ClusterStop,
@@ -151,6 +154,223 @@ pub struct PreparedCluster {
     pub id: RunId,
     pub manifest: ClusterManifest,
     pub cluster_config: ClusterConfig,
+}
+
+/// Reusable prepared cluster template for high-throughput schedule/seed
+/// exploration (`check_cluster`). Resolves root images, Nix closures, `initrd`
+/// bytes, and job archives once up front so each trial only updates RNG seeds,
+/// schedules, and fault-window settings in memory.
+#[derive(Clone, Debug)]
+pub struct PreparedClusterTemplate {
+    base: PreparedCluster,
+    base_latency_ns: u64,
+    base_jitter_ns: u64,
+    spec_nemesis: Option<NemesisConfig>,
+    default_nemesis: NemesisConfig,
+}
+
+impl PreparedClusterTemplate {
+    /// Prepares a reusable template once from `spec_file`.
+    pub fn prepare(
+        home: &Home,
+        guest: &Guest,
+        spec_file: &ClusterSpecFile,
+        spec_dir: &Path,
+        spec_source: &str,
+        base_opts: &ClusterRunOptions,
+    ) -> Result<Self> {
+        let mut init_opts = base_opts.clone();
+        init_opts.schedule = 0;
+        init_opts.nemesis_enabled = false;
+        let base = prepare_cluster(home, guest, spec_file, spec_dir, spec_source, &init_opts)?;
+
+        let base_latency_ns = spec_file
+            .network
+            .latency_us
+            .map(|us| us * 1_000)
+            .or_else(|| spec_file.network.latency_ms.map(|ms| ms * 1_000_000))
+            .unwrap_or(DEFAULT_LATENCY_NS);
+        let base_jitter_ns = spec_file
+            .network
+            .jitter_us
+            .map(|us| us * 1_000)
+            .or_else(|| spec_file.network.jitter_ms.map(|ms| ms * 1_000_000))
+            .unwrap_or(0);
+
+        let name_to_idx: HashMap<&str, usize> = base
+            .manifest
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.name.as_str(), i))
+            .collect();
+        let eligible_service_nodes: Vec<usize> = base
+            .cluster_config
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.role == NodeRole::Service)
+            .map(|(i, _)| i)
+            .collect();
+        let spec_nemesis = if let Some(n) = &spec_file.nemesis {
+            let mut protected = std::collections::BTreeSet::new();
+            for pname in &n.protect_nodes {
+                let &idx = name_to_idx.get(pname.as_str()).with_context(|| {
+                    format!("nemesis.protect_nodes references unknown node {pname:?}")
+                })?;
+                protected.insert(idx);
+            }
+            let eligible_nodes: Vec<usize> = eligible_service_nodes
+                .iter()
+                .copied()
+                .filter(|i| !protected.contains(i))
+                .collect();
+            Some(NemesisConfig {
+                tick_ns: n.tick_ms.saturating_mul(1_000_000).max(1_000_000),
+                partition_prob_ppm: n.partition_prob_ppm,
+                heal_prob_ppm: n.heal_prob_ppm,
+                crash_prob_ppm: n.crash_prob_ppm,
+                restart_prob_ppm: n.restart_prob_ppm,
+                max_crashed: n.max_crashed,
+                eligible_nodes,
+                clog_prob_ppm: n.clog_prob_ppm,
+                pause_prob_ppm: n.pause_prob_ppm,
+            })
+        } else {
+            None
+        };
+        let default_nemesis = NemesisConfig {
+            tick_ns: 100_000_000,
+            partition_prob_ppm: 100_000,
+            heal_prob_ppm: 250_000,
+            crash_prob_ppm: 40_000,
+            restart_prob_ppm: 300_000,
+            max_crashed: 1,
+            eligible_nodes: eligible_service_nodes,
+            clog_prob_ppm: 0,
+            pause_prob_ppm: 0,
+        };
+
+        Ok(Self {
+            base,
+            base_latency_ns,
+            base_jitter_ns,
+            spec_nemesis,
+            default_nemesis,
+        })
+    }
+
+    fn effective_nemesis(&self, schedule: u64, nemesis_enabled: bool) -> Option<NemesisConfig> {
+        if let Some(n) = &self.spec_nemesis {
+            if schedule != 0 || nemesis_enabled {
+                Some(n.clone())
+            } else {
+                None
+            }
+        } else if nemesis_enabled && schedule != 0 {
+            Some(self.default_nemesis.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Materializes only the [`ClusterConfig`] for an in-memory trial without
+    /// rebuilding manifests, hashing IDs, or re-reading `initrd` / images.
+    pub fn materialize_config(
+        &self,
+        seed: u64,
+        schedule: u64,
+        fault_window: Range<u64>,
+        nemesis_enabled: bool,
+        buggify_enabled: bool,
+        parallel: bool,
+    ) -> ClusterConfig {
+        let mut cfg = self.base.cluster_config.clone();
+        cfg.parallel = parallel;
+        cfg.network.seed = mix64(seed ^ schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        cfg.network.jitter_ns = if schedule != 0 && self.base_jitter_ns == 0 {
+            self.base_latency_ns / 4
+        } else {
+            self.base_jitter_ns
+        };
+        cfg.network.fault_window = fault_window;
+        cfg.network.nemesis = self.effective_nemesis(schedule, nemesis_enabled);
+        cfg.network.buggify_enabled = buggify_enabled;
+
+        for (idx, (node_cfg, node_manifest)) in cfg
+            .nodes
+            .iter_mut()
+            .zip(self.base.manifest.nodes.iter())
+            .enumerate()
+        {
+            let node_seed = mix64(seed ^ (idx as u64).wrapping_add(1));
+            let node_schedule = if schedule == 0 {
+                0
+            } else {
+                mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
+            };
+            let mut spec = node_manifest.spec.clone();
+            spec.seed = node_seed;
+            spec.schedule = node_schedule;
+            node_cfg.config.seed = spec.rng_seed();
+            node_cfg.config.schedule = spec.schedule();
+            node_cfg.base_seed = node_seed;
+        }
+        cfg
+    }
+
+    /// Materializes a full [`PreparedCluster`] (including manifest & cluster ID)
+    /// for recording a run on disk without re-reading `initrd` / images.
+    pub fn materialize(
+        &self,
+        seed: u64,
+        schedule: u64,
+        fault_window: Range<u64>,
+        nemesis_enabled: bool,
+        buggify_enabled: bool,
+        parallel: bool,
+    ) -> Result<PreparedCluster> {
+        let cfg = self.materialize_config(
+            seed,
+            schedule,
+            fault_window.clone(),
+            nemesis_enabled,
+            buggify_enabled,
+            parallel,
+        );
+        let mut manifest = self.base.manifest.clone();
+        for (idx, nm) in manifest.nodes.iter_mut().enumerate() {
+            nm.spec.seed = mix64(seed ^ (idx as u64).wrapping_add(1));
+            nm.spec.schedule = if schedule == 0 {
+                0
+            } else {
+                mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
+            };
+        }
+        let network_json = serde_json::to_value(&cfg.network)?;
+        let id = compute_cluster_id(
+            &manifest.nodes,
+            &network_json,
+            cfg.stop_when,
+            cfg.max_virtual_ns,
+            cfg.slice_ns,
+        );
+        manifest.id = id.clone();
+        manifest.seed = seed;
+        manifest.schedule = schedule;
+        manifest.fault_window_from_ns = fault_window.start;
+        manifest.fault_window_until_ns = fault_window.end;
+        manifest.network_json = network_json;
+        manifest.created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        Ok(PreparedCluster {
+            id,
+            manifest,
+            cluster_config: cfg,
+        })
+    }
 }
 
 fn mix64(mut z: u64) -> u64 {
@@ -1505,7 +1725,7 @@ impl ClusterRun {
         &self,
         home: &Home,
         at_ms: u64,
-        incoming_channels: Option<std::sync::mpsc::Receiver<crate::forward::IncomingChannel>>,
+        incoming_channels: Option<mpsc::Receiver<crate::forward::IncomingChannel>>,
         bind_ip: std::net::IpAddr,
         specs: &[crate::forward::ForwardSpec],
     ) -> Result<(
@@ -1748,13 +1968,7 @@ impl ClusterRun {
             });
         }
 
-        if outcome.stop == ClusterStop::Stalled {
-            failure_reasons.push("cluster stalled (deadlock: all nodes idle with no timers or packets)".into());
-        } else if outcome.stop == ClusterStop::TimedOut {
-            failure_reasons.push("cluster timed out on host wall clock".into());
-        } else if outcome.stop == ClusterStop::MaxVirtualTime && stop_when != StopWhen::All {
-            failure_reasons.push("cluster reached max_virtual_ms before driver completed".into());
-        }
+        append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
 
         let verdict = if failure_reasons.is_empty() {
             ClusterVerdict::Passed
@@ -2167,8 +2381,25 @@ pub(crate) fn judge_cluster_node(
     crashed_by_fault: bool,
     trace: &Trace,
 ) -> Verdict {
+    judge_cluster_node_with_assertions(
+        role,
+        stop_when,
+        cluster_stop,
+        status,
+        crashed_by_fault,
+        trace.failed_assertions(),
+    )
+}
+
+pub(crate) fn judge_cluster_node_with_assertions(
+    role: NodeRole,
+    stop_when: StopWhen,
+    cluster_stop: ClusterStop,
+    status: Option<i32>,
+    crashed_by_fault: bool,
+    assertions: Vec<FailedAssertion>,
+) -> Verdict {
     let mut reasons = Vec::new();
-    let assertions = trace.failed_assertions();
     if !assertions.is_empty() {
         reasons.push(Reason::FailedAssertions { assertions });
     }
@@ -2190,6 +2421,125 @@ pub(crate) fn judge_cluster_node(
         Verdict::Passed
     } else {
         Verdict::Failed { reasons }
+    }
+}
+
+pub(crate) fn append_cluster_stop_failure(
+    stop: ClusterStop,
+    stop_when: StopWhen,
+    failure_reasons: &mut Vec<String>,
+) {
+    if stop == ClusterStop::Stalled {
+        failure_reasons.push(
+            "cluster stalled (deadlock: all nodes idle with no timers or packets)".into(),
+        );
+    } else if stop == ClusterStop::TimedOut {
+        failure_reasons.push("cluster timed out on host wall clock".into());
+    } else if stop == ClusterStop::MaxVirtualTime && stop_when != StopWhen::All {
+        failure_reasons.push("cluster reached max_virtual_ms before driver completed".into());
+    }
+}
+
+/// Zero-I/O observer that tracks only exit statuses and failed SDK assertions
+/// on the fly for fast in-memory exploration trials.
+pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) statuses: Vec<Option<i32>>,
+    pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
+}
+
+impl InMemoryJudgeObserver {
+    pub(crate) fn new(nodes: usize) -> Self {
+        Self {
+            statuses: vec![None; nodes],
+            failed_assertions: vec![Vec::new(); nodes],
+        }
+    }
+}
+
+impl ClusterObserver for InMemoryJudgeObserver {
+    fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+        let Ok(event) = Event::decode(step, record) else {
+            return;
+        };
+        if let EventKind::Mark { .. } = &event.kind {
+            if let Some(rewind_init::Mark::Exit { status }) = event.init_mark() {
+                self.statuses[node] = Some(status);
+            }
+            if let Some(mark) = event.sdk_mark()
+                && mark.is_failed_assertion()
+            {
+                self.failed_assertions[node].push(FailedAssertion {
+                    step: event.step,
+                    pid: event.pid,
+                    tid: event.tid,
+                    text: mark.words(),
+                });
+            }
+        }
+    }
+}
+
+/// Outcome of an in-memory cluster trial with zero trace/manifest disk I/O.
+#[derive(Clone, Debug)]
+pub struct ClusterEvalResult {
+    pub passed: bool,
+    pub stop: ClusterStop,
+    pub cluster_ns: u64,
+    pub cluster_step: u64,
+    pub wall_ms: u64,
+    pub failure_reasons: Vec<String>,
+}
+
+impl ClusterRun {
+    /// Executes a [`ClusterConfig`] purely in memory (`DirtyLog::Off`, zero
+    /// trace/network/manifest disk writes) and computes the exact same pass/fail
+    /// verdict as [`ClusterRun::record`].
+    pub fn evaluate_in_memory(
+        cfg: ClusterConfig,
+        wall_timeout: Option<Duration>,
+    ) -> Result<ClusterEvalResult> {
+        let started = Instant::now();
+        let deadline = wall_timeout.map(|d| started + d);
+        let stop_when = cfg.stop_when;
+        let node_meta: Vec<(String, NodeRole)> = cfg
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), n.role))
+            .collect();
+
+        let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
+        let mut observer = InMemoryJudgeObserver::new(node_meta.len());
+        let outcome = cluster.run(&mut observer, None, deadline)?;
+        let wall_ms = started.elapsed().as_millis() as u64;
+
+        let mut failure_reasons = Vec::new();
+        for (idx, (name, role)) in node_meta.iter().enumerate() {
+            let no = &outcome.nodes[idx];
+            let assertions = std::mem::take(&mut observer.failed_assertions[idx]);
+            let node_verdict = judge_cluster_node_with_assertions(
+                *role,
+                stop_when,
+                outcome.stop,
+                observer.statuses[idx],
+                no.crashed,
+                assertions,
+            );
+            if let Verdict::Failed { reasons } = &node_verdict {
+                for r in reasons {
+                    failure_reasons.push(format!("node {name}: {}", format_reason(r)));
+                }
+            }
+        }
+        append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
+
+        Ok(ClusterEvalResult {
+            passed: failure_reasons.is_empty(),
+            stop: outcome.stop,
+            cluster_ns: outcome.cluster_ns,
+            cluster_step: outcome.cluster_step,
+            wall_ms,
+            failure_reasons,
+        })
     }
 }
 
@@ -2219,7 +2569,12 @@ pub(crate) fn format_reason(r: &Reason) -> String {
 pub struct ClusterCheckEntry {
     pub seed: u64,
     pub schedule: u64,
-    pub run: ClusterRun,
+    pub passed: bool,
+    pub cluster_ns: u64,
+    pub wall_ms: u64,
+    /// Recorded on-disk run (present for differing runs; `None` for matching
+    /// trials evaluated purely in memory with zero disk I/O).
+    pub run: Option<ClusterRun>,
     pub differs: bool,
 }
 
@@ -2245,6 +2600,19 @@ pub struct ClusterCheckResult {
 /// Explores schedules/seeds/nemesis faults on a cluster spec in parallel across
 /// host cores, and narrows the first differing schedule's fault window via
 /// bisection.
+///
+/// Key fast-path properties:
+/// - Resolves the spec, `initrd`, root images, and Nix packages **once** into a
+///   [`PreparedClusterTemplate`].
+/// - Runs each worker with `parallel = false` when `jobs > 1` to avoid
+///   `jobs × nodes` thread oversubscription, and pins workers to allowed host
+///   CPUs on Linux.
+/// - Dispatches work via an `AtomicUsize` work queue (no straggler batch
+///   barriers) with immediate early-stop on the first differing trial when
+///   `!all`.
+/// - Evaluates trials purely in memory (`DirtyLog::Off`, zero trace/manifest
+///   disk I/O), recording on disk only the baseline, differing trials, and the
+///   final narrowed failing run.
 #[allow(clippy::too_many_arguments, reason = "cluster check parameters")]
 pub fn check_cluster(
     home: &Home,
@@ -2260,12 +2628,19 @@ pub fn check_cluster(
     narrow: bool,
     mut on_entry: impl FnMut(&ClusterCheckEntry),
 ) -> Result<ClusterCheckResult> {
-    // 1. Run unperturbed baseline (schedule 0, base seed, nemesis off).
-    let mut base_run_opts = base_opts.clone();
-    base_run_opts.schedule = 0;
-    base_run_opts.nemesis_enabled = false;
-    base_run_opts.keyframes = Keyframes::Take;
-    let base_prepared = prepare_cluster(home, guest, spec_file, spec_dir, spec_source, &base_run_opts)?;
+    // 0. Prepare reusable cluster template once (reads initrd / hashes images once).
+    let template =
+        PreparedClusterTemplate::prepare(home, guest, spec_file, spec_dir, spec_source, base_opts)?;
+
+    // 1. Run unperturbed baseline (schedule 0, base seed, nemesis off, full keyframes).
+    let base_prepared = template.materialize(
+        base_opts.seed,
+        0,
+        base_opts.fault_window_from_ns..base_opts.fault_window_until_ns,
+        false,
+        base_opts.buggify_enabled,
+        cluster_parallel_enabled(),
+    )?;
     let baseline = ClusterRun::record(
         home,
         &base_prepared,
@@ -2286,57 +2661,130 @@ pub fn check_cluster(
         }
     }
 
-    let workers = jobs.max(1);
-    let mut entries = Vec::new();
+    let workers = jobs.max(1).min(work_items.len().max(1));
+    let worker_parallel = workers == 1 && cluster_parallel_enabled();
+    let pin_cpus = if workers > 1 && rewind_vmm::affinity::pin_enabled() {
+        rewind_vmm::affinity::allowed_cpus()
+    } else {
+        Vec::new()
+    };
+
+    let mut entries = Vec::with_capacity(work_items.len());
     let mut first_diff: Option<ClusterCheckEntry> = None;
 
-    for chunk in work_items.chunks(workers) {
-        let batch_results: Vec<Result<ClusterCheckEntry>> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&(seed, schedule)| {
-                    s.spawn(move || -> Result<ClusterCheckEntry> {
-                        let mut opts = base_opts.clone();
-                        opts.seed = seed;
-                        opts.schedule = schedule;
-                        opts.keyframes = Keyframes::Skip;
-                        let prep = prepare_cluster(home, guest, spec_file, spec_dir, spec_source, &opts)?;
-                        let run = ClusterRun::record(
-                            home,
-                            &prep,
-                            Keyframes::Skip,
-                            false,
-                            base_opts.wall_timeout,
-                        )?;
-                        let differs = run.manifest.verdict.passed() != base_passed;
-                        Ok(ClusterCheckEntry {
+    if !work_items.is_empty() {
+        let next_idx = AtomicUsize::new(0);
+        let stop_flag = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel::<Result<ClusterCheckEntry>>();
+
+        let template_ref = &template;
+        let work_ref = &work_items;
+        let next_ref = &next_idx;
+        let stop_ref = &stop_flag;
+        let cpus_ref = &pin_cpus;
+        let fault_window = base_opts.fault_window_from_ns..base_opts.fault_window_until_ns;
+        let nemesis_enabled = base_opts.nemesis_enabled;
+        let buggify_enabled = base_opts.buggify_enabled;
+        let wall_timeout = base_opts.wall_timeout;
+
+        let mut first_err: Option<anyhow::Error> = None;
+
+        std::thread::scope(|s| {
+            for worker_id in 0..workers {
+                let tx = tx.clone();
+                let fw = fault_window.clone();
+                s.spawn(move || {
+                    if !cpus_ref.is_empty() {
+                        rewind_vmm::affinity::pin_current_thread(
+                            cpus_ref[worker_id % cpus_ref.len()],
+                        );
+                    }
+                    loop {
+                        if !all && stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= work_ref.len() {
+                            break;
+                        }
+                        let (seed, schedule) = work_ref[idx];
+                        let cfg = template_ref.materialize_config(
                             seed,
                             schedule,
-                            run,
-                            differs,
-                        })
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("cluster check worker panicked"))
-                .collect()
+                            fw.clone(),
+                            nemesis_enabled,
+                            buggify_enabled,
+                            worker_parallel,
+                        );
+                        let res = ClusterRun::evaluate_in_memory(cfg, wall_timeout).map(|eval| {
+                            let differs = eval.passed != base_passed;
+                            if differs && !all {
+                                stop_ref.store(true, Ordering::Release);
+                            }
+                            ClusterCheckEntry {
+                                seed,
+                                schedule,
+                                passed: eval.passed,
+                                cluster_ns: eval.cluster_ns,
+                                wall_ms: eval.wall_ms,
+                                run: None,
+                                differs,
+                            }
+                        });
+                        if res.is_err() {
+                            stop_ref.store(true, Ordering::Release);
+                        }
+                        if tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    Ok(mut entry) => {
+                        if entry.differs {
+                            if !all {
+                                stop_ref.store(true, Ordering::Release);
+                            }
+                            // Persist differing runs on disk so callers can inspect them.
+                            let prep = template_ref.materialize(
+                                entry.seed,
+                                entry.schedule,
+                                fault_window.clone(),
+                                nemesis_enabled,
+                                buggify_enabled,
+                                worker_parallel,
+                            );
+                            match prep.and_then(|p| {
+                                ClusterRun::record(home, &p, Keyframes::Skip, false, wall_timeout)
+                            }) {
+                                Ok(recorded) => entry.run = Some(recorded),
+                                Err(e) => {
+                                    first_err.get_or_insert(e);
+                                    stop_ref.store(true, Ordering::Release);
+                                    continue;
+                                }
+                            }
+                            if first_diff.is_none() {
+                                first_diff = Some(entry.clone());
+                            }
+                        }
+                        on_entry(&entry);
+                        entries.push(entry);
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        stop_ref.store(true, Ordering::Release);
+                    }
+                }
+            }
         });
 
-        for res in batch_results {
-            let entry = res?;
-            on_entry(&entry);
-            if entry.differs && first_diff.is_none() {
-                first_diff = Some(entry.clone());
-            }
-            entries.push(entry);
-            if !all && first_diff.is_some() {
-                break;
-            }
-        }
-        if !all && first_diff.is_some() {
-            break;
+        if let Some(err) = first_err {
+            return Err(err);
         }
     }
 
@@ -2346,46 +2794,50 @@ pub fn check_cluster(
         && let Some(diff) = first_diff
         && diff.schedule != 0
     {
-        let end_ms = diff
-            .run
-            .manifest
-            .outcome
-            .as_ref()
-            .map_or(1_000, |o| (o.cluster_ns / 1_000_000).max(1));
+        let end_ms = (diff.cluster_ns / 1_000_000).max(1);
         let seed = diff.seed;
         let schedule = diff.schedule;
+        let initial_eval = ClusterEvalResult {
+            passed: diff.passed,
+            stop: ClusterStop::Completed,
+            cluster_ns: diff.cluster_ns,
+            cluster_step: 0,
+            wall_ms: diff.wall_ms,
+            failure_reasons: Vec::new(),
+        };
 
         let narrowed = crate::check::narrow(
             (0, end_ms + 1),
-            workers,
-            diff.run.clone(),
+            jobs.max(1),
+            initial_eval,
             |windows| {
-                let results: Vec<Result<ClusterRun>> = std::thread::scope(|s| {
+                let probe_parallel = windows.len() == 1 && cluster_parallel_enabled();
+                let cpus_ref = &pin_cpus;
+                let template_ref = &template;
+                let nemesis_enabled = base_opts.nemesis_enabled;
+                let buggify_enabled = base_opts.buggify_enabled;
+                let wall_timeout = base_opts.wall_timeout;
+                let results: Vec<Result<ClusterEvalResult>> = std::thread::scope(|s| {
                     let handles: Vec<_> = windows
                         .iter()
-                        .map(|&(from_ms, until_ms)| {
-                            s.spawn(move || -> Result<ClusterRun> {
-                                let mut opts = base_opts.clone();
-                                opts.seed = seed;
-                                opts.schedule = schedule;
-                                opts.fault_window_from_ns = from_ms.saturating_mul(1_000_000);
-                                opts.fault_window_until_ns = until_ms.saturating_mul(1_000_000);
-                                opts.keyframes = Keyframes::Skip;
-                                let prep = prepare_cluster(
-                                    home,
-                                    guest,
-                                    spec_file,
-                                    spec_dir,
-                                    spec_source,
-                                    &opts,
-                                )?;
-                                ClusterRun::record(
-                                    home,
-                                    &prep,
-                                    Keyframes::Skip,
-                                    false,
-                                    base_opts.wall_timeout,
-                                )
+                        .enumerate()
+                        .map(|(i, &(from_ms, until_ms))| {
+                            s.spawn(move || -> Result<ClusterEvalResult> {
+                                if !cpus_ref.is_empty() {
+                                    rewind_vmm::affinity::pin_current_thread(
+                                        cpus_ref[i % cpus_ref.len()],
+                                    );
+                                }
+                                let cfg = template_ref.materialize_config(
+                                    seed,
+                                    schedule,
+                                    from_ms.saturating_mul(1_000_000)
+                                        ..until_ms.saturating_mul(1_000_000),
+                                    nemesis_enabled,
+                                    buggify_enabled,
+                                    probe_parallel,
+                                );
+                                ClusterRun::evaluate_in_memory(cfg, wall_timeout)
                             })
                         })
                         .collect();
@@ -2396,17 +2848,18 @@ pub fn check_cluster(
                 });
                 results.into_iter().collect()
             },
-            |run| Ok(run.manifest.verdict.passed() != base_passed),
+            |eval| Ok(eval.passed != base_passed),
         )?;
 
         // Re-record the narrowed failing run with keyframes so it can be inspected!
-        let mut final_opts = base_opts.clone();
-        final_opts.seed = seed;
-        final_opts.schedule = schedule;
-        final_opts.fault_window_from_ns = narrowed.from.saturating_mul(1_000_000);
-        final_opts.fault_window_until_ns = narrowed.until.saturating_mul(1_000_000);
-        final_opts.keyframes = Keyframes::Take;
-        let final_prep = prepare_cluster(home, guest, spec_file, spec_dir, spec_source, &final_opts)?;
+        let final_prep = template.materialize(
+            seed,
+            schedule,
+            narrowed.from.saturating_mul(1_000_000)..narrowed.until.saturating_mul(1_000_000),
+            base_opts.nemesis_enabled,
+            base_opts.buggify_enabled,
+            cluster_parallel_enabled(),
+        )?;
         let failing = ClusterRun::record(
             home,
             &final_prep,
@@ -2414,6 +2867,26 @@ pub fn check_cluster(
             false,
             base_opts.wall_timeout,
         )?;
+        let passing = if narrowed.without_last.is_some() && narrowed.until > narrowed.from + 1 {
+            let pass_prep = template.materialize(
+                seed,
+                schedule,
+                narrowed.from.saturating_mul(1_000_000)
+                    ..(narrowed.until - 1).saturating_mul(1_000_000),
+                base_opts.nemesis_enabled,
+                base_opts.buggify_enabled,
+                cluster_parallel_enabled(),
+            )?;
+            Some(ClusterRun::record(
+                home,
+                &pass_prep,
+                Keyframes::Skip,
+                false,
+                base_opts.wall_timeout,
+            )?)
+        } else {
+            None
+        };
 
         Some(ClusterNarrowed {
             schedule,
@@ -2421,7 +2894,7 @@ pub fn check_cluster(
             from_ms: narrowed.from,
             until_ms: narrowed.until,
             failing,
-            passing: narrowed.without_last,
+            passing,
         })
     } else {
         None
@@ -3031,6 +3504,99 @@ mod pcap_tests {
         assert!(ppm.starts_with(b"P6\n300 64\n255\n"));
         assert_eq!(&ppm[14..17], &[0x30, 0x20, 0x10]); // RGB order
         assert_eq!(fs::read(&raw_path).unwrap(), hud_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_template_matches_prepare_cluster_exactly() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-tpl-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let kernel = dir.join("kernel");
+        let initrd = dir.join("initrd");
+        fs::write(&kernel, b"dummy-kernel").unwrap();
+        fs::write(&initrd, b"dummy-initrd-bytes").unwrap();
+
+        let home = Home::at(dir.join("home")).unwrap();
+        let guest = Guest {
+            kernel,
+            initrd,
+            kernel_debug: None,
+        };
+        let spec_file: ClusterSpecFile = serde_json::from_str(
+            r#"{
+                "name": "tpl-check",
+                "mem_mib": 128,
+                "network": { "latency_ms": 2 },
+                "nodes": [
+                    { "name": "srv", "command": ["/bin/true"], "role": "service" },
+                    { "name": "cli", "command": ["/bin/true"], "role": "driver" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let base_opts = ClusterRunOptions {
+            epoch: Some(1_700_000_000),
+            ..ClusterRunOptions::default()
+        };
+        let tpl = PreparedClusterTemplate::prepare(
+            &home,
+            &guest,
+            &spec_file,
+            &dir,
+            "{}",
+            &base_opts,
+        )
+        .unwrap();
+
+        for (seed, schedule, from_ns, until_ns, nemesis, buggify) in [
+            (0u64, 0u64, 0u64, u64::MAX, false, false),
+            (42, 7, 100_000_000, 900_000_000, true, true),
+            (99, 0, 0, u64::MAX, true, false),
+        ] {
+            let mut opts = base_opts.clone();
+            opts.seed = seed;
+            opts.schedule = schedule;
+            opts.fault_window_from_ns = from_ns;
+            opts.fault_window_until_ns = until_ns;
+            opts.nemesis_enabled = nemesis;
+            opts.buggify_enabled = buggify;
+
+            let expected =
+                prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
+            let actual = tpl
+                .materialize(
+                    seed,
+                    schedule,
+                    from_ns..until_ns,
+                    nemesis,
+                    buggify,
+                    expected.cluster_config.parallel,
+                )
+                .unwrap();
+
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.manifest.network_json, expected.manifest.network_json);
+            assert_eq!(actual.cluster_config.network, expected.cluster_config.network);
+            assert_eq!(actual.cluster_config.nodes.len(), expected.cluster_config.nodes.len());
+            for (a, e) in actual
+                .cluster_config
+                .nodes
+                .iter()
+                .zip(expected.cluster_config.nodes.iter())
+            {
+                assert_eq!(a.base_seed, e.base_seed);
+                assert_eq!(a.config.seed, e.config.seed);
+                assert_eq!(a.config.schedule, e.config.schedule);
+                assert_eq!(a.config.initrd, e.config.initrd);
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

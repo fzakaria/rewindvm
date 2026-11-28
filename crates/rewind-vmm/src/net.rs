@@ -520,6 +520,42 @@ impl NetSwitch {
         }
     }
 
+    /// Reconfigures the switch after rewinding to a checkpoint to explore a new
+    /// branch with a fresh switch/buggify PRNG seed, fault window, jitter,
+    /// nemesis profile, and optional directed link overrides (latency/loss).
+    #[allow(clippy::too_many_arguments, reason = "branch mutation parameters")]
+    pub fn reconfigure_for_branch(
+        &mut self,
+        now_ns: u64,
+        seed: u64,
+        fault_window: std::ops::Range<u64>,
+        jitter_ns: Option<u64>,
+        nemesis: Option<NemesisConfig>,
+        buggify_enabled: bool,
+        link_overrides: &[LinkOverride],
+    ) {
+        self.config.seed = seed;
+        self.config.fault_window = fault_window;
+        if let Some(j) = jitter_ns {
+            self.config.jitter_ns = j;
+        }
+        self.config.buggify_enabled = buggify_enabled;
+        self.control.reseed_buggify(seed, buggify_enabled);
+        self.config.nemesis = nemesis;
+        if let Some(nem) = &self.config.nemesis {
+            self.nemesis_enabled = true;
+            let tick = nem.tick_ns.max(1);
+            if self.next_nemesis_ns == u64::MAX || self.next_nemesis_ns <= now_ns {
+                self.next_nemesis_ns = now_ns.saturating_add(tick);
+            }
+        } else {
+            self.next_nemesis_ns = u64::MAX;
+        }
+        for l in link_overrides {
+            self.links.insert((l.from, l.to), l.clone());
+        }
+    }
+
     /// Captures the switch's full state for a cluster keyframe.
     pub fn snapshot(&self) -> NetSwitchState {
         let mut in_flight: Vec<InFlightFrame> = self

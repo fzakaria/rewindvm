@@ -20,7 +20,9 @@ use rewind_trace::cluster::{
     ClusterSpecFile, FaultSpecFile, LinkSpecFile, NemesisSpecFile, NetworkSpecFile, NodeFileSpec,
     NodeSpecFile,
 };
-use rewind_vmm::net::{ClogMode, HidEvent, NetEvent};
+use rewind_vmm::cluster::BranchConfig;
+use rewind_vmm::disk::DiskFaultConfig;
+use rewind_vmm::net::{ClogMode, HidEvent, LinkOverride, NetEvent};
 use rewind_vmm::{ClockSource, CpuModel};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,6 +36,7 @@ use crate::cluster::{ClusterRun, ClusterRunOptions, parse_spec_file, prepare_clu
 use crate::cluster_session::{
     ClusterSession, LogStream, files_result_from_inspection,
 };
+use crate::explore::{ExploreSpecOptions, explore_cluster_spec};
 use crate::forward::{ChannelMsg, ForwardSpec, IncomingChannel, run_forward_loop};
 use crate::home::{Guest, Home};
 use crate::inspect::{Inspection, cat_on_machine, list_on_machine};
@@ -333,6 +336,7 @@ enum WorkerOp {
     StepClock(StepClockRequest),
     SetClockDrift(SetClockDriftRequest),
     DiskStats(NodeRequest),
+    SetDiskFaults(SetDiskFaultsRequest),
     SendInput(SendInputRequest),
     SendHid(SendHidRequest),
     Logs(LogsRequest),
@@ -344,7 +348,10 @@ enum WorkerOp {
     Snapshot(SnapshotRequest),
     SaveSnapshot(SaveSnapshotRequest),
     Restore(RestoreRequest),
+    Checkpoint(CheckpointRequest),
+    Rewind(RewindRequest),
     RunSpec(RunSpecRequest),
+    Explore(ExploreRequest),
     ListClusters,
     ShowCluster(OptionalClusterRequest),
     RemoveClusters(RemoveClustersRequest),
@@ -372,6 +379,8 @@ enum WorkerResp {
     RemoveClusters(RemoveClustersResponse),
     Snapshot(SnapshotResponse),
     SaveSnapshot(SaveSnapshotResponse),
+    Checkpoint(CheckpointResponse),
+    Rewind(RewindResponse),
     LastFinishedDir(Option<PathBuf>),
 }
 
@@ -475,6 +484,103 @@ fn default_cluster_name() -> String {
     "cluster".into()
 }
 
+fn default_explore_branches() -> usize {
+    32
+}
+
+fn default_explore_warm_ms() -> u64 {
+    50
+}
+
+fn default_explore_branch_factor() -> usize {
+    4
+}
+
+fn default_explore_frontier() -> usize {
+    4
+}
+
+#[derive(Deserialize)]
+struct ExploreParams {
+    spec_path: Option<PathBuf>,
+    #[serde(default = "default_cluster_name")]
+    name: String,
+    mem_mib: Option<u64>,
+    cores: Option<u32>,
+    stop_when: Option<String>,
+    max_virtual_ms: Option<u64>,
+    slice_us: Option<u64>,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    network: NetworkSpecFile,
+    #[serde(default)]
+    links: Vec<LinkSpecFile>,
+    #[serde(default)]
+    faults: Vec<FaultSpecFile>,
+    nemesis: Option<NemesisSpecFile>,
+    #[serde(default)]
+    nodes: Vec<NodeStartParams>,
+
+    #[serde(default = "default_explore_branches")]
+    branches: usize,
+    #[serde(default = "default_explore_warm_ms")]
+    warm_ms: u64,
+    #[serde(default)]
+    depth_ms: Vec<u64>,
+    #[serde(default = "default_explore_branch_factor")]
+    branch_factor: usize,
+    #[serde(default = "default_explore_frontier")]
+    frontier: usize,
+    #[serde(default)]
+    seed: u64,
+    jobs: Option<usize>,
+    epoch: Option<u64>,
+    #[serde(default)]
+    nemesis_enabled: bool,
+    #[serde(default)]
+    buggify: bool,
+    jitter_ms: Option<u64>,
+    jitter_us: Option<u64>,
+    #[serde(default)]
+    link_overrides: Vec<LinkOverride>,
+    disk_faults: Option<DiskFaultConfig>,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    record_failure: bool,
+    wall_timeout_ms: Option<u64>,
+}
+
+fn node_start_to_spec(n: NodeStartParams) -> NodeSpecFile {
+    NodeSpecFile {
+        name: n.name,
+        ip: n.ip,
+        role: n.role,
+        zone: n.zone,
+        rack: n.rack,
+        dc: n.dc,
+        root: n.root,
+        packages: n.packages,
+        command: n.command,
+        env: n.env,
+        cwd: n.cwd,
+        uid: n.uid,
+        gid: n.gid,
+        mem_mib: n.mem_mib,
+        cores: n.cores,
+        clock_skew_ms: n.clock_skew_ms,
+        clock_drift_ppm: n.clock_drift_ppm,
+        display: n.display,
+        display_width: n.display_width,
+        display_height: n.display_height,
+        disk_mib: n.disk_mib,
+        disk_mount: n.disk_mount,
+        nested_kvm: n.nested_kvm,
+        files: n.files,
+    }
+}
+
 fn env_u64(key: &str) -> Option<u64> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
@@ -516,36 +622,7 @@ fn handle_worker_op(
                 network,
                 faults: p.faults,
                 nemesis: p.nemesis,
-                nodes: p
-                    .nodes
-                    .into_iter()
-                    .map(|n| NodeSpecFile {
-                        name: n.name,
-                        ip: n.ip,
-                        role: n.role,
-                        zone: n.zone,
-                        rack: n.rack,
-                        dc: n.dc,
-                        root: n.root,
-                        packages: n.packages,
-                        command: n.command,
-                        env: n.env,
-                        cwd: n.cwd,
-                        uid: n.uid,
-                        gid: n.gid,
-                        mem_mib: n.mem_mib,
-                        cores: n.cores,
-                        clock_skew_ms: n.clock_skew_ms,
-                        clock_drift_ppm: n.clock_drift_ppm,
-                        display: n.display,
-                        display_width: n.display_width,
-                        display_height: n.display_height,
-                        disk_mib: n.disk_mib,
-                        disk_mount: n.disk_mount,
-                        nested_kvm: n.nested_kvm,
-                        files: n.files,
-                    })
-                    .collect(),
+                nodes: p.nodes.into_iter().map(node_start_to_spec).collect(),
             };
 
             let seed = env_u64("REWIND_SEED").or(p.seed).unwrap_or(0);
@@ -768,6 +845,25 @@ fn handle_worker_op(
             Ok(WorkerResp::Json(
                 json!({ "node": p.node, "disk": stats }).to_string(),
             ))
+        }
+        WorkerOp::SetDiskFaults(p) => {
+            let s = require_session(session)?;
+            let cfg = DiskFaultConfig {
+                seed: p.seed,
+                read_latency_us: p.read_latency_us,
+                write_latency_us: p.write_latency_us,
+                flush_latency_us: p.flush_latency_us,
+                jitter_us: p.jitter_us,
+                partial_flush_on_crash_ppm: p.partial_flush_on_crash_ppm,
+                torn_write_on_crash_ppm: p.torn_write_on_crash_ppm,
+                io_error_ppm: p.io_error_ppm,
+            };
+            s.set_disk_faults(&p.node, cfg)?;
+            let st = s.status();
+            Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
+                cluster_ns: st.cluster_ns,
+                cluster_step: st.cluster_step,
+            }))
         }
         WorkerOp::ClogLink(p) => {
             let duration_ns = p
@@ -1427,6 +1523,110 @@ fn handle_worker_op(
                 cluster_step,
             }))
         }
+        WorkerOp::Checkpoint(p) => {
+            let s = require_session(session)?;
+            let (checkpoint, cluster_ns, cluster_step) = s.checkpoint(p.name)?;
+            Ok(WorkerResp::Checkpoint(CheckpointResponse {
+                checkpoint,
+                cluster_ns,
+                cluster_step,
+            }))
+        }
+        WorkerOp::Rewind(p) => {
+            let branch: Option<BranchConfig> = match p.branch_json {
+                Some(ref raw) if !raw.trim().is_empty() => {
+                    Some(serde_json::from_str(raw).context("invalid branch_json for Rewind")?)
+                }
+                _ => None,
+            };
+            let s = require_session(session)?;
+            let (cluster_ns, cluster_step, pages_rewritten) =
+                s.rewind(&p.checkpoint, branch.as_ref())?;
+            Ok(WorkerResp::Rewind(RewindResponse {
+                checkpoint: p.checkpoint,
+                cluster_ns,
+                cluster_step,
+                pages_rewritten: pages_rewritten as u64,
+            }))
+        }
+        WorkerOp::Explore(p) => {
+            let params: ExploreParams = serde_json::from_str(&p.params_json)
+                .context("invalid params_json for Explore")?;
+            let (spec_file, spec_dir, spec_source) = if let Some(spec_path) = params.spec_path {
+                let resolved = resolve_path(spec_path, defaults);
+                let spec_file = parse_spec_file(&resolved)?;
+                let spec_dir = resolved
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| defaults.workdir.clone());
+                let spec_source = std::fs::read_to_string(&resolved)
+                    .with_context(|| format!("reading {}", resolved.display()))?;
+                (spec_file, spec_dir, spec_source)
+            } else {
+                if params.nodes.is_empty() {
+                    bail!("Explore requires either `spec_path` or at least one inline node");
+                }
+                let mut network = params.network;
+                network.links.extend(params.links);
+                let spec = ClusterSpecFile {
+                    name: params.name,
+                    mem_mib: params.mem_mib,
+                    cores: params.cores,
+                    stop_when: params.stop_when,
+                    max_virtual_ms: params.max_virtual_ms,
+                    slice_us: params.slice_us,
+                    packages: params.packages,
+                    network,
+                    faults: params.faults,
+                    nemesis: params.nemesis,
+                    nodes: params.nodes.into_iter().map(node_start_to_spec).collect(),
+                };
+                let src = serde_json::to_string(&spec)?;
+                (spec, defaults.workdir.clone(), src)
+            };
+            let default_jobs = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            let jobs = params.jobs.unwrap_or(default_jobs).max(1);
+            let jitter_ns = params
+                .jitter_us
+                .map(|u| u.saturating_mul(1_000))
+                .or_else(|| params.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
+            let opts = ExploreSpecOptions {
+                warm_ms: params.warm_ms,
+                branches: params.branches.max(1),
+                depth_ms: params.depth_ms,
+                branch_factor: params.branch_factor.max(1),
+                frontier: params.frontier.max(1),
+                seed: params.seed,
+                jobs,
+                epoch: params.epoch,
+                cpu: defaults.cpu,
+                clock: defaults.clock,
+                mem_mib_override: params.mem_mib,
+                cores_override: params.cores,
+                max_virtual_ms_override: params.max_virtual_ms,
+                nemesis_enabled: params.nemesis_enabled,
+                buggify_enabled: params.buggify,
+                jitter_ns,
+                link_overrides: params.link_overrides,
+                disk_faults: params.disk_faults.filter(DiskFaultConfig::is_active),
+                run_all: params.all,
+                record_failure: params.record_failure,
+                wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
+            };
+            let report = explore_cluster_spec(
+                &defaults.home,
+                &defaults.guest,
+                &spec_file,
+                &spec_dir,
+                &spec_source,
+                &opts,
+                |_| {},
+            )?;
+            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
+        }
         WorkerOp::Finish(p) => {
             let verdict_override = match p.verdict.as_deref() {
                 Some("passed" | "pass") => Some(true),
@@ -1771,6 +1971,14 @@ impl ClusterService for ClusterGrpcService {
         self.call_json(WorkerOp::DiskStats(req.into_inner())).await
     }
 
+    async fn set_disk_faults(
+        &self,
+        req: Request<SetDiskFaultsRequest>,
+    ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
+        self.call_time(WorkerOp::SetDiskFaults(req.into_inner()))
+            .await
+    }
+
     async fn send_input(
         &self,
         req: Request<SendInputRequest>,
@@ -1872,11 +2080,41 @@ impl ClusterService for ClusterGrpcService {
         }
     }
 
+    async fn checkpoint(
+        &self,
+        req: Request<CheckpointRequest>,
+    ) -> std::result::Result<Response<CheckpointResponse>, Status> {
+        match self
+            .call_worker(WorkerOp::Checkpoint(req.into_inner()))
+            .await?
+        {
+            WorkerResp::Checkpoint(r) => Ok(Response::new(r)),
+            _ => Err(Status::internal("unexpected worker response variant")),
+        }
+    }
+
+    async fn rewind(
+        &self,
+        req: Request<RewindRequest>,
+    ) -> std::result::Result<Response<RewindResponse>, Status> {
+        match self.call_worker(WorkerOp::Rewind(req.into_inner())).await? {
+            WorkerResp::Rewind(r) => Ok(Response::new(r)),
+            _ => Err(Status::internal("unexpected worker response variant")),
+        }
+    }
+
     async fn run_spec(
         &self,
         req: Request<RunSpecRequest>,
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::RunSpec(req.into_inner())).await
+    }
+
+    async fn explore(
+        &self,
+        req: Request<ExploreRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::Explore(req.into_inner())).await
     }
 
     async fn list_clusters(

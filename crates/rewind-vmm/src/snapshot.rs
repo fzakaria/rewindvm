@@ -215,7 +215,7 @@ fn put_pages(
 #[derive(Debug)]
 pub struct PreparedKeyframe {
     step: u64,
-    parent: Option<u64>,
+    pub(crate) parent: Option<u64>,
     cpu: CpuState,
     irqchips: Vec<Vec<u8>>,
     devices: DeviceState,
@@ -441,8 +441,7 @@ impl Machine {
     /// Every MSR KVM lists that this vCPU can read. KVM stops a batch read
     /// at the first MSR it cannot read, so the batch resumes after it.
     fn read_msrs(&self) -> Result<Vec<(u32, u64)>> {
-        let list = self.kvm.get_msr_index_list()?;
-        let indices: Vec<u32> = list.as_slice().to_vec();
+        let indices = cached_msr_index_list(&self.kvm)?;
         let mut out = Vec::with_capacity(indices.len());
         let mut at = 0;
         while at < indices.len() {
@@ -545,8 +544,8 @@ impl Machine {
         v.set_xcrs(&unpod::<kvm_xcrs>(&c.xcrs)?)?;
         v.set_debug_regs(&unpod::<kvm_debugregs>(&c.debugregs)?)?;
         v.set_lapic(&unpod::<kvm_lapic_state>(&c.lapic)?)?;
-        let listed = self.kvm.get_msr_index_list()?;
-        let entries: Vec<kvm_msr_entry> = msrs_to_restore(&c.msrs, listed.as_slice())
+        let listed = cached_msr_index_list(&self.kvm)?;
+        let entries: Vec<kvm_msr_entry> = msrs_to_restore_sorted(&c.msrs, listed)
             .into_iter()
             .map(|(index, data)| kvm_msr_entry {
                 index,
@@ -703,6 +702,32 @@ pub(crate) fn final_pages<'k>(
         .collect())
 }
 
+/// Returns the host KVM's sorted MSR index list, queried once per process so
+/// hot `apply_state` / `rewind_local` paths avoid repeated ioctls and O(N²)
+/// linear membership scans.
+fn cached_msr_index_list(kvm: &kvm_ioctls::Kvm) -> Result<&'static [u32]> {
+    static LIST: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    if let Some(cached) = LIST.get() {
+        return Ok(cached.as_slice());
+    }
+    let mut indices = kvm.get_msr_index_list()?.as_slice().to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    Ok(LIST.get_or_init(|| indices).as_slice())
+}
+
+/// Same as [`msrs_to_restore`], using `binary_search` on a sorted `listed` slice.
+fn msrs_to_restore_sorted(recorded: &[(u32, u64)], listed: &[u32]) -> Vec<(u32, u64)> {
+    recorded
+        .iter()
+        .copied()
+        .filter(|(index, data)| {
+            listed.binary_search(index).is_ok()
+                || !(*data == 0 || crate::state::host_only_msr(*index))
+        })
+        .collect()
+}
+
 /// The MSRs of `recorded`, a keyframe's, that a restore sets on a host
 /// whose KVM lists `listed`. A keyframe holds every MSR the recording
 /// host's KVM listed, and which those are depends on the host's CPU. One
@@ -711,6 +736,7 @@ pub(crate) fn final_pages<'k>(
 /// cannot read it at all ([`crate::state::host_only_msr`]). Any other
 /// stays, for KVM to take or to refuse by name: the guest may have read
 /// its value.
+#[cfg(test)]
 fn msrs_to_restore(recorded: &[(u32, u64)], listed: &[u32]) -> Vec<(u32, u64)> {
     recorded
         .iter()

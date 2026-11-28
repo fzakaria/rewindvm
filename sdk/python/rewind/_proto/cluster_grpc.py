@@ -135,6 +135,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def SetDiskFaults(self, stream: 'grpclib.server.Stream[cluster_pb2.SetDiskFaultsRequest, cluster_pb2.ClusterTimeResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def SendInput(self, stream: 'grpclib.server.Stream[cluster_pb2.SendInputRequest, cluster_pb2.ClusterTimeResponse]') -> None:
         pass
 
@@ -179,7 +183,19 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def Checkpoint(self, stream: 'grpclib.server.Stream[cluster_pb2.CheckpointRequest, cluster_pb2.CheckpointResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def Rewind(self, stream: 'grpclib.server.Stream[cluster_pb2.RewindRequest, cluster_pb2.RewindResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def RunSpec(self, stream: 'grpclib.server.Stream[cluster_pb2.RunSpecRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def Explore(self, stream: 'grpclib.server.Stream[cluster_pb2.ExploreRequest, cluster_pb2.JsonResponse]') -> None:
         pass
 
     @abc.abstractmethod
@@ -408,6 +424,12 @@ class ClusterServiceBase(abc.ABC):
                 cluster_pb2.NodeRequest,
                 cluster_pb2.JsonResponse,
             ),
+            '/rewind.cluster.v1.ClusterService/SetDiskFaults': grpclib.const.Handler(
+                self.SetDiskFaults,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.SetDiskFaultsRequest,
+                cluster_pb2.ClusterTimeResponse,
+            ),
             '/rewind.cluster.v1.ClusterService/SendInput': grpclib.const.Handler(
                 self.SendInput,
                 grpclib.const.Cardinality.UNARY_UNARY,
@@ -474,10 +496,28 @@ class ClusterServiceBase(abc.ABC):
                 cluster_pb2.RestoreRequest,
                 cluster_pb2.SnapshotResponse,
             ),
+            '/rewind.cluster.v1.ClusterService/Checkpoint': grpclib.const.Handler(
+                self.Checkpoint,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.CheckpointRequest,
+                cluster_pb2.CheckpointResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/Rewind': grpclib.const.Handler(
+                self.Rewind,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.RewindRequest,
+                cluster_pb2.RewindResponse,
+            ),
             '/rewind.cluster.v1.ClusterService/RunSpec': grpclib.const.Handler(
                 self.RunSpec,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 cluster_pb2.RunSpecRequest,
+                cluster_pb2.JsonResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/Explore': grpclib.const.Handler(
+                self.Explore,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.ExploreRequest,
                 cluster_pb2.JsonResponse,
             ),
             '/rewind.cluster.v1.ClusterService/ListClusters': grpclib.const.Handler(
@@ -732,6 +772,12 @@ class ClusterServiceStub:
             cluster_pb2.NodeRequest,
             cluster_pb2.JsonResponse,
         )
+        self.SetDiskFaults = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/SetDiskFaults',
+            cluster_pb2.SetDiskFaultsRequest,
+            cluster_pb2.ClusterTimeResponse,
+        )
         self.SendInput = grpclib.client.UnaryUnaryMethod(
             channel,
             '/rewind.cluster.v1.ClusterService/SendInput',
@@ -798,10 +844,28 @@ class ClusterServiceStub:
             cluster_pb2.RestoreRequest,
             cluster_pb2.SnapshotResponse,
         )
+        self.Checkpoint = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/Checkpoint',
+            cluster_pb2.CheckpointRequest,
+            cluster_pb2.CheckpointResponse,
+        )
+        self.Rewind = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/Rewind',
+            cluster_pb2.RewindRequest,
+            cluster_pb2.RewindResponse,
+        )
         self.RunSpec = grpclib.client.UnaryUnaryMethod(
             channel,
             '/rewind.cluster.v1.ClusterService/RunSpec',
             cluster_pb2.RunSpecRequest,
+            cluster_pb2.JsonResponse,
+        )
+        self.Explore = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/Explore',
+            cluster_pb2.ExploreRequest,
             cluster_pb2.JsonResponse,
         )
         self.ListClusters = grpclib.client.UnaryUnaryMethod(

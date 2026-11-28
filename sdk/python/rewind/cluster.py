@@ -24,8 +24,10 @@ from ._proto import cluster_pb2
 from .grpc_client import AsyncGrpcClient, TunnelReader, TunnelWriter
 from .node import NodeHandle
 from .types import (
+    BranchConfig,
     ClusterError,
     DeadlockError,
+    DiskFaults,
     Nemesis,
     SignalEvent,
 )
@@ -818,6 +820,48 @@ class Cluster:
             lambda s: s.DiskStats(cluster_pb2.NodeRequest(node=node))
         )
         return json.loads(resp.json).get("disk")
+
+    async def set_disk_faults(
+        self,
+        node: str,
+        faults: Optional[DiskFaults] = None,
+        *,
+        seed: int = 0,
+        read_latency_us: int = 0,
+        write_latency_us: int = 0,
+        flush_latency_us: int = 0,
+        jitter_us: int = 0,
+        partial_flush_on_crash_ppm: int = 0,
+        torn_write_on_crash_ppm: int = 0,
+        io_error_ppm: int = 0,
+    ) -> Dict[str, Any]:
+        """Configures deterministic disk fault injection on ``node``'s virtual disk."""
+        cfg = faults if faults is not None else DiskFaults(
+            seed=seed,
+            read_latency_us=read_latency_us,
+            write_latency_us=write_latency_us,
+            flush_latency_us=flush_latency_us,
+            jitter_us=jitter_us,
+            partial_flush_on_crash_ppm=partial_flush_on_crash_ppm,
+            torn_write_on_crash_ppm=torn_write_on_crash_ppm,
+            io_error_ppm=io_error_ppm,
+        )
+        req = cluster_pb2.SetDiskFaultsRequest(
+            node=node,
+            seed=int(cfg.seed),
+            read_latency_us=int(cfg.read_latency_us),
+            write_latency_us=int(cfg.write_latency_us),
+            flush_latency_us=int(cfg.flush_latency_us),
+            jitter_us=int(cfg.jitter_us),
+            partial_flush_on_crash_ppm=int(cfg.partial_flush_on_crash_ppm),
+            torn_write_on_crash_ppm=int(cfg.torn_write_on_crash_ppm),
+            io_error_ppm=int(cfg.io_error_ppm),
+        )
+        resp = await self._grpc.invoke(lambda s: s.SetDiskFaults(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def clog_link(
         self,
@@ -1658,6 +1702,136 @@ class Cluster:
             "cluster_ns": int(resp.cluster_ns),
             "cluster_step": int(resp.cluster_step),
         }
+
+    async def checkpoint(self, name: Optional[str] = None) -> Dict[str, Any]:
+        """Captures a fast, zero-disk in-RAM checkpoint for sub-millisecond :meth:`rewind`."""
+        req = cluster_pb2.CheckpointRequest()
+        if name is not None:
+            req.name = name
+        resp = await self._grpc.invoke(lambda s: s.Checkpoint(req))
+        return {
+            "checkpoint": str(resp.checkpoint),
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
+
+    async def rewind(
+        self,
+        checkpoint: str,
+        *,
+        branch: Optional[Union[BranchConfig, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Rewinds the live cluster in place to an in-RAM checkpoint created by
+        :meth:`checkpoint`, optionally applying fresh :class:`BranchConfig` perturbations."""
+        req = cluster_pb2.RewindRequest(checkpoint=checkpoint)
+        if branch is not None:
+            payload = branch.to_dict() if isinstance(branch, BranchConfig) else dict(branch)
+            req.branch_json = json.dumps(payload)
+        resp = await self._grpc.invoke(lambda s: s.Rewind(req))
+        return {
+            "checkpoint": str(resp.checkpoint),
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "pages_rewritten": int(resp.pages_rewritten),
+        }
+
+    async def explore(
+        self,
+        spec_path: Optional[Union[str, os.PathLike[str]]] = None,
+        *,
+        branches: int = 32,
+        warm_ms: int = 50,
+        depth_ms: Optional[Sequence[int]] = None,
+        branch_factor: int = 4,
+        frontier: int = 4,
+        seed: Optional[int] = None,
+        jobs: Optional[int] = None,
+        epoch: Optional[int] = None,
+        mem_mib: Optional[int] = None,
+        cores: Optional[int] = None,
+        max_virtual_ms: Optional[int] = None,
+        nemesis: bool = False,
+        buggify: bool = False,
+        jitter_ms: Optional[int] = None,
+        jitter_us: Optional[int] = None,
+        disk_faults: Optional[Union[DiskFaults, Dict[str, Any]]] = None,
+        all: bool = False,
+        record_failure: bool = False,
+        wall_timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Runs high-throughput parallel warm cluster exploration (flat or multiverse tree mode).
+
+        Either pass ``spec_path`` pointing to a JSON cluster spec file, or call on a
+        configured ``Cluster`` instance with nodes registered via :meth:`add_node`.
+        """
+        params: Dict[str, Any] = {
+            "branches": int(branches),
+            "warm_ms": int(warm_ms),
+            "branch_factor": int(branch_factor),
+            "frontier": int(frontier),
+            "seed": int(seed if seed is not None else (self._seed or 0)),
+            "nemesis_enabled": bool(nemesis),
+            "buggify": bool(buggify),
+            "all": bool(all),
+            "record_failure": bool(record_failure),
+        }
+        if spec_path is not None:
+            params["spec_path"] = os.fspath(spec_path)
+        else:
+            if not self._nodes:
+                raise ClusterError(
+                    "explore() requires either spec_path or nodes registered via add_node()"
+                )
+            params["name"] = self.name
+            params["mem_mib"] = mem_mib if mem_mib is not None else self._mem_mib
+            params["cores"] = cores if cores is not None else self._cores
+            params["stop_when"] = self._stop_when
+            params["max_virtual_ms"] = (
+                max_virtual_ms if max_virtual_ms is not None else self._max_virtual_ms
+            )
+            if self._slice_us is not None:
+                params["slice_us"] = self._slice_us
+            params["network"] = self._network
+            params["links"] = self._links
+            params["packages"] = self._packages
+            params["nodes"] = self._nodes
+            if self._faults:
+                params["faults"] = self._faults
+            if self._nemesis is not None:
+                params["nemesis"] = self._nemesis
+        if depth_ms:
+            params["depth_ms"] = [int(d) for d in depth_ms]
+        if jobs is not None:
+            params["jobs"] = int(jobs)
+        if epoch is not None:
+            params["epoch"] = int(epoch)
+        elif self._epoch is not None:
+            params["epoch"] = int(self._epoch)
+        if spec_path is not None:
+            if mem_mib is not None:
+                params["mem_mib"] = int(mem_mib)
+            if cores is not None:
+                params["cores"] = int(cores)
+            if max_virtual_ms is not None:
+                params["max_virtual_ms"] = int(max_virtual_ms)
+        if jitter_ms is not None:
+            params["jitter_ms"] = int(jitter_ms)
+        if jitter_us is not None:
+            params["jitter_us"] = int(jitter_us)
+        if disk_faults is not None:
+            params["disk_faults"] = (
+                disk_faults.to_dict()
+                if isinstance(disk_faults, DiskFaults)
+                else dict(disk_faults)
+            )
+        if wall_timeout_ms is not None:
+            params["wall_timeout_ms"] = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(
+            lambda s: s.Explore(
+                cluster_pb2.ExploreRequest(params_json=json.dumps(params))
+            )
+        )
+        return json.loads(resp.json)
 
     async def finish(
         self,

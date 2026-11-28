@@ -12,7 +12,7 @@
 use anyhow::{Context, Result, bail};
 
 use crate::layout::*;
-use crate::memory::Mapping;
+use crate::memory::{Mapping, WriteTarget};
 
 /// Offsets into `struct boot_params` and its embedded `setup_header`.
 mod bp {
@@ -202,6 +202,10 @@ impl Image {
 
 /// Loads the kernel and its inputs into RAM and returns the entry point.
 pub fn load(ram: &mut Mapping, spec: &BootSpec) -> Result<u64> {
+    load_into(ram, spec)
+}
+
+pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<u64> {
     let image = Image::parse(spec.kernel)?;
 
     // Each segment goes where the kernel was linked to run, which must be
@@ -226,10 +230,7 @@ pub fn load(ram: &mut Mapping, spec: &BootSpec) -> Result<u64> {
         )?;
         let zeros = segment.memsz - segment.filesz as u64;
         if zeros > 0 {
-            ram.write(
-                segment.paddr + segment.filesz as u64,
-                &vec![0u8; zeros as usize],
-            )?;
+            ram.write_zeros(segment.paddr + segment.filesz as u64, zeros as usize)?;
         }
         kernel_end = kernel_end.max(end);
     }
@@ -339,6 +340,10 @@ pub fn load(ram: &mut Mapping, spec: &BootSpec) -> Result<u64> {
 /// GDT the vCPU's segment registers point into. The kernel replaces both
 /// within its first few thousand instructions.
 pub fn write_tables(ram: &mut Mapping) -> Result<()> {
+    write_tables_into(ram)
+}
+
+pub(crate) fn write_tables_into<W: WriteTarget>(ram: &mut W) -> Result<()> {
     const PRESENT_WRITABLE: u64 = 0x3;
     const HUGE: u64 = 0x80;
 
@@ -433,8 +438,6 @@ mod tests {
             pmem_len: 0,
             extras_len: 0,
             fb: None,
-            disk_mib: None,
-            nested_kvm: false,
         }
     }
 

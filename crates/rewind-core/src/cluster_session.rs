@@ -28,9 +28,11 @@ use rewind_trace::verdict::Verdict;
 use rewind_trace::{Event, EventKind, Trace, TraceWriter};
 use rewind_vmm::DirtyLog;
 use rewind_vmm::cluster::{
-    Cluster, ClusterKeyframe, ClusterObserver, ClusterStop, NodeEncoders, QuiescentState,
+    BranchConfig, Cluster, ClusterCheckpointId, ClusterKeyframe, ClusterObserver, ClusterStop,
+    NodeEncoders, QuiescentState,
 };
 use rewind_vmm::control::ControlSignal;
+use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{
     ClogMode, FaultKind, HidEvent, NetEvent, NetLogWriter, NetStats, NetSwitchConfig,
     ScheduledFault,
@@ -495,6 +497,27 @@ struct SessionSnapshot {
     cluster_step: u64,
 }
 
+/// Fast in-RAM whole-cluster checkpoint for sub-millisecond in-place
+/// rewinding and branch reseeding without touching the on-disk page store.
+#[derive(Clone, Debug)]
+struct SessionCheckpoint {
+    id: ClusterCheckpointId,
+    node_encoders: Vec<NodeEncoders>,
+    keyframes_len: usize,
+    node_kf_parents: Vec<Option<u64>>,
+    node_kf_boots: Vec<u32>,
+    next_kf_ns: u64,
+    recorded_faults: Vec<ScheduledFault>,
+    node_records_lens: Vec<usize>,
+    net_events_len: usize,
+    statuses: Vec<Option<i32>>,
+    buffers: Vec<NodeBuffers>,
+    signals: Vec<ControlSignal>,
+    consumed_signals: BTreeSet<u64>,
+    cluster_ns: u64,
+    cluster_step: u64,
+}
+
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION: u32 = 3;
 
@@ -718,6 +741,8 @@ pub struct ClusterSession {
     next_kf_ns: u64,
     snapshots: HashMap<String, SessionSnapshot>,
     next_snap_id: u64,
+    checkpoints: HashMap<String, SessionCheckpoint>,
+    next_cp_id: u64,
     last_stop: ClusterStop,
     finished: bool,
 }
@@ -787,6 +812,8 @@ impl ClusterSession {
             next_kf_ns: CLUSTER_KEYFRAME_INTERVAL_NS,
             snapshots: HashMap::new(),
             next_snap_id: 1,
+            checkpoints: HashMap::new(),
+            next_cp_id: 1,
             last_stop: ClusterStop::Paused,
             finished: false,
         })
@@ -869,6 +896,8 @@ impl ClusterSession {
             next_kf_ns: saved.next_kf_ns,
             snapshots: HashMap::new(),
             next_snap_id: 1,
+            checkpoints: HashMap::new(),
+            next_cp_id: 1,
             last_stop: ClusterStop::Paused,
             finished: false,
         })
@@ -1451,6 +1480,14 @@ impl ClusterSession {
     pub fn disk_stats(&self, node: &str) -> Result<Option<rewind_vmm::disk::DiskStats>> {
         let idx = self.node_index(node)?;
         self.cluster.node_disk_stats(idx)
+    }
+
+    /// Configures deterministic disk fault injection (I/O latency/jitter,
+    /// deterministic `EIO` errors, partial-flush drops on crash, and mid-sector
+    /// torn writes on crash) on `node`'s paravirtual disk (`/dev/rwd0`).
+    pub fn set_disk_faults(&mut self, node: &str, faults: DiskFaultConfig) -> Result<()> {
+        let idx = self.node_index(node)?;
+        self.cluster.set_disk_faults(idx, faults)
     }
 
     /// Delays (clogs) all packets on `from -> to` (and optionally `to -> from`)
@@ -2069,6 +2106,71 @@ impl ClusterSession {
         Ok((snap.cluster_ns, snap.cluster_step))
     }
 
+    /// Captures a fast, zero-disk in-RAM checkpoint of the entire live cluster
+    /// (vCPUs, dirty-tracked RAM pages, CoW disks, switch state, and session
+    /// recorder) for sub-millisecond [`ClusterSession::rewind`] branching.
+    pub fn checkpoint(&mut self, name: Option<String>) -> Result<(String, u64, u64)> {
+        let cp_id = self.cluster.checkpoint()?;
+        let label = name.unwrap_or_else(|| {
+            let id = self.next_cp_id;
+            self.next_cp_id += 1;
+            format!("cp-{id}")
+        });
+        let cp = SessionCheckpoint {
+            id: cp_id,
+            node_encoders: self.cluster.node_encoders(),
+            keyframes_len: self.keyframes.len(),
+            node_kf_parents: self.node_kf_parents.clone(),
+            node_kf_boots: self.node_kf_boots.clone(),
+            next_kf_ns: self.next_kf_ns,
+            recorded_faults: self.recorded_faults.clone(),
+            node_records_lens: self.recorder.node_records.iter().map(Vec::len).collect(),
+            net_events_len: self.recorder.net_events.len(),
+            statuses: self.recorder.statuses.clone(),
+            buffers: self.recorder.buffers.clone(),
+            signals: self.recorder.signals.clone(),
+            consumed_signals: self.recorder.consumed_signals.clone(),
+            cluster_ns: self.cluster.cluster_ns(),
+            cluster_step: self.cluster.cluster_step(),
+        };
+        let ns = cp.cluster_ns;
+        let step = cp.cluster_step;
+        self.checkpoints.insert(label.clone(), cp);
+        Ok((label, ns, step))
+    }
+
+    /// Rewinds the live cluster in place back to a named in-RAM checkpoint
+    /// created by [`ClusterSession::checkpoint`], optionally applying fresh
+    /// [`BranchConfig`] perturbations (RNG seed, preemption schedule, nemesis,
+    /// buggify, link overrides, and disk faults).
+    pub fn rewind(&mut self, name: &str, branch: Option<&BranchConfig>) -> Result<(u64, u64, usize)> {
+        let cp = self
+            .checkpoints
+            .get(name)
+            .with_context(|| format!("unknown cluster checkpoint {name:?}"))?
+            .clone();
+        let stats = match branch {
+            Some(b) => self.cluster.rewind_with_branch(cp.id, b)?,
+            None => self.cluster.rewind(cp.id)?,
+        };
+        self.cluster.set_node_encoders(&cp.node_encoders);
+        for (i, &len) in cp.node_records_lens.iter().enumerate() {
+            self.recorder.node_records[i].truncate(len);
+        }
+        self.recorder.net_events.truncate(cp.net_events_len);
+        self.recorder.statuses = cp.statuses;
+        self.recorder.buffers = cp.buffers;
+        self.recorder.signals = cp.signals;
+        self.recorder.consumed_signals = cp.consumed_signals;
+        self.recorded_faults = cp.recorded_faults;
+        self.keyframes.truncate(cp.keyframes_len);
+        self.node_kf_parents = cp.node_kf_parents;
+        self.node_kf_boots = cp.node_kf_boots;
+        self.next_kf_ns = cp.next_kf_ns;
+        self.last_stop = ClusterStop::Paused;
+        Ok((cp.cluster_ns, cp.cluster_step, stats.pages_rewritten))
+    }
+
     /// Finalizes the session on disk as a standalone, bit-for-bit replayable
     /// [`ClusterRun`].
     pub fn finish(
@@ -2112,68 +2214,16 @@ impl ClusterSession {
         );
 
         let dir = self.home.clusters().join(id.as_str());
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::create_dir_all(&dir)?;
 
-        // Write per-node trace.bin files and binary network.bin.
-        for (idx, name) in self.node_names.iter().enumerate() {
-            let ndir = dir.join(CLUSTER_NODES_DIR).join(name);
-            fs::create_dir_all(&ndir)?;
-            let mut writer = TraceWriter::new(File::create(
-                ndir.join(rewind_trace::manifest::TRACE),
-            )?);
-            for (step, rec) in &self.recorder.node_records[idx] {
-                writer.record(*step, rec)?;
-            }
-            writer.finish()?;
-        }
-        {
-            let mut net_log = NetLogWriter::new(File::create(dir.join(CLUSTER_NETWORK_LOG))?);
-            for ev in &self.recorder.net_events {
-                net_log.record(ev)?;
-            }
-            net_log.finish()?;
-        }
-        if self.keyframes_mode == Keyframes::Take {
-            let mut pinned_faults: Vec<&ScheduledFault> = net_cfg
-                .faults
-                .iter()
-                .filter(|f| f.at_step.is_some())
-                .collect();
-            pinned_faults.sort_by_key(|f| (f.at_step.unwrap_or(0), f.at_ns));
-
-            for ckf in &mut self.keyframes {
-                // `next_timed_fault_idx` was already tracked live on the switch.
-                // Advance `next_pinned_fault_idx` to the count of interactive
-                // faults whose `at_step < ckf.cluster_step` (each `apply_fault_now`
-                // records `at_step = S` and immediately bumps `cluster_step` to
-                // `S + 1`, so strictly `<` is exact even for snapshot -> fault ->
-                // snapshot sequences).
-                ckf.switch.next_pinned_fault_idx = pinned_faults
-                    .iter()
-                    .take_while(|f| f.at_step.is_some_and(|s| s < ckf.cluster_step))
-                    .count();
-                save_cluster_keyframe(&dir, ckf)?;
-            }
-        }
-
-        // Compute combined trace hash, per-node manifests, and verdict.
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&fs::read(dir.join(CLUSTER_NETWORK_LOG))?);
-
+        // Compute per-node verdicts and cluster verdict purely in memory first,
+        // so exploration trials matching the baseline verdict can skip writing
+        // trace/network/manifest files to disk completely.
         let outcome = self.cluster.current_outcome(self.last_stop);
         let mut node_results = Vec::with_capacity(self.node_names.len());
         let mut failure_reasons = Vec::new();
 
         for (idx, nm) in self.prepared.manifest.nodes.iter().enumerate() {
-            let ndir = dir.join(CLUSTER_NODES_DIR).join(&nm.name);
-            let trace_bytes = fs::read(ndir.join(rewind_trace::manifest::TRACE))?;
-            hasher.update(&trace_bytes);
-            let node_trace_hash = blake3::hash(&trace_bytes).to_hex().to_string();
             let trace = Trace::decode(&self.recorder.node_records[idx])?;
-
             let no = &outcome.nodes[idx];
             let status = self.recorder.statuses[idx];
             let role = parse_role(Some(&nm.role))?;
@@ -2190,39 +2240,6 @@ impl ClusterSession {
                     failure_reasons.push(format!("node {}: {}", nm.name, format_reason(r)));
                 }
             }
-
-            let node_manifest = Manifest {
-                version: MANIFEST_VERSION,
-                id: nm.spec.id(),
-                name: format!("{}/{}", self.prepared.manifest.name, nm.name),
-                created: self.prepared.manifest.created,
-                source: Source::Image {
-                    root: nm
-                        .spec
-                        .image
-                        .as_ref()
-                        .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
-                },
-                spec: nm.spec.clone(),
-                parent: None,
-                shared_keyframes: None,
-                outcome: Some(RunOutcome {
-                    stop: TraceStop::PoweredOff,
-                    step: no.steps,
-                    virtual_ns: no.local_ns,
-                    wall_ms,
-                    status,
-                }),
-                verdict: node_verdict.clone(),
-                trace_hash: Some(node_trace_hash),
-                first_difference: None,
-                recorded_by: crate::VERSION.to_string(),
-            };
-            crate::image::write_atomic(
-                &ndir.join(MANIFEST),
-                &serde_json::to_vec_pretty(&node_manifest)?,
-            )?;
-
             node_results.push(ClusterNodeResult {
                 name: nm.name.clone(),
                 role: nm.role.clone(),
@@ -2260,6 +2277,114 @@ impl ClusterSession {
             }
         };
 
+        let skip_disk = self.keyframes_mode == Keyframes::Skip
+            && match std::env::var("REWIND_SKIP_RECORD_IF_PASSED").as_deref() {
+                Ok("all" | "*") => true,
+                Ok("1" | "true") => verdict.passed(),
+                Ok("0" | "false") => !verdict.passed(),
+                _ => false,
+            };
+
+        let trace_hash = if skip_disk {
+            None
+        } else {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+            fs::create_dir_all(&dir)?;
+
+            // Write per-node trace.bin files and binary network.bin.
+            for (idx, name) in self.node_names.iter().enumerate() {
+                let ndir = dir.join(CLUSTER_NODES_DIR).join(name);
+                fs::create_dir_all(&ndir)?;
+                let mut writer = TraceWriter::new(File::create(
+                    ndir.join(rewind_trace::manifest::TRACE),
+                )?);
+                for (step, rec) in &self.recorder.node_records[idx] {
+                    writer.record(*step, rec)?;
+                }
+                writer.finish()?;
+            }
+            {
+                let mut net_log = NetLogWriter::new(File::create(dir.join(CLUSTER_NETWORK_LOG))?);
+                for ev in &self.recorder.net_events {
+                    net_log.record(ev)?;
+                }
+                net_log.finish()?;
+            }
+            if self.keyframes_mode == Keyframes::Take {
+                let mut pinned_faults: Vec<&ScheduledFault> = net_cfg
+                    .faults
+                    .iter()
+                    .filter(|f| f.at_step.is_some())
+                    .collect();
+                pinned_faults.sort_by_key(|f| (f.at_step.unwrap_or(0), f.at_ns));
+
+                for ckf in &mut self.keyframes {
+                    // `next_timed_fault_idx` was already tracked live on the switch.
+                    // Advance `next_pinned_fault_idx` to the count of interactive
+                    // faults whose `at_step < ckf.cluster_step` (each `apply_fault_now`
+                    // records `at_step = S` and immediately bumps `cluster_step` to
+                    // `S + 1`, so strictly `<` is exact even for snapshot -> fault ->
+                    // snapshot sequences).
+                    ckf.switch.next_pinned_fault_idx = pinned_faults
+                        .iter()
+                        .take_while(|f| f.at_step.is_some_and(|s| s < ckf.cluster_step))
+                        .count();
+                    save_cluster_keyframe(&dir, ckf)?;
+                }
+            }
+
+            // Compute combined trace hash and write per-node manifests.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&fs::read(dir.join(CLUSTER_NETWORK_LOG))?);
+
+            for (idx, nm) in self.prepared.manifest.nodes.iter().enumerate() {
+                let ndir = dir.join(CLUSTER_NODES_DIR).join(&nm.name);
+                let trace_bytes = fs::read(ndir.join(rewind_trace::manifest::TRACE))?;
+                hasher.update(&trace_bytes);
+                let node_trace_hash = blake3::hash(&trace_bytes).to_hex().to_string();
+
+                let no = &outcome.nodes[idx];
+                let status = self.recorder.statuses[idx];
+                let node_verdict = node_results[idx].verdict.clone();
+
+                let node_manifest = Manifest {
+                    version: MANIFEST_VERSION,
+                    id: nm.spec.id(),
+                    name: format!("{}/{}", self.prepared.manifest.name, nm.name),
+                    created: self.prepared.manifest.created,
+                    source: Source::Image {
+                        root: nm
+                            .spec
+                            .image
+                            .as_ref()
+                            .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
+                    },
+                    spec: nm.spec.clone(),
+                    parent: None,
+                    shared_keyframes: None,
+                    outcome: Some(RunOutcome {
+                        stop: TraceStop::PoweredOff,
+                        step: no.steps,
+                        virtual_ns: no.local_ns,
+                        wall_ms,
+                        status,
+                    }),
+                    verdict: node_verdict,
+                    trace_hash: Some(node_trace_hash),
+                    first_difference: None,
+                    recorded_by: crate::VERSION.to_string(),
+                };
+                crate::image::write_atomic(
+                    &ndir.join(MANIFEST),
+                    &serde_json::to_vec_pretty(&node_manifest)?,
+                )?;
+            }
+
+            Some(hasher.finalize().to_hex().to_string())
+        };
+
         let mut manifest = self.prepared.manifest.clone();
         manifest.id = id.clone();
         manifest.max_virtual_ns = Some(final_ns);
@@ -2280,14 +2405,16 @@ impl ClusterSession {
             restarts: outcome.net_stats.restarts,
         });
         manifest.verdict = verdict;
-        manifest.trace_hash = Some(hasher.finalize().to_hex().to_string());
+        manifest.trace_hash = trace_hash;
         manifest.probes = self.cluster.probes().clone();
         manifest.buggify_sites = self.cluster.buggify_sites().clone();
 
-        crate::image::write_atomic(
-            &dir.join(CLUSTER_MANIFEST),
-            &serde_json::to_vec_pretty(&manifest)?,
-        )?;
+        if !skip_disk {
+            crate::image::write_atomic(
+                &dir.join(CLUSTER_MANIFEST),
+                &serde_json::to_vec_pretty(&manifest)?,
+            )?;
+        }
 
         // If launched by `rewind cluster check -- <script>`, report the
         // recorded run ID and verdict back to the check coordinator.
@@ -2298,6 +2425,9 @@ impl ClusterSession {
                 "id": manifest.id.as_str(),
                 "passed": manifest.verdict.passed(),
                 "cluster_ns": final_ns,
+                "recorded": !skip_disk,
+                "tx_frames": outcome.net_stats.tx_frames,
+                "dropped_frames": outcome.net_stats.dropped_frames,
             });
             let _ = crate::image::write_atomic(
                 &PathBuf::from(result_file),

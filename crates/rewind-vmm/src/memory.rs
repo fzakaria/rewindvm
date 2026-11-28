@@ -1,9 +1,12 @@
 //! Guest memory: anonymous RAM, and the read-only input image.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 
@@ -100,6 +103,20 @@ impl Mapping {
     /// Notes that page `page` was written, as [`Mapping::mark`] does.
     pub fn mark_page(&mut self, page: usize) {
         self.mark(page as u64 * PAGE_SIZE as u64, PAGE_SIZE);
+    }
+
+    /// Returns a snapshot of the written-page bitmap (one bit per `PAGE_SIZE`
+    /// guest page), used by [`crate::checkpoint::Checkpoints`] right after
+    /// boot so rewinding an untouched origin page zeroes it directly without
+    /// re-running `write_boot(BootInto::Scratch)`.
+    pub(crate) fn clone_written_bitmap(&self) -> Vec<u64> {
+        self.written.clone()
+    }
+
+    /// Whether `page` is set in a bitmap returned by [`Mapping::clone_written_bitmap`].
+    pub(crate) fn page_in_bitmap(bits: &[u64], page: usize) -> bool {
+        bits.get(page / WORD_BITS)
+            .is_some_and(|w| (w & (1 << (page % WORD_BITS))) != 0)
     }
 
     /// The pages written since the mapping was made, in order, each once.
@@ -230,6 +247,103 @@ impl Mapping {
         Ok(())
     }
 
+    /// Zero-fills `len` bytes at `offset` without allocating a temporary zero
+    /// buffer, marking the touched pages as written.
+    pub fn write_zeros(&mut self, offset: u64, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let range = self.range(offset, len)?;
+        self.as_mut_slice()[range].fill(0);
+        self.mark(offset, len);
+        Ok(())
+    }
+}
+
+/// Sink for bootloader RAM writes (`boot::load_into` / `arm64::boot::load_into`).
+/// Implemented by [`Mapping`] (full guest RAM) and [`SinglePageTarget`] (to
+/// reconstruct one single origin page on demand without allocating a full
+/// scratch copy of guest RAM).
+pub(crate) trait WriteTarget {
+    fn len(&self) -> usize;
+    fn write(&mut self, offset: u64, buf: &[u8]) -> Result<()>;
+    #[cfg_attr(
+        target_arch = "aarch64",
+        allow(dead_code, reason = "used by x86_64 ELF BSS zero-fill in boot.rs")
+    )]
+    fn write_zeros(&mut self, offset: u64, len: usize) -> Result<()>;
+}
+
+impl WriteTarget for Mapping {
+    fn len(&self) -> usize {
+        Mapping::len(self)
+    }
+
+    fn write(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        Mapping::write(self, offset, buf)
+    }
+
+    fn write_zeros(&mut self, offset: u64, len: usize) -> Result<()> {
+        Mapping::write_zeros(self, offset, len)
+    }
+}
+
+/// Captures only the bytes overlapping a single `PAGE_SIZE` guest RAM page
+/// during a boot layout replay, avoiding any full-RAM scratch allocation.
+pub(crate) struct SinglePageTarget<'a> {
+    ram_len: usize,
+    page_start: u64,
+    buf: &'a mut [u8; PAGE_SIZE],
+}
+
+impl<'a> SinglePageTarget<'a> {
+    pub(crate) fn new(ram_len: usize, page: u32, buf: &'a mut [u8; PAGE_SIZE]) -> Self {
+        buf.fill(0);
+        Self {
+            ram_len,
+            page_start: u64::from(page) * PAGE_SIZE as u64,
+            buf,
+        }
+    }
+
+    fn overlap(&self, offset: u64, len: usize) -> Option<(usize, usize, usize)> {
+        let end = offset.checked_add(len as u64)?;
+        let page_end = self.page_start + PAGE_SIZE as u64;
+        let lo = offset.max(self.page_start);
+        let hi = end.min(page_end);
+        if lo >= hi {
+            return None;
+        }
+        let src_off = (lo - offset) as usize;
+        let dst_off = (lo - self.page_start) as usize;
+        let copy_len = (hi - lo) as usize;
+        Some((src_off, dst_off, copy_len))
+    }
+}
+
+impl WriteTarget for SinglePageTarget<'_> {
+    fn len(&self) -> usize {
+        self.ram_len
+    }
+
+    fn write(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        if let Some((src_off, dst_off, copy_len)) = self.overlap(offset, buf.len()) {
+            self.buf[dst_off..dst_off + copy_len]
+                .copy_from_slice(&buf[src_off..src_off + copy_len]);
+        }
+        Ok(())
+    }
+
+    fn write_zeros(&mut self, offset: u64, len: usize) -> Result<()> {
+        if let Some((_, dst_off, copy_len)) = self.overlap(offset, len) {
+            self.buf[dst_off..dst_off + copy_len].fill(0);
+        }
+        Ok(())
+    }
+}
+
+impl Mapping {
+
     fn range(&self, offset: u64, len: usize) -> Result<std::ops::Range<usize>> {
         let start = usize::try_from(offset)?;
         let end = start.checked_add(len).context("VM address overflow")?;
@@ -247,6 +361,108 @@ impl Drop for Mapping {
             libc::munmap(self.ptr.as_ptr().cast(), self.len);
         }
     }
+}
+
+/// Read-only bytes of a cached file (such as a guest `vmlinux`/`Image`), backed
+/// by a shared `MAP_PRIVATE` read-only mapping so repeated VM boots avoid
+/// re-reading tens of megabytes through `read(2)` and temporary `Vec` buffers.
+pub(crate) enum CachedFile {
+    Mmap { ptr: NonNull<u8>, len: usize },
+    Owned(Vec<u8>),
+}
+
+// SAFETY: `CachedFile` is immutable after construction and owns its mapping.
+unsafe impl Send for CachedFile {}
+// SAFETY: `CachedFile` is immutable after construction.
+unsafe impl Sync for CachedFile {}
+
+impl std::ops::Deref for CachedFile {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            CachedFile::Mmap { ptr, len } => {
+                // SAFETY: `ptr` is valid for `len` read-only bytes until drop.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
+            }
+            CachedFile::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Drop for CachedFile {
+    fn drop(&mut self) {
+        if let CachedFile::Mmap { ptr, len } = self {
+            // SAFETY: we own this read-only mapping and `len > 0`.
+            unsafe {
+                libc::munmap(ptr.as_ptr().cast(), *len);
+            }
+        }
+    }
+}
+
+struct CachedFileEntry {
+    len: u64,
+    modified: Option<SystemTime>,
+    data: Arc<CachedFile>,
+}
+
+/// Returns the immutable bytes of `path`, caching a read-only `mmap` per
+/// `(path, len, mtime)` inside this process.
+pub(crate) fn read_file_cached(path: &Path) -> Result<Arc<CachedFile>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFileEntry>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(path)
+        && entry.len == len
+        && entry.modified == modified
+    {
+        return Ok(Arc::clone(&entry.data));
+    }
+
+    let data = if len == 0 {
+        Arc::new(CachedFile::Owned(Vec::new()))
+    } else {
+        let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let map_len = usize::try_from(len).context("file too large to map")?;
+        // SAFETY: read-only private mapping of `file` for its exact byte length.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            Arc::new(CachedFile::Owned(bytes))
+        } else {
+            Arc::new(CachedFile::Mmap {
+                ptr: NonNull::new(ptr.cast()).expect("non-null mmap pointer"),
+                len: map_len,
+            })
+        }
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            path.to_path_buf(),
+            CachedFileEntry {
+                len,
+                modified,
+                data: Arc::clone(&data),
+            },
+        );
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -291,5 +507,57 @@ mod tests {
         // A mark past the end names no page past the end.
         ram.mark(7 * PAGE_SIZE as u64, 3 * PAGE_SIZE);
         assert_eq!(ram.written_pages(), [1, 2, 5, 7]);
+
+        let bits = ram.clone_written_bitmap();
+        assert!(Mapping::page_in_bitmap(&bits, 1));
+        assert!(Mapping::page_in_bitmap(&bits, 7));
+        assert!(!Mapping::page_in_bitmap(&bits, 0));
+        assert!(!Mapping::page_in_bitmap(&bits, 3));
+        assert!(!Mapping::page_in_bitmap(&bits, 999));
+    }
+
+    #[test]
+    fn read_file_cached_returns_bytes_and_refreshes_on_change() {
+        let dir = std::env::temp_dir().join(format!("rewind-cached-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kernel.bin");
+        std::fs::write(&path, b"hello rewind kernel").unwrap();
+
+        let a = read_file_cached(&path).unwrap();
+        let b = read_file_cached(&path).unwrap();
+        assert_eq!(&a[..], b"hello rewind kernel");
+        assert!(Arc::ptr_eq(&a, &b), "unchanged file must hit cache");
+
+        std::fs::write(&path, b"updated rewind kernel bytes!!").unwrap();
+        let c = read_file_cached(&path).unwrap();
+        assert_eq!(&c[..], b"updated rewind kernel bytes!!");
+        assert!(!Arc::ptr_eq(&a, &c), "changed length/mtime must reload");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_page_target_matches_full_mapping_byte_for_byte() {
+        let mut full = Mapping::anonymous(4 * PAGE_SIZE).unwrap();
+        let writes: Vec<(u64, Vec<u8>)> = vec![
+            (0, vec![0xAA; 16]),
+            ((PAGE_SIZE - 4) as u64, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            ((PAGE_SIZE + 100) as u64, vec![0xBB; PAGE_SIZE + 50]),
+        ];
+        for (off, data) in &writes {
+            full.write(*off, data).unwrap();
+        }
+        full.write_zeros((PAGE_SIZE + 200) as u64, 64).unwrap();
+
+        for page in 0..4u32 {
+            let mut single = [0xFFu8; PAGE_SIZE];
+            let mut target = SinglePageTarget::new(full.len(), page, &mut single);
+            for (off, data) in &writes {
+                target.write(*off, data).unwrap();
+            }
+            target.write_zeros((PAGE_SIZE + 200) as u64, 64).unwrap();
+            let start = page as usize * PAGE_SIZE;
+            assert_eq!(&single[..], &full.as_slice()[start..start + PAGE_SIZE]);
+        }
     }
 }

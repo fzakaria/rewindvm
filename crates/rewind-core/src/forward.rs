@@ -768,10 +768,7 @@ impl HostTcpBridge {
                             && now_ns.saturating_sub(conn.last_tx_ns) >= RETRANSMIT_NS
                         {
                             let len = conn.tx_buf.len().min(TCP_MSS);
-                            let mut chunk = Vec::with_capacity(len);
-                            for i in 0..len {
-                                chunk.push(conn.tx_buf[i]);
-                            }
+                            let chunk: Vec<u8> = conn.tx_buf.iter().take(len).copied().collect();
                             let flags = if len == 0 && conn.fin_queued {
                                 TCP_FIN | TCP_ACK
                             } else {

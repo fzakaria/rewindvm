@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .types import SignalEvent
+from .types import DiskFaults, SignalEvent
 
 if TYPE_CHECKING:
     from .cluster import Cluster
@@ -80,6 +80,33 @@ class NodeHandle:
     async def disk_stats(self) -> Optional[Dict[str, Any]]:
         """Returns I/O and power-loss statistics for this node's virtual disk."""
         return await self._cluster.disk_stats(self.name)
+
+    async def set_disk_faults(
+        self,
+        faults: Optional[DiskFaults] = None,
+        *,
+        seed: int = 0,
+        read_latency_us: int = 0,
+        write_latency_us: int = 0,
+        flush_latency_us: int = 0,
+        jitter_us: int = 0,
+        partial_flush_on_crash_ppm: int = 0,
+        torn_write_on_crash_ppm: int = 0,
+        io_error_ppm: int = 0,
+    ) -> Dict[str, Any]:
+        """Configures deterministic disk fault injection on this node's virtual disk."""
+        return await self._cluster.set_disk_faults(
+            self.name,
+            faults,
+            seed=seed,
+            read_latency_us=read_latency_us,
+            write_latency_us=write_latency_us,
+            flush_latency_us=flush_latency_us,
+            jitter_us=jitter_us,
+            partial_flush_on_crash_ppm=partial_flush_on_crash_ppm,
+            torn_write_on_crash_ppm=torn_write_on_crash_ppm,
+            io_error_ppm=io_error_ppm,
+        )
 
     async def clog(
         self,

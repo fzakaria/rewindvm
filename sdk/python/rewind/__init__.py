@@ -39,17 +39,21 @@ from .hid import (
 )
 from .node import NodeHandle
 from .types import (
+    BranchConfig,
     ClusterError,
     DeadlockError,
+    DiskFaults,
     Nemesis,
     SignalEvent,
 )
 
 __all__ = [
+    "BranchConfig",
     "Cluster",
     "ClusterError",
     "ClusterInspection",
     "DeadlockError",
+    "DiskFaults",
     "LocalTcpProxy",
     "Nemesis",
     "NodeHandle",

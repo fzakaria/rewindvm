@@ -22,8 +22,8 @@ use crate::kvm_arm64::cpu;
 use crate::memory::Mapping;
 use crate::pv::{self, Clock, GuestExit};
 use crate::{
-    BootInto, Config, CpuMode, Devices, DirtyLog, Input, Interrupter, Observer, Origin, Outcome,
-    Stall, Stop, checkpoint, interrupt, watchdog,
+    Config, CpuMode, Devices, DirtyLog, Input, Interrupter, Observer, Origin, Outcome, Stall, Stop,
+    checkpoint, interrupt, watchdog,
 };
 
 const SLOT_RAM: u32 = 0;
@@ -142,7 +142,9 @@ impl Machine {
 
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
         let ram = Mapping::anonymous(ram_len)?;
-        let _advice = ram.prefer_huge_pages();
+        if dirty_log == DirtyLog::Off {
+            let _advice = ram.prefer_huge_pages();
+        }
         let ram_flags = match dirty_log {
             DirtyLog::On => KVM_MEM_LOG_DIRTY_PAGES,
             DirtyLog::Off => 0,
@@ -255,7 +257,8 @@ impl Machine {
     /// Boots an ARM64 Linux kernel `Image` on Linux KVM at step 0.
     pub fn boot(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         let mut m = Self::create(config, dirty_log)?;
-        let addrs = m.write_boot(BootInto::Ram)?;
+        let addrs = m.write_boot_ram()?;
+        m.checkpoints.boot_written = Some(m.dev.ram.clone_written_bitmap());
         cpu::setup_boot_vcpu(&m.vcpu, addrs.kernel_entry, addrs.dtb_gpa)?;
         if m.dirty_log == DirtyLog::On {
             let _ = m.drain_dirty_log()?;
@@ -263,9 +266,8 @@ impl Machine {
         Ok(m)
     }
 
-    pub(crate) fn write_boot(&mut self, into: BootInto) -> Result<boot::BootAddresses> {
-        let kernel = std::fs::read(&self.config.kernel)
-            .with_context(|| format!("reading {}", self.config.kernel.display()))?;
+    fn write_boot_ram(&mut self) -> Result<boot::BootAddresses> {
+        let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
         let spec = BootSpec {
             kernel: &kernel,
             initrd: &self.config.initrd,
@@ -276,15 +278,24 @@ impl Machine {
             fb: self.config.fb,
             gic: None,
         };
-        match into {
-            BootInto::Ram => boot::load(&mut self.dev.ram, &spec),
-            BootInto::Scratch => {
-                let mut ram = Mapping::anonymous(self.dev.ram.len())?;
-                let addrs = boot::load(&mut ram, &spec)?;
-                self.checkpoints.booted = Some(ram);
-                Ok(addrs)
-            }
-        }
+        boot::load_into(&mut self.dev.ram, &spec)
+    }
+
+    pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
+        let spec = BootSpec {
+            kernel: &kernel,
+            initrd: &self.config.initrd,
+            cmdline: &self.config.cmdline,
+            seed: self.config.seed,
+            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
+            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
+            fb: self.config.fb,
+            gic: None,
+        };
+        let mut target = crate::memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
+        boot::load_into(&mut target, &spec)?;
+        Ok(())
     }
 
     /// Reads and clears the KVM dirty log, expanding host pages (4 KiB or

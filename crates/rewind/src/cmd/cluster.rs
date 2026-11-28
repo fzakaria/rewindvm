@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -13,8 +14,10 @@ use rewind_core::cluster::{
     parse_spec_file, prepare_cluster,
 };
 use rewind_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
+use rewind_core::explore::{ExploreSpecOptions, explore_cluster_spec};
 use rewind_core::{Guest, Home, Keyframes};
 use rewind_trace::cluster::ClusterVerdict;
+use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::NetEvent;
 use rewind_vmm::{ClockSource, CpuModel};
 
@@ -35,6 +38,8 @@ pub(crate) enum ClusterAction {
     Serve(ClusterServeArgs),
     /// Explore schedules, seeds, and nemesis faults by running a test script in parallel.
     Check(ClusterCheckArgs),
+    /// Explore a cluster spec at high throughput via warm multi-process in-RAM rewind (flat or multiverse tree mode).
+    Explore(ClusterExploreArgs),
     /// Boot and run a cluster from a JSON spec file.
     Run(ClusterRunArgs),
     /// Replay a recorded cluster run standalone and verify every node and network event matches.
@@ -60,6 +65,9 @@ pub(crate) enum ClusterAction {
     /// Internal per-node HVF worker process (spawned automatically on macOS).
     #[command(name = "_worker", hide = true)]
     Worker,
+    /// Internal warm-cluster stdio worker process used by `ExplorePool`.
+    #[command(name = "_explore-worker", hide = true)]
+    ExploreWorker,
 }
 
 #[derive(clap::Args)]
@@ -183,6 +191,96 @@ pub(crate) struct ClusterCheckArgs {
     /// Command to run for each trial (e.g. `-- python3 examples/cluster/fragile_rpc.py`).
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) command: Vec<String>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterExploreArgs {
+    /// Path to a JSON cluster spec file.
+    pub(crate) spec: PathBuf,
+    /// Total number of warm branches to evaluate.
+    #[arg(long, default_value_t = 32)]
+    pub(crate) branches: usize,
+    /// Virtual-time root checkpoint before branching (ms).
+    #[arg(long = "warm-ms", default_value_t = 50)]
+    pub(crate) warm_ms: u64,
+    /// Intermediate virtual-time checkpoint depths (ms) for multiverse tree exploration (repeatable).
+    #[arg(long = "depth-ms", value_name = "MS")]
+    pub(crate) depth_ms: Vec<u64>,
+    /// Child branches spawned per frontier checkpoint in multiverse mode.
+    #[arg(long = "branch-factor", default_value_t = 4)]
+    pub(crate) branch_factor: usize,
+    /// Maximum state-hash-distinct frontier nodes kept per depth in multiverse mode.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) frontier: usize,
+    /// Base RNG seed for deterministic branch generation.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) seed: u64,
+    /// Number of parallel warm OS worker processes (defaults to host CPU count).
+    #[arg(long, short)]
+    pub(crate) jobs: Option<usize>,
+    /// Enable schedule-driven nemesis across branches.
+    #[arg(long)]
+    pub(crate) nemesis: bool,
+    /// Enable deterministic `http://rewind/buggify/<name>` across branches.
+    #[arg(long)]
+    pub(crate) buggify: bool,
+    /// Override branch network jitter in milliseconds.
+    #[arg(long = "jitter-ms")]
+    pub(crate) jitter_ms: Option<u64>,
+    /// Override branch network jitter in microseconds.
+    #[arg(long = "jitter-us")]
+    pub(crate) jitter_us: Option<u64>,
+    /// Deterministic disk read latency in microseconds.
+    #[arg(long = "disk-read-latency-us", default_value_t = 0)]
+    pub(crate) disk_read_latency_us: u64,
+    /// Deterministic disk write latency in microseconds.
+    #[arg(long = "disk-write-latency-us", default_value_t = 0)]
+    pub(crate) disk_write_latency_us: u64,
+    /// Deterministic disk flush latency in microseconds.
+    #[arg(long = "disk-flush-latency-us", default_value_t = 0)]
+    pub(crate) disk_flush_latency_us: u64,
+    /// Deterministic disk I/O jitter in microseconds.
+    #[arg(long = "disk-jitter-us", default_value_t = 0)]
+    pub(crate) disk_jitter_us: u64,
+    /// Probability (ppm) that an unflushed dirty disk sector survives crash (out-of-order partial flush).
+    #[arg(long = "disk-partial-flush-ppm", default_value_t = 0)]
+    pub(crate) disk_partial_flush_ppm: u32,
+    /// Probability (ppm) that a crash-flushed disk sector is torn mid-sector.
+    #[arg(long = "disk-torn-write-ppm", default_value_t = 0)]
+    pub(crate) disk_torn_write_ppm: u32,
+    /// Probability (ppm) that a disk read/write/flush returns `EIO`.
+    #[arg(long = "disk-io-error-ppm", default_value_t = 0)]
+    pub(crate) disk_io_error_ppm: u32,
+    /// Evaluate all branches instead of stopping at the first failure.
+    #[arg(long)]
+    pub(crate) all: bool,
+    /// Re-record the first failing branch with full keyframes for replay/inspection.
+    #[arg(long = "record-failure")]
+    pub(crate) record_failure: bool,
+    /// Per-branch host wall-clock timeout in seconds.
+    #[arg(long)]
+    pub(crate) timeout: Option<u64>,
+    /// Boot wall clock in seconds since Unix epoch.
+    #[arg(long)]
+    pub(crate) epoch: Option<u64>,
+    /// CPU model shown to every node (`v3`, `v3-compat`, or `host`).
+    #[arg(long, value_enum)]
+    pub(crate) cpu: Option<CpuArg>,
+    /// Virtual clock source (`exits` or `branches`).
+    #[arg(long, value_enum)]
+    pub(crate) clock: Option<ClockArg>,
+    /// Override per-node RAM in MiB.
+    #[arg(long)]
+    pub(crate) mem: Option<u64>,
+    /// Override virtual core count reported to each node.
+    #[arg(long)]
+    pub(crate) cores: Option<u32>,
+    /// Override maximum cluster virtual time in milliseconds.
+    #[arg(long = "max-virtual-ms")]
+    pub(crate) max_virtual_ms: Option<u64>,
+    /// Print the exploration report as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(clap::Args)]
@@ -354,6 +452,7 @@ impl ClusterArgs {
             ClusterAction::Serve(_)
                 | ClusterAction::Run(_)
                 | ClusterAction::Check(_)
+                | ClusterAction::Explore(_)
                 | ClusterAction::Replay(_)
                 | ClusterAction::Fork(_)
                 | ClusterAction::Pcap(_)
@@ -368,6 +467,7 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
     match args.action {
         ClusterAction::Serve(a) => cmd_serve(home, a),
         ClusterAction::Check(a) => cmd_check(home, a),
+        ClusterAction::Explore(a) => cmd_explore(home, a),
         ClusterAction::Run(a) => cmd_run(home, a),
         ClusterAction::Replay(a) => cmd_replay(home, a),
         ClusterAction::Fork(a) => cmd_fork(home, a),
@@ -381,6 +481,10 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
         ClusterAction::Remove(a) => cmd_remove(home, a),
         ClusterAction::Worker => {
             rewind_vmm::cluster::run_process_worker_stdio()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        ClusterAction::ExploreWorker => {
+            rewind_core::explore::run_explore_worker_stdio()?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -464,6 +568,8 @@ struct ScriptTrial {
     passed: bool,
     run: Option<ClusterRun>,
     cluster_ns: u64,
+    tx_frames: u64,
+    dropped_frames: u64,
     differs: bool,
 }
 
@@ -472,6 +578,16 @@ struct TrialResultFile {
     id: String,
     passed: bool,
     cluster_ns: u64,
+    #[serde(default = "default_recorded")]
+    recorded: bool,
+    #[serde(default)]
+    tx_frames: u64,
+    #[serde(default)]
+    dropped_frames: u64,
+}
+
+fn default_recorded() -> bool {
+    true
 }
 
 static TRIAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -489,6 +605,8 @@ fn run_script_trial(
     from_ms: Option<u64>,
     until_ms: Option<u64>,
     keyframes: bool,
+    force_sequential: bool,
+    skip_record_if_passed: Option<&str>,
 ) -> Result<ScriptTrial> {
     let seq = TRIAL_SEQ.fetch_add(1, Ordering::Relaxed);
     let result_path = std::env::temp_dir().join(format!(
@@ -513,6 +631,14 @@ fn run_script_trial(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if force_sequential && std::env::var_os("REWIND_CLUSTER_PARALLEL").is_none() {
+        cmd.env("REWIND_CLUSTER_PARALLEL", "0");
+    }
+    if let Some(mode) = skip_record_if_passed {
+        cmd.env("REWIND_SKIP_RECORD_IF_PASSED", mode);
+    } else {
+        cmd.env_remove("REWIND_SKIP_RECORD_IF_PASSED");
+    }
     if let Some(c) = clock {
         cmd.env(
             "REWIND_CLOCK",
@@ -543,8 +669,8 @@ fn run_script_trial(
     let _ = std::fs::remove_file(&result_path);
 
     let run = match &parsed {
-        Some(r) => ClusterRun::find(home, &r.id).ok(),
-        None => None,
+        Some(r) if r.recorded => ClusterRun::find(home, &r.id).ok(),
+        _ => None,
     };
     let passed = match &parsed {
         Some(r) => output.status.success() && r.passed,
@@ -559,12 +685,21 @@ fn run_script_trial(
         }
     };
     let cluster_ns = parsed.as_ref().map_or(0, |r| r.cluster_ns);
+    let (tx_frames, dropped_frames) = match &parsed {
+        Some(r) => (r.tx_frames, r.dropped_frames),
+        None => run
+            .as_ref()
+            .and_then(|r| r.manifest.outcome.as_ref())
+            .map_or((0, 0), |o| (o.tx_frames, o.dropped_frames)),
+    };
     Ok(ScriptTrial {
         seed,
         schedule,
         passed,
         run,
         cluster_ns,
+        tx_frames,
+        dropped_frames,
         differs: false,
     })
 }
@@ -576,7 +711,6 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
-            .min(4)
     });
 
     // 1. Run unperturbed baseline (schedule 0, nemesis off, keyframes on).
@@ -592,6 +726,8 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         None,
         None,
         true,
+        false,
+        None,
     )?;
     let base_passed = baseline.passed;
 
@@ -606,8 +742,16 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         }
     }
 
-    let workers = jobs.max(1);
-    let mut entries: Vec<ScriptTrial> = Vec::new();
+    let workers = jobs.max(1).min(work.len().max(1));
+    let force_sequential = workers > 1;
+    let skip_mode = if base_passed { "1" } else { "0" };
+    let pin_cpus = if workers > 1 && rewind_vmm::affinity::pin_enabled() {
+        rewind_vmm::affinity::allowed_cpus()
+    } else {
+        Vec::new()
+    };
+
+    let mut entries: Vec<ScriptTrial> = Vec::with_capacity(work.len());
     let mut first_diff: Option<ScriptTrial> = None;
 
     let bin_ref = &rewind_bin;
@@ -615,14 +759,37 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
     let clock = args.clock;
     let nemesis = args.nemesis;
     let buggify = args.buggify;
+    let run_all = args.all;
 
-    for chunk in work.chunks(workers) {
-        let results: Vec<Result<ScriptTrial>> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&(seed, sched)| {
-                    s.spawn(move || {
-                        let mut t = run_script_trial(
+    if !work.is_empty() {
+        let next_idx = AtomicUsize::new(0);
+        let stop_flag = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel::<Result<ScriptTrial>>();
+        let work_ref = &work;
+        let next_ref = &next_idx;
+        let stop_ref = &stop_flag;
+        let cpus_ref = &pin_cpus;
+        let mut first_err: Option<anyhow::Error> = None;
+
+        std::thread::scope(|s| {
+            for worker_id in 0..workers {
+                let tx = tx.clone();
+                s.spawn(move || {
+                    if !cpus_ref.is_empty() {
+                        rewind_vmm::affinity::pin_current_thread(
+                            cpus_ref[worker_id % cpus_ref.len()],
+                        );
+                    }
+                    loop {
+                        if !run_all && stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= work_ref.len() {
+                            break;
+                        }
+                        let (seed, sched) = work_ref[idx];
+                        let res = run_script_trial(
                             home,
                             bin_ref,
                             cmd_ref,
@@ -634,33 +801,53 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
                             None,
                             None,
                             false,
-                        )?;
-                        t.differs = t.passed != base_passed;
-                        Ok(t)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("cluster check worker panicked"))
-                .collect()
+                            force_sequential,
+                            Some(skip_mode),
+                        )
+                        .map(|mut t| {
+                            t.differs = t.passed != base_passed;
+                            if t.differs && !run_all {
+                                stop_ref.store(true, Ordering::Release);
+                            }
+                            t
+                        });
+                        if res.is_err() {
+                            stop_ref.store(true, Ordering::Release);
+                        }
+                        if tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    Ok(entry) => {
+                        if !args.json && (entry.differs || args.all) {
+                            print_trial_line(&entry);
+                        }
+                        if entry.differs {
+                            if !args.all {
+                                stop_flag.store(true, Ordering::Release);
+                            }
+                            if first_diff.is_none() {
+                                first_diff = Some(entry.clone());
+                            }
+                        }
+                        entries.push(entry);
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        stop_flag.store(true, Ordering::Release);
+                    }
+                }
+            }
         });
 
-        for res in results {
-            let entry = res?;
-            if !args.json && (entry.differs || args.all) {
-                print_trial_line(&entry);
-            }
-            if entry.differs && first_diff.is_none() {
-                first_diff = Some(entry.clone());
-            }
-            entries.push(entry);
-            if !args.all && first_diff.is_some() {
-                break;
-            }
-        }
-        if !args.all && first_diff.is_some() {
-            break;
+        if let Some(err) = first_err {
+            return Err(err);
         }
     }
 
@@ -675,14 +862,22 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         let sched = diff.schedule;
         let narrowed = rewind_core::check::narrow(
             (0, end_ms + 1),
-            workers,
+            jobs.max(1),
             diff.clone(),
             |windows| {
+                let probe_seq = windows.len() > 1;
+                let cpus_ref = &pin_cpus;
                 let res: Vec<Result<ScriptTrial>> = std::thread::scope(|s| {
                     let handles: Vec<_> = windows
                         .iter()
-                        .map(|&(from_ms, until_ms)| {
+                        .enumerate()
+                        .map(|(i, &(from_ms, until_ms))| {
                             s.spawn(move || {
+                                if !cpus_ref.is_empty() {
+                                    rewind_vmm::affinity::pin_current_thread(
+                                        cpus_ref[i % cpus_ref.len()],
+                                    );
+                                }
                                 run_script_trial(
                                     home,
                                     bin_ref,
@@ -695,6 +890,8 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
                                     Some(from_ms),
                                     Some(until_ms),
                                     false,
+                                    probe_seq,
+                                    Some("all"),
                                 )
                             })
                         })
@@ -722,6 +919,8 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
             Some(narrowed.from),
             Some(narrowed.until),
             true,
+            false,
+            None,
         )?;
         narrowed_info = Some((seed, sched, narrowed.from, narrowed.until, final_trial.run));
     }
@@ -780,14 +979,9 @@ fn print_trial_line(t: &ScriptTrial) {
     let status = if t.passed { "passed" } else { "FAILED" };
     let ms = t.cluster_ns as f64 / 1_000_000.0;
     let id = t.run.as_ref().map_or("-", |r| r.manifest.id.as_str());
-    let (tx, drops) = t
-        .run
-        .as_ref()
-        .and_then(|r| r.manifest.outcome.as_ref())
-        .map_or((0, 0), |o| (o.tx_frames, o.dropped_frames));
     println!(
         "seed {:>2} schedule {:>3}: {:<10} {:>8.1}ms  {:>5} tx ({} drop)  cluster {id}",
-        t.seed, t.schedule, status, ms, tx, drops
+        t.seed, t.schedule, status, ms, t.tx_frames, t.dropped_frames
     );
 }
 
@@ -816,6 +1010,145 @@ fn build_options(
         wall_timeout: common.timeout.map(Duration::from_secs),
         parent: None,
     })
+}
+
+fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
+    rewind_vmm::kvm::open()?;
+    let guest = Guest::from_env()?;
+    let spec_file = parse_spec_file(&args.spec)?;
+    let spec_dir = args
+        .spec
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let spec_source = std::fs::read_to_string(&args.spec)
+        .with_context(|| format!("reading {}", args.spec.display()))?;
+
+    let default_jobs = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let jobs = args.jobs.unwrap_or(default_jobs).max(1);
+    let jitter_ns = args
+        .jitter_us
+        .map(|u| u.saturating_mul(1_000))
+        .or_else(|| args.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
+
+    let disk_cfg = DiskFaultConfig {
+        seed: args.seed,
+        read_latency_us: args.disk_read_latency_us,
+        write_latency_us: args.disk_write_latency_us,
+        flush_latency_us: args.disk_flush_latency_us,
+        jitter_us: args.disk_jitter_us,
+        partial_flush_on_crash_ppm: args.disk_partial_flush_ppm,
+        torn_write_on_crash_ppm: args.disk_torn_write_ppm,
+        io_error_ppm: args.disk_io_error_ppm,
+    };
+    let disk_faults = disk_cfg.is_active().then_some(disk_cfg);
+
+    let opts = ExploreSpecOptions {
+        warm_ms: args.warm_ms,
+        branches: args.branches.max(1),
+        depth_ms: args.depth_ms.clone(),
+        branch_factor: args.branch_factor.max(1),
+        frontier: args.frontier.max(1),
+        seed: args.seed,
+        jobs,
+        epoch: args.epoch,
+        cpu: resolve_cpu(args.cpu)?,
+        clock: resolve_clock(home, &guest, args.clock)?,
+        mem_mib_override: args.mem,
+        cores_override: args.cores,
+        max_virtual_ms_override: args.max_virtual_ms,
+        nemesis_enabled: args.nemesis,
+        buggify_enabled: args.buggify,
+        jitter_ns,
+        link_overrides: Vec::new(),
+        disk_faults,
+        run_all: args.all,
+        record_failure: args.record_failure,
+        wall_timeout: args.timeout.map(Duration::from_secs),
+    };
+
+    let print_progress = !args.json;
+    let report = explore_cluster_spec(
+        home,
+        &guest,
+        &spec_file,
+        &spec_dir,
+        &spec_source,
+        &opts,
+        |o| {
+            if print_progress && !o.passed {
+                let reason = o
+                    .failure_reasons
+                    .first()
+                    .map_or("failed", String::as_str);
+                eprintln!(
+                    "  FAIL seed={} schedule={} depth={} at {:.1}ms: {}",
+                    o.seed,
+                    o.schedule,
+                    o.depth,
+                    o.cluster_ns as f64 / 1_000_000.0,
+                    reason
+                );
+            }
+        },
+    )?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "cluster explore {} ({} mode, {} workers, warm {}ms, avg boot {:.0}ms):",
+            report.name, report.mode, report.workers, report.warm_ms, report.boot_ms
+        );
+        println!(
+            "  {} branches in {}ms ({:.1} br/s, avg rewind {:.2}ms): {} passed, {} failed",
+            report.total_branches,
+            report.elapsed_ms,
+            report.branches_per_sec,
+            report.avg_rewind_ms,
+            report.passed,
+            report.failed
+        );
+        if report.tree_depth > 0 {
+            println!(
+                "  multiverse: depth={}, unique_states={}, frontier_checkpoints={}",
+                report.tree_depth, report.unique_states, report.frontier_checkpoints
+            );
+        }
+        if let Some(ref fail) = report.first_failure {
+            let reason = fail
+                .failure_reasons
+                .first()
+                .map_or("failed", String::as_str);
+            println!(
+                "  first failure: seed={} schedule={} depth={} ({:.1}ms): {}",
+                fail.seed,
+                fail.schedule,
+                fail.depth,
+                fail.cluster_ns as f64 / 1_000_000.0,
+                reason
+            );
+            if !fail.lineage.is_empty() {
+                let path: Vec<String> = fail
+                    .lineage
+                    .iter()
+                    .map(|s| format!("({}:{})", s.seed, s.schedule))
+                    .collect();
+                println!("  lineage: {}", path.join(" -> "));
+            }
+        }
+        if let Some(ref id) = report.recorded_run_id {
+            println!("  recorded failing run: cluster {id}");
+        }
+    }
+
+    if report.failed > 0 {
+        return Ok(ExitCode::from(exit::DIFFERS));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {

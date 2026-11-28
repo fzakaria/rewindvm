@@ -18,8 +18,8 @@ use crate::hvf::{HvfVcpu, HvfVm};
 use crate::memory::Mapping;
 use crate::pv::{self, Clock};
 use crate::{
-    BootInto, Config, CpuMode, Devices, DirtyLog, Input, Interrupter, Observer, Origin, Outcome,
-    Stall, Stop, checkpoint, interrupt, watchdog,
+    Config, CpuMode, Devices, DirtyLog, Input, Interrupter, Observer, Origin, Outcome, Stall, Stop,
+    checkpoint, interrupt, watchdog,
 };
 
 const PMEM_ALIGN: usize = 2 << 20;
@@ -238,7 +238,8 @@ impl Machine {
     /// Boots an ARM64 Linux kernel `Image` on Hypervisor.framework at step 0.
     pub fn boot(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         let mut m = Self::create(config, dirty_log)?;
-        let addrs = m.write_boot(BootInto::Ram)?;
+        let addrs = m.write_boot_ram()?;
+        m.checkpoints.boot_written = Some(m.dev.ram.clone_written_bitmap());
         crate::hvf::cpu::setup_boot_vcpu_with_options(
             &m.vcpu,
             addrs.kernel_entry,
@@ -251,9 +252,8 @@ impl Machine {
         Ok(m)
     }
 
-    pub(crate) fn write_boot(&mut self, into: BootInto) -> Result<boot::BootAddresses> {
-        let kernel = std::fs::read(&self.config.kernel)
-            .with_context(|| format!("reading {}", self.config.kernel.display()))?;
+    fn write_boot_ram(&mut self) -> Result<boot::BootAddresses> {
+        let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
         let spec = BootSpec {
             kernel: &kernel,
             initrd: &self.config.initrd,
@@ -264,15 +264,24 @@ impl Machine {
             fb: self.config.fb,
             gic: self.vm.gic_layout(),
         };
-        match into {
-            BootInto::Ram => boot::load(&mut self.dev.ram, &spec),
-            BootInto::Scratch => {
-                let mut ram = Mapping::anonymous(self.dev.ram.len())?;
-                let addrs = boot::load(&mut ram, &spec)?;
-                self.checkpoints.booted = Some(ram);
-                Ok(addrs)
-            }
-        }
+        boot::load_into(&mut self.dev.ram, &spec)
+    }
+
+    pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
+        let spec = BootSpec {
+            kernel: &kernel,
+            initrd: &self.config.initrd,
+            cmdline: &self.config.cmdline,
+            seed: self.config.seed,
+            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
+            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
+            fb: self.config.fb,
+            gic: self.vm.gic_layout(),
+        };
+        let mut target = crate::memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
+        boot::load_into(&mut target, &spec)?;
+        Ok(())
     }
 
     pub(crate) fn drain_dirty_log(&mut self) -> Result<Vec<usize>> {
