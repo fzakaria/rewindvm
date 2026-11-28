@@ -473,6 +473,7 @@ struct NodeStartParams {
     display_width: Option<u32>,
     display_height: Option<u32>,
     disk_mib: Option<u64>,
+    disk_image: Option<PathBuf>,
     disk_mount: Option<String>,
     #[serde(default)]
     nested_kvm: bool,
@@ -575,6 +576,7 @@ fn node_start_to_spec(n: NodeStartParams) -> NodeSpecFile {
         display_width: n.display_width,
         display_height: n.display_height,
         disk_mib: n.disk_mib,
+        disk_image: n.disk_image,
         disk_mount: n.disk_mount,
         nested_kvm: n.nested_kvm,
         files: n.files,

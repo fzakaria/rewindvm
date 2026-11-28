@@ -137,6 +137,8 @@ impl SpecExt for Spec {
             net: None,
             fb: None,
             disk_mib: None,
+            disk_image: None,
+            disk_dir: None,
             nested_kvm: false,
         })
     }

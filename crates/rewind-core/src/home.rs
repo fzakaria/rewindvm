@@ -154,6 +154,12 @@ impl Home {
         self.root.join("store")
     }
 
+    /// Real-disk spill directory for unlinked CoW virtual disk backing files
+    /// (keeps multi-GiB virtual disks off RAM-backed Linux `/tmp` `tmpfs`).
+    pub fn disks(&self) -> PathBuf {
+        self.root.join("tmp").join("disks")
+    }
+
     /// The source files read out of each run's VM, by run id (see
     /// [`crate::source_cache`]).
     pub fn source_cache(&self) -> PathBuf {

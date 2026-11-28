@@ -56,7 +56,7 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 
 /// Magic header for `.ckf` cluster keyframe files.
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
-const CKF_VERSION: u32 = 3;
+const CKF_VERSION: u32 = 4;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -892,9 +892,34 @@ pub fn prepare_cluster(
                 gateway: None,
                 hosts: hosts.clone(),
             }),
-            disk_mount: n
-                .disk_mib
-                .map(|_| n.disk_mount.clone().unwrap_or_else(|| "/data".into())),
+            disk_mount: if n.disk_mib.is_some() || n.disk_image.is_some() {
+                match n.disk_mount.as_deref() {
+                    Some("") => None,
+                    Some(m) => Some(m.to_string()),
+                    None => Some("/data".into()),
+                }
+            } else {
+                None
+            },
+        };
+
+        let resolved_disk_image = match &n.disk_image {
+            Some(raw) => {
+                let path = if raw.is_absolute() {
+                    raw.clone()
+                } else {
+                    spec_dir.join(raw)
+                };
+                if !path.is_file() {
+                    bail!(
+                        "node {:?} disk_image {} does not exist or is not a regular file",
+                        n.name,
+                        path.display()
+                    );
+                }
+                Some(path)
+            }
+            None => None,
         };
 
         let node_seed = mix64(opts.seed ^ (idx as u64).wrapping_add(1));
@@ -938,6 +963,8 @@ pub fn prepare_cluster(
             None
         };
         cfg.disk_mib = n.disk_mib;
+        cfg.disk_image = resolved_disk_image.clone();
+        cfg.disk_dir = Some(home.disks());
         cfg.nested_kvm = n.nested_kvm;
 
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
@@ -955,6 +982,7 @@ pub fn prepare_cluster(
             display_width: n.display_width,
             display_height: n.display_height,
             disk_mib: n.disk_mib,
+            disk_image: resolved_disk_image,
             disk_mount: n.disk_mount.clone(),
             nested_kvm: n.nested_kvm,
             spec,
@@ -1049,9 +1077,14 @@ pub(crate) fn compute_cluster_id(
                     .to_le_bytes(),
             );
         }
-        if let Some(mib) = n.disk_mib {
+        if n.disk_mib.is_some() || n.disk_image.is_some() {
             hasher.update(b"disk");
-            hasher.update(&mib.to_le_bytes());
+            if let Some(mib) = n.disk_mib {
+                hasher.update(&mib.to_le_bytes());
+            }
+            if let Some(img) = &n.disk_image {
+                hasher.update(img.to_string_lossy().as_bytes());
+            }
             if let Some(m) = &n.disk_mount {
                 hasher.update(m.as_bytes());
             }
@@ -1086,6 +1119,7 @@ pub fn config_from_manifest(manifest: &ClusterManifest) -> Result<ClusterConfig>
             None
         };
         cfg.disk_mib = n.disk_mib;
+        cfg.disk_image = n.disk_image.clone();
         cfg.nested_kvm = n.nested_kvm;
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
@@ -2207,6 +2241,8 @@ impl ClusterRun {
                 None
             };
             cfg.disk_mib = nm.disk_mib;
+            cfg.disk_image = nm.disk_image.clone();
+            cfg.disk_dir = Some(home.disks());
             cfg.nested_kvm = nm.nested_kvm;
             nodes_cfg.push(ClusterNodeConfig {
                 name: nm.name.clone(),

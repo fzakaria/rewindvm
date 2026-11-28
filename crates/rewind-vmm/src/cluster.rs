@@ -462,6 +462,95 @@ fn build_page_source(chain: &[Keyframe], pages: &(dyn Pages + Sync)) -> Result<P
     Ok(PageSource::Inline(mem_pages))
 }
 
+fn build_disk_page_source(
+    snap: &crate::disk::DiskSnapshot,
+    pages: &dyn Pages,
+) -> Result<PageSource> {
+    if let Some(path) = pages.store_path() {
+        return Ok(PageSource::StorePath(path.to_path_buf()));
+    }
+    let mut mem_pages = MemPages::default();
+    let mut buf = vec![0u8; crate::disk::BLOCK_SIZE];
+    for hash in snap.referenced_hashes() {
+        if let std::collections::hash_map::Entry::Vacant(e) = mem_pages.pages.entry(hash) {
+            pages.get(&hash, &mut buf)?;
+            e.insert(buf.clone());
+        }
+    }
+    Ok(PageSource::Inline(mem_pages))
+}
+
+type DiskSnapshotPayload = (crate::disk::DiskSnapshot, Option<MemPages>);
+
+fn worker_snapshot_disk(
+    disk: &Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
+    store_path: Option<&Path>,
+    store_cache: &mut WorkerStoreCache,
+) -> Result<Option<DiskSnapshotPayload>> {
+    let Some(d) = disk else {
+        return Ok(None);
+    };
+    let g = d
+        .lock()
+        .map_err(|_| anyhow!("virtual disk lock poisoned during snapshot"))?;
+    if let Some(path) = store_path {
+        let store = store_cache.open(path)?;
+        let mut sp = StoreMutPages(store);
+        let snap = g.snapshot_to_pages(&mut sp)?;
+        sp.0.sync()?;
+        Ok(Some((snap, None)))
+    } else {
+        let mut mem = MemPages::default();
+        let snap = g.snapshot_to_pages(&mut mem)?;
+        Ok(Some((snap, Some(mem))))
+    }
+}
+
+fn worker_restore_disk(
+    disk: &mut Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
+    machine: &mut Option<Machine>,
+    store_cache: &mut WorkerStoreCache,
+    snap: Option<crate::disk::DiskSnapshot>,
+    pages: PageSource,
+    spill_dir: Option<&Path>,
+) -> Result<()> {
+    match snap {
+        Some(s) => {
+            if disk.is_none() {
+                let d = crate::disk::VirtualDisk::open(crate::disk::DiskOptions {
+                    capacity_bytes: s.capacity_bytes,
+                    base_image: s.base_image.clone(),
+                    spill_dir: spill_dir.map(Path::to_path_buf),
+                })?;
+                *disk = Some(Arc::new(Mutex::new(d)));
+            }
+            let d = disk.as_ref().expect("disk initialized above").clone();
+            {
+                let mut g = d
+                    .lock()
+                    .map_err(|_| anyhow!("virtual disk lock poisoned during restore"))?;
+                match &pages {
+                    PageSource::StorePath(path) => {
+                        let store = store_cache.open(path)?;
+                        let sp = StoreRefPages(store);
+                        g.restore_from_pages(&s, &sp)?;
+                    }
+                    PageSource::Inline(mem) => {
+                        g.restore_from_pages(&s, mem)?;
+                    }
+                }
+            }
+            if let Some(m) = machine.as_mut() {
+                m.set_disk(d);
+            }
+        }
+        None => {
+            *disk = None;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, reason = "worker restore helper")]
 fn worker_restore_full(
     machine: &mut Option<Machine>,
@@ -603,8 +692,14 @@ enum WorkerReq {
     Encoders,
     SetEncoders(Box<EncodersPair>),
     DiskStats,
-    DiskSnapshot,
-    RestoreDisk(Option<crate::disk::DiskSnapshot>),
+    DiskSnapshot {
+        store_path: Option<PathBuf>,
+    },
+    RestoreDisk {
+        snap: Option<crate::disk::DiskSnapshot>,
+        pages: PageSource,
+        spill_dir: Option<PathBuf>,
+    },
     SetDiskFaults(DiskFaultConfig),
     Checkpoint,
     Rewind {
@@ -633,12 +728,13 @@ enum WorkerResp {
     NonDestructive(Box<Result<(Keyframe, MemPages, NodeEncoders)>>),
     Encoders(Box<NodeEncoders>),
     DiskStats(Option<crate::disk::DiskStats>),
-    DiskSnapshot(Option<crate::disk::DiskSnapshot>),
+    DiskSnapshot(Box<Result<Option<DiskSnapshotPayload>>>),
     Framebuffer(Box<Result<Option<FramebufferFrame>>>),
     Checkpointed(Result<(Option<CheckpointId>, Option<usize>)>),
     Rewound(Result<(Option<NodeMeta>, usize)>),
     RamHash(Option<[u8; 32]>),
     Unit,
+    ResultUnit(Result<()>),
     #[cfg(not(target_os = "macos"))]
     Machine(Option<Box<Machine>>),
     Crashed(u64),
@@ -733,13 +829,19 @@ fn worker_loop(
             } => {
                 let res = (|| -> Result<NodeMeta> {
                     let mut m = Machine::boot(&config, dirty_log)?;
-                    if let Some(mib) = config.disk_mib {
-                        let d = disk
-                            .get_or_insert_with(|| {
-                                Arc::new(Mutex::new(crate::disk::VirtualDisk::new(mib)))
-                            })
-                            .clone();
-                        m.set_disk(d);
+                    if config.disk_mib.is_some() || config.disk_image.is_some() {
+                        if disk.is_none()
+                            && let Some(d) = crate::disk::VirtualDisk::from_config(
+                                config.disk_mib,
+                                config.disk_image.as_deref(),
+                                config.disk_dir.as_deref(),
+                            )?
+                        {
+                            disk = Some(Arc::new(Mutex::new(d)));
+                        }
+                        if let Some(d) = &disk {
+                            m.set_disk(d.clone());
+                        }
                     }
                     m.set_cluster_mode(true);
                     if initial_local > 0 {
@@ -933,32 +1035,24 @@ fn worker_loop(
                     .and_then(|d| d.lock().ok().map(|g| g.stats()));
                 WorkerResp::DiskStats(s)
             }
-            WorkerReq::DiskSnapshot => {
-                let s = disk
-                    .as_ref()
-                    .and_then(|d| d.lock().ok().map(|g| g.snapshot()));
-                WorkerResp::DiskSnapshot(s)
+            WorkerReq::DiskSnapshot { store_path } => {
+                let res = worker_snapshot_disk(&disk, store_path.as_deref(), &mut store_cache);
+                WorkerResp::DiskSnapshot(Box::new(res))
             }
-            WorkerReq::RestoreDisk(snap) => {
-                match snap {
-                    Some(s) => {
-                        let d = disk
-                            .get_or_insert_with(|| {
-                                Arc::new(Mutex::new(crate::disk::VirtualDisk::new(1)))
-                            })
-                            .clone();
-                        if let Ok(mut g) = d.lock() {
-                            g.restore(&s);
-                        }
-                        if let Some(m) = machine.as_mut() {
-                            m.set_disk(d);
-                        }
-                    }
-                    None => {
-                        disk = None;
-                    }
-                }
-                WorkerResp::Unit
+            WorkerReq::RestoreDisk {
+                snap,
+                pages,
+                spill_dir,
+            } => {
+                let res = worker_restore_disk(
+                    &mut disk,
+                    &mut machine,
+                    &mut store_cache,
+                    snap,
+                    pages,
+                    spill_dir.as_deref(),
+                );
+                WorkerResp::ResultUnit(res)
             }
             WorkerReq::SetDiskFaults(faults) => {
                 if let Some(d) = &disk
@@ -976,7 +1070,7 @@ fn worker_loop(
                     };
                     let dcp = disk
                         .as_ref()
-                        .and_then(|d| d.lock().ok().map(|g| g.checkpoint()));
+                        .and_then(|d| d.lock().ok().map(|mut g| g.checkpoint()));
                     let disk_cp_idx = if dcp.is_some() {
                         let idx = disk_checkpoints.len();
                         disk_checkpoints.push(dcp);
@@ -1167,8 +1261,14 @@ mod proc_worker {
         Encoders,
         SetEncoders(Box<EncodersPair>),
         DiskStats,
-        DiskSnapshot,
-        RestoreDisk(Option<crate::disk::DiskSnapshot>),
+        DiskSnapshot {
+            store_path: Option<PathBuf>,
+        },
+        RestoreDisk {
+            snap: Option<crate::disk::DiskSnapshot>,
+            pages: PageSource,
+            spill_dir: Option<PathBuf>,
+        },
         SetDiskFaults(DiskFaultConfig),
         Checkpoint,
         Rewind {
@@ -1194,12 +1294,13 @@ mod proc_worker {
         NonDestructive(Box<std::result::Result<(Keyframe, MemPages, NodeEncoders), String>>),
         Encoders(Box<NodeEncoders>),
         DiskStats(Option<crate::disk::DiskStats>),
-        DiskSnapshot(Option<crate::disk::DiskSnapshot>),
+        DiskSnapshot(Box<std::result::Result<Option<DiskSnapshotPayload>, String>>),
         Framebuffer(Box<std::result::Result<Option<FramebufferFrame>, String>>),
         Checkpointed(std::result::Result<(Option<CheckpointId>, Option<usize>), String>),
         Rewound(std::result::Result<(Option<NodeMeta>, usize), String>),
         RamHash(Option<[u8; 32]>),
         Unit,
+        ResultUnit(std::result::Result<(), String>),
         Crashed(u64),
     }
 
@@ -1315,7 +1416,9 @@ mod proc_worker {
                                     ),
                                     WireResp::Encoders(e) => WorkerResp::Encoders(e),
                                     WireResp::DiskStats(s) => WorkerResp::DiskStats(s),
-                                    WireResp::DiskSnapshot(s) => WorkerResp::DiskSnapshot(s),
+                                    WireResp::DiskSnapshot(r) => WorkerResp::DiskSnapshot(
+                                        Box::new((*r).map_err(|e| anyhow!(e))),
+                                    ),
                                     WireResp::Framebuffer(r) => WorkerResp::Framebuffer(Box::new(
                                         (*r).map_err(|e| anyhow!(e)),
                                     )),
@@ -1327,6 +1430,9 @@ mod proc_worker {
                                     }
                                     WireResp::RamHash(h) => WorkerResp::RamHash(h),
                                     WireResp::Unit => WorkerResp::Unit,
+                                    WireResp::ResultUnit(r) => {
+                                        WorkerResp::ResultUnit(r.map_err(|e| anyhow!(e)))
+                                    }
                                     WireResp::Crashed(s) => WorkerResp::Crashed(s),
                                 };
                                 if resp_tx.send(resp).is_err() {
@@ -1424,8 +1530,16 @@ mod proc_worker {
                 WorkerReq::Encoders => WireReq::Encoders,
                 WorkerReq::SetEncoders(p) => WireReq::SetEncoders(p),
                 WorkerReq::DiskStats => WireReq::DiskStats,
-                WorkerReq::DiskSnapshot => WireReq::DiskSnapshot,
-                WorkerReq::RestoreDisk(s) => WireReq::RestoreDisk(s),
+                WorkerReq::DiskSnapshot { store_path } => WireReq::DiskSnapshot { store_path },
+                WorkerReq::RestoreDisk {
+                    snap,
+                    pages,
+                    spill_dir,
+                } => WireReq::RestoreDisk {
+                    snap,
+                    pages,
+                    spill_dir,
+                },
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
                 WorkerReq::Rewind {
@@ -1546,13 +1660,19 @@ mod proc_worker {
                     drop(parked_machine.take());
                     let res = (|| -> Result<NodeMeta> {
                         let mut m = Machine::boot(&config, dirty_log)?;
-                        if let Some(mib) = config.disk_mib {
-                            let d = disk
-                                .get_or_insert_with(|| {
-                                    Arc::new(Mutex::new(crate::disk::VirtualDisk::new(mib)))
-                                })
-                                .clone();
-                            m.set_disk(d);
+                        if config.disk_mib.is_some() || config.disk_image.is_some() {
+                            if disk.is_none()
+                                && let Some(d) = crate::disk::VirtualDisk::from_config(
+                                    config.disk_mib,
+                                    config.disk_image.as_deref(),
+                                    config.disk_dir.as_deref(),
+                                )?
+                            {
+                                disk = Some(Arc::new(Mutex::new(d)));
+                            }
+                            if let Some(d) = &disk {
+                                m.set_disk(d.clone());
+                            }
                         }
                         m.set_cluster_mode(true);
                         if initial_local > 0 {
@@ -1738,32 +1858,26 @@ mod proc_worker {
                         .and_then(|d| d.lock().ok().map(|g| g.stats()));
                     WireResp::DiskStats(s)
                 }
-                WireReq::DiskSnapshot => {
-                    let s = disk
-                        .as_ref()
-                        .and_then(|d| d.lock().ok().map(|g| g.snapshot()));
-                    WireResp::DiskSnapshot(s)
+                WireReq::DiskSnapshot { store_path } => {
+                    let res = worker_snapshot_disk(&disk, store_path.as_deref(), &mut store_cache)
+                        .map_err(|e| format!("{e:#}"));
+                    WireResp::DiskSnapshot(Box::new(res))
                 }
-                WireReq::RestoreDisk(snap) => {
-                    match snap {
-                        Some(s) => {
-                            let d = disk
-                                .get_or_insert_with(|| {
-                                    Arc::new(Mutex::new(crate::disk::VirtualDisk::new(1)))
-                                })
-                                .clone();
-                            if let Ok(mut g) = d.lock() {
-                                g.restore(&s);
-                            }
-                            if let Some(m) = machine.as_mut() {
-                                m.set_disk(d);
-                            }
-                        }
-                        None => {
-                            disk = None;
-                        }
-                    }
-                    WireResp::Unit
+                WireReq::RestoreDisk {
+                    snap,
+                    pages,
+                    spill_dir,
+                } => {
+                    let res = worker_restore_disk(
+                        &mut disk,
+                        &mut machine,
+                        &mut store_cache,
+                        snap,
+                        pages,
+                        spill_dir.as_deref(),
+                    )
+                    .map_err(|e| format!("{e:#}"));
+                    WireResp::ResultUnit(res)
                 }
                 WireReq::SetDiskFaults(faults) => {
                     if let Some(d) = &disk
@@ -1781,7 +1895,7 @@ mod proc_worker {
                         };
                         let dcp = disk
                             .as_ref()
-                            .and_then(|d| d.lock().ok().map(|g| g.checkpoint()));
+                            .and_then(|d| d.lock().ok().map(|mut g| g.checkpoint()));
                         let disk_cp_idx = if dcp.is_some() {
                             let idx = disk_checkpoints.len();
                             disk_checkpoints.push(dcp);
@@ -2410,16 +2524,39 @@ impl LiveNode {
         }
     }
 
-    fn disk_snapshot(&self) -> Result<Option<crate::disk::DiskSnapshot>> {
+    fn disk_snapshot(&self, pages: &mut dyn Pages) -> Result<Option<crate::disk::DiskSnapshot>> {
         match &self.backend {
-            NodeBackend::Local(_) => Ok(self
-                .disk
-                .as_ref()
-                .and_then(|d| d.lock().ok().map(|g| g.snapshot()))),
+            NodeBackend::Local(_) => {
+                let Some(d) = self.disk.as_ref() else {
+                    return Ok(None);
+                };
+                let g = d
+                    .lock()
+                    .map_err(|_| anyhow!("virtual disk lock poisoned on {}", self.cfg.name))?;
+                Ok(Some(g.snapshot_to_pages(pages)?))
+            }
             NodeBackend::Worker(w) => {
-                w.send(WorkerReq::DiskSnapshot)?;
+                let store_path = pages.store_path().map(Path::to_path_buf);
+                w.send(WorkerReq::DiskSnapshot { store_path })?;
                 match w.recv()? {
-                    WorkerResp::DiskSnapshot(s) => Ok(s),
+                    WorkerResp::DiskSnapshot(res) => match (*res)? {
+                        None => Ok(None),
+                        Some((snap, None)) => Ok(Some(snap)),
+                        Some((snap, Some(mem))) => {
+                            let mut batch: Vec<&[u8]> = Vec::new();
+                            for bytes in mem.pages.values() {
+                                batch.push(bytes.as_slice());
+                                if batch.len() >= 256 {
+                                    pages.put_all(&batch)?;
+                                    batch.clear();
+                                }
+                            }
+                            if !batch.is_empty() {
+                                pages.put_all(&batch)?;
+                            }
+                            Ok(Some(snap))
+                        }
+                    },
                     _ => bail!(
                         "unexpected response to DiskSnapshot from node {}",
                         self.cfg.name
@@ -2429,19 +2566,30 @@ impl LiveNode {
         }
     }
 
-    fn restore_disk(&mut self, snap: Option<crate::disk::DiskSnapshot>) -> Result<()> {
+    fn restore_disk(
+        &mut self,
+        snap: Option<crate::disk::DiskSnapshot>,
+        pages: &dyn Pages,
+    ) -> Result<()> {
+        let spill_dir = self.cfg.config.disk_dir.clone();
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 match snap {
                     Some(s) => {
-                        let d = self
-                            .disk
-                            .get_or_insert_with(|| {
-                                Arc::new(Mutex::new(crate::disk::VirtualDisk::new(1)))
-                            })
-                            .clone();
-                        if let Ok(mut g) = d.lock() {
-                            g.restore(&s);
+                        if self.disk.is_none() {
+                            let d = crate::disk::VirtualDisk::open(crate::disk::DiskOptions {
+                                capacity_bytes: s.capacity_bytes,
+                                base_image: s.base_image.clone(),
+                                spill_dir,
+                            })?;
+                            self.disk = Some(Arc::new(Mutex::new(d)));
+                        }
+                        let d = self.disk.as_ref().expect("disk initialized above").clone();
+                        {
+                            let mut g = d.lock().map_err(|_| {
+                                anyhow!("virtual disk lock poisoned on {}", self.cfg.name)
+                            })?;
+                            g.restore_from_pages(&s, pages)?;
                         }
                         if let Some(m) = opt.as_mut() {
                             m.set_disk(d);
@@ -2454,9 +2602,17 @@ impl LiveNode {
                 Ok(())
             }
             NodeBackend::Worker(w) => {
-                w.send(WorkerReq::RestoreDisk(snap))?;
+                let page_source = match &snap {
+                    Some(s) => build_disk_page_source(s, pages)?,
+                    None => PageSource::Inline(MemPages::default()),
+                };
+                w.send(WorkerReq::RestoreDisk {
+                    snap,
+                    pages: page_source,
+                    spill_dir,
+                })?;
                 match w.recv()? {
-                    WorkerResp::Unit => Ok(()),
+                    WorkerResp::ResultUnit(res) => res,
                     _ => bail!(
                         "unexpected response to RestoreDisk from node {}",
                         self.cfg.name
@@ -2481,14 +2637,19 @@ impl LiveNode {
                         self.cfg.name, self.boot_count
                     )
                 })?;
-                if let Some(mib) = cfg.disk_mib {
-                    let d = self
-                        .disk
-                        .get_or_insert_with(|| {
-                            Arc::new(Mutex::new(crate::disk::VirtualDisk::new(mib)))
-                        })
-                        .clone();
-                    m.set_disk(d);
+                if cfg.disk_mib.is_some() || cfg.disk_image.is_some() {
+                    if self.disk.is_none()
+                        && let Some(d) = crate::disk::VirtualDisk::from_config(
+                            cfg.disk_mib,
+                            cfg.disk_image.as_deref(),
+                            cfg.disk_dir.as_deref(),
+                        )?
+                    {
+                        self.disk = Some(Arc::new(Mutex::new(d)));
+                    }
+                    if let Some(d) = &self.disk {
+                        m.set_disk(d.clone());
+                    }
                 }
                 m.set_cluster_mode(true);
                 if initial_local > 0 {
@@ -2789,10 +2950,12 @@ impl Cluster {
             }
         } else {
             for node_cfg in &config.nodes {
-                let disk = node_cfg
-                    .config
-                    .disk_mib
-                    .map(|mib| Arc::new(Mutex::new(crate::disk::VirtualDisk::new(mib))));
+                let disk = crate::disk::VirtualDisk::from_config(
+                    node_cfg.config.disk_mib,
+                    node_cfg.config.disk_image.as_deref(),
+                    node_cfg.config.disk_dir.as_deref(),
+                )?
+                .map(|d| Arc::new(Mutex::new(d)));
                 let mut m = Machine::boot(&node_cfg.config, dirty_log)
                     .with_context(|| format!("booting cluster node {}", node_cfg.name))?;
                 if let Some(d) = &disk {
@@ -2940,7 +3103,7 @@ impl Cluster {
                     pending_rx: last_nk.pending_rx.iter().cloned().collect(),
                 };
                 if last_nk.disk.is_some() {
-                    live.restore_disk(last_nk.disk.clone())?;
+                    live.restore_disk(last_nk.disk.clone(), pages)?;
                 }
                 nodes.push(live);
             }
@@ -3046,7 +3209,7 @@ impl Cluster {
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
             };
             if last_nk.disk.is_some() {
-                live.restore_disk(last_nk.disk.clone())?;
+                live.restore_disk(last_nk.disk.clone(), pages)?;
             }
             nodes.push(live);
         }
@@ -3089,7 +3252,7 @@ impl Cluster {
                     let dcp = node
                         .disk
                         .as_ref()
-                        .and_then(|d| d.lock().ok().map(|g| g.checkpoint()));
+                        .and_then(|d| d.lock().ok().map(|mut g| g.checkpoint()));
                     (cp, dcp, None)
                 }
                 NodeBackend::Worker(w) => match w.recv()? {
@@ -3546,8 +3709,11 @@ impl Cluster {
             node.reset_io_next = last_nk.reset_io_next;
             node.last_stop = None;
             node.pending_rx = last_nk.pending_rx.iter().cloned().collect();
-            if last_nk.disk.is_some() || node.cfg.config.disk_mib.is_some() {
-                node.restore_disk(last_nk.disk.clone())?;
+            if last_nk.disk.is_some()
+                || node.cfg.config.disk_mib.is_some()
+                || node.cfg.config.disk_image.is_some()
+            {
+                node.restore_disk(last_nk.disk.clone(), pages)?;
             }
         }
         self.switch = NetSwitch::restore(self.config.network.clone(), last.switch.clone());
@@ -3656,7 +3822,7 @@ impl Cluster {
 
         let mut node_kfs = Vec::with_capacity(self.nodes.len());
         for (node, kf) in self.nodes.iter().zip(node_kfs_opt) {
-            let disk = node.disk_snapshot()?;
+            let disk = node.disk_snapshot(pages)?;
             node_kfs.push(ClusterNodeKeyframe {
                 keyframe: kf,
                 idle: node.meta.as_ref().is_some_and(|m| m.is_idle),

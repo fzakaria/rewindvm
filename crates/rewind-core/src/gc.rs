@@ -467,6 +467,9 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
                             .filter(|hash| *hash != ZERO_PAGE),
                     );
                 }
+                if let Some(disk) = node.disk {
+                    live.extend(disk.referenced_hashes());
+                }
             }
         }
     }

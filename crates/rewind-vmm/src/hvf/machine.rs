@@ -203,9 +203,12 @@ impl Machine {
                 event_buffer: Vec::new(),
                 net_config: config.net,
                 fb_region,
-                disk: config.disk_mib.map(|mib| {
-                    Arc::new(std::sync::Mutex::new(crate::disk::VirtualDisk::new(mib)))
-                }),
+                disk: crate::disk::VirtualDisk::from_config(
+                    config.disk_mib,
+                    config.disk_image.as_deref(),
+                    config.disk_dir.as_deref(),
+                )?
+                .map(|d| Arc::new(std::sync::Mutex::new(d))),
                 net_rx_ring: None,
                 net_rx_slots: 0,
                 tx_queue: std::collections::VecDeque::new(),
@@ -1143,6 +1146,8 @@ mod tests {
             net: None,
             fb: None,
             disk_mib: None,
+            disk_image: None,
+            disk_dir: None,
             nested_kvm: false,
         }
     }

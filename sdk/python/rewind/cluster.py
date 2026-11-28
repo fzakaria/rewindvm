@@ -423,6 +423,7 @@ class Cluster:
         display_width: Optional[int] = None,
         display_height: Optional[int] = None,
         disk_mib: Optional[int] = None,
+        disk_image: Optional[Union[str, os.PathLike[str]]] = None,
         disk_mount: Optional[str] = None,
         nested_kvm: bool = False,
         files: Optional[Dict[str, str]] = None,
@@ -478,6 +479,8 @@ class Cluster:
             node["display_height"] = display_height
         if disk_mib is not None:
             node["disk_mib"] = disk_mib
+        if disk_image is not None:
+            node["disk_image"] = os.fspath(disk_image)
         if disk_mount is not None:
             node["disk_mount"] = disk_mount
         if nested_kvm:

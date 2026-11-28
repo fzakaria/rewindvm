@@ -519,7 +519,7 @@ struct SessionCheckpoint {
 }
 
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
-const SAVED_SNAP_VERSION: u32 = 3;
+const SAVED_SNAP_VERSION: u32 = 4;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
