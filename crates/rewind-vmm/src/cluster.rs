@@ -3881,6 +3881,37 @@ impl Cluster {
         self.switch.last_control_released()
     }
 
+    /// Virtual IPv4 address of the switch-resident coordinator / host gateway.
+    pub fn control_ip(&self) -> Option<[u8; 4]> {
+        self.switch.control_ip()
+    }
+
+    /// Enables live host-to-guest TCP bridging on non-80 ports of `CONTROL_MAC`
+    /// for interactive read-only fork inspection (`rewind cluster forward`).
+    pub fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
+        self.switch.enable_host_bridge(fallback_ip);
+    }
+
+    /// Injects a raw Ethernet frame from the host TCP bridge toward `dst_node`.
+    pub fn inject_host_frame(&mut self, dst_node: usize, frame: Vec<u8>) {
+        self.switch
+            .inject_host_frame(self.cluster_ns, dst_node, frame);
+    }
+
+    /// Drains all guest Ethernet frames received on the host TCP bridge.
+    pub fn drain_host_rx(&mut self) -> Vec<(u64, usize, Vec<u8>)> {
+        self.switch.drain_host_rx()
+    }
+
+    /// Disarms all remaining future scheduled faults and nemesis ticks (and
+    /// removes the virtual-time cap) so an interactive read-only fork stays
+    /// alive indefinitely while being inspected.
+    pub fn disarm_future_faults(&mut self) {
+        self.switch.disarm_future_faults();
+        self.config.max_virtual_ns = None;
+        self.config.stop_at_step = None;
+    }
+
     fn advance_cluster_ns_after_round(&mut self) {
         let min_runnable = self
             .nodes

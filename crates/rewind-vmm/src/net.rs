@@ -356,6 +356,7 @@ pub struct NetSwitch {
     control_tx_seq: u64,
     control: crate::control::ControlPlane,
     last_control_released: usize,
+    host_rx: Vec<(u64, usize, Vec<u8>)>,
 }
 
 const PURPOSE_DROP: u64 = 1;
@@ -460,6 +461,7 @@ impl NetSwitch {
             control_tx_seq: 0,
             control,
             last_control_released: 0,
+            host_rx: Vec::new(),
         }
     }
 
@@ -514,6 +516,7 @@ impl NetSwitch {
             control_tx_seq: state.control_tx_seq,
             control,
             last_control_released: 0,
+            host_rx: Vec::new(),
         }
     }
 
@@ -547,6 +550,37 @@ impl NetSwitch {
 
     pub fn control_enabled(&self) -> bool {
         self.control.enabled()
+    }
+
+    /// Virtual IPv4 address of the switch-resident coordinator / host gateway.
+    pub fn control_ip(&self) -> Option<[u8; 4]> {
+        self.control.ip()
+    }
+
+    /// Enables live host-to-guest TCP bridging on non-80 ports of `CONTROL_MAC`
+    /// (for read-only fork inspection via `rewind cluster forward`).
+    pub fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
+        self.control.enable_host_bridge(fallback_ip);
+    }
+
+    /// Injects a raw Ethernet frame from the host TCP bridge toward `dst_node`.
+    pub fn inject_host_frame(&mut self, base_ns: u64, dst_node: usize, frame: Vec<u8>) {
+        self.enqueue_control_frames(vec![(base_ns, dst_node, frame)]);
+    }
+
+    /// Drains all guest Ethernet frames received on the host TCP bridge since
+    /// the last call.
+    pub fn drain_host_rx(&mut self) -> Vec<(u64, usize, Vec<u8>)> {
+        std::mem::take(&mut self.host_rx)
+    }
+
+    /// Disarms all remaining future scheduled faults and nemesis ticks (used
+    /// when turning a restored cluster into an interactive read-only fork).
+    pub fn disarm_future_faults(&mut self) {
+        self.next_timed_fault_idx = self.timed_faults.len();
+        self.next_pinned_fault_idx = self.pinned_faults.len();
+        self.nemesis_enabled = false;
+        self.next_nemesis_ns = u64::MAX;
     }
 
     /// Fixed one-way latency between a guest and the switch-resident `http://rewind`
@@ -714,6 +748,9 @@ impl NetSwitch {
             let ctrl_out = self.control.on_frame(now_ns, src, &frame);
             if !ctrl_out.frames.is_empty() {
                 self.enqueue_control_frames(ctrl_out.frames);
+            }
+            if !ctrl_out.host_rx.is_empty() {
+                self.host_rx.extend(ctrl_out.host_rx);
             }
             signals = ctrl_out.signals;
             if dst_mac == crate::control::CONTROL_MAC {

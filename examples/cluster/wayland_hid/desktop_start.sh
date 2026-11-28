@@ -77,6 +77,16 @@ if [ -z "$CHROME" ]; then
 fi
 echo "CHROME_BIN:$CHROME"
 
+CDP_ARGS=""
+CDP_PROXY_PID=""
+if [ "${REWIND_CDP_PORT:-9222}" != "0" ]; then
+  CDP_LOCAL_PORT=$(( ${REWIND_CDP_PORT:-9222} + 1 ))
+  CDP_ARGS="--remote-debugging-port=${CDP_LOCAL_PORT}"
+  python3 /build/cdp_relay.py "${REWIND_CDP_PORT:-9222}" "$CDP_LOCAL_PORT" >/dev/null 2>&1 &
+  CDP_PROXY_PID=$!
+fi
+
+# shellcheck disable=SC2086
 "$CHROME" \
   --ozone-platform=wayland \
   --no-sandbox \
@@ -90,6 +100,7 @@ echo "CHROME_BIN:$CHROME"
   --kiosk \
   --window-size=1280,720 \
   --user-data-dir=/tmp/chrome-profile \
+  $CDP_ARGS \
   "http://10.0.0.2:3000/login" >/tmp/chrome.log 2>&1 &
 CHROME_PID=$!
 python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/signal/chrome_launched")'
@@ -99,5 +110,5 @@ python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/barrier
 
 grep -E "Adding Rewind Paravirtual|libinput" /tmp/labwc.log || true
 
-kill "$CHROME_PID" "$LABWC_PID" "$SEATD_PID" 2>/dev/null || true
+kill "$CHROME_PID" "$LABWC_PID" "$SEATD_PID" $CDP_PROXY_PID 2>/dev/null || true
 python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/signal/hid_done")'

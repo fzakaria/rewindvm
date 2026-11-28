@@ -718,6 +718,7 @@ pub fn prepare_cluster(
             None
         };
         cfg.disk_mib = n.disk_mib;
+        cfg.nested_kvm = n.nested_kvm;
 
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
         node_manifests.push(ClusterNodeManifest {
@@ -735,6 +736,7 @@ pub fn prepare_cluster(
             display_height: n.display_height,
             disk_mib: n.disk_mib,
             disk_mount: n.disk_mount.clone(),
+            nested_kvm: n.nested_kvm,
             spec,
         });
         node_configs.push(ClusterNodeConfig {
@@ -864,6 +866,7 @@ pub fn config_from_manifest(manifest: &ClusterManifest) -> Result<ClusterConfig>
             None
         };
         cfg.disk_mib = n.disk_mib;
+        cfg.nested_kvm = n.nested_kvm;
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
             config: cfg,
@@ -1076,7 +1079,20 @@ impl ClusterRun {
     /// (or boots from virtual time 0 when `from_ns == 0` or no earlier keyframe
     /// exists).
     fn open_cluster_at(&self, home: &Home, from_ns: u64) -> Result<Cluster> {
-        let cfg = config_from_manifest(&self.manifest)?;
+        self.open_cluster_at_with_cutoff(home, from_ns, None)
+    }
+
+    fn open_cluster_at_with_cutoff(
+        &self,
+        home: &Home,
+        from_ns: u64,
+        max_fault_ns: Option<u64>,
+    ) -> Result<Cluster> {
+        let mut cfg = config_from_manifest(&self.manifest)?;
+        if let Some(cutoff) = max_fault_ns {
+            cfg.network.faults.retain(|f| f.at_ns <= cutoff);
+            cfg.network.nemesis = None;
+        }
         if from_ns > 0
             && let Ok(keyframes) = load_cluster_keyframes(&self.dir)
             && let Some(idx) = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns)
@@ -1480,6 +1496,94 @@ impl ClusterRun {
         writer.finish()
     }
 
+    /// Restores this recorded cluster into a **read-only in-memory fork** at
+    /// `at_ms` (never mutating the recorded run on disk), disarms future
+    /// scheduled faults, wires the optional in-process gRPC tunnel channel
+    /// receiver and any requested host TCP listeners, and returns
+    /// `(Cluster, HostTcpBridge, ForwardReady)`.
+    pub fn prepare_forward(
+        &self,
+        home: &Home,
+        at_ms: u64,
+        incoming_channels: Option<std::sync::mpsc::Receiver<crate::forward::IncomingChannel>>,
+        bind_ip: std::net::IpAddr,
+        specs: &[crate::forward::ForwardSpec],
+    ) -> Result<(
+        Cluster,
+        crate::forward::HostTcpBridge,
+        crate::forward::ForwardReady,
+    )> {
+        let mut all_nodes = Vec::with_capacity(self.manifest.nodes.len());
+        for (idx, node) in self.manifest.nodes.iter().enumerate() {
+            let guest_ip: Ipv4Addr = node.ip.parse().with_context(|| {
+                format!("parsing guest IP {:?} for node {:?}", node.ip, node.name)
+            })?;
+            all_nodes.push(crate::forward::ClusterNodeTarget {
+                name: node.name.clone(),
+                node_idx: idx,
+                guest_ip: guest_ip.octets(),
+                guest_mac: node.mac,
+            });
+        }
+
+        let mut targets = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let node = all_nodes
+                .iter()
+                .find(|n| n.name == spec.node)
+                .with_context(|| {
+                    let names: Vec<&str> = all_nodes.iter().map(|n| n.name.as_str()).collect();
+                    format!(
+                        "cluster {} has no node {:?} (nodes: {})",
+                        self.manifest.id,
+                        spec.node,
+                        names.join(", ")
+                    )
+                })?;
+            targets.push(crate::forward::ResolvedForwardTarget {
+                node: node.name.clone(),
+                node_idx: node.node_idx,
+                guest_ip: node.guest_ip,
+                guest_mac: node.guest_mac,
+                guest_port: spec.guest_port,
+                host_port: spec.host_port,
+            });
+        }
+
+        let at_ns = at_ms.saturating_mul(1_000_000);
+        let mut cluster = self.open_cluster_at_with_cutoff(home, at_ns, Some(at_ns))?;
+        let mut noop = NoopObserver;
+        if at_ns > cluster.cluster_ns() {
+            cluster.run(&mut noop, Some(at_ns), None)?;
+        }
+        cluster.disarm_future_faults();
+
+        // Derive gateway fallback IP (.254 of first guest IP) if control_ip wasn't configured.
+        let fallback_ip = all_nodes
+            .first()
+            .map(|n| [n.guest_ip[0], n.guest_ip[1], n.guest_ip[2], 254])
+            .unwrap_or([10, 0, 0, 254]);
+        cluster.enable_host_bridge(fallback_ip);
+        let ctrl_ip = cluster.control_ip().unwrap_or(fallback_ip);
+
+        let node_names: Vec<String> = all_nodes.iter().map(|n| n.name.clone()).collect();
+        let bridge = crate::forward::HostTcpBridge::bind(
+            ctrl_ip,
+            all_nodes,
+            incoming_channels,
+            bind_ip,
+            targets,
+        )?;
+        let ready = crate::forward::ForwardReady {
+            cluster: self.manifest.id.as_str().to_string(),
+            at_ms: cluster.cluster_ns() / 1_000_000,
+            read_only_fork: true,
+            nodes: node_names,
+            forwards: bridge.bound_forwards(),
+        };
+        Ok((cluster, bridge, ready))
+    }
+
     /// Executes and records a [`PreparedCluster`] into `home`.
     pub fn record(
         home: &Home,
@@ -1730,12 +1834,16 @@ impl ClusterRun {
                     .zip(act.iter())
                     .position(|(a, b)| a != b)
                     .unwrap_or_else(|| exp.len().min(act.len()));
+                let exp_rec = exp.get(first).map(|(s, r)| (*s, r.len(), String::from_utf8_lossy(&r[20.min(r.len())..]).into_owned()));
+                let act_rec = act.get(first).map(|(s, r)| (*s, r.len(), String::from_utf8_lossy(&r[20.min(r.len())..]).into_owned()));
                 node_diffs.push(format!(
-                    "node {} diverged at record {} (expected {} records, got {})",
+                    "node {} diverged at record {} (expected {} records, got {}): expected {:?}, got {:?}",
                     n.name,
                     first,
                     exp.len(),
-                    act.len()
+                    act.len(),
+                    exp_rec,
+                    act_rec,
                 ));
             }
         }
@@ -1885,6 +1993,7 @@ impl ClusterRun {
                 None
             };
             cfg.disk_mib = nm.disk_mib;
+            cfg.nested_kvm = nm.nested_kvm;
             nodes_cfg.push(ClusterNodeConfig {
                 name: nm.name.clone(),
                 config: cfg,

@@ -1,8 +1,7 @@
-//! The `rewind cluster` subcommands: interactive JSON-RPC control server
-//! (`serve`), parallel script/nemesis exploration & bisection (`check`),
-//! standalone replay, forking, listing, showing, and network inspection.
+//! The `rewind cluster` subcommands: interactive gRPC control server (`serve`),
+//! parallel script/nemesis exploration & bisection (`check`), standalone
+//! replay, forking, listing, showing, and network inspection.
 
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +12,7 @@ use rewind_core::cluster::{
     ClusterRun, ClusterRunOptions, VideoExportOptions, format_net_event, node_index_map,
     parse_spec_file, prepare_cluster,
 };
-use rewind_core::cluster_rpc::{ServeDefaults, serve_stream, serve_unix_socket};
+use rewind_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
 use rewind_core::{Guest, Home, Keyframes};
 use rewind_trace::cluster::ClusterVerdict;
 use rewind_vmm::net::NetEvent;
@@ -32,7 +31,7 @@ pub(crate) struct ClusterArgs {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum ClusterAction {
-    /// Start the interactive JSON-RPC 2.0 cluster controller (stdio or Unix socket).
+    /// Start the interactive gRPC cluster controller (Unix socket or TCP).
     Serve(ClusterServeArgs),
     /// Explore schedules, seeds, and nemesis faults by running a test script in parallel.
     Check(ClusterCheckArgs),
@@ -54,6 +53,8 @@ pub(crate) enum ClusterAction {
     Video(ClusterVideoArgs),
     /// Build a low-res, deduplicated WebP scrub frame strip for instant desktop scrubbing in `rewind-app`.
     Frames(ClusterFramesArgs),
+    /// Open a read-only in-memory fork of a recorded cluster at a virtual timestamp and forward host TCP ports to guest services (CDP/Playwright, SSH, PostgreSQL, HTTP, etc.).
+    Inspect(ClusterInspectArgs),
     /// Remove recorded cluster runs.
     Remove(ClusterRemoveArgs),
     /// Internal per-node HVF worker process (spawned automatically on macOS).
@@ -63,9 +64,15 @@ pub(crate) enum ClusterAction {
 
 #[derive(clap::Args)]
 pub(crate) struct ClusterServeArgs {
-    /// Listen on a Unix domain socket instead of stdin/stdout.
-    #[arg(long, value_name = "PATH")]
+    /// Listen on a Unix domain socket path (defaults to an ephemeral socket in `$TMPDIR`).
+    #[arg(long, value_name = "PATH", conflicts_with = "listen")]
     pub(crate) socket: Option<PathBuf>,
+    /// Listen on a TCP address (e.g. `127.0.0.1:50051` or `127.0.0.1:0`) instead of a Unix socket.
+    #[arg(long, value_name = "ADDR:PORT", conflicts_with = "socket")]
+    pub(crate) listen: Option<std::net::SocketAddr>,
+    /// Exit automatically when stdin reaches EOF (for SDK-managed lifecycles).
+    #[arg(long = "exit-on-stdin-eof", hide = true)]
+    pub(crate) exit_on_stdin_eof: bool,
     /// CPU model shown to every node (`v3`, `v3-compat`, or `host`).
     #[arg(long, value_enum)]
     pub(crate) cpu: Option<CpuArg>,
@@ -313,6 +320,27 @@ pub(crate) struct ClusterFramesArgs {
 }
 
 #[derive(clap::Args)]
+pub(crate) struct ClusterInspectArgs {
+    /// Recorded cluster run id, prefix, name, or `@N`.
+    pub(crate) cluster: String,
+    /// Virtual timestamp (ms) at which to open the read-only in-memory fork.
+    #[arg(long = "at-ms", default_value_t = 0, value_name = "MS")]
+    pub(crate) at_ms: u64,
+    /// Host TCP port forward(s): `node:guest_port[=host_port]` or `host_port:node:guest_port` (repeatable).
+    #[arg(long = "forward", short = 'L', value_name = "SPEC", required = true)]
+    pub(crate) forwards: Vec<String>,
+    /// Host IP address to bind listeners on (default `127.0.0.1`).
+    #[arg(long, default_value = "127.0.0.1", value_name = "IP")]
+    pub(crate) bind: std::net::IpAddr,
+    /// Print bound endpoints as one JSON line on stdout once ready.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Exit automatically when stdin reaches EOF (for parent-managed lifecycles).
+    #[arg(long = "exit-on-stdin-eof", hide = true)]
+    pub(crate) exit_on_stdin_eof: bool,
+}
+
+#[derive(clap::Args)]
 pub(crate) struct ClusterRemoveArgs {
     /// Cluster run ids, prefixes, names, or `@N`.
     #[arg(required = true)]
@@ -331,6 +359,7 @@ impl ClusterArgs {
                 | ClusterAction::Pcap(_)
                 | ClusterAction::Video(_)
                 | ClusterAction::Frames(_)
+                | ClusterAction::Inspect(_)
         )
     }
 }
@@ -348,6 +377,7 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
         ClusterAction::Pcap(a) => cmd_pcap(home, a),
         ClusterAction::Video(a) => cmd_video(home, a),
         ClusterAction::Frames(a) => cmd_frames(home, a),
+        ClusterAction::Inspect(a) => cmd_inspect(home, a),
         ClusterAction::Remove(a) => cmd_remove(home, a),
         ClusterAction::Worker => {
             rewind_vmm::cluster::run_process_worker_stdio()?;
@@ -412,13 +442,18 @@ fn cmd_serve(home: &Home, args: ClusterServeArgs) -> Result<ExitCode> {
         clock: resolve_clock(home, &guest, args.clock)?,
         workdir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    if let Some(sock) = args.socket {
-        serve_unix_socket(&sock, &defaults)?;
+    let bind = if let Some(addr) = args.listen {
+        GrpcBind::Tcp(addr)
+    } else if let Some(sock) = args.socket {
+        GrpcBind::Unix(sock)
     } else {
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        serve_stream(BufReader::new(stdin.lock()), stdout.lock(), &defaults)?;
-    }
+        let path = std::env::temp_dir().join(format!(
+            "rewind-cluster-grpc-{}.sock",
+            std::process::id()
+        ));
+        GrpcBind::Unix(path)
+    };
+    serve_grpc(bind, defaults, args.exit_on_stdin_eof)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1046,6 +1081,60 @@ fn cmd_frames(home: &Home, args: ClusterFramesArgs) -> Result<ExitCode> {
             stats.fps,
         );
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    rewind_vmm::kvm::open()?;
+    let specs: Vec<rewind_core::forward::ForwardSpec> = args
+        .forwards
+        .iter()
+        .map(|s| rewind_core::forward::ForwardSpec::parse(s))
+        .collect::<Result<Vec<_>>>()?;
+
+    let run = ClusterRun::find(home, &args.cluster)?;
+    let (mut cluster, mut bridge, ready) =
+        run.prepare_forward(home, args.at_ms, None, args.bind, &specs)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string(&ready)?);
+        std::io::stdout().flush()?;
+    } else {
+        eprintln!(
+            "read-only fork of cluster {} ({}) at {}ms VT (Ctrl-C to stop):",
+            run.manifest.id, run.manifest.name, ready.at_ms
+        );
+        for f in &ready.forwards {
+            eprintln!(
+                "  {}:{}  ->  {} ({}:{})",
+                f.host, f.host_port, f.node, f.guest_ip, f.guest_port
+            );
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    if args.exit_on_stdin_eof {
+        let stop_stdin = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                match std::io::Read::read(&mut stdin, &mut buf) {
+                    Ok(0) | Err(_) => {
+                        stop_stdin.store(true, AtomicOrdering::Relaxed);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+    }
+
+    rewind_core::forward::run_forward_loop(&mut cluster, &mut bridge, stop)?;
     Ok(ExitCode::SUCCESS)
 }
 

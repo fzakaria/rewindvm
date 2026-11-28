@@ -1,0 +1,508 @@
+syntax = "proto3";
+
+package rewind.cluster.v1;
+
+// gRPC control plane for deterministic multi-node Rewind VM clusters,
+// historical run inspection, and zero-port bidirectional TCP tunneling into
+// read-only in-memory cluster forks.
+service ClusterService {
+  // Server health & lifecycle.
+  rpc Ping(PingRequest) returns (PingResponse);
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+
+  // Interactive cluster session lifecycle.
+  rpc Start(StartRequest) returns (JsonResponse);
+  rpc StartFromSnapshot(StartFromSnapshotRequest) returns (JsonResponse);
+  rpc Status(Empty) returns (JsonResponse);
+  rpc Advance(AdvanceRequest) returns (JsonResponse);
+  rpc WaitSignal(WaitSignalRequest) returns (JsonResponse);
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
+  rpc Signals(SignalsRequest) returns (JsonResponse);
+  rpc WaitExit(WaitExitRequest) returns (JsonResponse);
+  rpc Finish(FinishRequest) returns (JsonResponse);
+
+  // Network topology & fault injection.
+  rpc Partition(PartitionRequest) returns (PartitionResponse);
+  rpc Heal(HealRequest) returns (ClusterTimeResponse);
+  rpc SetLink(SetLinkRequest) returns (ClusterTimeResponse);
+  rpc ClogLink(ClogLinkRequest) returns (UntilResponse);
+  rpc UnclogLink(UnclogLinkRequest) returns (ClusterTimeResponse);
+  rpc ClogNode(ClogNodeRequest) returns (UntilResponse);
+  rpc Unclog(OptionalNodeRequest) returns (ClusterTimeResponse);
+  rpc SetNemesis(ToggleRequest) returns (ToggleResponse);
+  rpc SetBuggify(ToggleRequest) returns (ToggleResponse);
+  rpc Probes(OptionalClusterRequest) returns (ProbesResponse);
+  rpc BuggifySites(OptionalClusterRequest) returns (BuggifySitesResponse);
+  rpc NetEvents(NetEventsRequest) returns (JsonResponse);
+
+  // Node lifecycle, clock, input, and live/historical inspection.
+  rpc Crash(NodeRequest) returns (BootCountResponse);
+  rpc Restart(NodeRequest) returns (BootCountResponse);
+  rpc Pause(NodeRequest) returns (ClusterTimeResponse);
+  rpc Resume(NodeRequest) returns (ClusterTimeResponse);
+  rpc StepClock(StepClockRequest) returns (ClusterTimeResponse);
+  rpc SetClockDrift(SetClockDriftRequest) returns (ClusterTimeResponse);
+  rpc DiskStats(NodeRequest) returns (JsonResponse);
+  rpc SendInput(SendInputRequest) returns (ClusterTimeResponse);
+  rpc SendHid(SendHidRequest) returns (ClusterTimeResponse);
+  rpc Logs(LogsRequest) returns (LogsResponse);
+  rpc Ps(PsRequest) returns (JsonResponse);
+  rpc Events(EventsRequest) returns (JsonResponse);
+  rpc Cat(CatRequest) returns (CatResponse);
+  rpc Files(FilesRequest) returns (JsonResponse);
+  rpc Screenshot(ScreenshotRequest) returns (JsonResponse);
+
+  // In-session snapshots & branching.
+  rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
+  rpc SaveSnapshot(SaveSnapshotRequest) returns (SaveSnapshotResponse);
+  rpc Restore(RestoreRequest) returns (SnapshotResponse);
+
+  // Recorded cluster management, replay, fork, and file-path bulk exports.
+  rpc RunSpec(RunSpecRequest) returns (JsonResponse);
+  rpc ListClusters(Empty) returns (JsonResponse);
+  rpc ShowCluster(OptionalClusterRequest) returns (JsonResponse);
+  rpc RemoveClusters(RemoveClustersRequest) returns (RemoveClustersResponse);
+  rpc Replay(ReplayRequest) returns (JsonResponse);
+  rpc Fork(ForkRequest) returns (JsonResponse);
+  rpc ExportPcap(ExportPcapRequest) returns (JsonResponse);
+  rpc ExportVideo(ExportVideoRequest) returns (JsonResponse);
+  rpc ExportFrames(ExportFramesRequest) returns (JsonResponse);
+
+  // Read-only historical inspection fork & zero-port bidirectional TCP tunnel.
+  rpc OpenInspection(OpenInspectionRequest) returns (OpenInspectionResponse);
+  rpc CloseInspection(CloseInspectionRequest) returns (CloseInspectionResponse);
+  rpc Tunnel(stream TunnelChunk) returns (stream TunnelChunk);
+}
+
+message Empty {}
+
+message PingRequest {}
+
+message PingResponse {
+  bool ok = 1;
+  string version = 2;
+}
+
+message ShutdownRequest {}
+
+message ShutdownResponse {
+  bool ok = 1;
+}
+
+// Structured JSON response for rich/evolving cluster manifests, status, and
+// trace payloads.
+message JsonResponse {
+  string json = 1;
+}
+
+message ClusterTimeResponse {
+  uint64 cluster_ns = 1;
+  uint64 cluster_step = 2;
+}
+
+message NodeRequest {
+  string node = 1;
+}
+
+message OptionalNodeRequest {
+  optional string node = 1;
+}
+
+message OptionalClusterRequest {
+  optional string cluster = 1;
+}
+
+message BootCountResponse {
+  uint64 cluster_ns = 1;
+  uint64 cluster_step = 2;
+  uint32 boot_count = 3;
+}
+
+message StartRequest {
+  // JSON-encoded cluster start parameters (name, nodes, network, links,
+  // faults, nemesis, seed, schedule, etc.).
+  string params_json = 1;
+}
+
+message StartFromSnapshotRequest {
+  string path = 1;
+  optional string name = 2;
+  optional bool keyframes = 3;
+  bool echo = 4;
+}
+
+message AdvanceRequest {
+  optional uint64 ms = 1;
+  optional uint64 us = 2;
+  optional uint64 ns = 3;
+  optional uint64 until_ms = 4;
+  optional uint64 wall_timeout_ms = 5;
+}
+
+message WaitSignalRequest {
+  optional string name = 1;
+  repeated string names = 2;
+  optional string node = 3;
+  repeated string nodes = 4;
+  optional bool barrier = 5;
+  optional uint64 timeout_ms = 6;
+  bool from_start = 7;
+  optional uint64 wall_timeout_ms = 8;
+  bool detect_deadlock = 9;
+}
+
+message ReleaseRequest {
+  string name = 1;
+  optional string node = 2;
+  uint32 status = 3;
+  optional string content_type = 4;
+  bytes body = 5;
+}
+
+message ReleaseResponse {
+  uint64 cluster_ns = 1;
+  uint64 cluster_step = 2;
+  uint64 released = 3;
+}
+
+message SignalsRequest {
+  uint64 since = 1;
+}
+
+message WaitExitRequest {
+  optional string node = 1;
+  optional uint64 timeout_ms = 2;
+  optional uint64 wall_timeout_ms = 3;
+  bool detect_deadlock = 4;
+}
+
+message PartitionRequest {
+  repeated string a = 1;
+  repeated string b = 2;
+  bool has_b = 3;
+  bool symmetric = 4;
+}
+
+message PartitionResponse {
+  uint64 cluster_ns = 1;
+  uint64 cluster_step = 2;
+  uint64 blocked_links = 3;
+}
+
+message HealRequest {
+  repeated string a = 1;
+  bool has_a = 2;
+  repeated string b = 3;
+  bool has_b = 4;
+}
+
+message SetLinkRequest {
+  string from = 1;
+  string to = 2;
+  optional uint64 latency_ms = 3;
+  optional uint64 latency_us = 4;
+  optional uint64 jitter_ms = 5;
+  optional uint64 jitter_us = 6;
+  optional uint32 drop_ppm = 7;
+  optional uint32 duplicate_ppm = 8;
+  bool bidirectional = 9;
+}
+
+message ClogLinkRequest {
+  string from = 1;
+  string to = 2;
+  optional uint64 duration_ms = 3;
+  optional uint64 duration_us = 4;
+  optional uint64 duration_ns = 5;
+  bool bidirectional = 6;
+}
+
+message UnclogLinkRequest {
+  string from = 1;
+  string to = 2;
+  bool bidirectional = 3;
+}
+
+message ClogNodeRequest {
+  string node = 1;
+  optional uint64 duration_ms = 2;
+  optional uint64 duration_us = 3;
+  optional uint64 duration_ns = 4;
+  string mode = 5;
+}
+
+message UntilResponse {
+  uint64 cluster_ns = 1;
+  uint64 cluster_step = 2;
+  uint64 until_ns = 3;
+}
+
+message StepClockRequest {
+  string node = 1;
+  optional uint64 delta_ms = 2;
+  optional uint64 delta_us = 3;
+  optional uint64 delta_ns = 4;
+}
+
+message SetClockDriftRequest {
+  string node = 1;
+  int32 drift_ppm = 2;
+}
+
+message ToggleRequest {
+  bool enabled = 1;
+}
+
+message ToggleResponse {
+  uint64 cluster_ns = 1;
+  uint64 cluster_step = 2;
+  bool enabled = 3;
+}
+
+message ProbesResponse {
+  map<string, uint64> probes = 1;
+}
+
+message BuggifySitesResponse {
+  map<string, bool> sites = 1;
+}
+
+message SendInputRequest {
+  string node = 1;
+  bytes data = 2;
+}
+
+message HidEventMsg {
+  uint32 event_type = 1;
+  uint32 code = 2;
+  int32 value = 3;
+}
+
+message SendHidRequest {
+  string node = 1;
+  repeated HidEventMsg events = 2;
+}
+
+message LogsRequest {
+  string node = 1;
+  optional string stream = 2;
+  uint64 since = 3;
+  optional string cluster = 4;
+  optional uint64 step = 5;
+}
+
+message LogsResponse {
+  repeated string lines = 1;
+  uint64 next_offset = 2;
+}
+
+message NetEventsRequest {
+  uint64 since = 1;
+  optional string cluster = 2;
+  optional string node = 3;
+  bool faults = 4;
+  bool drops = 5;
+  optional uint64 from_ms = 6;
+  optional uint64 to_ms = 7;
+}
+
+message PsRequest {
+  string node = 1;
+  optional string cluster = 2;
+  optional uint64 step = 3;
+  bool all = 4;
+}
+
+message EventsRequest {
+  string node = 1;
+  optional string cluster = 2;
+  optional uint64 from_step = 3;
+  optional uint64 to_step = 4;
+}
+
+message CatRequest {
+  string node = 1;
+  string path = 2;
+  optional uint32 pid = 3;
+  optional string cluster = 4;
+  optional uint64 step = 5;
+  optional string out_path = 6;
+}
+
+message CatResponse {
+  bool found = 1;
+  bytes content = 2;
+  string error = 3;
+  string path = 4;
+  uint64 bytes_written = 5;
+}
+
+message FilesRequest {
+  string node = 1;
+  string path = 2;
+  optional uint32 pid = 3;
+  optional string cluster = 4;
+  optional uint64 step = 5;
+}
+
+message ScreenshotRequest {
+  string node = 1;
+  string path = 2;
+  bool timestamp = 3;
+  bool show_input = 4;
+}
+
+message ExportVideoRequest {
+  string node = 1;
+  string path = 2;
+  optional string cluster = 3;
+  optional uint32 fps = 4;
+  optional uint64 from_ms = 5;
+  optional uint64 to_ms = 6;
+  bool timestamp = 7;
+  bool show_input = 8;
+}
+
+message ExportFramesRequest {
+  string node = 1;
+  optional string cluster = 2;
+  optional uint32 fps = 3;
+  optional uint32 max_width = 4;
+  bool show_input = 5;
+}
+
+message ExportPcapRequest {
+  string path = 1;
+  optional string cluster = 2;
+  optional string node = 3;
+  optional uint64 from_ms = 4;
+  optional uint64 to_ms = 5;
+}
+
+message RunSpecRequest {
+  string path = 1;
+  optional uint64 seed = 2;
+  optional uint64 schedule = 3;
+  optional uint64 epoch = 4;
+  optional uint64 mem_mib = 5;
+  optional uint32 cores = 6;
+  optional uint64 max_virtual_ms = 7;
+  optional bool nemesis_enabled = 8;
+  optional bool buggify = 9;
+  optional bool keyframes = 10;
+  bool echo = 11;
+  optional uint64 wall_timeout_ms = 12;
+}
+
+message RemoveClustersRequest {
+  repeated string clusters = 1;
+}
+
+message RemoveClustersResponse {
+  repeated string removed = 1;
+}
+
+message ReplayRequest {
+  optional string cluster = 1;
+  optional string machine = 2;
+}
+
+message ForkRequest {
+  optional string cluster = 1;
+  uint64 at_ms = 2;
+  uint64 schedule = 3;
+  optional uint64 seed = 4;
+  optional bool keyframes = 5;
+  bool echo = 6;
+}
+
+message SnapshotRequest {
+  optional string name = 1;
+}
+
+message SnapshotResponse {
+  string snapshot = 1;
+  uint64 cluster_ns = 2;
+  uint64 cluster_step = 3;
+}
+
+message SaveSnapshotRequest {
+  string path = 1;
+  optional string name = 2;
+}
+
+message SaveSnapshotResponse {
+  string snapshot = 1;
+  string path = 2;
+  uint64 cluster_ns = 3;
+  uint64 cluster_step = 4;
+}
+
+message RestoreRequest {
+  string snapshot = 1;
+}
+
+message FinishRequest {
+  optional string verdict = 1;
+  optional string reason = 2;
+}
+
+message ForwardSpecMsg {
+  string node = 1;
+  uint32 guest_port = 2;
+  uint32 host_port = 3;
+}
+
+message BoundForwardMsg {
+  string node = 1;
+  string guest_ip = 2;
+  uint32 guest_port = 3;
+  string host = 4;
+  uint32 host_port = 5;
+  string url = 6;
+}
+
+message OpenInspectionRequest {
+  optional string cluster = 1;
+  uint64 at_ms = 2;
+  // Optional host TCP listeners to bind in addition to zero-port gRPC Tunnel
+  // streams. May be empty when connecting purely over `Tunnel`.
+  repeated ForwardSpecMsg forwards = 3;
+  optional string bind = 4;
+}
+
+message OpenInspectionResponse {
+  uint64 id = 1;
+  string cluster = 2;
+  uint64 at_ms = 3;
+  bool read_only_fork = 4;
+  repeated string nodes = 5;
+  repeated BoundForwardMsg forwards = 6;
+}
+
+message CloseInspectionRequest {
+  uint64 id = 1;
+}
+
+message CloseInspectionResponse {
+  uint64 id = 1;
+  bool stopped = 2;
+}
+
+// First message sent by the client on `ClusterService.Tunnel` to attach a
+// direct full-duplex TCP stream into `<node>:<guest_port>` on an active
+// read-only inspection fork without opening any host TCP port.
+message TunnelOpen {
+  uint64 inspection_id = 1;
+  string node = 2;
+  uint32 guest_port = 3;
+}
+
+message TunnelChunk {
+  // Set only on the very first client message to identify the guest target.
+  TunnelOpen open = 1;
+  // Raw TCP stream bytes (client -> guest or guest -> client).
+  bytes data = 2;
+  // Half-close (FIN) signal in this stream direction.
+  bool eof = 3;
+}

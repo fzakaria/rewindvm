@@ -38,7 +38,7 @@ pub const CONTROL_HOST: &str = "rewind";
 pub const CONTROL_SRC_NODE: usize = usize::MAX;
 
 const MAX_REQ_BYTES: usize = 64 * 1024;
-const TCP_MSS: usize = 1460;
+pub const TCP_MSS: usize = 1460;
 
 const ETH_TYPE_IPV4: u16 = 0x0800;
 const ETH_TYPE_ARP: u16 = 0x0806;
@@ -46,11 +46,11 @@ const ETH_TYPE_ARP: u16 = 0x0806;
 const IP_PROTO_ICMP: u8 = 1;
 const IP_PROTO_TCP: u8 = 6;
 
-const TCP_FIN: u8 = 0x01;
-const TCP_SYN: u8 = 0x02;
-const TCP_RST: u8 = 0x04;
-const TCP_PSH: u8 = 0x08;
-const TCP_ACK: u8 = 0x10;
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
 
 /// Default two-stage FDB-style BUGGIFY probabilities (25% activate per site,
 /// 25% fire per call when activated).
@@ -142,6 +142,9 @@ pub(crate) struct ControlOutput {
     pub signals: Vec<ControlSignal>,
     /// Number of waiting barrier connections released (for `release_barrier`).
     pub released: usize,
+    /// Guest frames addressed to `CONTROL_MAC` on non-80 TCP ports when an
+    /// ephemeral host TCP bridge (`rewind cluster forward`) is attached.
+    pub host_rx: Vec<(u64, usize, Vec<u8>)>,
 }
 
 /// Switch-resident deterministic virtual coordinator (`http://rewind`).
@@ -152,6 +155,7 @@ pub(crate) struct ControlPlane {
     buggify_seed: u64,
     buggify_activate_ppm: u32,
     buggify_fire_ppm: u32,
+    host_bridge: bool,
     state: ControlPlaneState,
 }
 
@@ -168,6 +172,7 @@ impl ControlPlane {
             buggify_seed,
             buggify_activate_ppm: DEFAULT_BUGGIFY_ACTIVATE_PPM,
             buggify_fire_ppm: DEFAULT_BUGGIFY_FIRE_PPM,
+            host_bridge: false,
             state: ControlPlaneState {
                 buggify_enabled,
                 ..ControlPlaneState::default()
@@ -187,8 +192,20 @@ impl ControlPlane {
             buggify_seed,
             buggify_activate_ppm: DEFAULT_BUGGIFY_ACTIVATE_PPM,
             buggify_fire_ppm: DEFAULT_BUGGIFY_FIRE_PPM,
+            host_bridge: false,
             state,
         }
+    }
+
+    pub(crate) fn ip(&self) -> Option<[u8; 4]> {
+        self.ip
+    }
+
+    pub(crate) fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
+        if self.ip.is_none() {
+            self.ip = Some(fallback_ip);
+        }
+        self.host_bridge = true;
     }
 
     pub(crate) fn set_buggify(&mut self, enabled: bool) {
@@ -270,7 +287,14 @@ impl ControlPlane {
                 }
             }
             IP_PROTO_TCP => {
-                self.handle_tcp(now_ns, src_node, ctrl_ip, src_mac, src_ip, payload, &mut out);
+                if self.host_bridge
+                    && payload.len() >= 4
+                    && u16::from_be_bytes([payload[2], payload[3]]) != CONTROL_PORT
+                {
+                    out.host_rx.push((now_ns, src_node, frame.to_vec()));
+                } else {
+                    self.handle_tcp(now_ns, src_node, ctrl_ip, src_mac, src_ip, payload, &mut out);
+                }
             }
             _ => {}
         }
@@ -1137,7 +1161,7 @@ fn build_ipv4_frame(
     clippy::too_many_arguments,
     reason = "packet builder taking standard Ethernet/IPv4/TCP header fields"
 )]
-fn build_tcp_frame(
+pub fn build_tcp_frame(
     dst_mac: [u8; 6],
     src_ip: [u8; 4],
     dst_ip: [u8; 4],

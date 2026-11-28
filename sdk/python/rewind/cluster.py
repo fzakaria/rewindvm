@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 from typing import (
@@ -21,8 +20,9 @@ from typing import (
 )
 
 from . import hid
+from ._proto import cluster_pb2
+from .grpc_client import AsyncGrpcClient, TunnelReader, TunnelWriter
 from .node import NodeHandle
-from .rpc import AsyncRpcClient
 from .types import (
     ClusterError,
     DeadlockError,
@@ -32,6 +32,284 @@ from .types import (
 
 T = TypeVar("T")
 R = TypeVar("R")
+
+
+def _normalize_forward_spec(
+    item: Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]],
+) -> cluster_pb2.ForwardSpecMsg:
+    if isinstance(item, dict):
+        return cluster_pb2.ForwardSpecMsg(
+            node=str(item["node"]),
+            guest_port=int(item["guest_port"]),
+            host_port=int(item.get("host_port", 0)),
+        )
+    if len(item) == 2:
+        node, guest_port = item
+        return cluster_pb2.ForwardSpecMsg(
+            node=str(node), guest_port=int(guest_port), host_port=0
+        )
+    if len(item) == 3:
+        node, guest_port, host_port = item
+        return cluster_pb2.ForwardSpecMsg(
+            node=str(node), guest_port=int(guest_port), host_port=int(host_port)
+        )
+    raise ValueError(f"invalid forward spec: {item!r}")
+
+
+def _bound_forward_to_dict(f: cluster_pb2.BoundForwardMsg) -> Dict[str, Any]:
+    return {
+        "node": f.node,
+        "guest_ip": f.guest_ip,
+        "guest_port": int(f.guest_port),
+        "host": f.host,
+        "host_port": int(f.host_port),
+        "url": f.url,
+    }
+
+
+async def _pipe_tcp_to_tunnel(
+    tcp_reader: asyncio.StreamReader, tunnel_writer: TunnelWriter
+) -> None:
+    try:
+        while True:
+            data = await tcp_reader.read(32768)
+            if not data:
+                break
+            tunnel_writer.write(data)
+            await tunnel_writer.drain()
+    except Exception:
+        pass
+    finally:
+        await tunnel_writer._flush_eof()
+
+
+async def _pipe_tunnel_to_tcp(
+    tunnel_reader: TunnelReader, tcp_writer: asyncio.StreamWriter
+) -> None:
+    try:
+        while True:
+            data = await tunnel_reader.read(32768)
+            if not data:
+                break
+            tcp_writer.write(data)
+            await tcp_writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            if tcp_writer.can_write_eof():
+                tcp_writer.write_eof()
+        except Exception:
+            pass
+        try:
+            tcp_writer.close()
+        except Exception:
+            pass
+
+
+class LocalTcpProxy:
+    """Ephemeral local TCP listener backed by :meth:`ClusterInspection.open_connection`.
+
+    Useful when handing an endpoint URL or ``(host, port)`` to external tools
+    that require a TCP address (such as Playwright ``connect_over_cdp``,
+    ``ssh -p``, ``psql``, or ``curl``) while still transporting every byte
+    over the gRPC ``Tunnel`` bidi stream.
+    """
+
+    def __init__(
+        self,
+        inspection: "ClusterInspection",
+        node: str,
+        guest_port: int,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        scheme: str = "http",
+    ) -> None:
+        self._inspection = inspection
+        self._node = node
+        self._guest_port = int(guest_port)
+        self._bind_host = host
+        self._bind_port = int(port)
+        self._scheme = scheme
+        self._server: Optional[asyncio.AbstractServer] = None
+        self._tasks: List[asyncio.Task[Any]] = []
+        self.host: str = host
+        self.port: int = int(port)
+        self.url: str = ""
+
+    async def _handle_client(
+        self, tcp_reader: asyncio.StreamReader, tcp_writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            t_reader, t_writer = await self._inspection.open_connection(
+                self._node, self._guest_port
+            )
+        except Exception:
+            tcp_writer.close()
+            return
+        try:
+            await asyncio.gather(
+                _pipe_tcp_to_tunnel(tcp_reader, t_writer),
+                _pipe_tunnel_to_tcp(t_reader, tcp_writer),
+                return_exceptions=True,
+            )
+        finally:
+            t_writer.close()
+            await t_writer.wait_closed()
+            try:
+                tcp_writer.close()
+                await tcp_writer.wait_closed()
+            except Exception:
+                pass
+
+    async def __aenter__(self) -> "LocalTcpProxy":
+        def _on_conn(
+            r: asyncio.StreamReader, w: asyncio.StreamWriter
+        ) -> None:
+            task = asyncio.create_task(self._handle_client(r, w))
+            self._tasks.append(task)
+            task.add_done_callback(
+                lambda t: self._tasks.remove(t) if t in self._tasks else None
+            )
+
+        self._server = await asyncio.start_server(
+            _on_conn, self._bind_host, self._bind_port
+        )
+        assert self._server.sockets
+        sockname = self._server.sockets[0].getsockname()
+        self.host = str(sockname[0])
+        self.port = int(sockname[1])
+        self.url = f"{self._scheme}://{self.host}:{self.port}"
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+            self._tasks.clear()
+
+
+class ClusterInspection:
+    """Async context manager holding a read-only historical inspection fork
+    with zero-port gRPC bidirectional TCP streams (and optional host TCP forwards)."""
+
+    def __init__(
+        self,
+        *,
+        cluster: Optional[str],
+        at_ms: int = 0,
+        forward: Sequence[
+            Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]
+        ] = (),
+        bind: str = "127.0.0.1",
+        grpc_client: Optional[AsyncGrpcClient] = None,
+        rewind_bin: Optional[str] = None,
+        target: Optional[str] = None,
+        socket_path: Optional[str] = None,
+    ) -> None:
+        self._cluster_ref = cluster
+        self._specs = [_normalize_forward_spec(f) for f in forward]
+        self._at_ms_req = int(at_ms)
+        self._bind = bind
+        self._owns_client = grpc_client is None
+        self._grpc = grpc_client or AsyncGrpcClient(
+            rewind_bin=rewind_bin or os.environ.get("REWIND_BIN") or "rewind",
+            target=target or os.environ.get("REWIND_GRPC_TARGET"),
+            socket_path=socket_path or os.environ.get("REWIND_CLUSTER_SOCK"),
+        )
+        self.id: Optional[int] = None
+        self.cluster: str = cluster or ""
+        self.at_ms: int = int(at_ms)
+        self.read_only_fork: bool = True
+        self.nodes: List[str] = []
+        self.forwards: List[Dict[str, Any]] = []
+
+    async def __aenter__(self) -> "ClusterInspection":
+        req = cluster_pb2.OpenInspectionRequest(
+            at_ms=self._at_ms_req,
+            forwards=self._specs,
+            bind=self._bind,
+        )
+        if self._cluster_ref is not None:
+            req.cluster = self._cluster_ref
+        resp = await self._grpc.invoke(lambda s: s.OpenInspection(req))
+        self.id = int(resp.id)
+        self.cluster = resp.cluster
+        self.at_ms = int(resp.at_ms)
+        self.read_only_fork = bool(resp.read_only_fork)
+        self.nodes = list(resp.nodes)
+        self.forwards = [_bound_forward_to_dict(f) for f in resp.forwards]
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def open_connection(
+        self, node: str, guest_port: int
+    ) -> Tuple[TunnelReader, TunnelWriter]:
+        """Opens a direct full-duplex Python async stream to ``node:guest_port``
+        over gRPC ``Tunnel`` — zero local TCP ports required."""
+        if self.id is None:
+            raise ClusterError("inspection session is not open")
+        return await self._grpc.open_tunnel(self.id, node, guest_port)
+
+    def local_proxy(
+        self,
+        node: str,
+        guest_port: int,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        scheme: str = "http",
+    ) -> LocalTcpProxy:
+        """Returns an async context manager binding an ephemeral loopback TCP
+        proxy backed by :meth:`open_connection` (for Playwright CDP, ``ssh``, etc.)."""
+        return LocalTcpProxy(
+            self, node, guest_port, host=host, port=port, scheme=scheme
+        )
+
+    async def close(self) -> None:
+        try:
+            if self.id is not None:
+                inspect_id = self.id
+                self.id = None
+                try:
+                    await self._grpc.invoke(
+                        lambda s: s.CloseInspection(
+                            cluster_pb2.CloseInspectionRequest(id=inspect_id)
+                        )
+                    )
+                except Exception:
+                    pass
+        finally:
+            if self._owns_client:
+                await self._grpc.close()
+
+    def _find(self, node: str, guest_port: int) -> Dict[str, Any]:
+        for f in self.forwards:
+            if f["node"] == node and int(f["guest_port"]) == int(guest_port):
+                return f
+        raise KeyError(f"no forward registered for {node}:{guest_port}")
+
+    def port(self, node: str, guest_port: int) -> int:
+        return int(self._find(node, guest_port)["host_port"])
+
+    def addr(self, node: str, guest_port: int) -> Tuple[str, int]:
+        f = self._find(node, guest_port)
+        return (str(f["host"]), int(f["host_port"]))
+
+    def url(self, node: str, guest_port: int, scheme: str = "http") -> str:
+        host, port = self.addr(node, guest_port)
+        return f"{scheme}://{host}:{port}"
 
 
 class Cluster:
@@ -69,6 +347,7 @@ class Cluster:
         clock: Optional[str] = None,
         cpu: Optional[str] = None,
         rewind_bin: Optional[str] = None,
+        target: Optional[str] = None,
         socket_path: Optional[str] = None,
     ) -> None:
         self.name = name
@@ -104,8 +383,9 @@ class Cluster:
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
-        self._rpc = AsyncRpcClient(
+        self._grpc = AsyncGrpcClient(
             rewind_bin=rewind_bin or os.environ.get("REWIND_BIN") or "rewind",
+            target=target or os.environ.get("REWIND_GRPC_TARGET"),
             socket_path=socket_path or os.environ.get("REWIND_CLUSTER_SOCK"),
             clock=clock or os.environ.get("REWIND_CLOCK"),
             cpu=cpu,
@@ -142,6 +422,7 @@ class Cluster:
         display_height: Optional[int] = None,
         disk_mib: Optional[int] = None,
         disk_mount: Optional[str] = None,
+        nested_kvm: bool = False,
         files: Optional[Dict[str, str]] = None,
     ) -> NodeHandle:
         """Registers a node before calling :meth:`start`."""
@@ -197,6 +478,8 @@ class Cluster:
             node["disk_mib"] = disk_mib
         if disk_mount is not None:
             node["disk_mount"] = disk_mount
+        if nested_kvm:
+            node["nested_kvm"] = True
         self._nodes.append(node)
         return NodeHandle(self, name)
 
@@ -273,12 +556,15 @@ class Cluster:
         if self._wall_timeout_ms is not None:
             params["wall_timeout_ms"] = self._wall_timeout_ms
 
-        res = await self._rpc.call("cluster.start", params)
+        resp = await self._grpc.invoke(
+            lambda s: s.Start(cluster_pb2.StartRequest(params_json=json.dumps(params)))
+        )
         self._started = True
-        return res
+        return json.loads(resp.json)
 
     async def status(self) -> Dict[str, Any]:
-        return await self._rpc.call("cluster.status")
+        resp = await self._grpc.invoke(lambda s: s.Status(cluster_pb2.Empty()))
+        return json.loads(resp.json)
 
     async def advance(
         self,
@@ -289,18 +575,19 @@ class Cluster:
         until_ms: Optional[int] = None,
         wall_timeout_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {}
+        req = cluster_pb2.AdvanceRequest()
         if ms is not None:
-            params["ms"] = ms
+            req.ms = int(ms)
         if us is not None:
-            params["us"] = us
+            req.us = int(us)
         if ns is not None:
-            params["ns"] = ns
+            req.ns = int(ns)
         if until_ms is not None:
-            params["until_ms"] = until_ms
+            req.until_ms = int(until_ms)
         if wall_timeout_ms is not None:
-            params["wall_timeout_ms"] = wall_timeout_ms
-        return await self._rpc.call("cluster.advance", params)
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(lambda s: s.Advance(req))
+        return json.loads(resp.json)
 
     async def wait_signal(
         self,
@@ -317,25 +604,26 @@ class Cluster:
         check: bool = True,
     ) -> Optional[SignalEvent]:
         """Waits for a guest to hit ``http://rewind/signal/<name>`` or ``/barrier/<name>``."""
-        params: Dict[str, Any] = {
-            "from_start": from_start,
-            "detect_deadlock": detect_deadlock,
-        }
+        req = cluster_pb2.WaitSignalRequest(
+            from_start=bool(from_start),
+            detect_deadlock=bool(detect_deadlock),
+        )
         if name is not None:
-            params["name"] = name
+            req.name = name
         if names is not None:
-            params["names"] = list(names)
+            req.names.extend(names)
         if node is not None:
-            params["node"] = node
+            req.node = node
         if nodes is not None:
-            params["nodes"] = list(nodes)
+            req.nodes.extend(nodes)
         if barrier is not None:
-            params["barrier"] = barrier
+            req.barrier = bool(barrier)
         if timeout_ms is not None:
-            params["timeout_ms"] = timeout_ms
+            req.timeout_ms = int(timeout_ms)
         if wall_timeout_ms is not None:
-            params["wall_timeout_ms"] = wall_timeout_ms
-        res = await self._rpc.call("cluster.wait_signal", params)
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(lambda s: s.WaitSignal(req))
+        res = json.loads(resp.json)
         if res.get("matched") and res.get("signal") is not None:
             return SignalEvent.from_dict(res["signal"])
         if check:
@@ -373,35 +661,41 @@ class Cluster:
         node: Optional[str] = None,
         status: int = 200,
     ) -> Dict[str, Any]:
-        """Releases guests blocked on ``http://rewind/barrier/<name>`` with ``body``.
-
-        The HTTP ``Content-Type`` header matches the Python type so the guest's
-        ``await barrier(name)`` decodes it symmetrically:
-        - ``None``  -> empty body (``await barrier(...)`` returns ``None``)
-        - ``str``   -> ``text/plain; charset=utf-8`` (returns ``str``)
-        - ``bytes`` -> ``application/octet-stream`` (returns ``bytes``)
-        - other     -> ``application/json`` (returns parsed JSON object)
-        """
-        params: Dict[str, Any] = {"name": name, "status": status}
-        if node is not None:
-            params["node"] = node
+        """Releases guests blocked on ``http://rewind/barrier/<name>`` with ``body``."""
         if body is None:
-            params["body"] = ""
-            params["content_type"] = "application/x-rewind-empty"
+            raw_body = b""
+            content_type = "application/x-rewind-empty"
         elif isinstance(body, bytes):
-            params["body_base64"] = base64.b64encode(body).decode("ascii")
-            params["content_type"] = "application/octet-stream"
+            raw_body = body
+            content_type = "application/octet-stream"
         elif isinstance(body, str):
-            params["body"] = body
-            params["content_type"] = "text/plain; charset=utf-8"
+            raw_body = body.encode("utf-8")
+            content_type = "text/plain; charset=utf-8"
         else:
-            params["body"] = json.dumps(body)
-            params["content_type"] = "application/json"
-        return await self._rpc.call("cluster.release", params)
+            raw_body = json.dumps(body).encode("utf-8")
+            content_type = "application/json"
+
+        req = cluster_pb2.ReleaseRequest(
+            name=name,
+            status=int(status),
+            content_type=content_type,
+            body=raw_body,
+        )
+        if node is not None:
+            req.node = node
+        resp = await self._grpc.invoke(lambda s: s.Release(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "released": int(resp.released),
+        }
 
     async def signals(self, *, since: int = 0) -> List[SignalEvent]:
         """Returns all recorded ``http://rewind`` signals with ``seq > since``."""
-        res = await self._rpc.call("cluster.signals", {"since": since})
+        resp = await self._grpc.invoke(
+            lambda s: s.Signals(cluster_pb2.SignalsRequest(since=int(since)))
+        )
+        res = json.loads(resp.json)
         return [SignalEvent.from_dict(d) for d in res.get("signals", [])]
 
     async def wait_exit(
@@ -413,14 +707,15 @@ class Cluster:
         detect_deadlock: bool = True,
         check: bool = True,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {"detect_deadlock": detect_deadlock}
+        req = cluster_pb2.WaitExitRequest(detect_deadlock=bool(detect_deadlock))
         if node is not None:
-            params["node"] = node
+            req.node = node
         if timeout_ms is not None:
-            params["timeout_ms"] = timeout_ms
+            req.timeout_ms = int(timeout_ms)
         if wall_timeout_ms is not None:
-            params["wall_timeout_ms"] = wall_timeout_ms
-        res = await self._rpc.call("cluster.wait_exit", params)
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(lambda s: s.WaitExit(req))
+        res = json.loads(resp.json)
         if check and not res.get("exited") and res.get("deadlock") is not None:
             raise DeadlockError(res["deadlock"])
         return res
@@ -432,22 +727,35 @@ class Cluster:
         *,
         symmetric: bool = True,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {"a": list(a), "symmetric": symmetric}
+        req = cluster_pb2.PartitionRequest(
+            a=list(a),
+            has_b=b is not None,
+            symmetric=bool(symmetric),
+        )
         if b is not None:
-            params["b"] = list(b)
-        return await self._rpc.call("cluster.partition", params)
+            req.b.extend(b)
+        resp = await self._grpc.invoke(lambda s: s.Partition(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "blocked_links": int(resp.blocked_links),
+        }
 
     async def heal(
         self,
         a: Optional[Iterable[str]] = None,
         b: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {}
+        req = cluster_pb2.HealRequest(has_a=a is not None, has_b=b is not None)
         if a is not None:
-            params["a"] = list(a)
+            req.a.extend(a)
         if b is not None:
-            params["b"] = list(b)
-        return await self._rpc.call("cluster.heal", params)
+            req.b.extend(b)
+        resp = await self._grpc.invoke(lambda s: s.Heal(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def set_link(
         self,
@@ -462,36 +770,54 @@ class Cluster:
         duplicate_ppm: Optional[int] = None,
         bidirectional: bool = True,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {
-            "from": src,
-            "to": dst,
-            "bidirectional": bidirectional,
-        }
+        req = cluster_pb2.SetLinkRequest(
+            **{"from": src, "to": dst, "bidirectional": bool(bidirectional)}
+        )
         if latency_ms is not None:
-            params["latency_ms"] = latency_ms
+            req.latency_ms = int(latency_ms)
         if latency_us is not None:
-            params["latency_us"] = latency_us
+            req.latency_us = int(latency_us)
         if jitter_ms is not None:
-            params["jitter_ms"] = jitter_ms
+            req.jitter_ms = int(jitter_ms)
         if jitter_us is not None:
-            params["jitter_us"] = jitter_us
+            req.jitter_us = int(jitter_us)
         if drop_ppm is not None:
-            params["drop_ppm"] = drop_ppm
+            req.drop_ppm = int(drop_ppm)
         if duplicate_ppm is not None:
-            params["duplicate_ppm"] = duplicate_ppm
-        return await self._rpc.call("cluster.set_link", params)
+            req.duplicate_ppm = int(duplicate_ppm)
+        resp = await self._grpc.invoke(lambda s: s.SetLink(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def crash(self, node: str) -> Dict[str, Any]:
-        return await self._rpc.call("cluster.crash", {"node": node})
+        resp = await self._grpc.invoke(
+            lambda s: s.Crash(cluster_pb2.NodeRequest(node=node))
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "boot_count": int(resp.boot_count),
+        }
 
     async def restart(self, node: str) -> Dict[str, Any]:
-        return await self._rpc.call("cluster.restart", {"node": node})
+        resp = await self._grpc.invoke(
+            lambda s: s.Restart(cluster_pb2.NodeRequest(node=node))
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "boot_count": int(resp.boot_count),
+        }
 
     async def disk_stats(self, node: str) -> Optional[Dict[str, Any]]:
         """Returns I/O and power-loss cache statistics for ``node``'s paravirtual
         disk (``/dev/rwd0``), or ``None`` if no disk was attached."""
-        res = await self._rpc.call("cluster.disk_stats", {"node": node})
-        return res.get("disk")
+        resp = await self._grpc.invoke(
+            lambda s: s.DiskStats(cluster_pb2.NodeRequest(node=node))
+        )
+        return json.loads(resp.json).get("disk")
 
     async def clog_link(
         self,
@@ -503,30 +829,33 @@ class Cluster:
         duration_ns: Optional[int] = None,
         bidirectional: bool = True,
     ) -> Dict[str, Any]:
-        """Delays (clogs) packets on ``src -> dst`` (and optionally ``dst -> src``)
-        without dropping them; queued frames burst when the clog expires or
-        :meth:`unclog_link` is called."""
-        params: Dict[str, Any] = {
-            "from": src,
-            "to": dst,
-            "bidirectional": bidirectional,
-        }
+        req = cluster_pb2.ClogLinkRequest(
+            **{"from": src, "to": dst, "bidirectional": bool(bidirectional)}
+        )
         if duration_ms is not None:
-            params["duration_ms"] = duration_ms
+            req.duration_ms = int(duration_ms)
         if duration_us is not None:
-            params["duration_us"] = duration_us
+            req.duration_us = int(duration_us)
         if duration_ns is not None:
-            params["duration_ns"] = duration_ns
-        return await self._rpc.call("cluster.clog_link", params)
+            req.duration_ns = int(duration_ns)
+        resp = await self._grpc.invoke(lambda s: s.ClogLink(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "until_ns": int(resp.until_ns),
+        }
 
     async def unclog_link(
         self, src: str, dst: str, *, bidirectional: bool = True
     ) -> Dict[str, Any]:
-        """Immediately unclogs ``src -> dst`` (and optionally ``dst -> src``)."""
-        return await self._rpc.call(
-            "cluster.unclog_link",
-            {"from": src, "to": dst, "bidirectional": bidirectional},
+        req = cluster_pb2.UnclogLinkRequest(
+            **{"from": src, "to": dst, "bidirectional": bool(bidirectional)}
         )
+        resp = await self._grpc.invoke(lambda s: s.UnclogLink(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def clog_node(
         self,
@@ -537,30 +866,47 @@ class Cluster:
         duration_ns: Optional[int] = None,
         mode: str = "all",
     ) -> Dict[str, Any]:
-        """Delays (clogs) packets sent and/or received by ``node`` (``mode``: ``'all'``, ``'send'``, ``'recv'``)."""
-        params: Dict[str, Any] = {"node": node, "mode": mode}
+        req = cluster_pb2.ClogNodeRequest(node=node, mode=mode)
         if duration_ms is not None:
-            params["duration_ms"] = duration_ms
+            req.duration_ms = int(duration_ms)
         if duration_us is not None:
-            params["duration_us"] = duration_us
+            req.duration_us = int(duration_us)
         if duration_ns is not None:
-            params["duration_ns"] = duration_ns
-        return await self._rpc.call("cluster.clog_node", params)
+            req.duration_ns = int(duration_ns)
+        resp = await self._grpc.invoke(lambda s: s.ClogNode(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "until_ns": int(resp.until_ns),
+        }
 
     async def unclog(self, node: Optional[str] = None) -> Dict[str, Any]:
-        """Immediately unclogs ``node`` (or all active clogs when ``node`` is ``None``)."""
-        params: Dict[str, Any] = {}
+        req = cluster_pb2.OptionalNodeRequest()
         if node is not None:
-            params["node"] = node
-        return await self._rpc.call("cluster.unclog", params)
+            req.node = node
+        resp = await self._grpc.invoke(lambda s: s.Unclog(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def pause(self, node: str) -> Dict[str, Any]:
-        """Freezes ``node``'s vCPU (GC / hypervisor stall) while queueing inbound packets."""
-        return await self._rpc.call("cluster.pause", {"node": node})
+        resp = await self._grpc.invoke(
+            lambda s: s.Pause(cluster_pb2.NodeRequest(node=node))
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def resume(self, node: str) -> Dict[str, Any]:
-        """Resumes a previously paused ``node`` and drains queued packets."""
-        return await self._rpc.call("cluster.resume", {"node": node})
+        resp = await self._grpc.invoke(
+            lambda s: s.Resume(cluster_pb2.NodeRequest(node=node))
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def step_clock(
         self,
@@ -570,45 +916,69 @@ class Cluster:
         delta_us: Optional[int] = None,
         delta_ns: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Steps ``node``'s monotonic virtual clock forward immediately."""
-        params: Dict[str, Any] = {"node": node}
+        req = cluster_pb2.StepClockRequest(node=node)
         if delta_ms is not None:
-            params["delta_ms"] = delta_ms
+            req.delta_ms = int(delta_ms)
         if delta_us is not None:
-            params["delta_us"] = delta_us
+            req.delta_us = int(delta_us)
         if delta_ns is not None:
-            params["delta_ns"] = delta_ns
-        return await self._rpc.call("cluster.step_clock", params)
+            req.delta_ns = int(delta_ns)
+        resp = await self._grpc.invoke(lambda s: s.StepClock(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def set_clock_drift(self, node: str, drift_ppm: int) -> Dict[str, Any]:
-        """Updates ``node``'s virtual clock rate drift (ppm) dynamically."""
-        return await self._rpc.call(
-            "cluster.set_clock_drift", {"node": node, "drift_ppm": drift_ppm}
+        resp = await self._grpc.invoke(
+            lambda s: s.SetClockDrift(
+                cluster_pb2.SetClockDriftRequest(
+                    node=node, drift_ppm=int(drift_ppm)
+                )
+            )
         )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def set_nemesis(self, enabled: bool) -> Dict[str, Any]:
-        """Enables or disables the automatic nemesis (quiet / settle phase)."""
-        return await self._rpc.call("cluster.set_nemesis", {"enabled": bool(enabled)})
+        resp = await self._grpc.invoke(
+            lambda s: s.SetNemesis(
+                cluster_pb2.ToggleRequest(enabled=bool(enabled))
+            )
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "nemesis_enabled": bool(resp.enabled),
+        }
 
     async def set_buggify(self, enabled: bool) -> Dict[str, Any]:
-        """Enables or disables ``http://rewind/buggify/<name>`` fault injection."""
-        return await self._rpc.call("cluster.set_buggify", {"enabled": bool(enabled)})
+        resp = await self._grpc.invoke(
+            lambda s: s.SetBuggify(
+                cluster_pb2.ToggleRequest(enabled=bool(enabled))
+            )
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "buggify_enabled": bool(resp.enabled),
+        }
 
     async def probes(self, cluster: Optional[str] = None) -> Dict[str, int]:
-        """Returns cumulative hit counts for every ``http://rewind/probe/<name>`` hit."""
-        params: Dict[str, Any] = {}
+        req = cluster_pb2.OptionalClusterRequest()
         if cluster is not None:
-            params["cluster"] = cluster
-        res = await self._rpc.call("cluster.probes", params)
-        return {str(k): int(v) for k, v in (res.get("probes") or {}).items()}
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Probes(req))
+        return {str(k): int(v) for k, v in resp.probes.items()}
 
     async def buggify_sites(self, cluster: Optional[str] = None) -> Dict[str, bool]:
-        """Returns activation decisions for every ``http://rewind/buggify/<name>`` site hit."""
-        params: Dict[str, Any] = {}
+        req = cluster_pb2.OptionalClusterRequest()
         if cluster is not None:
-            params["cluster"] = cluster
-        res = await self._rpc.call("cluster.buggify_sites", params)
-        return {str(k): bool(v) for k, v in (res.get("sites") or {}).items()}
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.BuggifySites(req))
+        return {str(k): bool(v) for k, v in resp.sites.items()}
 
     async def nodes_in(
         self,
@@ -617,7 +987,6 @@ class Cluster:
         rack: Optional[str] = None,
         dc: Optional[str] = None,
     ) -> List[str]:
-        """Returns node names matching the given locality filter (``zone``, ``rack``, ``dc``)."""
         if self._started:
             nodes_info = (await self.status()).get("nodes", [])
         else:
@@ -636,61 +1005,65 @@ class Cluster:
     async def partition_zone(
         self, zone: str, *, symmetric: bool = True
     ) -> Dict[str, Any]:
-        """Isolates every node in ``zone`` from all nodes outside ``zone``."""
         members = await self.nodes_in(zone=zone)
         if not members:
             raise ClusterError(f"no nodes in zone {zone!r}")
         return await self.partition(members, None, symmetric=symmetric)
 
     async def crash_zone(self, zone: str) -> List[Dict[str, Any]]:
-        """Hard-crashes every node in ``zone`` in deterministic order."""
         members = await self.nodes_in(zone=zone)
         if not members:
             raise ClusterError(f"no nodes in zone {zone!r}")
         return [await self.crash(name) for name in members]
 
     async def restart_zone(self, zone: str) -> List[Dict[str, Any]]:
-        """Cold-reboots every node in ``zone`` in deterministic order."""
         members = await self.nodes_in(zone=zone)
         if not members:
             raise ClusterError(f"no nodes in zone {zone!r}")
         return [await self.restart(name) for name in members]
 
     async def pause_zone(self, zone: str) -> List[Dict[str, Any]]:
-        """Pauses every node in ``zone`` in deterministic order."""
         members = await self.nodes_in(zone=zone)
         if not members:
             raise ClusterError(f"no nodes in zone {zone!r}")
         return [await self.pause(name) for name in members]
 
     async def resume_zone(self, zone: str) -> List[Dict[str, Any]]:
-        """Resumes every node in ``zone`` in deterministic order."""
         members = await self.nodes_in(zone=zone)
         if not members:
             raise ClusterError(f"no nodes in zone {zone!r}")
         return [await self.resume(name) for name in members]
 
     async def send_input(self, node: str, data: Union[str, bytes]) -> Dict[str, Any]:
-        """Injects deterministic console input into ``node``'s ``/dev/rewind-console``."""
-        if isinstance(data, bytes):
-            params: Dict[str, Any] = {
-                "node": node,
-                "data_base64": base64.b64encode(data).decode("ascii"),
-            }
-        else:
-            params = {"node": node, "data": data}
-        return await self._rpc.call("cluster.send_input", params)
+        raw = data if isinstance(data, bytes) else data.encode("utf-8")
+        resp = await self._grpc.invoke(
+            lambda s: s.SendInput(
+                cluster_pb2.SendInputRequest(node=node, data=raw)
+            )
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def send_hid(
         self, node: str, events: Sequence[Tuple[int, int, int]]
     ) -> Dict[str, Any]:
-        """Injects deterministic Linux evdev ``(type, code, value)`` events."""
-        payload = [
-            {"type": int(t), "code": int(c), "value": int(v)} for t, c, v in events
+        msgs = [
+            cluster_pb2.HidEventMsg(
+                event_type=int(t), code=int(c), value=int(v)
+            )
+            for t, c, v in events
         ]
-        return await self._rpc.call(
-            "cluster.send_hid", {"node": node, "events": payload}
+        resp = await self._grpc.invoke(
+            lambda s: s.SendHid(
+                cluster_pb2.SendHidRequest(node=node, events=msgs)
+            )
         )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def mouse_move(
         self, node: str, x: int, y: int, *, width: int = 1280, height: int = 720
@@ -715,7 +1088,9 @@ class Cluster:
         await self.mouse_move(node, x, y, width=width, height=height)
         if move_ms > 0:
             await self.advance(ms=move_ms)
-        await self.send_hid(node, [(hid.EV_KEY, btn, 1), (hid.EV_SYN, hid.SYN_REPORT, 0)])
+        await self.send_hid(
+            node, [(hid.EV_KEY, btn, 1), (hid.EV_SYN, hid.SYN_REPORT, 0)]
+        )
         if hold_ms > 0:
             await self.advance(ms=hold_ms)
         return await self.send_hid(
@@ -754,12 +1129,15 @@ class Cluster:
         step: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {"node": node, "stream": stream, "since": since}
+        req = cluster_pb2.LogsRequest(
+            node=node, stream=stream, since=int(since)
+        )
         if step is not None:
-            params["step"] = step
+            req.step = int(step)
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.logs", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Logs(req))
+        return {"lines": list(resp.lines), "next_offset": int(resp.next_offset)}
 
     async def net_events(
         self,
@@ -772,20 +1150,19 @@ class Cluster:
         to_ms: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {"since": since}
+        req = cluster_pb2.NetEventsRequest(
+            since=int(since), faults=bool(faults), drops=bool(drops)
+        )
         if node is not None:
-            params["node"] = node
-        if faults:
-            params["faults"] = True
-        if drops:
-            params["drops"] = True
+            req.node = node
         if from_ms is not None:
-            params["from_ms"] = from_ms
+            req.from_ms = int(from_ms)
         if to_ms is not None:
-            params["to_ms"] = to_ms
+            req.to_ms = int(to_ms)
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.net_events", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.NetEvents(req))
+        return json.loads(resp.json)
 
     async def ps(
         self,
@@ -795,13 +1172,13 @@ class Cluster:
         all: bool = False,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Returns processes alive on ``node`` at ``step`` (or the current/final step)."""
-        params: Dict[str, Any] = {"node": node, "all": all}
+        req = cluster_pb2.PsRequest(node=node, all=bool(all))
         if step is not None:
-            params["step"] = step
+            req.step = int(step)
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.ps", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Ps(req))
+        return json.loads(resp.json)
 
     async def events(
         self,
@@ -811,16 +1188,15 @@ class Cluster:
         to_step: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Returns trace events recorded for ``node`` in ``[from_step, to_step]``."""
-        params: Dict[str, Any] = {"node": node}
+        req = cluster_pb2.EventsRequest(node=node)
         if from_step is not None:
-            params["from"] = from_step
+            req.from_step = int(from_step)
         if to_step is not None:
-            params["to"] = to_step
+            req.to_step = int(to_step)
         if cluster is not None:
-            params["cluster"] = cluster
-        res = await self._rpc.call("cluster.events", params)
-        return list(res.get("events", []))
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Events(req))
+        return list(json.loads(resp.json).get("events", []))
 
     async def cat_bytes(
         self,
@@ -831,17 +1207,17 @@ class Cluster:
         step: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> bytes:
-        params: Dict[str, Any] = {"node": node, "path": path}
+        req = cluster_pb2.CatRequest(node=node, path=path)
         if pid is not None:
-            params["pid"] = pid
+            req.pid = int(pid)
         if step is not None:
-            params["step"] = step
+            req.step = int(step)
         if cluster is not None:
-            params["cluster"] = cluster
-        res = await self._rpc.call("cluster.cat", params)
-        if not res.get("found"):
-            raise FileNotFoundError(res.get("error") or f"{node}:{path} not found")
-        return base64.b64decode(res["content_base64"])
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Cat(req))
+        if not resp.found:
+            raise FileNotFoundError(resp.error or f"{node}:{path} not found")
+        return bytes(resp.content)
 
     async def cat(
         self,
@@ -866,22 +1242,24 @@ class Cluster:
         step: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Writes guest file ``path`` directly to ``out_path`` on disk (no base64 over JSON)."""
-        params: Dict[str, Any] = {
-            "node": node,
-            "path": path,
-            "out_path": os.fspath(out_path),
-        }
+        """Writes guest file ``path`` directly to ``out_path`` on disk."""
+        req = cluster_pb2.CatRequest(
+            node=node, path=path, out_path=os.fspath(out_path)
+        )
         if pid is not None:
-            params["pid"] = pid
+            req.pid = int(pid)
         if step is not None:
-            params["step"] = step
+            req.step = int(step)
         if cluster is not None:
-            params["cluster"] = cluster
-        res = await self._rpc.call("cluster.cat", params)
-        if not res.get("found"):
-            raise FileNotFoundError(res.get("error") or f"{node}:{path} not found")
-        return res
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Cat(req))
+        if not resp.found:
+            raise FileNotFoundError(resp.error or f"{node}:{path} not found")
+        return {
+            "found": True,
+            "path": resp.path,
+            "bytes": int(resp.bytes_written),
+        }
 
     async def files(
         self,
@@ -892,14 +1270,15 @@ class Cluster:
         step: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        params: Dict[str, Any] = {"node": node, "path": path}
+        req = cluster_pb2.FilesRequest(node=node, path=path)
         if pid is not None:
-            params["pid"] = pid
+            req.pid = int(pid)
         if step is not None:
-            params["step"] = step
+            req.step = int(step)
         if cluster is not None:
-            params["cluster"] = cluster
-        res = await self._rpc.call("cluster.files", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Files(req))
+        res = json.loads(resp.json)
         if not res.get("found"):
             raise FileNotFoundError(res.get("error") or f"{node}:{path} not found")
         return res["entries"]
@@ -912,21 +1291,15 @@ class Cluster:
         timestamp: bool = False,
         show_input: bool = False,
     ) -> Dict[str, Any]:
-        """Captures ``node``'s live framebuffer directly to ``path`` on disk.
-
-        Supports zero-dependency ``.bmp``, ``.ppm``, ``.raw``/``.bgr0`` as well
-        as ``.png``/``.jpg``/``.webp`` (encoded via ``ffmpeg``). Never pipes
-        bulk image bytes over JSON-RPC.
-        """
-        return await self._rpc.call(
-            "cluster.screenshot",
-            {
-                "node": node,
-                "path": os.fspath(path),
-                "timestamp": timestamp,
-                "show_input": show_input,
-            },
+        """Captures ``node``'s live framebuffer directly to ``path`` on disk."""
+        req = cluster_pb2.ScreenshotRequest(
+            node=node,
+            path=os.fspath(path),
+            timestamp=bool(timestamp),
+            show_input=bool(show_input),
         )
+        resp = await self._grpc.invoke(lambda s: s.Screenshot(req))
+        return json.loads(resp.json)
 
     async def export_video(
         self,
@@ -940,25 +1313,21 @@ class Cluster:
         show_input: bool = False,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Exports a retroactive screencast (``.mp4``, ``.webm``, ``.gif``, ``.png``,
-        or ``.raw``) of ``node`` directly to ``path`` on disk.
-
-        Call after :meth:`finish` (or pass ``cluster`` to export any recorded run).
-        """
-        params: Dict[str, Any] = {
-            "node": node,
-            "path": os.fspath(path),
-            "fps": fps,
-            "timestamp": timestamp,
-            "show_input": show_input,
-        }
+        req = cluster_pb2.ExportVideoRequest(
+            node=node,
+            path=os.fspath(path),
+            fps=int(fps),
+            timestamp=bool(timestamp),
+            show_input=bool(show_input),
+        )
         if from_ms is not None:
-            params["from_ms"] = from_ms
+            req.from_ms = int(from_ms)
         if to_ms is not None:
-            params["to_ms"] = to_ms
+            req.to_ms = int(to_ms)
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.export_video", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.ExportVideo(req))
+        return json.loads(resp.json)
 
     async def export_frames(
         self,
@@ -969,16 +1338,111 @@ class Cluster:
         show_input: bool = True,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Builds a low-res deduplicated WebP scrub frame strip for ``node``."""
-        params: Dict[str, Any] = {
-            "node": node,
-            "fps": fps,
-            "max_width": max_width,
-            "show_input": show_input,
-        }
+        req = cluster_pb2.ExportFramesRequest(
+            node=node,
+            fps=int(fps),
+            max_width=int(max_width),
+            show_input=bool(show_input),
+        )
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.export_frames", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.ExportFrames(req))
+        return json.loads(resp.json)
+
+    async def inspect_start(
+        self,
+        forward: Sequence[
+            Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]
+        ] = (),
+        *,
+        at_ms: int = 0,
+        cluster: Optional[str] = None,
+        bind: str = "127.0.0.1",
+    ) -> Dict[str, Any]:
+        """Opens a read-only in-memory fork of a recorded cluster at ``at_ms``."""
+        req = cluster_pb2.OpenInspectionRequest(
+            at_ms=int(at_ms),
+            forwards=[_normalize_forward_spec(f) for f in forward],
+            bind=bind,
+        )
+        if cluster is not None:
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.OpenInspection(req))
+        return {
+            "id": int(resp.id),
+            "cluster": resp.cluster,
+            "at_ms": int(resp.at_ms),
+            "read_only_fork": bool(resp.read_only_fork),
+            "nodes": list(resp.nodes),
+            "forwards": [_bound_forward_to_dict(f) for f in resp.forwards],
+        }
+
+    async def inspect_stop(self, inspect_id: int) -> Dict[str, Any]:
+        """Stops an active read-only inspection fork started by :meth:`inspect_start`."""
+        resp = await self._grpc.invoke(
+            lambda s: s.CloseInspection(
+                cluster_pb2.CloseInspectionRequest(id=int(inspect_id))
+            )
+        )
+        return {"id": int(resp.id), "stopped": bool(resp.stopped)}
+
+    def inspect_session(
+        self,
+        cluster: Optional[str] = None,
+        *,
+        at_ms: int = 0,
+        forward: Sequence[
+            Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]
+        ] = (),
+        bind: str = "127.0.0.1",
+    ) -> ClusterInspection:
+        """Opens a read-only inspection fork reusing this controller's gRPC connection."""
+        return ClusterInspection(
+            cluster=cluster,
+            at_ms=at_ms,
+            forward=forward,
+            bind=bind,
+            grpc_client=self._grpc,
+        )
+
+    @classmethod
+    def inspect(
+        cls,
+        cluster: str,
+        *,
+        at_ms: int = 0,
+        forward: Sequence[
+            Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]
+        ] = (),
+        bind: str = "127.0.0.1",
+        rewind_bin: Optional[str] = None,
+        target: Optional[str] = None,
+        socket_path: Optional[str] = None,
+    ) -> ClusterInspection:
+        """Standalone async context manager that opens a read-only in-memory
+        fork of a recorded cluster at ``at_ms`` for network inspection.
+
+        Zero-port Python stream example (no local TCP port needed)::
+
+            async with Cluster.inspect(cluster_id, at_ms=5500) as session:
+                reader, writer = await session.open_connection("svc", 2222)
+                banner = await reader.readline()
+
+        Playwright CDP example (ephemeral local proxy over the gRPC tunnel)::
+
+            async with Cluster.inspect(cluster_id, at_ms=5500) as session:
+                async with session.local_proxy("desktop", 9222) as cdp:
+                    browser = await playwright.chromium.connect_over_cdp(cdp.url)
+        """
+        return ClusterInspection(
+            cluster=cluster,
+            at_ms=at_ms,
+            forward=forward,
+            bind=bind,
+            rewind_bin=rewind_bin,
+            target=target,
+            socket_path=socket_path,
+        )
 
     async def export_pcap(
         self,
@@ -989,20 +1453,17 @@ class Cluster:
         to_ms: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Reconstructs a full Ethernet ``.pcap`` capture directly to ``path`` on disk.
-
-        Call after :meth:`finish` (or pass ``cluster`` to export any recorded run).
-        """
-        params: Dict[str, Any] = {"path": os.fspath(path)}
+        req = cluster_pb2.ExportPcapRequest(path=os.fspath(path))
         if node is not None:
-            params["node"] = node
+            req.node = node
         if from_ms is not None:
-            params["from_ms"] = from_ms
+            req.from_ms = int(from_ms)
         if to_ms is not None:
-            params["to_ms"] = to_ms
+            req.to_ms = int(to_ms)
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.export_pcap", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.ExportPcap(req))
+        return json.loads(resp.json)
 
     async def run_spec(
         self,
@@ -1020,49 +1481,53 @@ class Cluster:
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Boots and records a cluster from a declarative ``.toml`` or ``.json`` spec file."""
-        params: Dict[str, Any] = {"path": os.fspath(path), "echo": echo}
+        req = cluster_pb2.RunSpecRequest(path=os.fspath(path), echo=bool(echo))
         if seed is not None:
-            params["seed"] = seed
+            req.seed = int(seed)
         if schedule is not None:
-            params["schedule"] = schedule
+            req.schedule = int(schedule)
         if epoch is not None:
-            params["epoch"] = epoch
+            req.epoch = int(epoch)
         if mem_mib is not None:
-            params["mem_mib"] = mem_mib
+            req.mem_mib = int(mem_mib)
         if cores is not None:
-            params["cores"] = cores
+            req.cores = int(cores)
         if max_virtual_ms is not None:
-            params["max_virtual_ms"] = max_virtual_ms
+            req.max_virtual_ms = int(max_virtual_ms)
         if nemesis_enabled is not None:
-            params["nemesis_enabled"] = nemesis_enabled
+            req.nemesis_enabled = bool(nemesis_enabled)
         if buggify is not None:
-            params["buggify"] = buggify
+            req.buggify = bool(buggify)
         if keyframes is not None:
-            params["keyframes"] = keyframes
+            req.keyframes = bool(keyframes)
         if wall_timeout_ms is not None:
-            params["wall_timeout_ms"] = wall_timeout_ms
-        res = await self._rpc.call("cluster.run_spec", params)
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(lambda s: s.RunSpec(req))
+        res = json.loads(resp.json)
         self._finished = True
         self.result = res
         return res
 
     async def ls(self) -> List[Dict[str, Any]]:
-        """Lists recorded cluster run manifests in ``REWIND_HOME``, newest first."""
-        res = await self._rpc.call("cluster.ls")
-        return list(res.get("clusters", []))
+        resp = await self._grpc.invoke(
+            lambda s: s.ListClusters(cluster_pb2.Empty())
+        )
+        return list(json.loads(resp.json).get("clusters", []))
 
     async def show(self, cluster: Optional[str] = None) -> Dict[str, Any]:
-        """Returns the full manifest of a recorded cluster run (defaults to last finished)."""
-        params: Dict[str, Any] = {}
+        req = cluster_pb2.OptionalClusterRequest()
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.show", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.ShowCluster(req))
+        return json.loads(resp.json)
 
     async def remove(self, *clusters: str) -> List[str]:
-        """Removes one or more recorded cluster runs by id, prefix, name, or ``@N``."""
-        res = await self._rpc.call("cluster.remove", {"clusters": list(clusters)})
-        return list(res.get("removed", []))
+        resp = await self._grpc.invoke(
+            lambda s: s.RemoveClusters(
+                cluster_pb2.RemoveClustersRequest(clusters=list(clusters))
+            )
+        )
+        return list(resp.removed)
 
     async def replay(
         self,
@@ -1070,11 +1535,11 @@ class Cluster:
         *,
         machine: str = "every",
     ) -> Dict[str, Any]:
-        """Replays a recorded cluster run standalone and checks bit-for-bit determinism."""
-        params: Dict[str, Any] = {"machine": machine}
+        req = cluster_pb2.ReplayRequest(machine=machine)
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.replay", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Replay(req))
+        return json.loads(resp.json)
 
     async def fork(
         self,
@@ -1086,33 +1551,34 @@ class Cluster:
         echo: bool = False,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Forks a recorded cluster run from ``at_ms`` under another schedule or seed."""
-        params: Dict[str, Any] = {
-            "at_ms": at_ms,
-            "schedule": schedule,
-            "keyframes": keyframes,
-            "echo": echo,
-        }
+        req = cluster_pb2.ForkRequest(
+            at_ms=int(at_ms),
+            schedule=int(schedule),
+            keyframes=bool(keyframes),
+            echo=bool(echo),
+        )
         if seed is not None:
-            params["seed"] = seed
+            req.seed = int(seed)
         if cluster is not None:
-            params["cluster"] = cluster
-        return await self._rpc.call("cluster.fork", params)
+            req.cluster = cluster
+        resp = await self._grpc.invoke(lambda s: s.Fork(req))
+        return json.loads(resp.json)
 
     async def snapshot(self, name: Optional[str] = None) -> str:
-        params = {"name": name} if name is not None else {}
-        res = await self._rpc.call("cluster.snapshot", params)
-        return str(res["snapshot"])
+        req = cluster_pb2.SnapshotRequest()
+        if name is not None:
+            req.name = name
+        resp = await self._grpc.invoke(lambda s: s.Snapshot(req))
+        return str(resp.snapshot)
 
     async def save_snapshot(
         self, path: Union[str, os.PathLike[str]], name: Optional[str] = None
     ) -> str:
-        """Persists a snapshot to ``path`` so parallel workers can boot from it."""
-        params: Dict[str, Any] = {"path": os.fspath(path)}
+        req = cluster_pb2.SaveSnapshotRequest(path=os.fspath(path))
         if name is not None:
-            params["name"] = name
-        res = await self._rpc.call("cluster.save_snapshot", params)
-        return str(res["path"])
+            req.name = name
+        resp = await self._grpc.invoke(lambda s: s.SaveSnapshot(req))
+        return str(resp.path)
 
     @classmethod
     async def from_snapshot(
@@ -1125,13 +1591,9 @@ class Cluster:
         clock: Optional[str] = None,
         cpu: Optional[str] = None,
         rewind_bin: Optional[str] = None,
+        target: Optional[str] = None,
         socket_path: Optional[str] = None,
     ) -> "Cluster":
-        """Starts an independent cluster session restored directly from ``path``.
-
-        Safe to call concurrently from many tasks or processes sharing the
-        same Rewind page store for parallel fan-out from one warm snapshot.
-        """
         c = cls(
             name=name or "snapshot-branch",
             keyframes=keyframes,
@@ -1139,15 +1601,17 @@ class Cluster:
             clock=clock,
             cpu=cpu,
             rewind_bin=rewind_bin,
+            target=target,
             socket_path=socket_path,
         )
-        await c._rpc.connect()
-        params: Dict[str, Any] = {"path": os.fspath(path), "echo": echo}
+        req = cluster_pb2.StartFromSnapshotRequest(
+            path=os.fspath(path), echo=bool(echo)
+        )
         if name is not None:
-            params["name"] = name
+            req.name = name
         if keyframes is not None:
-            params["keyframes"] = keyframes
-        await c._rpc.call("cluster.start_from_snapshot", params)
+            req.keyframes = bool(keyframes)
+        await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
         c._started = True
         return c
 
@@ -1166,9 +1630,6 @@ class Cluster:
         cpu: Optional[str] = None,
         rewind_bin: Optional[str] = None,
     ) -> List[Tuple[T, R]]:
-        """Runs ``await worker_fn(cluster, item)`` concurrently across ``items``,
-        each starting from its own independent cluster restored from ``snapshot_path``.
-        """
         workers = max_workers or min(len(items), os.cpu_count() or 1) or 1
         sem = asyncio.Semaphore(workers)
 
@@ -1189,7 +1650,14 @@ class Cluster:
         return list(await asyncio.gather(*(_run_one(item) for item in items)))
 
     async def restore(self, snapshot: str) -> Dict[str, Any]:
-        return await self._rpc.call("cluster.restore", {"snapshot": snapshot})
+        resp = await self._grpc.invoke(
+            lambda s: s.Restore(cluster_pb2.RestoreRequest(snapshot=snapshot))
+        )
+        return {
+            "snapshot": resp.snapshot,
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
 
     async def finish(
         self,
@@ -1200,19 +1668,20 @@ class Cluster:
         if self._finished:
             assert self.result is not None
             return self.result
-        params: Dict[str, Any] = {}
+        req = cluster_pb2.FinishRequest()
         if verdict is not None:
-            params["verdict"] = verdict
+            req.verdict = verdict
         if reason is not None:
-            params["reason"] = reason
-        res = await self._rpc.call("cluster.finish", params)
+            req.reason = reason
+        resp = await self._grpc.invoke(lambda s: s.Finish(req))
+        res = json.loads(resp.json)
         self._finished = True
         self.result = res
         return res
 
     async def close(self) -> None:
         self._started = False
-        await self._rpc.close()
+        await self._grpc.close()
 
     async def __aenter__(self) -> "Cluster":
         return self

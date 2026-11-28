@@ -107,6 +107,7 @@ async def main() -> None:
             display_height=720,
             files={
                 "/build/desktop_start.sh": read_guest_file("desktop_start.sh"),
+                "/build/cdp_relay.py": read_guest_file("cdp_relay.py"),
                 "/build/labwc-rc.xml": read_guest_file("labwc-rc.xml"),
                 "/build/wait_http.py": read_guest_file("wait_http.py"),
             },

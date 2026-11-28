@@ -46,4 +46,11 @@ fn main() {
         None => version,
     };
     println!("cargo:rustc-env={VERSION_ENV}={named}");
+
+    let proto = "../../proto/rewind/cluster/v1/cluster.proto";
+    println!("cargo:rerun-if-changed={proto}");
+    tonic_prost_build::configure()
+        .build_client(false)
+        .compile_protos(&[proto], &["../../proto"])
+        .expect("compiling rewind cluster gRPC protobuf schema");
 }
