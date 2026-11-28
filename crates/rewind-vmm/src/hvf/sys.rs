@@ -14,6 +14,8 @@ pub type hv_memory_flags_t = u64;
 pub type hv_vcpu_t = u64;
 pub type hv_vm_config_t = *mut c_void;
 pub type hv_vcpu_config_t = *mut c_void;
+pub type hv_gic_config_t = *mut c_void;
+pub type hv_gic_state_t = *mut c_void;
 
 pub const HV_SUCCESS: hv_return_t = 0;
 pub const HV_ERROR: hv_return_t = 0xfae9_4001u32 as i32;
@@ -118,6 +120,7 @@ pub const HV_SYS_REG_ID_AA64DFR0_EL1: u16 = 0xc028;
 pub const HV_SYS_REG_ID_AA64DFR1_EL1: u16 = 0xc029;
 pub const HV_SYS_REG_ID_AA64ISAR0_EL1: u16 = 0xc030;
 pub const HV_SYS_REG_ID_AA64ISAR1_EL1: u16 = 0xc031;
+pub const HV_SYS_REG_ID_AA64ISAR2_EL1: u16 = 0xc032;
 pub const HV_SYS_REG_ID_AA64MMFR0_EL1: u16 = 0xc038;
 pub const HV_SYS_REG_ID_AA64MMFR1_EL1: u16 = 0xc039;
 pub const HV_SYS_REG_ID_AA64MMFR2_EL1: u16 = 0xc03a;
@@ -157,6 +160,96 @@ pub const HV_SYS_REG_CNTV_CTL_EL0: u16 = 0xdf19;
 pub const HV_SYS_REG_CNTV_CVAL_EL0: u16 = 0xdf1a;
 pub const HV_SYS_REG_SP_EL1: u16 = 0xe208;
 
+/// Physical timer registers (available when a GIC device is created via `hv_gic_create`).
+pub const HV_SYS_REG_CNTP_TVAL_EL0: u16 = 0xdf10;
+pub const HV_SYS_REG_CNTP_CTL_EL0: u16 = 0xdf11;
+pub const HV_SYS_REG_CNTP_CVAL_EL0: u16 = 0xdf12;
+
+/// Exception Level 2 (EL2) system registers (available when EL2 is enabled).
+pub const HV_SYS_REG_CNTHCTL_EL2: u16 = 0xe708;
+pub const HV_SYS_REG_CNTHP_CTL_EL2: u16 = 0xe711;
+pub const HV_SYS_REG_CNTHP_CVAL_EL2: u16 = 0xe712;
+pub const HV_SYS_REG_CNTHP_TVAL_EL2: u16 = 0xe710;
+pub const HV_SYS_REG_CNTVOFF_EL2: u16 = 0xe703;
+pub const HV_SYS_REG_CPTR_EL2: u16 = 0xe08a;
+pub const HV_SYS_REG_ELR_EL2: u16 = 0xe201;
+pub const HV_SYS_REG_ESR_EL2: u16 = 0xe290;
+pub const HV_SYS_REG_FAR_EL2: u16 = 0xe300;
+pub const HV_SYS_REG_HCR_EL2: u16 = 0xe088;
+pub const HV_SYS_REG_HPFAR_EL2: u16 = 0xe304;
+pub const HV_SYS_REG_MAIR_EL2: u16 = 0xe510;
+pub const HV_SYS_REG_MDCR_EL2: u16 = 0xe089;
+pub const HV_SYS_REG_SCTLR_EL2: u16 = 0xe080;
+pub const HV_SYS_REG_SPSR_EL2: u16 = 0xe200;
+pub const HV_SYS_REG_SP_EL2: u16 = 0xf208;
+pub const HV_SYS_REG_TCR_EL2: u16 = 0xe102;
+pub const HV_SYS_REG_TPIDR_EL2: u16 = 0xe682;
+pub const HV_SYS_REG_TTBR0_EL2: u16 = 0xe100;
+pub const HV_SYS_REG_TTBR1_EL2: u16 = 0xe101;
+pub const HV_SYS_REG_VBAR_EL2: u16 = 0xe600;
+pub const HV_SYS_REG_VMPIDR_EL2: u16 = 0xe005;
+pub const HV_SYS_REG_VPIDR_EL2: u16 = 0xe000;
+pub const HV_SYS_REG_VTCR_EL2: u16 = 0xe10a;
+pub const HV_SYS_REG_VTTBR_EL2: u16 = 0xe108;
+
+/// Reserved GICv3 PPI INTIDs (`hv_gic_intid_t`).
+pub const HV_GIC_INT_PERFORMANCE_MONITOR: u16 = 23;
+pub const HV_GIC_INT_MAINTENANCE: u16 = 25;
+pub const HV_GIC_INT_EL2_PHYSICAL_TIMER: u16 = 26;
+pub const HV_GIC_INT_EL1_VIRTUAL_TIMER: u16 = 27;
+pub const HV_GIC_INT_EL1_PHYSICAL_TIMER: u16 = 30;
+
+/// GICv3 ICC CPU interface system registers (`hv_gic_icc_reg_t`).
+pub const HV_GIC_ICC_REG_PMR_EL1: u16 = 0xc230;
+pub const HV_GIC_ICC_REG_BPR0_EL1: u16 = 0xc643;
+pub const HV_GIC_ICC_REG_AP0R0_EL1: u16 = 0xc644;
+pub const HV_GIC_ICC_REG_AP1R0_EL1: u16 = 0xc648;
+pub const HV_GIC_ICC_REG_RPR_EL1: u16 = 0xc65b;
+pub const HV_GIC_ICC_REG_BPR1_EL1: u16 = 0xc663;
+pub const HV_GIC_ICC_REG_CTLR_EL1: u16 = 0xc664;
+pub const HV_GIC_ICC_REG_SRE_EL1: u16 = 0xc665;
+pub const HV_GIC_ICC_REG_IGRPEN0_EL1: u16 = 0xc666;
+pub const HV_GIC_ICC_REG_IGRPEN1_EL1: u16 = 0xc667;
+pub const HV_GIC_ICC_REG_SRE_EL2: u16 = 0xe64d;
+
+/// GICv3 ICH virtualization control system registers (`hv_gic_ich_reg_t`, EL2 only).
+pub const HV_GIC_ICH_REG_AP0R0_EL2: u16 = 0xe640;
+pub const HV_GIC_ICH_REG_AP1R0_EL2: u16 = 0xe648;
+pub const HV_GIC_ICH_REG_HCR_EL2: u16 = 0xe658;
+pub const HV_GIC_ICH_REG_VTR_EL2: u16 = 0xe659;
+pub const HV_GIC_ICH_REG_MISR_EL2: u16 = 0xe65a;
+pub const HV_GIC_ICH_REG_EISR_EL2: u16 = 0xe65b;
+pub const HV_GIC_ICH_REG_ELRSR_EL2: u16 = 0xe65d;
+pub const HV_GIC_ICH_REG_VMCR_EL2: u16 = 0xe65f;
+pub const HV_GIC_ICH_REG_LR0_EL2: u16 = 0xe660;
+pub const HV_GIC_ICH_REG_LR1_EL2: u16 = 0xe661;
+pub const HV_GIC_ICH_REG_LR2_EL2: u16 = 0xe662;
+pub const HV_GIC_ICH_REG_LR3_EL2: u16 = 0xe663;
+pub const HV_GIC_ICH_REG_LR4_EL2: u16 = 0xe664;
+pub const HV_GIC_ICH_REG_LR5_EL2: u16 = 0xe665;
+pub const HV_GIC_ICH_REG_LR6_EL2: u16 = 0xe666;
+pub const HV_GIC_ICH_REG_LR7_EL2: u16 = 0xe667;
+pub const HV_GIC_ICH_REG_LR8_EL2: u16 = 0xe668;
+pub const HV_GIC_ICH_REG_LR9_EL2: u16 = 0xe669;
+pub const HV_GIC_ICH_REG_LR10_EL2: u16 = 0xe66a;
+pub const HV_GIC_ICH_REG_LR11_EL2: u16 = 0xe66b;
+pub const HV_GIC_ICH_REG_LR12_EL2: u16 = 0xe66c;
+pub const HV_GIC_ICH_REG_LR13_EL2: u16 = 0xe66d;
+pub const HV_GIC_ICH_REG_LR14_EL2: u16 = 0xe66e;
+pub const HV_GIC_ICH_REG_LR15_EL2: u16 = 0xe66f;
+
+/// GICv3 ICV virtual CPU interface system registers (`hv_gic_icv_reg_t`, EL2 only).
+pub const HV_GIC_ICV_REG_PMR_EL1: u16 = 0xc230;
+pub const HV_GIC_ICV_REG_BPR0_EL1: u16 = 0xc643;
+pub const HV_GIC_ICV_REG_AP0R0_EL1: u16 = 0xc644;
+pub const HV_GIC_ICV_REG_AP1R0_EL1: u16 = 0xc648;
+pub const HV_GIC_ICV_REG_RPR_EL1: u16 = 0xc65b;
+pub const HV_GIC_ICV_REG_BPR1_EL1: u16 = 0xc663;
+pub const HV_GIC_ICV_REG_CTLR_EL1: u16 = 0xc664;
+pub const HV_GIC_ICV_REG_SRE_EL1: u16 = 0xc665;
+pub const HV_GIC_ICV_REG_IGRPEN0_EL1: u16 = 0xc666;
+pub const HV_GIC_ICV_REG_IGRPEN1_EL1: u16 = 0xc667;
+
 /// Feature registers (`hv_feature_reg_t`).
 pub const HV_FEATURE_REG_ID_AA64DFR0_EL1: u32 = 0;
 pub const HV_FEATURE_REG_ID_AA64ISAR0_EL1: u32 = 2;
@@ -168,6 +261,46 @@ unsafe extern "C" {
     pub fn hv_vm_config_get_max_ipa_size(ipa_bit_length: *mut u32) -> hv_return_t;
     pub fn hv_vm_config_get_default_ipa_size(ipa_bit_length: *mut u32) -> hv_return_t;
     pub fn hv_vm_config_set_ipa_size(config: hv_vm_config_t, ipa_bit_length: u32) -> hv_return_t;
+    pub fn hv_vm_config_get_el2_supported(el2_supported: *mut bool) -> hv_return_t;
+    pub fn hv_vm_config_set_el2_enabled(config: hv_vm_config_t, el2_enabled: bool) -> hv_return_t;
+
+    pub fn hv_gic_config_create() -> hv_gic_config_t;
+    pub fn hv_gic_config_set_distributor_base(
+        config: hv_gic_config_t,
+        distributor_base_address: hv_ipa_t,
+    ) -> hv_return_t;
+    pub fn hv_gic_config_set_redistributor_base(
+        config: hv_gic_config_t,
+        redistributor_base_address: hv_ipa_t,
+    ) -> hv_return_t;
+    pub fn hv_gic_get_distributor_size(distributor_size: *mut usize) -> hv_return_t;
+    pub fn hv_gic_get_redistributor_region_size(
+        redistributor_region_size: *mut usize,
+    ) -> hv_return_t;
+    pub fn hv_gic_get_redistributor_size(redistributor_size: *mut usize) -> hv_return_t;
+    pub fn hv_gic_get_spi_interrupt_range(
+        spi_intid_base: *mut u32,
+        spi_intid_count: *mut u32,
+    ) -> hv_return_t;
+    pub fn hv_gic_get_intid(interrupt: u16, intid: *mut u32) -> hv_return_t;
+    pub fn hv_gic_create(gic_config: hv_gic_config_t) -> hv_return_t;
+    pub fn hv_gic_set_spi(intid: u32, level: bool) -> hv_return_t;
+    pub fn hv_gic_reset() -> hv_return_t;
+
+    pub fn hv_gic_state_create() -> hv_gic_state_t;
+    pub fn hv_gic_state_get_size(state: hv_gic_state_t, gic_state_size: *mut usize) -> hv_return_t;
+    pub fn hv_gic_state_get_data(
+        state: hv_gic_state_t,
+        gic_state_data: *mut c_void,
+    ) -> hv_return_t;
+    pub fn hv_gic_set_state(gic_state_data: *const c_void, gic_state_size: usize) -> hv_return_t;
+
+    pub fn hv_gic_get_icc_reg(vcpu: hv_vcpu_t, reg: u16, value: *mut u64) -> hv_return_t;
+    pub fn hv_gic_set_icc_reg(vcpu: hv_vcpu_t, reg: u16, value: u64) -> hv_return_t;
+    pub fn hv_gic_get_ich_reg(vcpu: hv_vcpu_t, reg: u16, value: *mut u64) -> hv_return_t;
+    pub fn hv_gic_set_ich_reg(vcpu: hv_vcpu_t, reg: u16, value: u64) -> hv_return_t;
+    pub fn hv_gic_get_icv_reg(vcpu: hv_vcpu_t, reg: u16, value: *mut u64) -> hv_return_t;
+    pub fn hv_gic_set_icv_reg(vcpu: hv_vcpu_t, reg: u16, value: u64) -> hv_return_t;
 
     pub fn hv_vm_create(config: hv_vm_config_t) -> hv_return_t;
     pub fn hv_vm_destroy() -> hv_return_t;

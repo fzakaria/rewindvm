@@ -193,13 +193,30 @@ unsigned long rewind_get_entropy(void);
         "#include <asm/paravirt.h>\n#include <asm/hypervisor.h>",
         "<asm/hypervisor.h>",
     )
-    insert_once(
-        src,
-        "arch/arm64/kernel/time.c",
-        "\tof_clk_init(NULL);",
-        "#ifdef CONFIG_REWIND_GUEST\n\tif (rewind_running) {\n\t\trewind_timer_init();\n\t\treturn;\n\t}\n#endif\n\tof_clk_init(NULL);",
-        "rewind_timer_init",
+    time_c = src / "arch/arm64/kernel/time.c"
+    old_time_hook = "#ifdef CONFIG_REWIND_GUEST\n\tif (rewind_running) {\n\t\trewind_timer_init();\n\t\treturn;\n\t}\n#endif"
+    new_time_hook = (
+        "#ifdef CONFIG_REWIND_GUEST\n"
+        "\tif (rewind_running) {\n"
+        "\t\tif (rewind_has_gic) {\n"
+        "\t\t\tof_clk_init(NULL);\n"
+        "\t\t\ttimer_probe();\n"
+        "\t\t}\n"
+        "\t\trewind_timer_init();\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "#endif"
     )
+    if old_time_hook in time_c.read_text():
+        time_c.write_text(time_c.read_text().replace(old_time_hook, new_time_hook, 1))
+    else:
+        insert_once(
+            src,
+            "arch/arm64/kernel/time.c",
+            "\tof_clk_init(NULL);",
+            f"{new_time_hook}\n\tof_clk_init(NULL);",
+            "rewind_has_gic",
+        )
 
     # 7. arch/arm64/kernel/idle.c
     insert_once(
@@ -357,6 +374,493 @@ unsigned long rewind_get_entropy(void);
 \tsmp_cross_call(cpumask_of(smp_processor_id()), IPI_IRQ_WORK);
 }""",
         "CONFIG_REWIND_GUEST",
+    )
+
+    # 12. Deterministic ARM64 KVM L1 timer & counter virtualization:
+    # Drive L2 physical counter (`CNTPCT_EL0`) and software-emulated L2 timers
+    # strictly from Rewind's deterministic virtual clock (`rewind_clock_now`),
+    # and never arm L1's host hardware vtimer when running under Rewind.
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "#include <asm/kvm_hyp.h>",
+        "#include <asm/kvm_hyp.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "u64 kvm_phys_timer_read(void)\n{\n\treturn timecounter->cc->read(timecounter->cc);\n}",
+        """u64 kvm_phys_timer_read(void)
+{
+#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running)
+\t\treturn rewind_kvm_counter_read();
+#endif
+\treturn timecounter->cc->read(timecounter->cc);
+}""",
+        "rewind_kvm_counter_read",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTV_CTL);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t\t/* rewind: never arm host hardware vtimer */
+\t\tif (rewind_running)
+\t\t\twrite_sysreg_el0(0, SYS_CNTV_CTL);
+\t\telse
+#endif
+\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTV_CTL);""",
+        "rewind: never arm host hardware vtimer",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTP_CTL);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t\t/* rewind: never arm host hardware ptimer */
+\t\tif (rewind_running)
+\t\t\twrite_sysreg_el0(0, SYS_CNTP_CTL);
+\t\telse
+#endif
+\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTP_CTL);""",
+        "rewind: never arm host hardware ptimer",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "void kvm_timer_cpu_up(void)\n{\n\tenable_percpu_irq(host_vtimer_irq, host_vtimer_irq_flags);",
+        """void kvm_timer_cpu_up(void)
+{
+#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running)
+\t\treturn;
+#endif
+\tenable_percpu_irq(host_vtimer_irq, host_vtimer_irq_flags);""",
+        "kvm_timer_cpu_up(void)\n{\n#ifdef CONFIG_REWIND_GUEST",
+    )
+    insert_once(
+        src,
+        "drivers/clocksource/arm_arch_timer.c",
+        "#include <asm/arch_timer.h>",
+        "#include <asm/arch_timer.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "drivers/clocksource/arm_arch_timer.c",
+        "\tarch_timer_read_counter = rd;",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running) {
+\t\trd = rewind_kvm_counter_read;
+\t\tscr = rewind_kvm_counter_read;
+\t}
+#endif
+\tarch_timer_read_counter = rd;""",
+        "rewind_kvm_counter_read",
+    )
+    insert_once(
+        src,
+        "drivers/clocksource/arm_arch_timer.c",
+        "\tflags = check_ppi_trigger(arch_timer_ppi[arch_timer_uses_ppi]);\n\tenable_percpu_irq(arch_timer_ppi[arch_timer_uses_ppi], flags);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t/* arch_timer_starting_cpu_rewind_skip */
+\tif (rewind_running)
+\t\treturn 0;
+#endif
+\tflags = check_ppi_trigger(arch_timer_ppi[arch_timer_uses_ppi]);
+\tenable_percpu_irq(arch_timer_ppi[arch_timer_uses_ppi], flags);""",
+        "arch_timer_starting_cpu_rewind_skip",
+    )
+    insert_once(
+        src,
+        "arch/arm64/lib/delay.c",
+        "#include <clocksource/arm_arch_timer.h>",
+        "#include <clocksource/arm_arch_timer.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "arch/arm64/lib/delay.c",
+        "void __delay(unsigned long cycles)\n{",
+        """void __delay(unsigned long cycles)
+{
+#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running) {
+\t\twhile (cycles--)
+\t\t\tbarrier();
+\t\treturn;
+\t}
+#endif""",
+        "CONFIG_REWIND_GUEST",
+    )
+    # 13. Synchronize pending GICv3 SPIs deterministically around KVM_RUN IRQ
+    # mask/unmask boundaries so asynchronous GIC delivery cannot slip by one L2 exit.
+    insert_once(
+        src,
+        "arch/arm64/kvm/arm.c",
+        "#include <asm/kvm_emulate.h>",
+        "#include <asm/kvm_emulate.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arm.c",
+        "\t\tlocal_irq_disable();\n\n\t\tkvm_vgic_flush_hwstate(vcpu);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t\trewind_sync_irq();
+#endif
+\t\tlocal_irq_disable();
+
+\t\tkvm_vgic_flush_hwstate(vcpu);""",
+        "rewind_sync_irq();\n#endif\n\t\tlocal_irq_disable();",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arm.c",
+        "\t\tguest_timing_exit_irqoff();\n\n\t\tlocal_irq_enable();",
+        """\t\tguest_timing_exit_irqoff();
+
+\t\tlocal_irq_enable();
+#ifdef CONFIG_REWIND_GUEST
+\t\trewind_sync_irq();
+#endif""",
+        "local_irq_enable();\n#ifdef CONFIG_REWIND_GUEST\n\t\trewind_sync_irq();",
+    )
+    # 14. Fast-path EL2 emulation of rewritten L2 `msr daif` / `msr daifclr`
+    # (`hvc #0x5200..0x522f`): updates L2 SPSR_EL2.DAIF in EL2 and immediately
+    # ERETs back to L2 (context-synchronizing!), pinning virtual IRQ delivery
+    # to the exact instruction after IRQ unmasking with zero pipeline jitter.
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/include/hyp/switch.h",
+        "\t/* Check if there's an exit handler and allow it to handle the exit. */\n\tif (kvm_hyp_handle_exit(vcpu, exit_code, handlers))",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif (kvm_vcpu_trap_get_class(vcpu) == ESR_ELx_EC_HVC64) {
+\t\tu32 imm = kvm_vcpu_get_esr(vcpu) & 0xffff;
+\t\tif ((imm & 0xffe0) == 0x5200) {
+\t\t\tu32 rt = imm & 0x1f;
+\t\t\tu64 val = (rt < 31) ? vcpu_get_reg(vcpu, rt) : 0;
+\t\t\tu64 spsr = read_sysreg_el2(SYS_SPSR);
+\t\t\tspsr = (spsr & ~0x3c0ULL) | (val & 0x3c0ULL);
+\t\t\twrite_sysreg_el2(spsr, SYS_SPSR);
+\t\t\tgoto guest;
+\t\t} else if ((imm & 0xfff0) == 0x5220) {
+\t\t\tu64 clr = (u64)(imm & 0xf) << 6;
+\t\t\twrite_sysreg_el2(read_sysreg_el2(SYS_SPSR) & ~clr, SYS_SPSR);
+\t\t\tgoto guest;
+\t\t}
+\t}
+#endif
+\t/* Check if there's an exit handler and allow it to handle the exit. */
+\tif (kvm_hyp_handle_exit(vcpu, exit_code, handlers))""",
+        "(imm & 0xffe0) == 0x5200",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/nvhe/timer-sr.c",
+        "\tif (is_protected_kvm_enabled() ||\n\t    !kern_hyp_va(vcpu->kvm)->arch.timer_data.poffset)\n\t\tset |= CNTHCTL_EL1PCTEN;\n\telse\n\t\tclr |= CNTHCTL_EL1PCTEN;",
+        """#ifdef CONFIG_REWIND_GUEST
+\tclr |= CNTHCTL_EL1PCTEN;
+#else
+\tif (is_protected_kvm_enabled() ||
+\t    !kern_hyp_va(vcpu->kvm)->arch.timer_data.poffset)
+\t\tset |= CNTHCTL_EL1PCTEN;
+\telse
+\t\tclr |= CNTHCTL_EL1PCTEN;
+#endif""",
+        "CONFIG_REWIND_GUEST",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/include/hyp/switch.h",
+        "\tcase SYS_CNTPCT_EL0:\n\tcase SYS_CNTPCTSS_EL0:\n\t\tif (vcpu_has_nv(vcpu)) {",
+        """\tcase SYS_CNTPCT_EL0:
+\tcase SYS_CNTPCTSS_EL0:
+#ifdef CONFIG_REWIND_GUEST
+\t\treturn false;
+#endif
+\t\tif (vcpu_has_nv(vcpu)) {""",
+        "CONFIG_REWIND_GUEST",
+    )
+
+    # 15. Stage-2 executable-page binary rewriter + W^X gating in L1 KVM,
+    # plus transparent TIMER_VTIMER <-> TIMER_PTIMER PPI routing so ANY
+    # unmodified L2 kernel, .ko module, userspace binary, or VMM (QEMU,
+    # Firecracker, crosvm, l2_vmm, nested Rewind) runs deterministically.
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "\tfor (int i = 0; i < NR_KVM_TIMERS; i++)\n\t\tkvm->arch.timer_data.ppi[i] = get_vgic_ppi(kvm, default_ppi[i]);",
+        """\tfor (int i = 0; i < NR_KVM_TIMERS; i++)
+\t\tkvm->arch.timer_data.ppi[i] = get_vgic_ppi(kvm, default_ppi[i]);
+#ifdef CONFIG_REWIND_GUEST
+\t/* rewind: route rewritten CNTV*->CNTP* timer IRQs to the standard vtimer PPI */
+\tif (rewind_running) {
+\t\tkvm->arch.timer_data.ppi[TIMER_PTIMER] =
+\t\t\tget_vgic_ppi(kvm, default_ppi[TIMER_VTIMER]);
+\t\tkvm->arch.timer_data.ppi[TIMER_VTIMER] =
+\t\t\tget_vgic_ppi(kvm, default_ppi[TIMER_PTIMER]);
+\t}
+#endif""",
+        "rewind: route rewritten CNTV*->CNTP* timer IRQs",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        """\tcase KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
+\t\tidx = TIMER_VTIMER;
+\t\tbreak;
+\tcase KVM_ARM_VCPU_TIMER_IRQ_PTIMER:
+\t\tidx = TIMER_PTIMER;
+\t\tbreak;""",
+        """\tcase KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
+#ifdef CONFIG_REWIND_GUEST
+\t\tidx = rewind_running ? TIMER_PTIMER : TIMER_VTIMER;
+#else
+\t\tidx = TIMER_VTIMER;
+#endif
+\t\tbreak;
+\tcase KVM_ARM_VCPU_TIMER_IRQ_PTIMER:
+#ifdef CONFIG_REWIND_GUEST
+\t\tidx = rewind_running ? TIMER_VTIMER : TIMER_PTIMER;
+#else
+\t\tidx = TIMER_PTIMER;
+#endif
+\t\tbreak;""",
+        "idx = rewind_running ? TIMER_PTIMER : TIMER_VTIMER",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        """\tcase KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
+\t\ttimer = vcpu_vtimer(vcpu);
+\t\tbreak;
+\tcase KVM_ARM_VCPU_TIMER_IRQ_PTIMER:
+\t\ttimer = vcpu_ptimer(vcpu);
+\t\tbreak;""",
+        """\tcase KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
+#ifdef CONFIG_REWIND_GUEST
+\t\ttimer = rewind_running ? vcpu_ptimer(vcpu) : vcpu_vtimer(vcpu);
+#else
+\t\ttimer = vcpu_vtimer(vcpu);
+#endif
+\t\tbreak;
+\tcase KVM_ARM_VCPU_TIMER_IRQ_PTIMER:
+#ifdef CONFIG_REWIND_GUEST
+\t\ttimer = rewind_running ? vcpu_vtimer(vcpu) : vcpu_ptimer(vcpu);
+#else
+\t\ttimer = vcpu_ptimer(vcpu);
+#endif
+\t\tbreak;""",
+        "timer = rewind_running ? vcpu_ptimer(vcpu) : vcpu_vtimer(vcpu)",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/mmu.c",
+        "#include <asm/virt.h>",
+        "#include <linux/highmem.h>\n#include <asm/virt.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/mmu.c",
+        "static short kvm_s2_resolve_vma_size(",
+        """#ifdef CONFIG_REWIND_GUEST
+/*
+ * Rewrite executable guest pages on stage-2 exec fault so unmodified stock
+ * ARM64 kernels, .ko modules, userspace binaries, and VMMs get:
+ *   1. Deterministic trapped counters/timers (CNTV* -> CNTP*), and
+ *   2. Context-synchronized IRQ unmasking (msr daif / daifclr -> hvc #0x52xx).
+ * Combined with strict stage-2 W^X, only actually-executed code pages are
+ * scanned (zero data false positives) and any self-modifying code / JIT /
+ * alternatives patch re-triggers an exec fault after being written.
+ */
+static bool rewind_kvm_rewrite_exec_page(struct page *page)
+{
+\tu32 *insns = kmap_local_page(page);
+\tbool changed = false;
+
+\tfor (size_t i = 0; i < PAGE_SIZE / sizeof(u32); i++) {
+\t\tu32 w = insns[i];
+\t\tu32 op = w & 0xffffffe0U;
+\t\tu32 rt = w & 0x1fU;
+\t\tu32 nw = w;
+
+\t\tif (op == 0xd51b4220U) {
+\t\t\t/* msr daif, Xt -> hvc #(0x5200 | rt) */
+\t\t\tnw = 0xd4000002U | ((0x5200U | rt) << 5);
+\t\t} else if ((w & 0xfffff0ffU) == 0xd50340ffU) {
+\t\t\t/* msr daifclr, #imm4 (clearing I bit) -> hvc #(0x5220 | imm4) */
+\t\t\tu32 imm = (w >> 8) & 0xfU;
+\t\t\tif (imm & 2U)
+\t\t\t\tnw = 0xd4000002U | ((0x5220U | imm) << 5);
+\t\t} else {
+\t\t\tswitch (op) {
+\t\t\tcase 0xd53be040U: /* mrs Xt, cntvct_el0 -> cntpct_el0 */
+\t\t\tcase 0xd53be0c0U: /* mrs Xt, cntvctss_el0 -> cntpct_el0 */
+\t\t\t\tnw = 0xd53be020U | rt;
+\t\t\t\tbreak;
+\t\t\tcase 0xd53be300U: /* mrs Xt, cntv_tval_el0 -> cntp_tval_el0 */
+\t\t\t\tnw = 0xd53be200U | rt;
+\t\t\t\tbreak;
+\t\t\tcase 0xd51be300U: /* msr cntv_tval_el0, Xt -> cntp_tval_el0 */
+\t\t\t\tnw = 0xd51be200U | rt;
+\t\t\t\tbreak;
+\t\t\tcase 0xd53be320U: /* mrs Xt, cntv_ctl_el0 -> cntp_ctl_el0 */
+\t\t\t\tnw = 0xd53be220U | rt;
+\t\t\t\tbreak;
+\t\t\tcase 0xd51be320U: /* msr cntv_ctl_el0, Xt -> cntp_ctl_el0 */
+\t\t\t\tnw = 0xd51be220U | rt;
+\t\t\t\tbreak;
+\t\t\tcase 0xd53be340U: /* mrs Xt, cntv_cval_el0 -> cntp_cval_el0 */
+\t\t\t\tnw = 0xd53be240U | rt;
+\t\t\t\tbreak;
+\t\t\tcase 0xd51be340U: /* msr cntv_cval_el0, Xt -> cntp_cval_el0 */
+\t\t\t\tnw = 0xd51be240U | rt;
+\t\t\t\tbreak;
+\t\t\tdefault:
+\t\t\t\tbreak;
+\t\t\t}
+\t\t}
+
+\t\tif (nw != w) {
+\t\t\tinsns[i] = nw;
+\t\t\tchanged = true;
+\t\t}
+\t}
+
+\tif (changed) {
+\t\tcaches_clean_inval_pou((unsigned long)insns,
+\t\t\t\t       (unsigned long)insns + PAGE_SIZE);
+\t\tset_page_dirty_lock(page);
+\t}
+\tkunmap_local(insns);
+\treturn changed;
+}
+#endif
+
+static short kvm_s2_resolve_vma_size(""",
+        "rewind_kvm_rewrite_exec_page",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/mmu.c",
+        "\tif (memslot_is_logging(s2fd->memslot)) {",
+        """\tif (memslot_is_logging(s2fd->memslot)
+#ifdef CONFIG_REWIND_GUEST
+\t    || rewind_running
+#endif
+\t   ) {""",
+        "memslot_is_logging(s2fd->memslot)\n#ifdef CONFIG_REWIND_GUEST",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/mmu.c",
+        """\ts2vi->pfn = __kvm_faultin_pfn(s2fd->memslot, get_canonical_gfn(s2fd, s2vi),
+\t\t\t\t      kvm_is_write_fault(s2fd->vcpu) ? FOLL_WRITE : 0,
+\t\t\t\t      &s2vi->map_writable, &s2vi->page);""",
+        """\t{
+\t\tunsigned int foll = kvm_is_write_fault(s2fd->vcpu) ? FOLL_WRITE : 0;
+#ifdef CONFIG_REWIND_GUEST
+\t\tif (rewind_running && kvm_vcpu_trap_is_exec_fault(s2fd->vcpu) &&
+\t\t    !(s2fd->memslot->flags & KVM_MEM_READONLY))
+\t\t\tfoll = FOLL_WRITE;
+#endif
+\t\ts2vi->pfn = __kvm_faultin_pfn(s2fd->memslot, get_canonical_gfn(s2fd, s2vi),
+\t\t\t\t\t      foll, &s2vi->map_writable, &s2vi->page);
+\t}""",
+        "rewind_running && kvm_vcpu_trap_is_exec_fault",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/mmu.c",
+        """\tif (s2vi->map_non_cacheable)
+\t\t*prot |= (s2vi->vm_flags & VM_ALLOW_ANY_UNCACHED) ?
+\t\t\tKVM_PGTABLE_PROT_NORMAL_NC : KVM_PGTABLE_PROT_DEVICE;
+\telse if (cpus_have_final_cap(ARM64_HAS_CACHE_DIC))
+\t\t*prot |= KVM_PGTABLE_PROT_X;""",
+        """\tif (s2vi->map_non_cacheable)
+\t\t*prot |= (s2vi->vm_flags & VM_ALLOW_ANY_UNCACHED) ?
+\t\t\tKVM_PGTABLE_PROT_NORMAL_NC : KVM_PGTABLE_PROT_DEVICE;
+\telse if (cpus_have_final_cap(ARM64_HAS_CACHE_DIC)
+#ifdef CONFIG_REWIND_GUEST
+\t\t && !rewind_running
+#endif
+\t\t)
+\t\t*prot |= KVM_PGTABLE_PROT_X;""",
+        "ARM64_HAS_CACHE_DIC)\n#ifdef CONFIG_REWIND_GUEST",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/mmu.c",
+        "\treturn kvm_s2_fault_map(s2fd, &s2vi, prot, memcache);",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running && (prot & KVM_PGTABLE_PROT_X) &&
+\t    !s2vi.device && s2vi.page && s2vi.map_writable) {
+\t\tif (rewind_kvm_rewrite_exec_page(s2vi.page))
+\t\t\tmark_page_dirty_in_slot(s2fd->vcpu->kvm, s2fd->memslot, s2vi.gfn);
+\t}
+#endif
+\treturn kvm_s2_fault_map(s2fd, &s2vi, prot, memcache);""",
+        "rewind_kvm_rewrite_exec_page(s2vi.page)",
+    )
+    # 16. Deliver HCR_EL2.VI (KVM_ARM_IRQ_TYPE_CPU) via a synthetic ICH_LR0_EL2
+    # pending Group-1 virtual IRQ for no-vGIC guests (e.g. nested Rewind using
+    # kvm_arm64): on Apple Silicon HVF with platform GICv3, HCR_EL2.VI alone
+    # does not trigger a virtual IRQ unless signaled through ICH_LRn_EL2.
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/vgic-v3-sr.c",
+        "\twrite_gicreg(compute_ich_hcr(cpu_if), ICH_HCR_EL2);",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif (!(cpu_if->vgic_hcr & ICH_HCR_EL2_En)) {
+\t\tstruct kvm_vcpu *vcpu = container_of(cpu_if, struct kvm_vcpu,
+\t\t\t\t\t\t     arch.vgic_cpu.vgic_v3);
+\t\tif (vcpu->arch.hcr_el2 & HCR_VI) {
+\t\t\twrite_gicreg((0xf0ULL << 24) | ICH_VMCR_EL2_VENG1_MASK, ICH_VMCR_EL2);
+\t\t\t__gic_v3_set_lr(ICH_LR_PENDING_BIT | ICH_LR_GROUP | 33ULL, 0);
+\t\t\twrite_gicreg(ICH_HCR_EL2_En, ICH_HCR_EL2);
+\t\t\tisb();
+\t\t\treturn;
+\t\t}
+\t}
+#endif
+\twrite_gicreg(compute_ich_hcr(cpu_if), ICH_HCR_EL2);""",
+        "vcpu->arch.hcr_el2 & HCR_VI",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/vgic-v3-sr.c",
+        "\tif (used_lrs || !has_vhe()) {",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif (!(cpu_if->vgic_hcr & ICH_HCR_EL2_En)) {
+\t\t__gic_v3_set_lr(0, 0);
+\t\twrite_gicreg(0, ICH_HCR_EL2);
+\t\treturn;
+\t}
+#endif
+\tif (used_lrs || !has_vhe()) {""",
+        "__gic_v3_set_lr(0, 0);\n\t\twrite_gicreg(0, ICH_HCR_EL2);",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/vgic-v3-sr.c",
+        """\tif (static_branch_unlikely(&vgic_v3_cpuif_trap) ||
+\t    cpu_if->its_vpe.its_vm || !cpu_if->vgic_sre)
+\t\twrite_gicreg(vgic_ich_hcr_trap_bits() | ICH_HCR_EL2_En, ICH_HCR_EL2);""",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif ((cpu_if->vgic_hcr & ICH_HCR_EL2_En) &&
+\t    (static_branch_unlikely(&vgic_v3_cpuif_trap) ||
+\t     cpu_if->its_vpe.its_vm || !cpu_if->vgic_sre))
+\t\twrite_gicreg(vgic_ich_hcr_trap_bits() | ICH_HCR_EL2_En, ICH_HCR_EL2);
+#else
+\tif (static_branch_unlikely(&vgic_v3_cpuif_trap) ||
+\t    cpu_if->its_vpe.its_vm || !cpu_if->vgic_sre)
+\t\twrite_gicreg(vgic_ich_hcr_trap_bits() | ICH_HCR_EL2_En, ICH_HCR_EL2);
+#endif""",
+        "(cpu_if->vgic_hcr & ICH_HCR_EL2_En) &&",
     )
 
     print("All ARM64 Rewind kernel patches applied cleanly.")

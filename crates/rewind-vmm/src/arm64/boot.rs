@@ -31,6 +31,9 @@ pub struct BootSpec<'a> {
     pub pmem_len: u64,
     pub extras_len: u64,
     pub fb: Option<crate::FramebufferConfig>,
+    /// Optional GICv3 region layout `(dist_base, dist_size, redist_base, redist_size)`
+    /// for nested virtualization (EL2 + GICv3).
+    pub gic: Option<(u64, u64, u64, u64)>,
 }
 
 /// Entry addresses produced by [`load`].
@@ -129,6 +132,7 @@ pub fn load(ram: &mut Mapping, spec: &BootSpec<'_>) -> Result<BootAddresses> {
         pmem,
         extras,
         framebuffer,
+        gic: spec.gic,
     });
 
     // Place the DTB directly below the initrd, aligned to FDT_ALIGN.

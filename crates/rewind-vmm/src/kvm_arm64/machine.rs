@@ -221,7 +221,7 @@ impl Machine {
                 net_config: config.net,
                 fb_region,
                 disk: config.disk_mib.map(|mib| {
-                    std::sync::Arc::new(std::sync::Mutex::new(crate::disk::VirtualDisk::new(mib)))
+                    Arc::new(std::sync::Mutex::new(crate::disk::VirtualDisk::new(mib)))
                 }),
                 net_rx_ring: None,
                 net_rx_slots: 0,
@@ -274,6 +274,7 @@ impl Machine {
             pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
             extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
             fb: self.config.fb,
+            gic: None,
         };
         match into {
             BootInto::Ram => boot::load(&mut self.dev.ram, &spec),
@@ -383,7 +384,7 @@ impl Machine {
         self.dev.cluster_mode = enabled;
     }
 
-    pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<crate::disk::VirtualDisk>>) {
+    pub fn set_disk(&mut self, disk: Arc<std::sync::Mutex<crate::disk::VirtualDisk>>) {
         self.dev.disk = Some(disk);
     }
 
@@ -1039,6 +1040,7 @@ mod tests {
             net: None,
             fb: None,
             disk_mib: None,
+            nested_kvm: false,
         }
     }
 

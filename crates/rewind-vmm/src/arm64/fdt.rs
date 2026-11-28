@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::arm64::layout::{REWIND_MMIO_BASE, REWIND_MMIO_SIZE};
+use crate::arm64::layout::{REWIND_GIC_SPI, REWIND_MMIO_BASE, REWIND_MMIO_SIZE};
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_VERSION: u32 = 17;
@@ -59,6 +59,23 @@ impl FdtBuilder {
 
     pub fn prop_u64(&mut self, name: &str, value: u64) {
         self.prop_bytes(name, &value.to_be_bytes());
+    }
+
+    pub fn prop_u32_slice(&mut self, name: &str, values: &[u32]) {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        self.prop_bytes(name, &bytes);
+    }
+
+    pub fn prop_u64_quad(&mut self, name: &str, a: u64, b: u64, c: u64, d: u64) {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&a.to_be_bytes());
+        bytes[8..16].copy_from_slice(&b.to_be_bytes());
+        bytes[16..24].copy_from_slice(&c.to_be_bytes());
+        bytes[24..32].copy_from_slice(&d.to_be_bytes());
+        self.prop_bytes(name, &bytes);
     }
 
     pub fn prop_u64_pair(&mut self, name: &str, a: u64, b: u64) {
@@ -140,7 +157,16 @@ pub struct FdtConfig<'a> {
     /// Optional `simple-framebuffer` node under `/chosen`:
     /// `(gpa, alloc_size, width, height, stride)`.
     pub framebuffer: Option<(u64, u64, u32, u32, u32)>,
+    /// Optional ARM GICv3 regions `(dist_base, dist_size, redist_base, redist_size)`
+    /// for EL2 nested virtualization / KVM inside the guest.
+    pub gic: Option<(u64, u64, u64, u64)>,
 }
+
+/// GIC FDT interrupt specifier constants (from `arm,gic-v3.yaml`).
+const GIC_FDT_IRQ_TYPE_SPI: u32 = 0;
+const GIC_FDT_IRQ_TYPE_PPI: u32 = 1;
+const GIC_FDT_IRQ_FLAGS_LEVEL_HI: u32 = 4;
+const GIC_PHANDLE: u32 = 1;
 
 /// Builds the complete DTB for an ARM64 Rewind guest.
 pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
@@ -150,6 +176,9 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
     fdt.prop_str("compatible", "rewind,arm64-vm");
     fdt.prop_u32("#address-cells", 2);
     fdt.prop_u32("#size-cells", 2);
+    if cfg.gic.is_some() {
+        fdt.prop_u32("interrupt-parent", GIC_PHANDLE);
+    }
 
     // /chosen
     fdt.begin_node("chosen");
@@ -192,11 +221,61 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
     fdt.end_node();
     fdt.end_node();
 
+    // /intc (GICv3) and /timer (ARMv8 Generic Timer) for EL2 / nested KVM.
+    if let Some((dist_base, dist_size, redist_base, redist_size)) = cfg.gic {
+        fdt.begin_node(&format!("intc@{dist_base:x}"));
+        fdt.prop_str("compatible", "arm,gic-v3");
+        fdt.prop_u32("#interrupt-cells", 3);
+        fdt.prop_u32("#address-cells", 2);
+        fdt.prop_u32("#size-cells", 2);
+        fdt.prop_bytes("interrupt-controller", &[]);
+        fdt.prop_u32("#redistributor-regions", 1);
+        fdt.prop_u64_quad("reg", dist_base, dist_size, redist_base, redist_size);
+        // vGIC maintenance interrupt: PPI 25 (25 - 16 = 9), level-high.
+        fdt.prop_u32_slice(
+            "interrupts",
+            &[GIC_FDT_IRQ_TYPE_PPI, 25 - 16, GIC_FDT_IRQ_FLAGS_LEVEL_HI],
+        );
+        fdt.prop_u32("phandle", GIC_PHANDLE);
+        fdt.end_node();
+
+        // Architectural timer PPIs matching HVF `hv_gic_intid_t`:
+        //   S-EL1  = 29 (PPI 13), NS-EL1 = 30 (PPI 14),
+        //   Virt   = 27 (PPI 11), NS-EL2 = 26 (PPI 10).
+        fdt.begin_node("timer");
+        fdt.prop_str("compatible", "arm,armv8-timer");
+        fdt.prop_bytes("always-on", &[]);
+        fdt.prop_u32_slice(
+            "interrupts",
+            &[
+                GIC_FDT_IRQ_TYPE_PPI,
+                29 - 16,
+                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                GIC_FDT_IRQ_TYPE_PPI,
+                30 - 16,
+                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                GIC_FDT_IRQ_TYPE_PPI,
+                27 - 16,
+                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                GIC_FDT_IRQ_TYPE_PPI,
+                26 - 16,
+                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+            ],
+        );
+        fdt.end_node();
+    }
+
     // /rewind: detected by the Rewind ARM64 Linux platform driver; exposes
     // the paravirtual MMIO register page used on both KVM and HVF.
     fdt.begin_node(&format!("rewind@{REWIND_MMIO_BASE:x}"));
     fdt.prop_str("compatible", "rewind,platform");
     fdt.prop_u64_pair("reg", REWIND_MMIO_BASE, REWIND_MMIO_SIZE);
+    if cfg.gic.is_some() {
+        fdt.prop_u32_slice(
+            "interrupts",
+            &[GIC_FDT_IRQ_TYPE_SPI, REWIND_GIC_SPI, GIC_FDT_IRQ_FLAGS_LEVEL_HI],
+        );
+    }
     fdt.end_node();
 
     // Persistent memory regions exposed as /dev/pmem0 (and /dev/pmem1).
@@ -233,6 +312,7 @@ mod tests {
             pmem: Some((0x1_0000_0000, 4 << 20)),
             extras: None,
             framebuffer: Some((0x4fc0_0000, 4 << 20, 1280, 720, 1280 * 4)),
+            gic: None,
         };
         let a = build(&cfg);
         let b = build(&cfg);
@@ -248,5 +328,13 @@ mod tests {
             a.windows(b"simple-framebuffer".len())
                 .any(|w| w == b"simple-framebuffer")
         );
+
+        let cfg_gic = FdtConfig {
+            gic: Some((0x0800_0000, 0x1_0000, 0x0a00_0000, 0x2_0000)),
+            ..cfg
+        };
+        let g = build(&cfg_gic);
+        assert!(g.windows(b"arm,gic-v3".len()).any(|w| w == b"arm,gic-v3"));
+        assert!(g.windows(b"arm,armv8-timer".len()).any(|w| w == b"arm,armv8-timer"));
     }
 }

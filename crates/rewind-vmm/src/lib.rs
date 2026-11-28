@@ -294,6 +294,10 @@ pub struct Config {
     /// Optional crash-consistent paravirtual disk (`/dev/rwd0`) size in MiB.
     #[serde(default)]
     pub disk_mib: Option<u64>,
+    /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF /
+    /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
+    #[serde(default)]
+    pub nested_kvm: bool,
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -2805,6 +2809,7 @@ mod machine_tests {
             net: None,
             fb: None,
             disk_mib: None,
+            nested_kvm: false,
         }
     }
 

@@ -22,6 +22,26 @@ pub const REWIND_MMIO_BASE: u64 = 0x0900_0000;
 /// Length of the Rewind paravirtual MMIO register page.
 pub const REWIND_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 
+/// Guest physical address of the ARM GICv3 distributor (`GICD`) when nested
+/// virtualization / GICv3 is enabled (64 KiB aligned).
+pub const GIC_DIST_BASE: u64 = 0x0800_0000;
+
+/// Architectural size of the GICv3 distributor register frame (64 KiB).
+pub const GIC_DIST_SIZE: u64 = 0x1_0000;
+
+/// Guest physical address of the ARM GICv3 redistributor region (`GICR`),
+/// placed above `REWIND_MMIO_BASE` (`0x0900_0000`) and well below `RAM_BASE`
+/// (`0x4000_0000`) with 32 MiB alignment so HVF's full redistributor region
+/// never overlaps Rewind's MMIO page.
+pub const GIC_REDIST_BASE: u64 = 0x0a00_0000;
+
+/// SPI number (0-based, relative to INTID 32) used by Rewind's paravirtual
+/// event interrupt when GICv3 is enabled (`INTID = 32 + 1 = 33`).
+pub const REWIND_GIC_SPI: u32 = 1;
+
+/// Full GIC INTID for Rewind's paravirtual event interrupt (`32 + REWIND_GIC_SPI`).
+pub const REWIND_GIC_SPI_INTID: u32 = 32 + REWIND_GIC_SPI;
+
 /// 8-byte aligned paravirtual MMIO register offsets inside `REWIND_MMIO_BASE`.
 pub const MMIO_EMIT: u16 = 0x00;
 pub const MMIO_CLOCK: u16 = 0x08;

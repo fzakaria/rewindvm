@@ -69,11 +69,95 @@ pub(crate) const SAVED_SYS_REGS: &[(u16, &str)] = &[
     (sys::HV_SYS_REG_APGAKEYHI_EL1, "APGAKEYHI_EL1"),
 ];
 
+/// Architectural EL2 system registers captured when `nested_kvm` is enabled.
+pub(crate) const SAVED_EL2_SYS_REGS: &[(u16, &str)] = &[
+    (sys::HV_SYS_REG_SCTLR_EL2, "SCTLR_EL2"),
+    (sys::HV_SYS_REG_HCR_EL2, "HCR_EL2"),
+    (sys::HV_SYS_REG_CPTR_EL2, "CPTR_EL2"),
+    (sys::HV_SYS_REG_MDCR_EL2, "MDCR_EL2"),
+    (sys::HV_SYS_REG_TTBR0_EL2, "TTBR0_EL2"),
+    (sys::HV_SYS_REG_TTBR1_EL2, "TTBR1_EL2"),
+    (sys::HV_SYS_REG_TCR_EL2, "TCR_EL2"),
+    (sys::HV_SYS_REG_MAIR_EL2, "MAIR_EL2"),
+    (sys::HV_SYS_REG_VBAR_EL2, "VBAR_EL2"),
+    (sys::HV_SYS_REG_SP_EL2, "SP_EL2"),
+    (sys::HV_SYS_REG_SPSR_EL2, "SPSR_EL2"),
+    (sys::HV_SYS_REG_ELR_EL2, "ELR_EL2"),
+    (sys::HV_SYS_REG_ESR_EL2, "ESR_EL2"),
+    (sys::HV_SYS_REG_FAR_EL2, "FAR_EL2"),
+    (sys::HV_SYS_REG_HPFAR_EL2, "HPFAR_EL2"),
+    (sys::HV_SYS_REG_TPIDR_EL2, "TPIDR_EL2"),
+    (sys::HV_SYS_REG_VMPIDR_EL2, "VMPIDR_EL2"),
+    (sys::HV_SYS_REG_VPIDR_EL2, "VPIDR_EL2"),
+    (sys::HV_SYS_REG_VTCR_EL2, "VTCR_EL2"),
+    (sys::HV_SYS_REG_VTTBR_EL2, "VTTBR_EL2"),
+    (sys::HV_SYS_REG_CNTHCTL_EL2, "CNTHCTL_EL2"),
+    (sys::HV_SYS_REG_CNTVOFF_EL2, "CNTVOFF_EL2"),
+];
+
+/// GICv3 ICC CPU interface registers captured when GICv3 is enabled.
+pub(crate) const SAVED_GIC_ICC_REGS: &[(u16, &str)] = &[
+    (sys::HV_GIC_ICC_REG_SRE_EL1, "ICC_SRE_EL1"),
+    (sys::HV_GIC_ICC_REG_SRE_EL2, "ICC_SRE_EL2"),
+    (sys::HV_GIC_ICC_REG_CTLR_EL1, "ICC_CTLR_EL1"),
+    (sys::HV_GIC_ICC_REG_PMR_EL1, "ICC_PMR_EL1"),
+    (sys::HV_GIC_ICC_REG_BPR0_EL1, "ICC_BPR0_EL1"),
+    (sys::HV_GIC_ICC_REG_BPR1_EL1, "ICC_BPR1_EL1"),
+    (sys::HV_GIC_ICC_REG_AP0R0_EL1, "ICC_AP0R0_EL1"),
+    (sys::HV_GIC_ICC_REG_AP1R0_EL1, "ICC_AP1R0_EL1"),
+    (sys::HV_GIC_ICC_REG_IGRPEN0_EL1, "ICC_IGRPEN0_EL1"),
+    (sys::HV_GIC_ICC_REG_IGRPEN1_EL1, "ICC_IGRPEN1_EL1"),
+];
+
+/// GICv3 ICH virtualization control registers captured when EL2 + GICv3 is enabled.
+pub(crate) const SAVED_GIC_ICH_REGS: &[(u16, &str)] = &[
+    (sys::HV_GIC_ICH_REG_HCR_EL2, "ICH_HCR_EL2"),
+    (sys::HV_GIC_ICH_REG_VMCR_EL2, "ICH_VMCR_EL2"),
+    (sys::HV_GIC_ICH_REG_AP0R0_EL2, "ICH_AP0R0_EL2"),
+    (sys::HV_GIC_ICH_REG_AP1R0_EL2, "ICH_AP1R0_EL2"),
+    (sys::HV_GIC_ICH_REG_LR0_EL2, "ICH_LR0_EL2"),
+    (sys::HV_GIC_ICH_REG_LR1_EL2, "ICH_LR1_EL2"),
+    (sys::HV_GIC_ICH_REG_LR2_EL2, "ICH_LR2_EL2"),
+    (sys::HV_GIC_ICH_REG_LR3_EL2, "ICH_LR3_EL2"),
+    (sys::HV_GIC_ICH_REG_LR4_EL2, "ICH_LR4_EL2"),
+    (sys::HV_GIC_ICH_REG_LR5_EL2, "ICH_LR5_EL2"),
+    (sys::HV_GIC_ICH_REG_LR6_EL2, "ICH_LR6_EL2"),
+    (sys::HV_GIC_ICH_REG_LR7_EL2, "ICH_LR7_EL2"),
+    (sys::HV_GIC_ICH_REG_LR8_EL2, "ICH_LR8_EL2"),
+    (sys::HV_GIC_ICH_REG_LR9_EL2, "ICH_LR9_EL2"),
+    (sys::HV_GIC_ICH_REG_LR10_EL2, "ICH_LR10_EL2"),
+    (sys::HV_GIC_ICH_REG_LR11_EL2, "ICH_LR11_EL2"),
+    (sys::HV_GIC_ICH_REG_LR12_EL2, "ICH_LR12_EL2"),
+    (sys::HV_GIC_ICH_REG_LR13_EL2, "ICH_LR13_EL2"),
+    (sys::HV_GIC_ICH_REG_LR14_EL2, "ICH_LR14_EL2"),
+    (sys::HV_GIC_ICH_REG_LR15_EL2, "ICH_LR15_EL2"),
+];
+
+/// GICv3 ICV virtual CPU interface registers captured when EL2 + GICv3 is enabled.
+pub(crate) const SAVED_GIC_ICV_REGS: &[(u16, &str)] = &[
+    (sys::HV_GIC_ICV_REG_CTLR_EL1, "ICV_CTLR_EL1"),
+    (sys::HV_GIC_ICV_REG_PMR_EL1, "ICV_PMR_EL1"),
+    (sys::HV_GIC_ICV_REG_BPR0_EL1, "ICV_BPR0_EL1"),
+    (sys::HV_GIC_ICV_REG_BPR1_EL1, "ICV_BPR1_EL1"),
+    (sys::HV_GIC_ICV_REG_AP0R0_EL1, "ICV_AP0R0_EL1"),
+    (sys::HV_GIC_ICV_REG_AP1R0_EL1, "ICV_AP1R0_EL1"),
+    (sys::HV_GIC_ICV_REG_IGRPEN0_EL1, "ICV_IGRPEN0_EL1"),
+    (sys::HV_GIC_ICV_REG_IGRPEN1_EL1, "ICV_IGRPEN1_EL1"),
+];
+
 pub fn sys_reg_name(id: u16) -> String {
     SAVED_SYS_REGS
         .iter()
+        .chain(SAVED_EL2_SYS_REGS.iter())
         .find(|&&(r, _)| r == id)
         .map_or_else(|| format!("sysreg {id:#06x}"), |&(_, name)| name.to_string())
+}
+
+pub fn gic_reg_name(table: &[(u16, &str)], id: u16) -> String {
+    table
+        .iter()
+        .find(|&&(r, _)| r == id)
+        .map_or_else(|| format!("gicreg {id:#06x}"), |&(_, name)| name.to_string())
 }
 
 fn core_reg_name(i: usize) -> String {
@@ -145,6 +229,18 @@ impl Keyframe {
         }
         for &(id, val) in &c.sys_regs {
             fields.push((sys_reg_name(id), val.to_le_bytes().to_vec()));
+        }
+        for &(id, val) in &c.gic_icc_regs {
+            fields.push((gic_reg_name(SAVED_GIC_ICC_REGS, id), val.to_le_bytes().to_vec()));
+        }
+        for &(id, val) in &c.gic_ich_regs {
+            fields.push((gic_reg_name(SAVED_GIC_ICH_REGS, id), val.to_le_bytes().to_vec()));
+        }
+        for &(id, val) in &c.gic_icv_regs {
+            fields.push((gic_reg_name(SAVED_GIC_ICV_REGS, id), val.to_le_bytes().to_vec()));
+        }
+        for (i, blob) in self.irqchips.iter().enumerate() {
+            fields.push((format!("irqchip[{i}]"), blob.clone()));
         }
         fields.push(("irq_pending".into(), vec![u8::from(c.irq_pending)]));
 

@@ -434,6 +434,7 @@ mod tests {
             extras_len: 0,
             fb: None,
             disk_mib: None,
+            nested_kvm: false,
         }
     }
 

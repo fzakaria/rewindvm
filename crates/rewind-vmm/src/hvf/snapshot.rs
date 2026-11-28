@@ -5,7 +5,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::hvf::layout::PAGE_SIZE;
-use crate::hvf::state::SAVED_SYS_REGS;
+use crate::hvf::state::{
+    SAVED_EL2_SYS_REGS, SAVED_GIC_ICC_REGS, SAVED_GIC_ICH_REGS, SAVED_GIC_ICV_REGS, SAVED_SYS_REGS,
+};
 use crate::hvf::sys;
 use crate::pv::Clock;
 use crate::{Config, DirtyLog, Machine};
@@ -66,10 +68,19 @@ pub(crate) struct CpuState {
     pub(crate) regs: Vec<u64>,
     /// `Q0..=Q31` (32 × 16-byte SIMD/FP registers).
     pub(crate) simd: Vec<[u8; 16]>,
-    /// Architectural EL0/EL1 system registers as `(hv_sys_reg_t, value)`.
+    /// Architectural EL0/EL1 (and EL2 when nested KVM is enabled) system registers.
     pub(crate) sys_regs: Vec<(u16, u64)>,
     /// Whether the monitor's virtual IRQ line is currently asserted.
     pub(crate) irq_pending: bool,
+    /// GICv3 ICC CPU interface registers (populated when GICv3 is enabled).
+    #[serde(default)]
+    pub(crate) gic_icc_regs: Vec<(u16, u64)>,
+    /// GICv3 ICH virtualization control registers (populated when EL2 + GICv3 is enabled).
+    #[serde(default)]
+    pub(crate) gic_ich_regs: Vec<(u16, u64)>,
+    /// GICv3 ICV virtual CPU interface registers (populated when EL2 + GICv3 is enabled).
+    #[serde(default)]
+    pub(crate) gic_icv_regs: Vec<(u16, u64)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -359,7 +370,12 @@ impl Machine {
             step: self.dev.step,
             branches: self.branches(),
         };
-        Ok((self.cpu_state()?, Vec::new(), devices))
+        let irqchips = if self.vm.el2_enabled() {
+            vec![self.vm.capture_gic_state()?]
+        } else {
+            Vec::new()
+        };
+        Ok((self.cpu_state()?, irqchips, devices))
     }
 
     fn cpu_state(&self) -> Result<CpuState> {
@@ -371,10 +387,37 @@ impl Machine {
         for q in 0..32 {
             simd.push(self.vcpu.get_simd(q)?);
         }
-        let mut sys_regs = Vec::with_capacity(SAVED_SYS_REGS.len());
+        let mut sys_regs = Vec::with_capacity(
+            SAVED_SYS_REGS.len() + if self.vm.el2_enabled() { SAVED_EL2_SYS_REGS.len() } else { 0 },
+        );
         for &(id, _) in SAVED_SYS_REGS {
             if let Ok(val) = self.vcpu.get_sys_reg(id) {
                 sys_regs.push((id, val));
+            }
+        }
+        let mut gic_icc_regs = Vec::new();
+        let mut gic_ich_regs = Vec::new();
+        let mut gic_icv_regs = Vec::new();
+        if self.vm.el2_enabled() {
+            for &(id, _) in SAVED_EL2_SYS_REGS {
+                if let Ok(val) = self.vcpu.get_sys_reg(id) {
+                    sys_regs.push((id, val));
+                }
+            }
+            for &(id, _) in SAVED_GIC_ICC_REGS {
+                if let Ok(val) = self.vcpu.get_icc_reg(id) {
+                    gic_icc_regs.push((id, val));
+                }
+            }
+            for &(id, _) in SAVED_GIC_ICH_REGS {
+                if let Ok(val) = self.vcpu.get_ich_reg(id) {
+                    gic_ich_regs.push((id, val));
+                }
+            }
+            for &(id, _) in SAVED_GIC_ICV_REGS {
+                if let Ok(val) = self.vcpu.get_icv_reg(id) {
+                    gic_icv_regs.push((id, val));
+                }
             }
         }
         Ok(CpuState {
@@ -382,6 +425,9 @@ impl Machine {
             simd,
             sys_regs,
             irq_pending: self.irq_pending,
+            gic_icc_regs,
+            gic_ich_regs,
+            gic_icv_regs,
         })
     }
 
@@ -398,6 +444,7 @@ impl Machine {
             bail!("a keyframe chain must start with a full keyframe");
         }
         let mut m = Self::create(config, dirty_log)?;
+        crate::hvf::cpu::configure_feature_id_regs(&m.vcpu, config.nested_kvm)?;
 
         let restored = final_pages(chain, m.dev.ram.len() / PAGE_SIZE)?;
         for (page, _) in &restored {
@@ -434,7 +481,7 @@ impl Machine {
     pub(crate) fn apply_state(
         &mut self,
         cpu: &CpuState,
-        _irqchips: &[Vec<u8>],
+        irqchips: &[Vec<u8>],
         devices: &DeviceState,
     ) -> Result<()> {
         if cpu.regs.len() != 35 {
@@ -449,6 +496,12 @@ impl Machine {
                 cpu.simd.len()
             );
         }
+        if self.vm.el2_enabled()
+            && let Some(blob) = irqchips.first()
+            && !blob.is_empty()
+        {
+            self.vm.restore_gic_state(blob)?;
+        }
         for (i, &val) in cpu.regs.iter().enumerate() {
             self.vcpu.set_reg(i as u32, val)?;
         }
@@ -459,6 +512,17 @@ impl Machine {
             self.vcpu
                 .set_sys_reg(id, val)
                 .with_context(|| format!("restoring {}", crate::hvf::state::sys_reg_name(id)))?;
+        }
+        if self.vm.el2_enabled() {
+            for &(id, val) in &cpu.gic_icc_regs {
+                let _ = self.vcpu.set_icc_reg(id, val);
+            }
+            for &(id, val) in &cpu.gic_ich_regs {
+                let _ = self.vcpu.set_ich_reg(id, val);
+            }
+            for &(id, val) in &cpu.gic_icv_regs {
+                let _ = self.vcpu.set_icv_reg(id, val);
+            }
         }
         self.irq_pending = cpu.irq_pending;
         self.vcpu.set_vtimer_mask(true)?;

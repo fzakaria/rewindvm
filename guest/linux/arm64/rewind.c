@@ -25,9 +25,11 @@
 #include <linux/hardirq.h>
 #include <linux/init.h>
 #include <linux/input.h>
+#include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/kfifo.h>
 #include <linux/kstrtox.h>
+#include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -35,6 +37,7 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/of_irq.h>
 #include <linux/pm.h>
 #include <linux/poll.h>
 #include <linux/random.h>
@@ -60,6 +63,7 @@
 #include <trace/events/signal.h>
 #include <trace/events/syscalls.h>
 
+#include <asm/arch_timer.h>
 #include <asm/barrier.h>
 #include <asm/fixmap.h>
 #include <asm/hypervisor.h>
@@ -112,6 +116,7 @@ static inline u64 rewind_hvc_clock(void)
 	u64 now = readq_relaxed(rewind_io_base() + REWIND_MMIO_CLOCK);
 
 	isb();
+	rewind_sync_irq();
 	return now;
 }
 
@@ -119,12 +124,14 @@ static inline void rewind_hvc_timer(u64 delta_ns)
 {
 	writeq_relaxed(delta_ns, rewind_io_base() + REWIND_MMIO_TIMER);
 	isb();
+	rewind_sync_irq();
 }
 
 static inline void rewind_hvc_idle(void)
 {
 	writeq_relaxed(0, rewind_io_base() + REWIND_MMIO_IDLE);
 	isb();
+	rewind_sync_irq();
 }
 
 static inline void rewind_hvc_exit(u64 code)
@@ -399,9 +406,27 @@ static void rewind_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 	 * instruction so kernel stack frames stay 100% deterministic across runs.
 	 */
 	isb();
+	rewind_sync_irq();
 }
 
 bool rewind_running __ro_after_init;
+bool rewind_has_gic __ro_after_init;
+static bool rewind_gic_irq_ready;
+
+/*
+ * Wait for a pending Rewind GICv3 SPI to be delivered before returning when
+ * IRQs are unmasked. On Apple Silicon HVF's GICv3, `hv_gic_set_spi()` is
+ * delivered asynchronously to the CPU core; spinning on `rewind_shared.pending`
+ * (which the SPI handler clears atomically via `xchg`) pins IRQ entry to this
+ * exact instruction boundary across record, replay, and snapshot/restore.
+ */
+void rewind_sync_irq(void)
+{
+	if (rewind_gic_irq_ready && !irqs_disabled()) {
+		while (READ_ONCE(rewind_shared.pending))
+			cpu_relax();
+	}
+}
 
 /* Deterministic cycle/entropy source (splitmix64), never reads CNTVCT_EL0. */
 noinstr unsigned long rewind_get_entropy(void)
@@ -433,6 +458,15 @@ u64 rewind_clock_now(void)
 	return READ_ONCE(rewind_shared.now);
 }
 
+u64 rewind_kvm_counter_read(void)
+{
+	u32 rate = arch_timer_get_rate();
+
+	if (!rate)
+		rate = 24000000;
+	return mul_u64_u32_div(rewind_clock_now(), rate, NSEC_PER_SEC);
+}
+
 static u64 rewind_clock_read(struct clocksource *cs)
 {
 	return rewind_clock_now();
@@ -440,7 +474,7 @@ static u64 rewind_clock_read(struct clocksource *cs)
 
 static struct clocksource rewind_clocksource = {
 	.name	= "rewind",
-	.rating	= 400,
+	.rating	= 500,
 	.read	= rewind_clock_read,
 	.mask	= CLOCKSOURCE_MASK(64),
 	.mult	= 1,
@@ -464,14 +498,37 @@ static int rewind_timer_shutdown(struct clock_event_device *evt)
 static struct clock_event_device rewind_clockevent = {
 	.name			= "rewind",
 	.features		= CLOCK_EVT_FEAT_ONESHOT,
-	.rating			= 400,
+	.rating			= 500,
 	.set_next_event		= rewind_set_next_event,
 	.set_state_shutdown	= rewind_timer_shutdown,
 	.set_state_oneshot_stopped = rewind_timer_shutdown,
 };
 
+static irqreturn_t rewind_gic_irq_handler(int irq, void *dev_id);
+
 void __init rewind_timer_init(void)
 {
+	if (rewind_has_gic) {
+		struct device_node *np =
+			of_find_compatible_node(NULL, NULL, "rewind,platform");
+		if (np) {
+			int irq = of_irq_get(np, 0);
+
+			of_node_put(np);
+			if (irq > 0) {
+				int err = request_irq(irq, rewind_gic_irq_handler,
+						      IRQF_NO_THREAD | IRQF_NOBALANCING,
+						      "rewind", NULL);
+				if (err)
+					pr_err("rewind: request_irq(%d) failed: %d\n", irq, err);
+				else
+					rewind_gic_irq_ready = true;
+			} else {
+				pr_err("rewind: failed to map GIC SPI irq (%d)\n", irq);
+			}
+		}
+	}
+
 	__clocksource_register(&rewind_clocksource);
 	sched_clock_register(rewind_sched_clock, 64, NSEC_PER_SEC);
 
@@ -667,6 +724,8 @@ static netdev_tx_t rewind_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	memcpy(rewind_net_tx.data, skb->data, len);
 	rewind_hvc_net_tx(__pa_symbol(&rewind_net_tx));
 	local_irq_restore(irqflags);
+	isb();
+	rewind_sync_irq();
 
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += len;
@@ -977,11 +1036,10 @@ static int __init rewind_blk_init(void)
 	return 0;
 }
 
-static void rewind_handle_irq(struct pt_regs *regs)
+static void rewind_dispatch_pending(void)
 {
 	u32 pending;
 
-	irq_enter();
 	rewind_hvc_irq_ack();
 	pending = xchg(&rewind_shared.pending, 0);
 
@@ -1019,20 +1077,42 @@ static void rewind_handle_irq(struct pt_regs *regs)
 		set_tsk_need_resched(current);
 		set_preempt_need_resched();
 	}
+}
 
+static void rewind_handle_irq(struct pt_regs *regs)
+{
+	irq_enter();
+	rewind_dispatch_pending();
 	irq_exit();
+}
+
+static irqreturn_t rewind_gic_irq_handler(int irq, void *dev_id)
+{
+	rewind_dispatch_pending();
+	return IRQ_HANDLED;
 }
 
 void __init rewind_irq_init(void)
 {
-	if (rewind_running)
-		set_handle_irq(rewind_handle_irq);
+	struct device_node *gic;
+
+	if (!rewind_running)
+		return;
+
+	gic = of_find_compatible_node(NULL, NULL, "arm,gic-v3");
+	if (gic) {
+		of_node_put(gic);
+		rewind_has_gic = true;
+		return;
+	}
+	set_handle_irq(rewind_handle_irq);
 }
 
 void __cpuidle rewind_idle(void)
 {
 	raw_local_irq_enable();
 	isb();
+	rewind_sync_irq();
 	if (!need_resched())
 		rewind_hvc_idle();
 	raw_local_irq_disable();

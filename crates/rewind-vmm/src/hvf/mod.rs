@@ -53,15 +53,34 @@ pub fn max_ipa_bits() -> Result<u32> {
     Ok(bits)
 }
 
+/// Whether this Apple Silicon host and macOS release support EL2 nested
+/// virtualization in Hypervisor.framework (Apple M3+ and macOS 15+).
+pub fn el2_supported() -> Result<bool> {
+    let mut supported = false;
+    // SAFETY: `supported` is a valid out pointer.
+    let ret = unsafe { sys::hv_vm_config_get_el2_supported(&mut supported) };
+    check_hv(ret, "hv_vm_config_get_el2_supported")?;
+    Ok(supported)
+}
+
 /// Owns the process-global HVF VM instance and destroys it on drop.
 #[derive(Debug)]
 pub struct HvfVm {
     ipa_bits: u32,
+    el2_enabled: bool,
+    gic_layout: Option<(u64, u64, u64, u64)>,
 }
 
 impl HvfVm {
-    /// Creates the HVF VM with the widest supported IPA space (up to 40 bits).
+    /// Creates the HVF VM with the widest supported IPA space (up to 40 bits),
+    /// without EL2 or GICv3.
     pub fn create() -> Result<Self> {
+        Self::create_with_options(false)
+    }
+
+    /// Creates the HVF VM, optionally enabling EL2 nested virtualization and
+    /// Apple's platform GICv3 device (`hv_gic_create`).
+    pub fn create_with_options(nested_kvm: bool) -> Result<Self> {
         if VM_LIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -77,27 +96,98 @@ impl HvfVm {
             let mut max_bits = 36u32;
             // SAFETY: valid out pointer.
             let _ = unsafe { sys::hv_vm_config_get_max_ipa_size(&mut max_bits) };
-            let ipa_bits = max_bits.min(40);
+            let mut ipa_bits = max_bits.min(40);
             // SAFETY: valid config pointer and supported IPA size.
-            let set_ret = unsafe { sys::hv_vm_config_set_ipa_size(cfg, ipa_bits) };
-            if set_ret != sys::HV_SUCCESS {
-                // Fall back to default IPA size if setting explicit size fails.
+            if unsafe { sys::hv_vm_config_set_ipa_size(cfg, ipa_bits) } != sys::HV_SUCCESS {
                 let mut def = 36u32;
                 // SAFETY: valid out pointer.
                 let _ = unsafe { sys::hv_vm_config_get_default_ipa_size(&mut def) };
-                // SAFETY: releases the config object we created.
-                unsafe { sys::os_release(cfg) };
-                // SAFETY: null uses default VM configuration.
-                let ret = unsafe { sys::hv_vm_create(std::ptr::null_mut()) };
-                check_hv(ret, "hv_vm_create")?;
-                return Ok(HvfVm { ipa_bits: def });
+                ipa_bits = def;
             }
+
+            if nested_kvm {
+                if !el2_supported()? {
+                    // SAFETY: releases the config object we created.
+                    unsafe { sys::os_release(cfg) };
+                    bail!(
+                        "nested KVM on macOS requires Apple Silicon with EL2 support (M3+ on macOS 15+)"
+                    );
+                }
+                // SAFETY: valid config pointer.
+                let ret = unsafe { sys::hv_vm_config_set_el2_enabled(cfg, true) };
+                if ret != sys::HV_SUCCESS {
+                    // SAFETY: releases the config object we created.
+                    unsafe { sys::os_release(cfg) };
+                    check_hv(ret, "hv_vm_config_set_el2_enabled")?;
+                }
+            }
+
             // SAFETY: valid config pointer.
             let ret = unsafe { sys::hv_vm_create(cfg) };
             // SAFETY: releases the config object we created.
             unsafe { sys::os_release(cfg) };
             check_hv(ret, "hv_vm_create")?;
-            Ok(HvfVm { ipa_bits })
+
+            let gic_layout = if nested_kvm {
+                let mut dist_size = layout::GIC_DIST_SIZE as usize;
+                let mut redist_region_size = 0x2_0000usize;
+                // SAFETY: valid out pointers.
+                let _ = unsafe { sys::hv_gic_get_distributor_size(&mut dist_size) };
+                // SAFETY: valid out pointers.
+                let _ = unsafe {
+                    sys::hv_gic_get_redistributor_region_size(&mut redist_region_size)
+                };
+                // SAFETY: creates a retained GIC config object released before returning.
+                let gic_cfg = unsafe { sys::hv_gic_config_create() };
+                // SAFETY: valid config pointer and aligned distributor base address.
+                let r1 = unsafe {
+                    sys::hv_gic_config_set_distributor_base(gic_cfg, layout::GIC_DIST_BASE)
+                };
+                // SAFETY: valid config pointer and aligned redistributor base address.
+                let r2 = unsafe {
+                    sys::hv_gic_config_set_redistributor_base(gic_cfg, layout::GIC_REDIST_BASE)
+                };
+                if r1 != sys::HV_SUCCESS || r2 != sys::HV_SUCCESS {
+                    // SAFETY: releases the GIC config object and tears down the live VM.
+                    unsafe {
+                        sys::os_release(gic_cfg);
+                        let _ = sys::hv_vm_destroy();
+                    }
+                    check_hv(r1, "hv_gic_config_set_distributor_base")?;
+                    check_hv(r2, "hv_gic_config_set_redistributor_base")?;
+                }
+                // SAFETY: valid GIC config pointer, called after hv_vm_create and before vCPU creation.
+                let gic_ret = unsafe { sys::hv_gic_create(gic_cfg) };
+                // SAFETY: releases the GIC config object.
+                unsafe { sys::os_release(gic_cfg) };
+                if gic_ret != sys::HV_SUCCESS {
+                    // SAFETY: tear down VM on GIC creation error.
+                    unsafe {
+                        let _ = sys::hv_vm_destroy();
+                    }
+                    check_hv(gic_ret, "hv_gic_create")?;
+                }
+                // Expose 1 vCPU's redistributor (2 * 64 KiB = 128 KiB) or the
+                // reported region size (clamped cleanly before RAM_BASE).
+                let mut single_redist = 0x2_0000usize;
+                // SAFETY: valid out pointer.
+                let _ = unsafe { sys::hv_gic_get_redistributor_size(&mut single_redist) };
+                let fdt_redist_size = single_redist.max(0x2_0000).min(redist_region_size);
+                Some((
+                    layout::GIC_DIST_BASE,
+                    dist_size as u64,
+                    layout::GIC_REDIST_BASE,
+                    fdt_redist_size as u64,
+                ))
+            } else {
+                None
+            };
+
+            Ok(HvfVm {
+                ipa_bits,
+                el2_enabled: nested_kvm,
+                gic_layout,
+            })
         })();
 
         if result.is_err() {
@@ -108,6 +198,51 @@ impl HvfVm {
 
     pub fn ipa_bits(&self) -> u32 {
         self.ipa_bits
+    }
+
+    pub fn el2_enabled(&self) -> bool {
+        self.el2_enabled
+    }
+
+    pub fn gic_layout(&self) -> Option<(u64, u64, u64, u64)> {
+        self.gic_layout
+    }
+
+    /// Asserts or deasserts a GICv3 Shared Peripheral Interrupt (SPI).
+    pub fn set_gic_spi(&self, intid: u32, level: bool) -> Result<()> {
+        // SAFETY: called on a live VM created with `hv_gic_create`.
+        let ret = unsafe { sys::hv_gic_set_spi(intid, level) };
+        check_hv(ret, "hv_gic_set_spi")
+    }
+
+    /// Captures the opaque platform GICv3 device state blob for keyframes.
+    pub fn capture_gic_state(&self) -> Result<Vec<u8>> {
+        // SAFETY: returns a retained GIC state object released below.
+        let state = unsafe { sys::hv_gic_state_create() };
+        if state.is_null() {
+            bail!("hv_gic_state_create returned null");
+        }
+        let res = (|| -> Result<Vec<u8>> {
+            let mut size = 0usize;
+            // SAFETY: valid state object and out pointer.
+            let size_ret = unsafe { sys::hv_gic_state_get_size(state, &mut size) };
+            check_hv(size_ret, "hv_gic_state_get_size")?;
+            let mut buf = vec![0u8; size];
+            // SAFETY: valid state object and `buf` has length `size`.
+            let data_ret = unsafe { sys::hv_gic_state_get_data(state, buf.as_mut_ptr().cast()) };
+            check_hv(data_ret, "hv_gic_state_get_data")?;
+            Ok(buf)
+        })();
+        // SAFETY: releases the retained state object.
+        unsafe { sys::os_release(state) };
+        res
+    }
+
+    /// Restores a previously captured platform GICv3 state blob.
+    pub fn restore_gic_state(&self, data: &[u8]) -> Result<()> {
+        // SAFETY: `data` points to `data.len()` valid bytes.
+        let ret = unsafe { sys::hv_gic_set_state(data.as_ptr().cast(), data.len()) };
+        check_hv(ret, "hv_gic_set_state")
     }
 
     /// Maps host memory into guest IPA space.
@@ -265,6 +400,48 @@ impl HvfVcpu {
         // SAFETY: valid vCPU.
         let ret = unsafe { sys::hv_vcpu_set_trap_debug_reg_accesses(self.id, value) };
         check_hv(ret, "hv_vcpu_set_trap_debug_reg_accesses")
+    }
+
+    pub fn get_icc_reg(&self, reg: u16) -> Result<u64> {
+        let mut val = 0u64;
+        // SAFETY: valid vCPU and out pointer on a GIC-enabled VM.
+        let ret = unsafe { sys::hv_gic_get_icc_reg(self.id, reg, &mut val) };
+        check_hv(ret, "hv_gic_get_icc_reg")?;
+        Ok(val)
+    }
+
+    pub fn set_icc_reg(&self, reg: u16, val: u64) -> Result<()> {
+        // SAFETY: valid vCPU on a GIC-enabled VM.
+        let ret = unsafe { sys::hv_gic_set_icc_reg(self.id, reg, val) };
+        check_hv(ret, "hv_gic_set_icc_reg")
+    }
+
+    pub fn get_ich_reg(&self, reg: u16) -> Result<u64> {
+        let mut val = 0u64;
+        // SAFETY: valid vCPU and out pointer on an EL2+GIC VM.
+        let ret = unsafe { sys::hv_gic_get_ich_reg(self.id, reg, &mut val) };
+        check_hv(ret, "hv_gic_get_ich_reg")?;
+        Ok(val)
+    }
+
+    pub fn set_ich_reg(&self, reg: u16, val: u64) -> Result<()> {
+        // SAFETY: valid vCPU on an EL2+GIC VM.
+        let ret = unsafe { sys::hv_gic_set_ich_reg(self.id, reg, val) };
+        check_hv(ret, "hv_gic_set_ich_reg")
+    }
+
+    pub fn get_icv_reg(&self, reg: u16) -> Result<u64> {
+        let mut val = 0u64;
+        // SAFETY: valid vCPU and out pointer on an EL2+GIC VM.
+        let ret = unsafe { sys::hv_gic_get_icv_reg(self.id, reg, &mut val) };
+        check_hv(ret, "hv_gic_get_icv_reg")?;
+        Ok(val)
+    }
+
+    pub fn set_icv_reg(&self, reg: u16, val: u64) -> Result<()> {
+        // SAFETY: valid vCPU on an EL2+GIC VM.
+        let ret = unsafe { sys::hv_gic_set_icv_reg(self.id, reg, val) };
+        check_hv(ret, "hv_gic_set_icv_reg")
     }
 }
 

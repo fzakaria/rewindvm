@@ -85,6 +85,7 @@ fn node_spec(name: &str, ip: &str, role: &str, cmd: &str, skew_ms: i64, drift_pp
         display_height: None,
         disk_mib: None,
         disk_mount: None,
+        nested_kvm: false,
         files: Vec::new(),
     }
 }

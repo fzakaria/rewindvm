@@ -225,15 +225,10 @@ pub struct ClusterNodeKeyframe {
     pub boot_count: u32,
     pub step_base: u64,
     pub exited: bool,
-    #[serde(default)]
     pub paused: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_drift_ppm: Option<i32>,
-    #[serde(default)]
     pub reset_switches_next: bool,
-    #[serde(default)]
     pub reset_io_next: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<crate::disk::DiskSnapshot>,
     pub pending_rx: Vec<InFlightFrame>,
 }

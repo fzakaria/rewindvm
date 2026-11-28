@@ -210,6 +210,10 @@ pub struct NodeSpecFile {
     /// Mount point inside the guest for the virtual disk (default `"/data"` when `disk_mib` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
+    /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF)
+    /// so the guest exposes `/dev/kvm`.
+    #[serde(default)]
+    pub nested_kvm: bool,
     #[serde(default)]
     pub files: Vec<NodeFileSpec>,
 }
@@ -286,6 +290,8 @@ pub struct ClusterNodeManifest {
     pub disk_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
+    #[serde(default)]
+    pub nested_kvm: bool,
     pub spec: Spec,
 }
 

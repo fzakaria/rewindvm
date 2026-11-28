@@ -120,7 +120,7 @@ impl Machine {
             bail!("branch-count preemption is not supported on macOS Hypervisor.framework");
         }
 
-        let vm = HvfVm::create()?;
+        let vm = HvfVm::create_with_options(config.nested_kvm)?;
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
         let ram = Mapping::anonymous(ram_len)?;
         let _advice = ram.prefer_huge_pages();
@@ -239,7 +239,12 @@ impl Machine {
     pub fn boot(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         let mut m = Self::create(config, dirty_log)?;
         let addrs = m.write_boot(BootInto::Ram)?;
-        crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, addrs.kernel_entry, addrs.dtb_gpa)?;
+        crate::hvf::cpu::setup_boot_vcpu_with_options(
+            &m.vcpu,
+            addrs.kernel_entry,
+            addrs.dtb_gpa,
+            config.nested_kvm,
+        )?;
         if m.dirty.is_enabled() {
             m.dirty.arm_all(&m.vm)?;
         }
@@ -257,6 +262,7 @@ impl Machine {
             pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
             extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
             fb: self.config.fb,
+            gic: self.vm.gic_layout(),
         };
         match into {
             BootInto::Ram => boot::load(&mut self.dev.ram, &spec),
@@ -583,9 +589,12 @@ impl Machine {
                 return Ok(Outcome::Interrupted);
             }
 
-            // HVF clears pending interrupt level on every `hv_vcpu_run` return,
-            // so re-assert the virtual IRQ before entry whenever pending.
-            self.vcpu.set_pending_irq(self.irq_pending)?;
+            // When GICv3 is disabled, HVF clears the raw pending interrupt level
+            // on every `hv_vcpu_run` return, so re-assert it before entry.
+            // When GICv3/EL2 is enabled, interrupts are delivered via `hv_gic_set_spi`.
+            if !self.vm.el2_enabled() {
+                self.vcpu.set_pending_irq(self.irq_pending)?;
+            }
             self.arm_single_step_if_needed()?;
 
             let exit = self.vcpu.run()?;
@@ -682,6 +691,9 @@ impl Machine {
                 let imm = (ex.syndrome & 0xffff) as u16;
                 if imm == HVC_IRQ_ACK {
                     self.irq_pending = false;
+                    if self.vm.el2_enabled() {
+                        self.vm.set_gic_spi(REWIND_GIC_SPI_INTID, false)?;
+                    }
                     return Ok(ExitAction::Continue);
                 }
                 let arg = self.vcpu.get_reg(sys::HV_REG_X0)?;
@@ -743,6 +755,9 @@ impl Machine {
                     self.advance_pc()?;
                     if is_write && port == HVC_IRQ_ACK {
                         self.irq_pending = false;
+                        if self.vm.el2_enabled() {
+                            self.vm.set_gic_spi(REWIND_GIC_SPI_INTID, false)?;
+                        }
                         return Ok(ExitAction::Continue);
                     }
                     self.dev.step += 1;
@@ -798,15 +813,49 @@ impl Machine {
                 Ok(ExitAction::Counted(MMIO_PORT))
             }
             EC_SYS64 => {
-                // Trapped MSR/MRS (e.g., OSLSR_EL1, OSLAR_EL1, LORC_EL1, PMU regs when EL2 is off):
-                // emulate deterministically as RAZ/WI so no host counter leaks.
+                // Trapped MSR/MRS: forward architectural EL2/debug sysregs that HVF
+                // traps to userspace (`CNTHCTL_EL2`, `MDCCINT_EL1`), and emulate other
+                // untrapped/unimplemented regs (OSLSR_EL1, OSLAR_EL1, LORC_EL1, PMU)
+                // deterministically as RAZ/WI so no host counter leaks.
                 let is_read = (ex.syndrome & 1) != 0;
                 let rt = ((ex.syndrome >> 5) & 0x1f) as u32;
-                if is_read && rt < 31 {
-                    // OSLSR_EL1 (op0=2, op1=0, crn=1, crm=1, op2=4) reports OSLM=1, unlocked (0x8).
-                    // Mask out Rt (bits 9:5) and Direction (bit 0).
-                    let sysreg = ex.syndrome & 0x003f_fc1e;
-                    const SYSREG_OSLSR_EL1: u64 = (2 << 20) | (4 << 17) | (1 << 10) | (1 << 1);
+                // Mask out Rt (bits 9:5) and Direction (bit 0).
+                let sysreg = ex.syndrome & 0x003f_fc1e;
+                const SYSREG_OSLSR_EL1: u64 = (2 << 20) | (4 << 17) | (1 << 10) | (1 << 1);
+                const SYSREG_CNTHCTL_EL2: u64 = (3 << 20) | (4 << 14) | (14 << 10) | (1 << 1);
+                const SYSREG_MDCR_EL2: u64 = (3 << 20) | (1 << 17) | (4 << 14) | (1 << 10) | (1 << 1);
+                const SYSREG_MDCCINT_EL1: u64 = (2 << 20) | (2 << 1);
+                if sysreg == SYSREG_CNTHCTL_EL2 && self.vm.el2_enabled() {
+                    if is_read {
+                        let val = self.vcpu.get_sys_reg(sys::HV_SYS_REG_CNTHCTL_EL2)?;
+                        if rt < 31 {
+                            self.vcpu.set_reg(rt, val)?;
+                        }
+                    } else {
+                        let val = if rt < 31 { self.vcpu.get_reg(rt)? } else { 0 };
+                        self.vcpu.set_sys_reg(sys::HV_SYS_REG_CNTHCTL_EL2, val)?;
+                    }
+                } else if sysreg == SYSREG_MDCR_EL2 && self.vm.el2_enabled() {
+                    if is_read {
+                        let val = self.vcpu.get_sys_reg(sys::HV_SYS_REG_MDCR_EL2)?;
+                        if rt < 31 {
+                            self.vcpu.set_reg(rt, val)?;
+                        }
+                    } else {
+                        let val = if rt < 31 { self.vcpu.get_reg(rt)? } else { 0 };
+                        let _ = self.vcpu.set_sys_reg(sys::HV_SYS_REG_MDCR_EL2, val);
+                    }
+                } else if sysreg == SYSREG_MDCCINT_EL1 {
+                    if is_read {
+                        let val = self.vcpu.get_sys_reg(sys::HV_SYS_REG_MDCCINT_EL1)?;
+                        if rt < 31 {
+                            self.vcpu.set_reg(rt, val)?;
+                        }
+                    } else {
+                        let val = if rt < 31 { self.vcpu.get_reg(rt)? } else { 0 };
+                        self.vcpu.set_sys_reg(sys::HV_SYS_REG_MDCCINT_EL1, val)?;
+                    }
+                } else if is_read && rt < 31 {
                     let val = if sysreg == SYSREG_OSLSR_EL1 { 0x8 } else { 0 };
                     self.vcpu.set_reg(rt, val)?;
                 }
@@ -1055,6 +1104,9 @@ impl Machine {
         let pending = u32::from_le_bytes(pending) | reasons;
         self.dev.ram_write(at, &pending.to_le_bytes())?;
         self.irq_pending = true;
+        if self.vm.el2_enabled() {
+            self.vm.set_gic_spi(REWIND_GIC_SPI_INTID, true)?;
+        }
         self.dev.idle = false;
         Ok(true)
     }
@@ -1082,6 +1134,7 @@ mod tests {
             net: None,
             fb: None,
             disk_mib: None,
+            nested_kvm: false,
         }
     }
 
@@ -1307,5 +1360,205 @@ mod tests {
             Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff))
         );
         assert_eq!(obs.0, b"D");
+    }
+
+    #[test]
+    fn hvf_nested_el2_and_gicv3_smoke_and_snapshot() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        if !crate::hvf::el2_supported().unwrap_or(false) {
+            eprintln!("skipped: Apple Silicon host does not support EL2 nested virtualization");
+            return;
+        }
+        let mut cfg = test_config();
+        cfg.nested_kvm = true;
+        let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+        assert!(m.vm.el2_enabled());
+        assert!(m.vm.gic_layout().is_some());
+
+        // Tiny EL2h guest program at RAM_BASE + 0x20000:
+        //   mrs  x0, CurrentEL             ; 0xd5384240 -> expects 0x8 (EL2)
+        //   lsr  x0, x0, #2                ; 0xd342fc00 -> x0 = 2
+        //   add  x0, x0, #'0'              ; 0x9100c000 -> x0 = '2'
+        //   movz x3, #0x0900, lsl #16      ; 0xd2a12003 -> REWIND_MMIO_BASE
+        //   str  x0, [x3, #0x38]           ; 0xf9001c60 -> MMIO_SERIAL ('2')
+        //   mrs  x1, id_aa64mmfr0_el1      ; 0xd5380701 -> check FEAT_ECV
+        //   movz x0, #0                    ; 0xd2800000
+        //   str  x0, [x3, #0x20]           ; 0xf9001060 -> MMIO_EXIT (PowerOff)
+        let code: [u32; 8] = [
+            0xd538_4240,
+            0xd342_fc00,
+            0x9100_c000,
+            0xd2a1_2003,
+            0xf900_1c60,
+            0xd538_0701,
+            0xd280_0000,
+            0xf900_1060,
+        ];
+        let entry_off = 0x20000u64;
+        for (i, insn) in code.iter().enumerate() {
+            m.dev
+                .ram
+                .write(entry_off + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+        crate::hvf::cpu::setup_boot_vcpu_with_options(&m.vcpu, RAM_BASE + entry_off, 0, true)
+            .unwrap();
+
+        // Verify full EL2 + GICv3 state capture & restore round-trip before running.
+        let (cpu, irqchips, devices) = m.state().unwrap();
+        assert!(!irqchips.is_empty(), "expected opaque HVF GICv3 state blob");
+        assert!(!cpu.gic_icc_regs.is_empty(), "expected GIC ICC regs");
+        assert!(!cpu.gic_ich_regs.is_empty(), "expected GIC ICH regs");
+        m.apply_state(&cpu, &irqchips, &devices).unwrap();
+
+        struct Capture(Vec<u8>);
+        impl Observer for Capture {
+            fn serial(&mut self, _step: u64, byte: u8) {
+                self.0.push(byte);
+            }
+        }
+        let mut obs = Capture(Vec::new());
+        let outcome = m.run(None, &mut obs).unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff))
+        );
+        assert_eq!(obs.0, b"2", "guest must execute at CurrentEL == EL2");
+        let mmfr0 = m.vcpu.get_reg(1).unwrap();
+        let ecv = (mmfr0 >> 60) & 0xf;
+        let can_set_ecv = m
+            .vcpu
+            .set_sys_reg(sys::HV_SYS_REG_ID_AA64MMFR0_EL1, mmfr0 | (2 << 60))
+            .is_ok();
+        let cnthctl_before = m.vcpu.get_sys_reg(sys::HV_SYS_REG_CNTHCTL_EL2).unwrap();
+        let can_set_el1tvct = m
+            .vcpu
+            .set_sys_reg(
+                sys::HV_SYS_REG_CNTHCTL_EL2,
+                cnthctl_before | (1 << 13) | (1 << 14),
+            )
+            .is_ok();
+        let cnthctl_after = m.vcpu.get_sys_reg(sys::HV_SYS_REG_CNTHCTL_EL2).unwrap();
+        eprintln!(
+            "HVF EL2+GICv3 verified! CurrentEL=EL2, ID_AA64MMFR0_EL1={mmfr0:#x} (ECV={ecv}, \
+             can_set_ecv={can_set_ecv}), CNTHCTL_EL2={cnthctl_before:#x}->{cnthctl_after:#x} \
+             (can_set_el1tvct={can_set_el1tvct}), GIC state blob={} bytes, GIC layout={:?}",
+            irqchips[0].len(),
+            m.vm.gic_layout()
+        );
+
+        // Hardware probe 2: test BOTH `mrs x0, cntpct_el0` (EL1PCTEN=0) and
+        // `mrs x0, cntvct_el0` (EL1TVCT=1) after EL2 writes `cnthctl_el2` itself.
+        let vbar_off = 0x22000u64;
+        // EL2 sync handler at VBAR_EL2 + 0x400: print 'T', advance ELR_EL2 by 4, eret!
+        let el2_handler: [u32; 9] = [
+            0xd2a1_2003, // movz x3, #0x0900, lsl #16
+            0xd280_0a80, // movz x0, #'T' (0x54)
+            0xf900_1c60, // str  x0, [x3, #0x38] (MMIO_SERIAL)
+            0xd53c_4024, // mrs  x4, elr_el2
+            0x9100_1084, // add  x4, x4, #4
+            0xd51c_4024, // msr  elr_el2, x4
+            0xd280_0000, // movz x0, #0
+            0xd69f_03e0, // eret
+            0xd503_201f, // nop
+        ];
+        for (i, insn) in el2_handler.iter().enumerate() {
+            m.dev
+                .ram
+                .write(vbar_off + 0x400 + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+        // EL1 code at RAM_BASE + 0x23000:
+        //   print CurrentEL digit ('1' or '2'),
+        //   print 'P', execute `mrs x10, cntpct_el0`,
+        //   print 'V', execute `mrs x11, cntvct_el0`,
+        //   print 'C', execute `mrs x12, cntv_ctl_el0`,
+        //   exit!
+        let el1_off = 0x23000u64;
+        let el1_code: [u32; 16] = [
+            0xd2a1_2003, // movz x3, #0x0900, lsl #16
+            0xd538_4240, // mrs  x0, CurrentEL
+            0xd342_fc00, // lsr  x0, x0, #2
+            0x9100_c000, // add  x0, x0, #'0'
+            0xf900_1c60, // str  x0, [x3, #0x38]
+            0xd280_0a00, // movz x0, #'P'
+            0xf900_1c60, // str  x0, [x3, #0x38]
+            0xd53b_e02a, // mrs  x10, cntpct_el0
+            0xd280_0ac0, // movz x0, #'V'
+            0xf900_1c60, // str  x0, [x3, #0x38]
+            0xd53b_e04b, // mrs  x11, cntvct_el0
+            0xd280_0860, // movz x0, #'C'
+            0xf900_1c60, // str  x0, [x3, #0x38]
+            0xd53b_e32c, // mrs  x12, cntv_ctl_el0
+            0xd280_0000, // movz x0, #0
+            0xf900_1060, // str  x0, [x3, #0x20]
+        ];
+        for (i, insn) in el1_code.iter().enumerate() {
+            m.dev
+                .ram
+                .write(el1_off + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+        // EL2 trampoline at RAM_BASE + 0x24000:
+        //   set HCR_EL2 = (1<<31) | (1<<34) (RW | E2H) from inside EL2,
+        //   write CNTHCTL_EL2 = (1<<13)|(1<<14), isb, eret.
+        let tramp_off = 0x24000u64;
+        let tramp_code: [u32; 8] = [
+            0xd2b0_0000, // movz x0, #0x8000, lsl #16 (bit 31 = RW)
+            0xf2c0_0080, // movk x0, #0x0004, lsl #32 (bit 34 = E2H)
+            0xd51c_1100, // msr  hcr_el2, x0
+            0xd503_3fdf, // isb
+            0xd28c_0000, // movz x0, #0x6000 (EL1TVCT | EL1TVT; EL1PCTEN=0, EL1PCEN=0)
+            0xd51c_e100, // msr  cnthctl_el2, x0
+            0xd53c_e10d, // mrs  x13, cnthctl_el2
+            0xd69f_03e0, // eret
+        ];
+        for (i, insn) in tramp_code.iter().enumerate() {
+            m.dev
+                .ram
+                .write(tramp_off + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+
+        m.dev.stop = None;
+        m.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_VBAR_EL2, RAM_BASE + vbar_off)
+            .unwrap();
+        // HCR_EL2: RW (bit 31) | E2H (bit 34)
+        m.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_HCR_EL2, (1 << 31) | (1 << 34))
+            .unwrap();
+        m.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_ELR_EL2, RAM_BASE + el1_off)
+            .unwrap();
+        m.vcpu.set_sys_reg(sys::HV_SYS_REG_SPSR_EL2, 0x3c5).unwrap();
+        m.vcpu.set_reg(sys::HV_REG_PC, RAM_BASE + tramp_off).unwrap();
+        m.vcpu.set_reg(sys::HV_REG_CPSR, 0x3c9).unwrap();
+
+        let mut obs2 = Capture(Vec::new());
+        let outcome2 = m.run(None, &mut obs2).unwrap();
+        let esr_el2 = m.vcpu.get_sys_reg(sys::HV_SYS_REG_ESR_EL2).unwrap();
+        let hcr_el2 = m.vcpu.get_sys_reg(sys::HV_SYS_REG_HCR_EL2).unwrap();
+        let cnthctl_in_el2 = m.vcpu.get_reg(13).unwrap();
+        let x10 = m.vcpu.get_reg(10).unwrap();
+        let x11 = m.vcpu.get_reg(11).unwrap();
+        eprintln!(
+            "Timer trap probe: outcome={outcome2:?}, serial={:?}, HCR_EL2={hcr_el2:#x}, \
+             CNTHCTL_EL2(in-EL2)={cnthctl_in_el2:#x}, ESR_EL2={esr_el2:#x}, cntpct={x10:#x}, cntvct={x11:#x}",
+            String::from_utf8_lossy(&obs2.0)
+        );
+        assert_eq!(
+            outcome2,
+            Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff))
+        );
+        assert_eq!(
+            obs2.0, b"1PTVC",
+            "expected EL1 execution and hardware trap of CNTPCT_EL0 to EL2"
+        );
+        assert_eq!(cnthctl_in_el2, 0x6000);
+        assert_eq!(x10, 0);
     }
 }
