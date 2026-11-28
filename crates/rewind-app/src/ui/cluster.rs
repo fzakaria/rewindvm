@@ -217,6 +217,8 @@ impl Scrubber {
                 None => node.name.clone(),
             };
             let boots = (node.boot_count > 1).then(|| format!("b{}", node.boot_count));
+            let display_badge = node.display.then(|| "GUI".to_string());
+            let disk_badge = node.disk_mib.map(|m| format!("{m}M"));
             nodes_row = nodes_row.child(
                 div()
                     .id(SharedString::from(format!("cluster-node-{idx}")))
@@ -254,6 +256,24 @@ impl Scrubber {
                             }))
                             .child(label),
                     )
+                    .when_some(display_badge, |d, b| {
+                        d.child(
+                            div()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(px(10.0))
+                                .text_color(rgb(theme::BLUE))
+                                .child(b),
+                        )
+                    })
+                    .when_some(disk_badge, |d, b| {
+                        d.child(
+                            div()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(px(10.0))
+                                .text_color(rgb(theme::GREEN_SOFT))
+                                .child(b),
+                        )
+                    })
                     .when_some(boots, |d, b| {
                         d.child(
                             div()

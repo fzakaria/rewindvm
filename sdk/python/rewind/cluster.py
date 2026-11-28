@@ -960,6 +960,26 @@ class Cluster:
             params["cluster"] = cluster
         return await self._rpc.call("cluster.export_video", params)
 
+    async def export_frames(
+        self,
+        node: str,
+        *,
+        fps: int = 10,
+        max_width: int = 480,
+        show_input: bool = True,
+        cluster: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds a low-res deduplicated WebP scrub frame strip for ``node``."""
+        params: Dict[str, Any] = {
+            "node": node,
+            "fps": fps,
+            "max_width": max_width,
+            "show_input": show_input,
+        }
+        if cluster is not None:
+            params["cluster"] = cluster
+        return await self._rpc.call("cluster.export_frames", params)
+
     async def export_pcap(
         self,
         path: Union[str, os.PathLike[str]],

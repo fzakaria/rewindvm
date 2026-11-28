@@ -217,6 +217,7 @@ impl Scrubber {
         let wide = splits.right * layout::LOG_FLEX / layout::SIDE_FLEX;
         let chosen = match self.right_tab {
             RightTab::Cluster => self.render_cluster_tab(cx),
+            RightTab::Screen => self.render_screen_tab(cx),
             RightTab::File => self.render_viewer(cx),
             RightTab::FileDiff => self.render_file_diff(cx),
             RightTab::Source => self.render_source(cx),
@@ -2250,6 +2251,9 @@ impl Scrubber {
                             .text_color(rgb(theme::MUTED))
                             .child(short_id(&entry.id)),
                     )
+                    .when(entry.has_display, |d| {
+                        d.child(pill("GUI", PillTone::Compared, &self.fonts))
+                    })
                     .child(
                         div()
                             .flex()

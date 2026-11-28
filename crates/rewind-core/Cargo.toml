@@ -36,5 +36,7 @@ nix-derivation = "0.6"
 nix-narinfo = "0.4"
 # Basic authentication for caches with a netrc login.
 base64 = "0.22"
+# Pure-Rust WebP encoding for low-res deduplicated desktop scrub strips.
+image-webp = "0.2"
 gdbstub = "0.7"
 gdbstub_arch = "0.3"

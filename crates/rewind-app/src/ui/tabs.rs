@@ -34,6 +34,8 @@ pub enum RightTab {
     AtStep,
     /// Multi-node cluster overview: synced swimlanes + L2 network/fault stream.
     Cluster,
+    /// Guest framebuffer (`/dev/fb0`) & paravirtual HID timeline for display nodes.
+    Screen,
     /// The two runs' events side by side, while a run is compared.
     Compare,
     Runs,
@@ -60,6 +62,7 @@ impl RightTab {
             RightTab::Time => Some(Tab::Time),
             RightTab::AtStep
             | RightTab::Cluster
+            | RightTab::Screen
             | RightTab::Runs
             | RightTab::File
             | RightTab::FileDiff
@@ -94,6 +97,7 @@ impl Scrubber {
             RightTab::Source => self.source_playhead_moved(cx),
             RightTab::Threads => self.lanes_playhead_moved(cx),
             RightTab::Time => self.ensure_time(cx),
+            RightTab::Screen => self.screen_playhead_moved(cx),
             RightTab::AtStep
             | RightTab::Cluster
             | RightTab::Compare
@@ -126,16 +130,19 @@ impl Scrubber {
                 }
                 cx.notify();
             }
-            RightTab::AtStep | RightTab::Cluster | RightTab::Compare => {}
+            RightTab::AtStep | RightTab::Cluster | RightTab::Screen | RightTab::Compare => {}
         }
     }
 
-    /// The tabs there are: "At this step" always, and the cluster, compare,
-    /// runs, file and source while they are open.
+    /// The tabs there are: "At this step" always, and the cluster, screen,
+    /// compare, runs, file and source while they are open.
     fn tabs(&self) -> Vec<RightTab> {
         let mut tabs = vec![RightTab::AtStep];
-        if self.session.as_ref().is_some_and(|s| s.cluster.is_some()) {
+        if let Some(cluster) = self.session.as_ref().and_then(|s| s.cluster.as_ref()) {
             tabs.push(RightTab::Cluster);
+            if cluster.has_display() {
+                tabs.push(RightTab::Screen);
+            }
         }
         if self.session.as_ref().is_some_and(|s| s.other.is_some()) {
             tabs.push(RightTab::Compare);
@@ -171,6 +178,7 @@ impl Scrubber {
                 Some(c) => format!("Cluster \u{b7} {}", c.nodes.len()),
                 None => "Cluster".to_string(),
             },
+            RightTab::Screen => "Screen".to_string(),
             RightTab::Compare => "Compare".to_string(),
             RightTab::Runs => match &self.runs.family {
                 Some(family) => format!("Runs \u{b7} {}", family.runs.len()),
@@ -213,7 +221,10 @@ impl Scrubber {
             .text_size(px(size::TEXT_SMALL));
         for tab in self.tabs() {
             let chosen = tab == self.right_tab;
-            let closable = !matches!(tab, RightTab::AtStep | RightTab::Cluster | RightTab::Compare);
+            let closable = !matches!(
+                tab,
+                RightTab::AtStep | RightTab::Cluster | RightTab::Screen | RightTab::Compare
+            );
             let name = format!("{tab:?}");
             let mut item = div()
                 .id(SharedString::from(format!("tab-{name}")))

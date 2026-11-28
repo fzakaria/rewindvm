@@ -50,8 +50,10 @@ pub(crate) enum ClusterAction {
     Net(ClusterNetArgs),
     /// Reconstruct a full Ethernet `.pcap` capture (for Wireshark/tshark) by replaying a cluster run.
     Pcap(ClusterPcapArgs),
-    /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
+    /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, `.bmp`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
     Video(ClusterVideoArgs),
+    /// Build a low-res, deduplicated WebP scrub frame strip for instant desktop scrubbing in `rewind-app`.
+    Frames(ClusterFramesArgs),
     /// Remove recorded cluster runs.
     Remove(ClusterRemoveArgs),
     /// Internal per-node HVF worker process (spawned automatically on macOS).
@@ -290,6 +292,27 @@ pub(crate) struct ClusterVideoArgs {
 }
 
 #[derive(clap::Args)]
+pub(crate) struct ClusterFramesArgs {
+    /// Cluster run id, prefix, name, or `@N`.
+    pub(crate) cluster: String,
+    /// Node whose `/dev/fb0` framebuffer to sample.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) node: String,
+    /// Virtual frames per second to sample (default 10).
+    #[arg(long, default_value_t = rewind_core::frame_strip::DEFAULT_STRIP_FPS)]
+    pub(crate) fps: u32,
+    /// Maximum width in pixels for the low-res WebP strip (default 480).
+    #[arg(long = "max-width", default_value_t = rewind_core::frame_strip::DEFAULT_STRIP_MAX_WIDTH)]
+    pub(crate) max_width: u32,
+    /// Omit paravirtual mouse cursor, click ripples, and keypress HUD overlay.
+    #[arg(long = "no-input")]
+    pub(crate) no_input: bool,
+    /// Print frame strip stats as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(clap::Args)]
 pub(crate) struct ClusterRemoveArgs {
     /// Cluster run ids, prefixes, names, or `@N`.
     #[arg(required = true)]
@@ -307,6 +330,7 @@ impl ClusterArgs {
                 | ClusterAction::Fork(_)
                 | ClusterAction::Pcap(_)
                 | ClusterAction::Video(_)
+                | ClusterAction::Frames(_)
         )
     }
 }
@@ -323,6 +347,7 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
         ClusterAction::Net(a) => cmd_net(home, a),
         ClusterAction::Pcap(a) => cmd_pcap(home, a),
         ClusterAction::Video(a) => cmd_video(home, a),
+        ClusterAction::Frames(a) => cmd_frames(home, a),
         ClusterAction::Remove(a) => cmd_remove(home, a),
         ClusterAction::Worker => {
             rewind_vmm::cluster::run_process_worker_stdio()?;
@@ -1000,6 +1025,27 @@ fn cmd_video(home: &Home, args: ClusterVideoArgs) -> Result<ExitCode> {
         stats.from_ns as f64 / 1_000_000.0,
         stats.to_ns as f64 / 1_000_000.0,
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_frames(home: &Home, args: ClusterFramesArgs) -> Result<ExitCode> {
+    rewind_vmm::kvm::open()?;
+    let run = ClusterRun::find(home, &args.cluster)?;
+    let stats = run.export_frame_strip(home, &args.node, args.fps, args.max_width, !args.no_input)?;
+    if args.json {
+        println!("{}", serde_json::to_string(&stats)?);
+    } else {
+        eprintln!(
+            "wrote {} ({}x{} WebP, {} samples, {} unique frames, {:.1} KiB @ {} fps)",
+            stats.dir.display(),
+            stats.width,
+            stats.height,
+            stats.samples,
+            stats.unique_frames,
+            stats.total_bytes as f64 / 1024.0,
+            stats.fps,
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 

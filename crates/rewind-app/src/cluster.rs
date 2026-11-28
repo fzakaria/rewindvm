@@ -22,6 +22,7 @@ pub struct ClusterEntry {
     pub name: String,
     pub verdict: ClusterVerdict,
     pub node_count: usize,
+    pub has_display: bool,
     pub virtual_ns: u64,
     pub wall_ms: u64,
     pub tx_frames: u64,
@@ -47,12 +48,14 @@ impl ClusterEntry {
             ),
             None => (0, 0, 0, 0, 0),
         };
+        let has_display = manifest.nodes.iter().any(|n| n.display);
         Some(ClusterEntry {
             dir: dir.to_path_buf(),
             id: manifest.id.as_str().to_string(),
             name: manifest.name,
             verdict: manifest.verdict,
             node_count: manifest.nodes.len(),
+            has_display,
             virtual_ns,
             wall_ms,
             tx_frames,
@@ -104,11 +107,35 @@ pub struct ClusterNodeInfo {
     pub zone: Option<String>,
     pub rack: Option<String>,
     pub dc: Option<String>,
+    pub display: bool,
+    pub display_width: Option<u32>,
+    pub display_height: Option<u32>,
+    pub disk_mib: Option<u64>,
+    pub disk_mount: Option<String>,
     pub steps: u64,
     pub local_ns: u64,
     pub boot_count: u32,
     pub status: Option<i32>,
     pub run_dir: PathBuf,
+}
+
+/// Kind of recorded paravirtual HID input action on a display-enabled node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidActionKind {
+    Click,
+    Key,
+    Move,
+    Scroll,
+}
+
+/// A human-readable paravirtual HID input action decoded from `cluster.json`
+/// (`network_json.faults`) for the Screen tab's clickable input timeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterHidAction {
+    pub at_ns: u64,
+    pub node_idx: usize,
+    pub kind: HidActionKind,
+    pub label: String,
 }
 
 /// State of a node at a given virtual timestamp on the cluster swimlane.
@@ -178,6 +205,9 @@ pub struct ClusterData {
     pub spans: Vec<Vec<NodeSpan>>,
     /// Precomputed cluster-wide partition intervals `[start_ns, end_ns]`.
     pub partition_spans: Vec<(u64, u64)>,
+    /// Recorded paravirtual HID input actions (clicks, keys, moves, scroll)
+    /// decoded from `manifest.network_json["faults"]`, ordered by `at_ns`.
+    pub hid_actions: Vec<ClusterHidAction>,
 }
 
 impl ClusterData {
@@ -231,6 +261,11 @@ impl ClusterData {
                 zone: nm.zone.clone(),
                 rack: nm.rack.clone(),
                 dc: nm.dc.clone(),
+                display: nm.display,
+                display_width: nm.display_width,
+                display_height: nm.display_height,
+                disk_mib: nm.disk_mib,
+                disk_mount: nm.disk_mount.clone(),
                 steps: outcome.map_or(0, |o| o.steps),
                 local_ns: outcome.map_or(0, |o| o.local_ns),
                 boot_count: outcome.map_or(1, |o| o.boot_count),
@@ -279,6 +314,7 @@ impl ClusterData {
         }
 
         let (spans, partition_spans) = build_spans(nodes.len(), total_ns, &events, &fault_indices);
+        let hid_actions = parse_hid_actions(&manifest, &nodes);
 
         Ok(ClusterData {
             dir: dir.to_path_buf(),
@@ -291,7 +327,40 @@ impl ClusterData {
             visible_indices,
             spans,
             partition_spans,
+            hid_actions,
         })
+    }
+
+    /// Indices of all nodes recorded with `display = true` (`/dev/fb0`).
+    pub fn display_nodes(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .filter(|n| n.display)
+            .map(|n| n.idx)
+            .collect()
+    }
+
+    /// Whether at least one node in this cluster has a paravirtual display.
+    pub fn has_display(&self) -> bool {
+        self.nodes.iter().any(|n| n.display)
+    }
+
+    /// First display node index (preferring `preferred` if it has a display).
+    pub fn default_display_node(&self, preferred: Option<usize>) -> Option<usize> {
+        if let Some(i) = preferred
+            && self.nodes.get(i).is_some_and(|n| n.display)
+        {
+            return Some(i);
+        }
+        self.nodes.iter().position(|n| n.display)
+    }
+
+    /// Recorded HID input actions targeting `node_idx`.
+    pub fn hid_actions_for(&self, node_idx: usize) -> Vec<&ClusterHidAction> {
+        self.hid_actions
+            .iter()
+            .filter(|a| a.node_idx == node_idx)
+            .collect()
     }
 
     /// Picks the best default node when opening a cluster directory directly:
@@ -801,6 +870,185 @@ pub fn format_virtual_ns(ns: u64) -> String {
         format!("{ms:.1}ms")
     } else {
         format!("{ms:.2}ms")
+    }
+}
+
+/// Decodes paravirtual HID input actions (`FaultKind::HidEvents`) from
+/// `manifest.network_json["faults"]` into clean, clickable timeline rows.
+fn parse_hid_actions(
+    manifest: &ClusterManifest,
+    nodes: &[ClusterNodeInfo],
+) -> Vec<ClusterHidAction> {
+    const EV_KEY: u64 = 0x01;
+    const EV_REL: u64 = 0x02;
+    const EV_ABS: u64 = 0x03;
+    const ABS_X: u64 = 0x00;
+    const ABS_Y: u64 = 0x01;
+    const REL_WHEEL: u64 = 0x08;
+    const BTN_LEFT: u64 = 0x110;
+    const BTN_RIGHT: u64 = 0x111;
+    const BTN_MIDDLE: u64 = 0x112;
+
+    let Some(faults) = manifest
+        .network_json
+        .get("faults")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    // Track last known pixel coordinates per node so click events show `(x, y)`.
+    let mut last_pos: Vec<(i32, i32)> = vec![(0, 0); nodes.len()];
+    let mut actions = Vec::new();
+
+    for fault in faults {
+        let Some(at_ns) = fault.get("at_ns").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(kind) = fault.get("kind") else {
+            continue;
+        };
+        if kind.get("kind").and_then(|v| v.as_str()) != Some("hid_events") {
+            continue;
+        }
+        let Some(node_idx) = kind.get("node").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+            continue;
+        };
+        let Some(node_info) = nodes.get(node_idx) else {
+            continue;
+        };
+        let width = node_info.display_width.unwrap_or(1280) as i64;
+        let height = node_info.display_height.unwrap_or(720) as i64;
+        let Some(events) = kind.get("events").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let mut moved = false;
+        let mut clicked: Option<&'static str> = None;
+        let mut key_pressed: Option<String> = None;
+        let mut scrolled: Option<i64> = None;
+
+        for ev in events {
+            let ev_type = ev.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+            let code = ev.get("code").and_then(|v| v.as_u64()).unwrap_or(0);
+            let value = ev.get("value").and_then(|v| v.as_i64()).unwrap_or(0);
+            match ev_type {
+                EV_ABS if code == ABS_X => {
+                    let px = ((value.clamp(0, 32767) * (width - 1)) / 32767) as i32;
+                    last_pos[node_idx].0 = px;
+                    moved = true;
+                }
+                EV_ABS if code == ABS_Y => {
+                    let py = ((value.clamp(0, 32767) * (height - 1)) / 32767) as i32;
+                    last_pos[node_idx].1 = py;
+                    moved = true;
+                }
+                EV_KEY if value == 1 => match code {
+                    BTN_LEFT => clicked = Some("Left click"),
+                    BTN_RIGHT => clicked = Some("Right click"),
+                    BTN_MIDDLE => clicked = Some("Middle click"),
+                    k => key_pressed = Some(evdev_key_name(k as u16)),
+                },
+                EV_REL if code == REL_WHEEL && value != 0 => {
+                    scrolled = Some(value);
+                }
+                _ => {}
+            }
+        }
+
+        let (x, y) = last_pos[node_idx];
+        if let Some(btn) = clicked {
+            actions.push(ClusterHidAction {
+                at_ns,
+                node_idx,
+                kind: HidActionKind::Click,
+                label: format!("{btn} ({x}, {y})"),
+            });
+        } else if let Some(key) = key_pressed {
+            actions.push(ClusterHidAction {
+                at_ns,
+                node_idx,
+                kind: HidActionKind::Key,
+                label: format!("Key {key}"),
+            });
+        } else if let Some(delta) = scrolled {
+            let dir = if delta > 0 { "up" } else { "down" };
+            actions.push(ClusterHidAction {
+                at_ns,
+                node_idx,
+                kind: HidActionKind::Scroll,
+                label: format!("Scroll {dir} ({delta:+}) at ({x}, {y})"),
+            });
+        } else if moved {
+            actions.push(ClusterHidAction {
+                at_ns,
+                node_idx,
+                kind: HidActionKind::Move,
+                label: format!("Move ({x}, {y})"),
+            });
+        }
+    }
+
+    actions.sort_by_key(|a| a.at_ns);
+    actions
+}
+
+fn evdev_key_name(code: u16) -> String {
+    match code {
+        1 => "Esc".into(),
+        2..=10 => format!("{}", code - 1),
+        11 => "0".into(),
+        12 => "-".into(),
+        13 => "=".into(),
+        14 => "Backspace".into(),
+        15 => "Tab".into(),
+        16 => "q".into(),
+        17 => "w".into(),
+        18 => "e".into(),
+        19 => "r".into(),
+        20 => "t".into(),
+        21 => "y".into(),
+        22 => "u".into(),
+        23 => "i".into(),
+        24 => "o".into(),
+        25 => "p".into(),
+        26 => "[".into(),
+        27 => "]".into(),
+        28 => "Enter".into(),
+        29 => "Ctrl".into(),
+        30 => "a".into(),
+        31 => "s".into(),
+        32 => "d".into(),
+        33 => "f".into(),
+        34 => "g".into(),
+        35 => "h".into(),
+        36 => "j".into(),
+        37 => "k".into(),
+        38 => "l".into(),
+        39 => ";".into(),
+        40 => "'".into(),
+        41 => "`".into(),
+        42 | 54 => "Shift".into(),
+        43 => "\\".into(),
+        44 => "z".into(),
+        45 => "x".into(),
+        46 => "c".into(),
+        47 => "v".into(),
+        48 => "b".into(),
+        49 => "n".into(),
+        50 => "m".into(),
+        51 => ",".into(),
+        52 => ".".into(),
+        53 => "/".into(),
+        56 | 100 => "Alt".into(),
+        57 => "Space".into(),
+        103 => "Up".into(),
+        105 => "Left".into(),
+        106 => "Right".into(),
+        108 => "Down".into(),
+        111 => "Delete".into(),
+        125 | 126 => "Meta".into(),
+        other => format!("KEY_{other}"),
     }
 }
 

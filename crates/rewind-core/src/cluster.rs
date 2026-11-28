@@ -53,7 +53,7 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 
 /// Magic header for `.ckf` cluster keyframe files.
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
-const CKF_VERSION: u32 = 2;
+const CKF_VERSION: u32 = 3;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -1077,31 +1077,41 @@ impl ClusterRun {
     /// exists).
     fn open_cluster_at(&self, home: &Home, from_ns: u64) -> Result<Cluster> {
         let cfg = config_from_manifest(&self.manifest)?;
-        if from_ns > 0 {
-            let keyframes = load_cluster_keyframes(&self.dir)?;
-            let best_idx = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns);
-            if let Some(idx) = best_idx {
-                let store = Store::open(&home.store())?;
-                let pages = ReadPages(&store);
-                let mut node_traces = Vec::with_capacity(self.manifest.nodes.len());
-                for n in &self.manifest.nodes {
-                    let tp = self
-                        .dir
-                        .join(CLUSTER_NODES_DIR)
-                        .join(&n.name)
-                        .join(rewind_trace::manifest::TRACE);
-                    node_traces.push(
-                        rewind_trace::Records::new(BufReader::new(File::open(&tp)?))?
-                            .collect::<std::io::Result<Vec<_>>>()?,
-                    );
+        if from_ns > 0
+            && let Ok(keyframes) = load_cluster_keyframes(&self.dir)
+            && let Some(idx) = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns)
+            && let Ok(store) = Store::open(&home.store())
+        {
+            let pages = ReadPages(&store);
+            let mut node_traces = Vec::with_capacity(self.manifest.nodes.len());
+            let mut traces_ok = true;
+            for n in &self.manifest.nodes {
+                let tp = self
+                    .dir
+                    .join(CLUSTER_NODES_DIR)
+                    .join(&n.name)
+                    .join(rewind_trace::manifest::TRACE);
+                match File::open(&tp)
+                    .and_then(|f| rewind_trace::Records::new(BufReader::new(f)))
+                    .and_then(|r| r.collect::<std::io::Result<Vec<_>>>())
+                {
+                    Ok(recs) => node_traces.push(recs),
+                    Err(_) => {
+                        traces_ok = false;
+                        break;
+                    }
                 }
-                return Cluster::restore(
-                    cfg,
+            }
+            if traces_ok
+                && let Ok(cluster) = Cluster::restore(
+                    cfg.clone(),
                     &keyframes[..=idx],
                     &pages,
                     &node_traces,
                     DirtyLog::Off,
-                );
+                )
+            {
+                return Ok(cluster);
             }
         }
         Cluster::boot(cfg, DirtyLog::Off)
@@ -1246,7 +1256,7 @@ impl ClusterRun {
             .and_then(|e| e.to_str())
             .unwrap_or("mp4")
             .to_ascii_lowercase();
-        let single_png = ext == "png";
+        let single_image = matches!(ext.as_str(), "png" | "bmp" | "ppm" | "jpg" | "jpeg" | "webp");
         let raw_mode = ext == "raw" || ext == "bgr0";
 
         let mut raw_file: Option<std::io::BufWriter<File>> = None;
@@ -1260,13 +1270,13 @@ impl ClusterRun {
         let mut scratch = Vec::new();
 
         loop {
-            let target_ns = if single_png {
+            let target_ns = if single_image {
                 from_ns
             } else {
                 from_ns
                     .saturating_add(frames.saturating_mul(1_000_000_000) / u64::from(opts.fps))
             };
-            if !single_png
+            if !single_image
                 && let Some(end) = end_ns
                 && target_ns > end
             {
@@ -1300,14 +1310,16 @@ impl ClusterRun {
             if frames == 0 {
                 sink_w = fw;
                 sink_h = fh;
-                if raw_mode {
-                    let f = File::create(out_path)
-                        .with_context(|| format!("creating {}", out_path.display()))?;
-                    raw_file = Some(std::io::BufWriter::new(f));
-                } else {
-                    ffmpeg = Some(FfmpegPipe::spawn(
-                        out_path, &ext, sink_w, sink_h, opts.fps, single_png,
-                    )?);
+                if !single_image {
+                    if raw_mode {
+                        let f = File::create(out_path)
+                            .with_context(|| format!("creating {}", out_path.display()))?;
+                        raw_file = Some(std::io::BufWriter::new(f));
+                    } else {
+                        ffmpeg = Some(FfmpegPipe::spawn(
+                            out_path, &ext, sink_w, sink_h, opts.fps, false,
+                        )?);
+                    }
                 }
             } else if fw != sink_w || fh != sink_h {
                 let needed = (sink_w as usize) * (sink_h as usize) * 4;
@@ -1321,16 +1333,17 @@ impl ClusterRun {
                 crate::video_overlay::draw_timestamp_hud(&mut scratch, sink_w, sink_h, target_ns);
             }
 
-            if let Some(f) = raw_file.as_mut() {
+            if single_image {
+                write_bgr0_image(out_path, sink_w, sink_h, &scratch)?;
+                frames += 1;
+                break;
+            } else if let Some(f) = raw_file.as_mut() {
                 f.write_all(&scratch)?;
             } else if let Some(pipe) = ffmpeg.as_mut() {
                 pipe.write_frame(&scratch)?;
             }
 
             frames += 1;
-            if single_png {
-                break;
-            }
             if let Some(o) = outcome
                 && o.stop != ClusterStop::Paused
             {
@@ -1354,6 +1367,117 @@ impl ClusterRun {
             to_ns: last_ns,
             non_blank_frames,
         })
+    }
+
+    /// Replays this cluster run in one linear pass and builds a low-resolution,
+    /// content-deduplicated WebP scrub strip under `clusters/<id>/frames/<node>/`
+    /// for instant 60 fps timeline scrubbing in `rewind-app`.
+    pub fn export_frame_strip(
+        &self,
+        home: &Home,
+        node_name: &str,
+        fps: u32,
+        max_width: u32,
+        show_input: bool,
+    ) -> Result<crate::frame_strip::FrameStripStats> {
+        if fps == 0 || fps > 60 {
+            bail!("fps must be between 1 and 60 (got {fps})");
+        }
+        let node_idx = self
+            .manifest
+            .nodes
+            .iter()
+            .position(|n| n.name == node_name)
+            .with_context(|| {
+                let names: Vec<&str> = self
+                    .manifest
+                    .nodes
+                    .iter()
+                    .map(|n| n.name.as_str())
+                    .collect();
+                format!(
+                    "cluster {} has no node {node_name:?} (nodes: {})",
+                    self.manifest.id,
+                    names.join(", ")
+                )
+            })?;
+        let node = &self.manifest.nodes[node_idx];
+        if !node.display {
+            bail!(
+                "node {node_name:?} in cluster {} was recorded without display=true (no /dev/fb0)",
+                self.manifest.id
+            );
+        }
+
+        let width = node
+            .display_width
+            .unwrap_or(rewind_vmm::pv::FB_DEFAULT_WIDTH);
+        let height = node
+            .display_height
+            .unwrap_or(rewind_vmm::pv::FB_DEFAULT_HEIGHT);
+        let end_ns = self.manifest.outcome.as_ref().map(|o| o.cluster_ns);
+
+        let mut cluster = self.open_cluster_at(home, 0)?;
+        let mut noop = NoopObserver;
+        let mut hid_overlay = if show_input {
+            let network: NetSwitchConfig =
+                serde_json::from_value(self.manifest.network_json.clone())
+                    .context("decoding cluster network configuration for HID overlay")?;
+            Some(crate::video_overlay::HidOverlay::from_faults(
+                &network.faults,
+                node_idx,
+            ))
+        } else {
+            None
+        };
+
+        let mut writer = crate::frame_strip::FrameStripWriter::create(
+            &self.dir, node_name, fps, max_width, show_input,
+        )?;
+        let mut scratch = Vec::new();
+        let mut frames = 0u64;
+
+        loop {
+            let target_ns = frames.saturating_mul(1_000_000_000) / u64::from(fps);
+            if let Some(end) = end_ns
+                && target_ns > end
+            {
+                break;
+            }
+            let outcome = if target_ns > cluster.cluster_ns() || frames == 0 {
+                Some(cluster.run(&mut noop, Some(target_ns), None)?)
+            } else {
+                None
+            };
+
+            let fb = cluster.read_node_framebuffer(node_idx)?;
+            let (fw, fh) = match &fb {
+                Some((info, pixels)) => {
+                    pack_bgr0_frame(info.width, info.height, info.stride, pixels, &mut scratch);
+                    (info.width, info.height)
+                }
+                None => {
+                    let needed = (width as usize) * (height as usize) * 4;
+                    scratch.resize(needed, 0);
+                    scratch.fill(0);
+                    (width, height)
+                }
+            };
+
+            if let Some(overlay) = hid_overlay.as_mut() {
+                overlay.draw(&mut scratch, fw, fh, target_ns);
+            }
+            writer.push_bgr0(target_ns / 1_000_000, fw, fh, &scratch)?;
+            frames += 1;
+
+            if let Some(o) = outcome
+                && o.stop != ClusterStop::Paused
+            {
+                break;
+            }
+        }
+
+        writer.finish()
     }
 
     /// Executes and records a [`PreparedCluster`] into `home`.
@@ -2319,8 +2443,12 @@ pub(crate) fn write_bgr0_image(
                 File::create(out_path)
                     .with_context(|| format!("creating {}", out_path.display()))?,
             );
+            let mut opaque = bgr0[..pixel_bytes as usize].to_vec();
+            for px in opaque.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
             f.write_all(&hdr)?;
-            f.write_all(&bgr0[..pixel_bytes as usize])?;
+            f.write_all(&opaque)?;
             f.flush()?;
         }
         "ppm" => {

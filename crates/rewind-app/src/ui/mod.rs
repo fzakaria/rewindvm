@@ -23,6 +23,7 @@ mod page;
 mod picked;
 mod render;
 mod runs;
+mod screen;
 mod scrubber;
 mod search;
 mod selectable;

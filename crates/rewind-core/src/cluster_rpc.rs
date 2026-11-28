@@ -1174,6 +1174,38 @@ fn dispatch(
                 "non_blank_frames": stats.non_blank_frames,
             }))
         }
+        "cluster.export_frames" => {
+            #[derive(Deserialize)]
+            struct P {
+                node: String,
+                #[serde(default)]
+                cluster: Option<String>,
+                fps: Option<u32>,
+                max_width: Option<u32>,
+                #[serde(default = "default_true")]
+                show_input: bool,
+            }
+            fn default_true() -> bool {
+                true
+            }
+            let p: P = serde_json::from_value(params)
+                .context("invalid params for cluster.export_frames")?;
+            let run = resolve_cluster_run(
+                p.cluster.as_deref(),
+                last_finished_dir,
+                defaults,
+                "cluster.export_frames",
+            )?;
+            let stats = run.export_frame_strip(
+                &defaults.home,
+                &p.node,
+                p.fps.unwrap_or(crate::frame_strip::DEFAULT_STRIP_FPS),
+                p.max_width
+                    .unwrap_or(crate::frame_strip::DEFAULT_STRIP_MAX_WIDTH),
+                p.show_input,
+            )?;
+            Ok(serde_json::to_value(stats)?)
+        }
         "cluster.export_pcap" => {
             #[derive(Deserialize)]
             struct P {

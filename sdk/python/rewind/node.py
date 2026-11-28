@@ -244,6 +244,21 @@ class NodeHandle:
             show_input=show_input,
         )
 
+    async def export_frames(
+        self,
+        *,
+        fps: int = 10,
+        max_width: int = 480,
+        show_input: bool = True,
+    ) -> Dict[str, Any]:
+        """Builds a low-res deduplicated WebP scrub frame strip for this node."""
+        return await self._cluster.export_frames(
+            self.name,
+            fps=fps,
+            max_width=max_width,
+            show_input=show_input,
+        )
+
     async def export_pcap(
         self,
         path: Union[str, os.PathLike[str]],

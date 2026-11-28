@@ -372,6 +372,8 @@ pub struct Scrubber {
     pub(super) recent_clusters: Vec<crate::cluster::ClusterEntry>,
     /// UI state for the Cluster tab (filter + scroll + swimlane hitbox).
     pub(super) cluster_panel: crate::ui::cluster::ClusterPanel,
+    /// UI state for the Screen tab (`/dev/fb0` viewer + HID timeline).
+    pub(super) screen_panel: crate::ui::screen::ScreenPanel,
     /// The empty state's field that filters the families it lists.
     pub(super) recent_filter: Entity<TextInput>,
     /// Draws the list again as the filter is typed into.
@@ -604,6 +606,7 @@ impl Scrubber {
             recent: Vec::new(),
             recent_clusters: Vec::new(),
             cluster_panel: crate::ui::cluster::ClusterPanel::default(),
+            screen_panel: crate::ui::screen::ScreenPanel::default(),
             runs: RunsPanel::default(),
             right_tab: RightTab::AtStep,
             runs_tab: false,
@@ -738,17 +741,46 @@ impl Scrubber {
         let keeps = match self.right_tab {
             RightTab::Runs | RightTab::Bookmarks | RightTab::Threads | RightTab::Time => true,
             RightTab::Cluster => session.cluster.is_some(),
+            RightTab::Screen => session.cluster.as_ref().is_some_and(|c| c.has_display()),
             RightTab::Compare => session.other.is_some(),
             RightTab::AtStep | RightTab::File | RightTab::FileDiff | RightTab::Source => false,
         };
         if !keeps {
             self.right_tab = RightTab::AtStep;
         }
-        // Landing on a newly opened cluster opens the Cluster tab automatically
-        // so the multi-node swimlane & network stream are immediately visible.
-        if session.cluster.is_some() && !same_cluster {
-            self.cluster_panel = crate::ui::cluster::ClusterPanel::default();
-            self.right_tab = RightTab::Cluster;
+        // Landing on a newly opened cluster opens Screen automatically when a
+        // node has a paravirtual display (`/dev/fb0`), otherwise Cluster.
+        let mut sync_screen = false;
+        if let Some(cluster) = session.cluster.as_ref() {
+            if !same_cluster {
+                self.cluster_panel = crate::ui::cluster::ClusterPanel::default();
+                self.screen_panel.cancel_in_flight();
+                self.screen_panel = crate::ui::screen::ScreenPanel::default();
+                if cluster.has_display() {
+                    self.right_tab = RightTab::Screen;
+                    sync_screen = true;
+                    // When no explicit step was requested on a display cluster,
+                    // land on the last recorded HID action (before shutdown
+                    // clears /dev/fb0) so the desktop is immediately visible.
+                    if step.is_none()
+                        && let Some(node_idx) = session.cluster_node
+                        && let Some(act) = cluster
+                            .hid_actions
+                            .iter()
+                            .rev()
+                            .find(|a| a.kind != crate::cluster::HidActionKind::Move)
+                    {
+                        let target_ns = act.at_ns.saturating_add(100_000_000).min(cluster.total_ns);
+                        self.step = cluster.step_for_ns(node_idx, target_ns, &session.run.timeline.trace);
+                    }
+                } else {
+                    self.right_tab = RightTab::Cluster;
+                }
+            } else if self.right_tab == RightTab::Screen {
+                sync_screen = true;
+            }
+        } else {
+            self.screen_panel.cancel_in_flight();
         }
         self.selecting.selection = None;
 
@@ -786,6 +818,9 @@ impl Scrubber {
         self.lanes_session_changed();
         self.time_session_changed(cx);
         self.reload_runs(cx);
+        if sync_screen {
+            self.screen_playhead_moved(cx);
+        }
         cx.notify();
     }
 
@@ -1247,6 +1282,7 @@ impl Scrubber {
     /// the engine command it waits on.
     fn close_run_panels(&mut self) {
         self.blames.stop_all();
+        self.screen_panel.cancel_in_flight();
         self.shown.viewer = None;
         self.shown.file_diff = None;
         self.shown.source = None;
@@ -1443,6 +1479,7 @@ impl Scrubber {
             RightTab::FileDiff => self.file_diff_playhead_moved(cx),
             RightTab::Source => self.source_playhead_moved(cx),
             RightTab::Threads => self.lanes_playhead_moved(cx),
+            RightTab::Screen => self.screen_playhead_moved(cx),
             RightTab::AtStep
             | RightTab::Cluster
             | RightTab::Compare
@@ -1678,7 +1715,7 @@ impl Scrubber {
         }
     }
 
-    fn post(
+    pub(super) fn post(
         &mut self,
         tone: NoticeTone,
         title: SharedString,

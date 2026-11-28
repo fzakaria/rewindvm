@@ -15,6 +15,7 @@ pub mod cpio;
 pub mod debug;
 pub mod debuginfod_cache;
 pub mod export;
+pub mod frame_strip;
 pub mod gc;
 pub mod gdb_regs;
 pub mod guest_path;
