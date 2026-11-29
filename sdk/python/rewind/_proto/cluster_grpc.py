@@ -9,7 +9,7 @@ import grpclib.client
 if typing.TYPE_CHECKING:
     import grpclib.server
 
-import cluster_pb2
+from . import cluster_pb2
 
 
 class ClusterServiceBase(abc.ABC):
