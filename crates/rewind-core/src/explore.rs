@@ -38,7 +38,7 @@ use rewind_vmm::cluster::{
     BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
 };
-use rewind_vmm::coverage::{Coverage, KIND_BUGGIFY, KIND_PROBE, RegionStats, STATE_ACTIVE};
+use rewind_vmm::coverage::{Coverage, KIND_BUGGIFY, KIND_MAX, KIND_PROBE, RegionStats, STATE_ACTIVE};
 use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{LinkOverride, NemesisConfig, NetSwitchConfig};
 use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
@@ -162,6 +162,8 @@ struct RunCoverage {
     /// earliest crossing for probes; earliest sampled time across all buckets
     /// for edges).
     point_first_ns: Vec<(Point, u64)>,
+    /// Continuous progress probes recorded: `(node, hash, peak_value, at_ns)`.
+    max_values: Vec<(u16, u64, u64, u64)>,
     /// Site names by hash.
     names: Vec<(u64, String)>,
     buggify_sites: Vec<DrawnSite>,
@@ -395,13 +397,20 @@ impl Sampler {
             .collect();
         features.sort_unstable();
         let mut names = BTreeMap::new();
+        let mut max_values = Vec::new();
         let mut stats = RegionStats::default();
-        for cov in coverage.iter().flatten() {
+        for (node, cov) in coverage.iter().enumerate() {
+            let Some(cov) = cov else {
+                continue;
+            };
             for site in cov.sites.values() {
-                if site.kind & KIND_PROBE != 0
+                if site.kind & (KIND_PROBE | KIND_MAX) != 0
                     && let Some(name) = &site.name
                 {
                     names.entry(site.hash).or_insert_with(|| name.clone());
+                }
+                if site.kind & KIND_MAX != 0 && site.state != 0 {
+                    max_values.push((node as u16, site.hash, site.hits, site.calls.min(now)));
                 }
             }
             stats.add(&cov.stats);
@@ -410,6 +419,7 @@ impl Sampler {
         Ok(RunCoverage {
             features,
             point_first_ns: point_first.into_iter().collect(),
+            max_values,
             names: names.into_iter().collect(),
             buggify_sites,
             stats,
@@ -1096,6 +1106,9 @@ pub struct SearchResult {
     pub points: usize,
     /// Every probe name a run reported.
     pub probes: Vec<String>,
+    /// Peak value reached for each continuous progress probe (`probe_max`).
+    #[serde(default)]
+    pub max_probes: BTreeMap<String, u64>,
     /// The guests' sanitizer stats, from the run with the most modules.
     pub sancov: RegionStats,
 }
@@ -1116,12 +1129,114 @@ struct Entry {
     wall_ms: u64,
 }
 
+/// Which frontier signal a fork job targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Feature(Feature),
+    Max { hash: u64, value: u64 },
+}
+
+/// One Pareto-optimal `(value, at_ns)` stepping stone for a `probe_max` site.
+struct MaxPoint {
+    value: u64,
+    entry: usize,
+    at_ns: u64,
+    #[allow(dead_code)]
+    node: u16,
+    picks: u32,
+}
+
+/// Pareto skyline of `(value, at_ns)` for one continuous progress probe
+/// (`probe_max`), sorted by strictly increasing `value` and strictly
+/// increasing `at_ns`. Earlier points have lower values but more remaining
+/// virtual runway, so if the global peak hits a late-run dead end the search
+/// falls back to earlier stepping stones automatically.
+struct MaxFrontier {
+    skyline: Vec<MaxPoint>,
+    /// Number of runs that strictly raised `best_value()`.
+    improvements: u64,
+    /// Number of runs that reached `best_value()`.
+    runs_at_best: u64,
+}
+
+const MAX_SKYLINE_LEN: usize = 24;
+
+impl MaxFrontier {
+    fn best_value(&self) -> u64 {
+        self.skyline.last().map_or(0, |p| p.value)
+    }
+
+    fn best_picks(&self) -> u32 {
+        self.skyline.last().map_or(0, |p| p.picks)
+    }
+
+    /// Returns whether `(value, at_ns)` improves the Pareto skyline without
+    /// mutating it: `(admits, strict_new_peak)`.
+    fn classifies(&self, value: u64, at_ns: u64) -> (bool, bool) {
+        let best = self.best_value();
+        if value > best {
+            return (true, true);
+        }
+        // Dominated if any existing point has `p.value >= value` and reached
+        // it at least as early (within 5% tolerance to ignore jitter).
+        let dominated = self
+            .skyline
+            .iter()
+            .any(|p| p.value >= value && p.at_ns <= at_ns.saturating_add(at_ns / 20));
+        if dominated {
+            return (false, false);
+        }
+        // Only admit non-peak skyline points when the peak itself is still
+        // rare, so noisy or saturated metrics don't bloat the corpus.
+        (self.runs_at_best <= 16, false)
+    }
+
+    /// Inserts `(value, entry, at_ns, node)` into the skyline and prunes any
+    /// points it dominates (`p.value <= value && p.at_ns >= at_ns`).
+    fn insert(&mut self, value: u64, entry: usize, at_ns: u64, node: u16) {
+        let strict = value > self.best_value();
+        self.skyline
+            .retain(|p| !(p.value <= value && p.at_ns >= at_ns));
+        self.skyline.push(MaxPoint {
+            value,
+            entry,
+            at_ns,
+            node,
+            picks: 0,
+        });
+        self.skyline.sort_unstable_by_key(|p| (p.value, p.at_ns));
+        if self.skyline.len() > MAX_SKYLINE_LEN {
+            // Drop the interior point with the smallest relative value gap to
+            // its upper neighbor, always preserving the peak (`last()`).
+            if let Some(drop_idx) = (0..self.skyline.len() - 1).min_by_key(|&i| {
+                self.skyline[i + 1]
+                    .value
+                    .saturating_sub(self.skyline[i].value)
+            }) {
+                self.skyline.remove(drop_idx);
+            }
+        }
+        if strict {
+            self.improvements += 1;
+            self.runs_at_best = 1;
+        }
+    }
+
+    fn note_pick(&mut self, value: u64) {
+        if let Some(p) = self.skyline.iter_mut().find(|p| p.value == value) {
+            p.picks += 1;
+        } else if let Some(p) = self.skyline.last_mut() {
+            p.picks += 1;
+        }
+    }
+}
+
 /// A run to make: its lineage and the entry it forks.
 struct Job {
     lineage: Vec<LineageStep>,
     parent: Option<usize>,
-    /// The feature picked to fork at, which the run's news is credited to.
-    feature: Option<Feature>,
+    /// The frontier target picked to fork at, which the run's news is credited to.
+    target: Option<Target>,
 }
 
 /// How many children one worker runs in a row from the same `(parent, at_ns)`
@@ -1134,7 +1249,7 @@ const FORK_BURST: usize = 6;
 struct Burst {
     parent: usize,
     at_ns: u64,
-    feature: Feature,
+    target: Target,
     remaining: usize,
     epoch: u64,
 }
@@ -1156,6 +1271,9 @@ struct Search<'a> {
     /// For each feature, the corpus entry whose run reached it earliest,
     /// and when: where a child forks to try again from it.
     earliest: BTreeMap<Feature, (usize, u64)>,
+    /// For each continuous progress probe (`probe_max`), the corpus entry
+    /// holding the highest value observed so far.
+    max_frontier: BTreeMap<u64, MaxFrontier>,
     /// Organic discovery counts per point (excluding runs whose parent
     /// already reached that point before the fork) and inherited run counts,
     /// giving an empirical discovery probability `organic / eligible` that
@@ -1175,6 +1293,7 @@ struct Search<'a> {
     /// forked from it reached a probe or edge no run had reached before.
     feature_picks: HashMap<Feature, u32>,
     feature_wins: HashMap<Feature, f64>,
+    max_wins: HashMap<u64, f64>,
     names: BTreeMap<u64, String>,
     outcomes: Vec<BranchOutcome>,
     growth: Vec<GrowthPoint>,
@@ -1196,6 +1315,7 @@ impl<'a> Search<'a> {
             virgin: Virgin::default(),
             corpus: Vec::new(),
             earliest: BTreeMap::new(),
+            max_frontier: BTreeMap::new(),
             organic_point_runs: HashMap::new(),
             inherited_point_runs: HashMap::new(),
             feature_runs: HashMap::new(),
@@ -1203,6 +1323,7 @@ impl<'a> Search<'a> {
             runs_since_new_point: 0,
             feature_picks: HashMap::new(),
             feature_wins: HashMap::new(),
+            max_wins: HashMap::new(),
             names: BTreeMap::new(),
             outcomes: Vec::new(),
             growth: Vec::new(),
@@ -1271,10 +1392,19 @@ impl<'a> Search<'a> {
             if b.remaining > 0 && b.epoch == self.novel_point_epoch {
                 b.remaining -= 1;
                 self.dispatched += 1;
-                *self.feature_picks.entry(b.feature).or_insert(0) += 1;
+                match b.target {
+                    Target::Feature(f) => {
+                        *self.feature_picks.entry(f).or_insert(0) += 1;
+                    }
+                    Target::Max { hash, value } => {
+                        if let Some(mf) = self.max_frontier.get_mut(&hash) {
+                            mf.note_pick(value);
+                        }
+                    }
+                }
                 self.corpus[b.parent].report.picks += 1;
                 let mut job = self.fork_from(b.parent, b.at_ns);
-                job.feature = Some(b.feature);
+                job.target = Some(b.target);
                 return Some(job);
             }
             *burst = None;
@@ -1298,43 +1428,42 @@ impl<'a> Search<'a> {
         let fresh_root = self.cfg.mode == ExploreMode::Flat
             || self.dispatched <= self.first_wave
             || self.corpus.is_empty()
+            || (self.earliest.is_empty() && self.max_frontier.is_empty())
             || want_fresh_root;
         if fresh_root {
             let step = self.fresh_step(self.root_ns);
             return Some(Job {
                 lineage: vec![step],
                 parent: None,
-                feature: None,
+                target: None,
             });
         }
-        let (feature, parent, at) = self.pick_feature();
+        let (target, parent, at) = self.pick_target();
         if burst_len > 1 {
             *burst = Some(Burst {
                 parent,
                 at_ns: at,
-                feature,
+                target,
                 remaining: burst_len - 1,
                 epoch: self.novel_point_epoch,
             });
         }
         let mut job = self.fork_from(parent, at);
-        job.feature = Some(feature);
+        job.target = Some(target);
         Some(job)
     }
 
-    /// A feature to fork at, by rarity and unexploitedness, the entry that
-    /// reached it earliest, and when to fork it: three times in four right
-    /// where the entry reached it (after the slice that hit it, so the child
-    /// keeps that progress and reuses the worker's cached checkpoint across
-    /// the burst), and otherwise anywhere after.
+    /// Picks a frontier target to fork at: either a continuous max-probe
+    /// frontier (`Target::Max`) or a discrete probe/edge feature
+    /// (`Target::Feature`).
     ///
     /// When both probes and sancov edges exist, probes and edges are sampled
     /// from separate pools (75% probes, 25% edges) so thousands of edges
-    /// never drown out developer probes. Within the chosen pool, each
-    /// feature is weighted by the inverse square of its organic discovery
-    /// rate `((eligible + 1) / (organic + 0.5))^2`, decayed by `(1 + picks)`
-    /// and boosted by `(1 + wins)`, and divided by relative run cost.
-    fn pick_feature(&mut self) -> (Feature, usize, u64) {
+    /// never drown out developer probes. When continuous max-probes have a
+    /// fresh, rare frontier, a third of picks climb those frontiers (falling
+    /// back to 1 in 16 once saturated or noisy) so continuous quantities like
+    /// lag or streak climb smoothly without starving discrete probes.
+    fn pick_target(&mut self) -> (Target, usize, u64) {
         let root_ns = self.root_ns;
         let full_ms = |e: &Entry| -> f64 {
             let w = e.wall_ms.max(1) as f64;
@@ -1351,6 +1480,115 @@ impl<'a> Search<'a> {
         };
         let mean_ms =
             self.corpus.iter().map(full_ms).sum::<f64>() / self.corpus.len().max(1) as f64;
+        let completed = self.completed_runs.max(1);
+        let has_features = !self.earliest.is_empty();
+        let has_max = !self.max_frontier.is_empty();
+        let has_fresh_max = self.max_frontier.values().any(|mf| {
+            let noisy = completed >= 16 && mf.improvements * 3 > completed;
+            !noisy && mf.best_picks() < 8 && mf.runs_at_best * 4 <= completed.max(4)
+        });
+        let has_fresh_feature = self.earliest.keys().any(|f| {
+            let picks = self.feature_picks.get(f).copied().unwrap_or(0);
+            let organic = self.organic_point_runs.get(&f.point).copied().unwrap_or(1);
+            picks < 8 && organic * 4 <= completed.max(4)
+        });
+        let pick_max = match (has_features, has_max) {
+            (false, true) => true,
+            (true, true) => match (has_fresh_max, has_fresh_feature) {
+                (true, false) => !self.chance(4),
+                (true, true) => self.chance(2),
+                (false, true) => self.chance(16),
+                (false, false) => self.chance(4),
+            },
+            _ => false,
+        };
+        if pick_max {
+            // Stage 1: pick which max-probe to climb (one weight per probe so
+            // a probe with a larger skyline never outvotes one with fewer
+            // entries, and productive probes outpace random noise).
+            let probe_weights: Vec<(u64, f64)> = self
+                .max_frontier
+                .iter()
+                .map(|(&hash, mf)| {
+                    let noisy = completed >= 16 && mf.improvements * 3 > completed;
+                    let noise_factor = if noisy { 0.05 } else { 1.0 };
+                    let rarity = (completed as f64 + 1.0) / (mf.runs_at_best as f64 + 0.5);
+                    let wins = self.max_wins.get(&hash).copied().unwrap_or(0.0);
+                    let min_picks = mf
+                        .skyline
+                        .iter()
+                        .map(|p| p.picks)
+                        .min()
+                        .unwrap_or(0) as f64;
+                    let decay = (1.0 + min_picks) * (1.0 + min_picks);
+                    (
+                        hash,
+                        rarity * noise_factor * (1.0 + wins) * (1.0 + wins) / decay,
+                    )
+                })
+                .collect();
+            let total: f64 = probe_weights.iter().map(|(_, w)| w).sum();
+            let mut at = (self.next_u64() as f64 / u64::MAX as f64) * total;
+            let mut chosen_hash = probe_weights[probe_weights.len() - 1].0;
+            for (h, w) in &probe_weights {
+                if at < *w {
+                    chosen_hash = *h;
+                    break;
+                }
+                at -= w;
+            }
+            // Stage 2: pick a Pareto skyline point for `chosen_hash`, favoring
+            // high values with ample runway and low picks.
+            let mf = &self.max_frontier[&chosen_hash];
+            let best = mf.best_value().max(1) as f64;
+            let pt_weights: Vec<(usize, f64)> = mf
+                .skyline
+                .iter()
+                .enumerate()
+                .map(|(idx, pt)| {
+                    let progress = ((pt.value as f64 + 1.0) / (best + 1.0)).powi(2);
+                    let entry = &self.corpus[pt.entry];
+                    let cost = (full_ms(entry) / mean_ms).clamp(0.1, 10.0);
+                    let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
+                    let runway =
+                        (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.005, 1.0);
+                    let picks = f64::from(pt.picks);
+                    let decay = (1.0 + picks) * (1.0 + picks);
+                    (idx, progress * runway / decay / cost)
+                })
+                .collect();
+            let pt_total: f64 = pt_weights.iter().map(|(_, w)| w).sum();
+            let mut pt_at = (self.next_u64() as f64 / u64::MAX as f64) * pt_total;
+            let mut chosen_idx = pt_weights[pt_weights.len() - 1].0;
+            for (idx, w) in &pt_weights {
+                if pt_at < *w {
+                    chosen_idx = *idx;
+                    break;
+                }
+                pt_at -= w;
+            }
+            let (entry, t, value) = {
+                let mf = self.max_frontier.get_mut(&chosen_hash).expect("chosen max");
+                let pt = &mut mf.skyline[chosen_idx];
+                pt.picks += 1;
+                (pt.entry, pt.at_ns, pt.value)
+            };
+            self.corpus[entry].report.picks += 1;
+            let end = self.corpus[entry].end_ns.max(t);
+            let at = if self.chance(4) {
+                self.uniform(t, t + (end - t) / 2)
+            } else {
+                t
+            };
+            return (
+                Target::Max {
+                    hash: chosen_hash,
+                    value,
+                },
+                entry,
+                at,
+            );
+        }
         let mut lowest: HashMap<(u16, Point), u8> = HashMap::new();
         let mut has_probes = false;
         let mut has_edges = false;
@@ -1367,7 +1605,6 @@ impl<'a> Search<'a> {
             (false, true) => true,
             _ => false,
         };
-        let completed = self.completed_runs.max(1);
         let mut point_picks: HashMap<Point, u32> = HashMap::new();
         for (f, &p) in &self.feature_picks {
             *point_picks.entry(f.point).or_insert(0) += p;
@@ -1426,7 +1663,7 @@ impl<'a> Search<'a> {
         } else {
             t
         };
-        (chosen, entry, at)
+        (Target::Feature(chosen), entry, at)
     }
 
     /// A child of entry `parent` forked at virtual time `at`, with a fresh
@@ -1489,7 +1726,7 @@ impl<'a> Search<'a> {
         Job {
             lineage,
             parent: Some(parent),
-            feature: None,
+            target: None,
         }
     }
 
@@ -1554,6 +1791,47 @@ impl<'a> Search<'a> {
             }
             *count += 1;
         }
+        // Collapse continuous max-probes across nodes to each probe's peak
+        // value and earliest timestamp in this run.
+        let mut run_max: BTreeMap<u64, (u64, u64, u16)> = BTreeMap::new();
+        for &(node, hash, value, at_ns) in &coverage.max_values {
+            run_max
+                .entry(hash)
+                .and_modify(|cur| {
+                    if value > cur.0 || (value == cur.0 && at_ns < cur.1) {
+                        *cur = (value, at_ns, node);
+                    }
+                })
+                .or_insert((value, at_ns, node));
+        }
+        // (hash, value, at_ns, node, strict_improvement, preempt)
+        let mut max_updates: Vec<(u64, u64, u64, u16, bool, bool)> = Vec::new();
+        let mut new_max_record = false;
+        for (hash, (val, at_ns, node)) in run_max {
+            match self.max_frontier.get_mut(&hash) {
+                None => {
+                    max_updates.push((hash, val, at_ns, node, true, true));
+                    new_max_record = true;
+                }
+                Some(mf) => {
+                    if val == mf.best_value() {
+                        mf.runs_at_best += 1;
+                    }
+                    let (admits, strict) = mf.classifies(val, at_ns);
+                    if admits {
+                        let noisy = self.completed_runs >= 16
+                            && (mf.improvements + u64::from(strict)) * 3 > self.completed_runs;
+                        max_updates.push((hash, val, at_ns, node, strict, strict && !noisy));
+                        if strict {
+                            new_max_record = true;
+                        }
+                    }
+                }
+            }
+        }
+        if max_updates.iter().any(|u| u.5) {
+            brand_new_point = true;
+        }
         let features: Vec<Feature> = coverage.features.iter().map(|(f, _)| *f).collect();
         for (hash, name) in coverage.names {
             self.names.entry(hash).or_insert(name);
@@ -1582,9 +1860,19 @@ impl<'a> Search<'a> {
             })
             .copied()
             .collect();
-        if let Some(f) = job.feature {
-            let win = if !novelty.points.is_empty() { 1.0 } else { 0.0 };
-            *self.feature_wins.entry(f).or_insert(0.0) += win;
+        match job.target {
+            Some(Target::Feature(f)) => {
+                if !novelty.points.is_empty() || new_max_record {
+                    *self.feature_wins.entry(f).or_insert(0.0) += 1.0;
+                }
+            }
+            Some(Target::Max { hash, .. }) => {
+                let raised_self = max_updates.iter().any(|u| u.0 == hash && u.4);
+                if !novelty.points.is_empty() || raised_self {
+                    *self.max_wins.entry(hash).or_insert(0.0) += 1.0;
+                }
+            }
+            None => {}
         }
         // Only admit an `only_earlier` run (zero new features) when it
         // meaningfully speeds up reaching a rare point, avoiding corpus bloat
@@ -1593,7 +1881,7 @@ impl<'a> Search<'a> {
             self.earliest.contains_key(&f)
                 && self.organic_point_runs.get(&f.point).copied().unwrap_or(1) <= 8
         });
-        if !novelty.is_empty() || rare_earlier {
+        if !novelty.is_empty() || rare_earlier || !max_updates.is_empty() {
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
             for &(node, point) in &novelty.points {
@@ -1613,6 +1901,27 @@ impl<'a> Search<'a> {
             outcome.corpus_entry = Some(id);
             for &(f, t) in &earlier {
                 self.earliest.insert(f, (id, t));
+            }
+            for &(hash, val, at_ns, node, _, _) in &max_updates {
+                match self.max_frontier.get_mut(&hash) {
+                    Some(mf) => mf.insert(val, id, at_ns, node),
+                    None => {
+                        self.max_frontier.insert(
+                            hash,
+                            MaxFrontier {
+                                skyline: vec![MaxPoint {
+                                    value: val,
+                                    entry: id,
+                                    at_ns,
+                                    node,
+                                    picks: 0,
+                                }],
+                                improvements: 1,
+                                runs_at_best: 1,
+                            },
+                        );
+                    }
+                }
             }
             self.corpus.push(Entry {
                 report: CorpusEntry {
@@ -1656,6 +1965,18 @@ impl<'a> Search<'a> {
     }
 
     fn finish(self) -> SearchResult {
+        let max_probes = self
+            .max_frontier
+            .iter()
+            .map(|(hash, mf)| {
+                let name = self
+                    .names
+                    .get(hash)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{hash:016x}"));
+                (name, mf.best_value())
+            })
+            .collect();
         SearchResult {
             outcomes: self.outcomes,
             corpus: self.corpus.into_iter().map(|e| e.report).collect(),
@@ -1668,6 +1989,7 @@ impl<'a> Search<'a> {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
+            max_probes,
             sancov: self.sancov,
         }
     }
@@ -1941,6 +2263,9 @@ pub struct ExploreReport {
     pub corpus_size: usize,
     /// Every probe name a run reported reaching.
     pub probes: Vec<String>,
+    /// Peak value reached for each continuous progress probe (`probe_max`).
+    #[serde(default)]
+    pub max_probes: BTreeMap<String, u64>,
     /// The probes the `sites_from` binaries have that no run reached.
     pub unreached_probes: Vec<String>,
     pub sancov: RegionStats,
@@ -2133,7 +2458,7 @@ pub fn explore_cluster_spec(
         known_probes.extend(
             sites
                 .into_iter()
-                .filter(|(kind, _)| *kind & KIND_PROBE != 0)
+                .filter(|(kind, _)| *kind & (KIND_PROBE | KIND_MAX) != 0)
                 .map(|(_, name)| name),
         );
     }
@@ -2216,6 +2541,7 @@ pub fn explore_cluster_spec(
             .filter(|p| !found.probes.contains(p))
             .collect(),
         probes: found.probes,
+        max_probes: found.max_probes,
         sancov: found.sancov,
         avg_rewind_ms,
         first_failure_ms: first_failure.as_ref().map(|f| f.at_ms),
@@ -2286,6 +2612,7 @@ mod tests {
         );
         errored.at_ms = 7;
         let mut forced = result(&[(feature(3), 9)], 10);
+        forced.coverage.max_values.push((0, 77, 42, 8));
         forced.outcome.lineage = vec![LineageStep {
             from_ns: 1,
             seed: 2,
@@ -2313,6 +2640,7 @@ mod tests {
             assert_eq!(back.outcome.lineage, run.outcome.lineage);
             assert_eq!(back.outcome.error, run.outcome.error);
             assert_eq!(back.coverage.features, run.coverage.features);
+            assert_eq!(back.coverage.max_values, run.coverage.max_values);
         }
     }
 
@@ -2421,7 +2749,7 @@ mod tests {
         }
         let mut picks = [0u32; 2];
         for _ in 0..11_000 {
-            picks[s.pick_feature().1] += 1;
+            picks[s.pick_target().1] += 1;
             s.feature_picks.clear();
         }
         assert!(picks[0] > picks[1] * 8, "{picks:?}");
@@ -2649,6 +2977,11 @@ mod tests {
             /// 1 / (2 + i), so its count, and the bucket it lands in,
             /// varies from run to run.
             noise: u64,
+            /// When true, report streak progress via a single continuous
+            /// `probe_max("streak", streak)` instead of separate discrete
+            /// `streak-k` probes, alongside a constant max-probe and a noisy
+            /// random max-probe to verify neither distracts the climb.
+            use_max_probe: bool,
         }
 
         impl Maze {
@@ -2683,6 +3016,10 @@ mod tests {
                 };
                 let mut t = ROOT_NS;
                 let mut streak = 0;
+                let mut best_streak = 0u64;
+                let mut best_streak_at = ROOT_NS;
+                let mut noisy_max = 0u64;
+                let mut noisy_max_at = ROOT_NS;
                 let mut failed = false;
                 for round in 0..ROUNDS {
                     let at_server = t + MS;
@@ -2694,9 +3031,23 @@ mod tests {
                             hit(&mut counts, 1000 + i, probe_at);
                         }
                     }
+                    if self.use_max_probe {
+                        let rv = mix(d ^ 0xbeef);
+                        if rv > noisy_max {
+                            noisy_max = rv;
+                            noisy_max_at = sample(probe_at);
+                        }
+                    }
                     if d & 1 == 1 {
                         streak += 1;
-                        hit(&mut counts, streak, probe_at);
+                        if self.use_max_probe {
+                            if streak > best_streak {
+                                best_streak = streak;
+                                best_streak_at = sample(probe_at);
+                            }
+                        } else {
+                            hit(&mut counts, streak, probe_at);
+                        }
                     } else {
                         streak = 0;
                     }
@@ -2718,6 +3069,13 @@ mod tests {
                 }
                 let mut r = result(&features, t);
                 r.coverage.point_first_ns = point_first.into_iter().collect();
+                if self.use_max_probe {
+                    r.coverage.max_values.push((0, 9001, best_streak, best_streak_at));
+                    // Constant saturated max-probe (like ops_completed = 40).
+                    r.coverage.max_values.push((0, 9002, ROUNDS, sample(t)));
+                    // Random high-entropy noise max-probe.
+                    r.coverage.max_values.push((0, 9003, noisy_max, noisy_max_at));
+                }
                 r.outcome.wall_ms = (t - ROOT_NS) / MS;
                 if failed {
                     r.outcome.passed = false;
@@ -2790,8 +3148,17 @@ mod tests {
 
         /// The runs each of 8 seeds took to fail the maze at `depth`, or
         /// None where it had not in 20,000, sorted.
-        fn runs_to_fail(depth: u64, noise: u64, mode: ExploreMode) -> Vec<Option<usize>> {
-            let maze = Maze { depth, noise };
+        fn runs_to_fail(
+            depth: u64,
+            noise: u64,
+            use_max_probe: bool,
+            mode: ExploreMode,
+        ) -> Vec<Option<usize>> {
+            let maze = Maze {
+                depth,
+                noise,
+                use_max_probe,
+            };
             let mut runs: Vec<Option<usize>> = (1..=8)
                 .map(|seed| search(&maze, mode, seed, 20_000).0)
                 .collect();
@@ -2808,14 +3175,14 @@ mod tests {
         /// the runs.
         #[test]
         fn guided_climbs_the_maze_flat_cannot() {
-            let flat16 = runs_to_fail(16, 0, ExploreMode::Flat);
-            let guided16 = runs_to_fail(16, 0, ExploreMode::Guided);
-            let guided20 = runs_to_fail(20, 0, ExploreMode::Guided);
+            let flat16 = runs_to_fail(16, 0, false, ExploreMode::Flat);
+            let guided16 = runs_to_fail(16, 0, false, ExploreMode::Guided);
+            let guided20 = runs_to_fail(20, 0, false, ExploreMode::Guided);
             eprintln!("depth 16 flat   {flat16:?}");
             eprintln!("depth 16 guided {guided16:?}");
             eprintln!("depth 20 guided {guided20:?}");
-            let noisy20 = runs_to_fail(20, 20, ExploreMode::Guided);
-            let noisy100 = runs_to_fail(20, 100, ExploreMode::Guided);
+            let noisy20 = runs_to_fail(20, 20, false, ExploreMode::Guided);
+            let noisy100 = runs_to_fail(20, 100, false, ExploreMode::Guided);
             eprintln!("depth 20 guided,  20 noise probes {noisy20:?}");
             eprintln!("depth 20 guided, 100 noise probes {noisy100:?}");
             let median = |runs: &[Option<usize>]| runs[runs.len() / 2].expect("most seeds fail it");
@@ -2825,6 +3192,21 @@ mod tests {
             );
             assert!(median(&guided20) < 500, "{guided20:?}");
             assert!(median(&noisy100) < 500, "{noisy100:?}");
+        }
+
+        /// A single continuous `probe_max("streak", streak)` climbs to depth
+        /// 20 with zero per-level discrete probes, even alongside 100 noise
+        /// probes, a constant saturated max-probe, and a random noise
+        /// max-probe.
+        #[test]
+        fn guided_climbs_with_single_max_probe() {
+            let max20 = runs_to_fail(20, 0, true, ExploreMode::Guided);
+            let max20_noisy = runs_to_fail(20, 100, true, ExploreMode::Guided);
+            eprintln!("depth 20 max-probe (0 noise)   {max20:?}");
+            eprintln!("depth 20 max-probe (100 noise) {max20_noisy:?}");
+            let median = |runs: &[Option<usize>]| runs[runs.len() / 2].expect("most seeds fail it");
+            assert!(median(&max20) < 600, "{max20:?}");
+            assert!(median(&max20_noisy) < 800, "{max20_noisy:?}");
         }
     }
 

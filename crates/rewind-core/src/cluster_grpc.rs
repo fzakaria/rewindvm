@@ -1313,6 +1313,7 @@ fn handle_worker_op(
                     name,
                     json!({
                         "probes": cov.probes(),
+                        "max_probes": cov.max_probes(),
                         "buggify_sites": cov.buggify_sites(),
                         "buggify": cov.buggify,
                         "features": crate::coverage::features(0, &cov).len(),

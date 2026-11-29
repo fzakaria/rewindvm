@@ -41,8 +41,8 @@ class CovTest(unittest.TestCase):
         cov._region = None
         cov._tried = False
 
-    def site(self, m: mmap.mmap, name: str):
-        h = cov.name_hash(name)
+    def site(self, m: mmap.mmap, name: str, is_max: bool = False):
+        h = cov.max_hash(name) if is_max else cov.name_hash(name)
         for i in range(cov.SITES):
             e = cov.SITES_OFFSET + ((h % cov.SITES + i) % cov.SITES) * cov.SITE_SIZE
             if struct.unpack_from("<Q", m, e)[0] == h:
@@ -52,6 +52,34 @@ class CovTest(unittest.TestCase):
     def test_hash_matches_the_monitor(self) -> None:
         self.assertEqual(cov.name_hash(""), 0xCBF29CE484222325)
         self.assertEqual(cov.name_hash("a"), 0xAF63DC4C8601EC8C)
+        self.assertEqual(cov.max_hash("a"), 0xAF63DC4C8601EC8C ^ cov.MAX_HASH_SALT)
+
+    def test_probe_max_tracks_peak_and_timestamp(self) -> None:
+        m = booted_region()
+        self.use(m)
+        struct.pack_into("<Q", m, cov.NOW_NS, 100)
+        cov.probe("lag")
+        cov.probe_max("lag", 0)
+        struct.pack_into("<Q", m, cov.NOW_NS, 250)
+        cov.probe_max("lag", 14)
+        struct.pack_into("<Q", m, cov.NOW_NS, 400)
+        cov.probe_max("lag", 9)
+        cov.probe_min("headroom", 5)
+        cov.probe_min("headroom", 20)
+
+        p = self.site(m, "lag", is_max=False)
+        self.assertEqual(struct.unpack_from("<Q", m, p + cov.SITE_HITS)[0], 1)
+
+        mx = self.site(m, "lag", is_max=True)
+        self.assertEqual(m[mx + cov.SITE_KIND], cov.KIND_MAX)
+        self.assertEqual(m[mx + cov.SITE_STATE], 1)
+        self.assertEqual(struct.unpack_from("<Q", m, mx + cov.SITE_HITS)[0], 14)
+        self.assertEqual(struct.unpack_from("<Q", m, mx + cov.SITE_CALLS)[0], 250)
+
+        mn = self.site(m, "headroom", is_max=True)
+        self.assertEqual(
+            struct.unpack_from("<Q", m, mn + cov.SITE_HITS)[0], (1 << 64) - 1 - 5
+        )
 
     def test_probe_counts_its_exact_hits(self) -> None:
         m = booted_region()

@@ -1156,6 +1156,14 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         if !report.probes.is_empty() {
             println!("  probes: {}", report.probes.join(", "));
         }
+        if !report.max_probes.is_empty() {
+            let pairs: Vec<String> = report
+                .max_probes
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            println!("  max probes: {}", pairs.join(", "));
+        }
         if !report.unreached_probes.is_empty() {
             println!("  never reached: {}", report.unreached_probes.join(", "));
         }

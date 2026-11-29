@@ -72,6 +72,8 @@ SITE_CALLS = 16
 SITE_HITS = 24
 KIND_PROBE = 1
 KIND_BUGGIFY = 2
+KIND_MAX = 4
+MAX_HASH_SALT = 0x4D41585F50524F42
 STATE_UNDRAWN = 0
 STATE_INACTIVE = 1
 STATE_ACTIVE = 2
@@ -89,6 +91,11 @@ def name_hash(name: str) -> int:
         h ^= b
         h = (h * 0x100000001B3) & _MASK
     return h or 1
+
+
+def max_hash(name: str) -> int:
+    """Domain-separated hash for a KIND_MAX site, matching the monitor."""
+    return (name_hash(name) ^ MAX_HASH_SALT) or 1
 
 
 def bucket(count: int) -> int:
@@ -137,7 +144,9 @@ class _Region:
 
     def site(self, name: str, kind: int) -> tuple:
         """The site's hash and entry offset, made if new and marked as of `kind`."""
-        cached = self.sites.get(name)
+        is_max = kind == KIND_MAX
+        cache_key = (name, is_max)
+        cached = self.sites.get(cache_key)
         if cached is not None and cached[1] >= 0:
             e = cached[1]
             if not self.m[e + SITE_KIND] & kind:
@@ -145,7 +154,7 @@ class _Region:
             return cached
         if cached is not None:
             return cached
-        h = name_hash(name)
+        h = max_hash(name) if is_max else name_hash(name)
         start = h % SITES
         if self.fd >= 0:
             fcntl.lockf(self.fd, fcntl.LOCK_EX)
@@ -156,7 +165,7 @@ class _Region:
                 fcntl.lockf(self.fd, fcntl.LOCK_UN)
         if found < 0:
             self.set_u32(SITES_FULL, self.u32(SITES_FULL) + 1)
-        self.sites[name] = (h, found)
+        self.sites[cache_key] = (h, found)
         return h, found
 
     def _claim(self, h: int, start: int, name: str, kind: int) -> int:
@@ -296,6 +305,31 @@ def probe(name: str) -> None:
         b = bucket(was + 1)
         if b != bucket(was):
             r.log_event(h, b)
+
+
+def probe_max(name: str, value: int) -> None:
+    """Tracks the maximum u64 value reached at this continuous progress probe,
+    stamping the virtual time when a new peak is reached. No exit."""
+    r = _get()
+    if r is None:
+        return
+    val = max(0, min(int(value), _MASK))
+    with r.lock:
+        _, e = r.site(name, KIND_MAX)
+        if e < 0:
+            return
+        cur = r.u64(e + SITE_HITS)
+        if val > cur or (cur == 0 and r.m[e + SITE_STATE] == 0):
+            r.set_u64(e + SITE_HITS, val)
+            r.set_u64(e + SITE_CALLS, r.u64(NOW_NS))
+            r.m[e + SITE_STATE] = 1
+
+
+def probe_min(name: str, value: int) -> None:
+    """Tracks the minimum u64 value reached at this continuous progress probe.
+    No exit."""
+    val = max(0, min(int(value), _MASK))
+    probe_max(name, _MASK - val)
 
 
 def buggify(name: str, p: Optional[float] = None) -> bool:
