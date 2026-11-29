@@ -192,7 +192,9 @@ def _get() -> Optional[_Region]:
             except OSError:
                 fd = -1
             if fd >= 0:
-                m = mmap.mmap(fd, SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+                m = mmap.mmap(
+                    fd, SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
+                )
                 if (
                     _U32.unpack_from(m, 0)[0] == MAGIC
                     and _U32.unpack_from(m, 4)[0] == VERSION
@@ -242,7 +244,11 @@ def buggify(name: str, p: Optional[float] = None) -> bool:
         state = r.m[e + SITE_STATE]
         if state == STATE_UNDRAWN:
             activate = r.u32(BUGGIFY_ACTIVATE_PPM)
-            state = STATE_ACTIVE if _draw(seed, h, 0) % 1_000_000 < activate else STATE_INACTIVE
+            state = (
+                STATE_ACTIVE
+                if _draw(seed, h, 0) % 1_000_000 < activate
+                else STATE_INACTIVE
+            )
             r.m[e + SITE_STATE] = state
         if state != STATE_ACTIVE:
             return False

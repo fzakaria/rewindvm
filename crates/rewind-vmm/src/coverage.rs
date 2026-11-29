@@ -219,8 +219,7 @@ impl BuggifyConfig {
             .copy_from_slice(&self.activate_ppm.to_le_bytes());
         b[at(HDR_BUGGIFY_FIRE_PPM)..at(HDR_BUGGIFY_FIRE_PPM) + 4]
             .copy_from_slice(&self.fire_ppm.to_le_bytes());
-        b[at(HDR_BUGGIFY_SEED)..at(HDR_BUGGIFY_SEED) + 8]
-            .copy_from_slice(&self.seed.to_le_bytes());
+        b[at(HDR_BUGGIFY_SEED)..at(HDR_BUGGIFY_SEED) + 8].copy_from_slice(&self.seed.to_le_bytes());
         b
     }
 }

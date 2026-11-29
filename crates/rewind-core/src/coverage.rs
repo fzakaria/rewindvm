@@ -155,9 +155,12 @@ pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
             .and_then(|end| elf.get(off..end))
             .context("the ELF names bytes past its end")
     };
-    let u16_at = |off: usize| -> anyhow::Result<u16> { Ok(u16::from_le_bytes(span(off, 2)?.try_into()?)) };
-    let u32_at = |off: usize| -> anyhow::Result<u32> { Ok(u32::from_le_bytes(span(off, 4)?.try_into()?)) };
-    let u64_at = |off: usize| -> anyhow::Result<u64> { Ok(u64::from_le_bytes(span(off, 8)?.try_into()?)) };
+    let u16_at =
+        |off: usize| -> anyhow::Result<u16> { Ok(u16::from_le_bytes(span(off, 2)?.try_into()?)) };
+    let u32_at =
+        |off: usize| -> anyhow::Result<u32> { Ok(u32::from_le_bytes(span(off, 4)?.try_into()?)) };
+    let u64_at =
+        |off: usize| -> anyhow::Result<u64> { Ok(u64::from_le_bytes(span(off, 8)?.try_into()?)) };
     if elf.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
         bail!("not a little-endian 64-bit ELF");
     }
@@ -170,7 +173,11 @@ pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
             .checked_mul(shentsize)
             .and_then(|o| o.checked_add(shoff))
             .context("the ELF's section headers overflow")?;
-        Ok((u32_at(at)?, u64_at(at + 0x18)? as usize, u64_at(at + 0x20)? as usize))
+        Ok((
+            u32_at(at)?,
+            u64_at(at + 0x18)? as usize,
+            u64_at(at + 0x20)? as usize,
+        ))
     };
     let (_, strtab, strtab_len) = section(shstrndx)?;
     let names = span(strtab, strtab_len)?;
@@ -186,7 +193,10 @@ pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
         }
         let data = span(off, len)?;
         for record in data.split(|b| *b == 0).filter(|r| r.len() > 1) {
-            sites.push((record[0], String::from_utf8_lossy(&record[1..]).into_owned()));
+            sites.push((
+                record[0],
+                String::from_utf8_lossy(&record[1..]).into_owned(),
+            ));
         }
     }
     sites.sort();

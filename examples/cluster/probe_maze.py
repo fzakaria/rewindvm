@@ -39,7 +39,9 @@ GUEST_MODULES = ["__init__.py", "cov.py", "guest.py", "hid.py", "types.py"]
 def guest_files(script: str) -> dict:
     files = {f"/build/{script}": (GUEST_DIR / script).read_text(encoding="utf-8")}
     for name in GUEST_MODULES:
-        files[f"/build/rewind__{name}"] = (SDK_DIR / "rewind" / name).read_text(encoding="utf-8")
+        files[f"/build/rewind__{name}"] = (SDK_DIR / "rewind" / name).read_text(
+            encoding="utf-8"
+        )
     return files
 
 
@@ -79,8 +81,12 @@ async def explore(args: argparse.Namespace) -> dict:
     from rewind import Cluster
 
     async with Cluster(
-        "probe-maze", latency_us=500, jitter_us=100, mem_mib=192,
-        stop_when="driver", max_virtual_ms=20_000,
+        "probe-maze",
+        latency_us=500,
+        jitter_us=100,
+        mem_mib=192,
+        stop_when="driver",
+        max_virtual_ms=20_000,
     ) as c:
         for name, ip, script, role in NODES:
             c.add_node(
@@ -102,8 +108,12 @@ async def explore(args: argparse.Namespace) -> dict:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--write-spec", type=Path, help="write the cluster spec JSON here and exit")
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "--write-spec", type=Path, help="write the cluster spec JSON here and exit"
+    )
     p.add_argument("--mode", choices=["guided", "flat"], default="guided")
     p.add_argument("--branches", type=int, default=2000)
     p.add_argument("--time-budget-s", type=int, default=None)

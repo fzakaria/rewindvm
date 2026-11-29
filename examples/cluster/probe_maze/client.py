@@ -50,7 +50,9 @@ def main() -> int:
         else:
             streak = 0
         if streak >= DEPTH:
-            print(f"BUG: replica 2 won {DEPTH} rounds in a row at round {rnd}", flush=True)
+            print(
+                f"BUG: replica 2 won {DEPTH} rounds in a row at round {rnd}", flush=True
+            )
             return 1
         time.sleep(0.005)
     print("ok", flush=True)

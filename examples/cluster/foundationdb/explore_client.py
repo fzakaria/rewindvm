@@ -37,7 +37,15 @@ KEYS = 6
 
 def fdbcli(cmd: str, timeout: int) -> tuple[int, str, str]:
     p = subprocess.run(
-        ["/usr/local/bin/fdbcli", "-C", CLUSTER_FILE, "--timeout", str(timeout), "--exec", cmd],
+        [
+            "/usr/local/bin/fdbcli",
+            "-C",
+            CLUSTER_FILE,
+            "--timeout",
+            str(timeout),
+            "--exec",
+            cmd,
+        ],
         capture_output=True,
         text=True,
     )
@@ -49,7 +57,14 @@ def outcome(rc: int, out: str, err: str) -> str:
     text = (out + err).lower()
     if rc == 0 and "error" not in text:
         return "ok"
-    for word in ("timed out", "timeout", "unreachable", "not committed", "unknown", "locked"):
+    for word in (
+        "timed out",
+        "timeout",
+        "unreachable",
+        "not committed",
+        "unknown",
+        "locked",
+    ):
         if word in text:
             return word.replace(" ", "-")
     return f"rc{rc}"
@@ -102,7 +117,10 @@ def main() -> int:
         probe(f"get-{cls}")
         if cls == "ok" and f"`k{i}' is `v{i}'" not in out:
             probe("lost-write")
-            print(f"BUG: acknowledged write k{i}=v{i} read back as {out.strip()!r}", flush=True)
+            print(
+                f"BUG: acknowledged write k{i}=v{i} read back as {out.strip()!r}",
+                flush=True,
+            )
             return 1
     probe(f"acked-{len(acked)}")
     print(f"ok: {len(acked)}/{KEYS} writes acknowledged and read back", flush=True)
