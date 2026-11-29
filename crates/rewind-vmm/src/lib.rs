@@ -972,6 +972,10 @@ impl Machine {
         self.dev.disk = Some(disk);
     }
 
+    pub fn clear_disk(&mut self) {
+        self.dev.disk = None;
+    }
+
     pub fn disk(&self) -> Option<std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>> {
         self.dev.disk.clone()
     }

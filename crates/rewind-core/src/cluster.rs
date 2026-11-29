@@ -146,6 +146,21 @@ pub(crate) fn decode_keyframe_with_store(
     decode_keyframe_inner(bytes, Some(store))
 }
 
+/// Deserializes a bincode payload and requires complete consumption of `slice`
+/// so a damaged length prefix (such as a zeroed node count) never silently
+/// drops trailing nodes or references (#1135).
+pub(crate) fn bincode_deserialize_exact<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T> {
+    let mut cur = slice;
+    let val: T = bincode::deserialize_from(&mut cur)?;
+    if !cur.is_empty() {
+        bail!(
+            "corrupt bincode payload: {} unexpected trailing byte(s)",
+            cur.len()
+        );
+    }
+    Ok(val)
+}
+
 fn decode_keyframe_inner(
     bytes: &[u8],
     store: Option<&mut Store>,
@@ -160,9 +175,9 @@ fn decode_keyframe_inner(
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION => Ok(bincode::deserialize(&bytes[header_len..])?),
+        CKF_VERSION => bincode_deserialize_exact(&bytes[header_len..]),
         CKF_VERSION_V3 => {
-            let legacy: LegacyClusterKeyframeV3 = bincode::deserialize(&bytes[header_len..])?;
+            let legacy: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
             convert_v3_keyframe(legacy, store)
         }
         _ => bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})"),
@@ -380,6 +395,8 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
         spec: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         disk_image: Option<PathBuf>,
+        #[serde(default)]
+        disk_image_hash: Option<String>,
     }
     #[derive(serde::Deserialize)]
     struct MinManifest {
@@ -396,6 +413,9 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
             .context("decoding cluster node `spec.image`")?
         {
             images.push(img);
+        }
+        if node.disk_image_hash.is_some() && node.disk_image.is_none() {
+            bail!("cluster node manifest has `disk_image_hash` without `disk_image`");
         }
         if let Some(disk_img) = node.disk_image {
             images.push(disk_img);
@@ -465,11 +485,11 @@ pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>
     let mut images = Vec::new();
     match version {
         CKF_VERSION => {
-            let ckf: ClusterKeyframe = bincode::deserialize(&bytes[header_len..])?;
+            let ckf: ClusterKeyframe = bincode_deserialize_exact(&bytes[header_len..])?;
             collect_keyframe_live_assets(&ckf, &mut hashes, &mut images);
         }
         CKF_VERSION_V3 => {
-            let ckf: LegacyClusterKeyframeV3 = bincode::deserialize(&bytes[header_len..])?;
+            let ckf: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
             collect_v3_keyframe_live_assets(&ckf, &mut hashes);
         }
         other => {

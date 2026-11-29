@@ -586,9 +586,10 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedCluster
             .expect("four bytes"),
     );
     match version {
-        SAVED_SNAP_VERSION => Ok(bincode::deserialize(&bytes[hdr..])?),
+        SAVED_SNAP_VERSION => crate::cluster::bincode_deserialize_exact(&bytes[hdr..]),
         SAVED_SNAP_VERSION_V3 => {
-            let legacy: LegacySavedClusterSnapshotV3 = bincode::deserialize(&bytes[hdr..])?;
+            let legacy: LegacySavedClusterSnapshotV3 =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
             let mut keyframes = Vec::with_capacity(legacy.keyframes.len());
             for lckf in legacy.keyframes {
                 keyframes.push(crate::cluster::convert_v3_keyframe(lckf, Some(store))?);
@@ -636,7 +637,8 @@ pub(crate) fn decode_saved_snapshot_live_assets(
     let mut images = Vec::new();
     match version {
         SAVED_SNAP_VERSION => {
-            let snap: SavedClusterSnapshot = bincode::deserialize(&bytes[hdr..])?;
+            let snap: SavedClusterSnapshot =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
             images.extend(
                 crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
                     .context("decoding embedded manifest_json in saved cluster snapshot")?,
@@ -646,7 +648,8 @@ pub(crate) fn decode_saved_snapshot_live_assets(
             }
         }
         SAVED_SNAP_VERSION_V3 => {
-            let legacy: LegacySavedClusterSnapshotV3 = bincode::deserialize(&bytes[hdr..])?;
+            let legacy: LegacySavedClusterSnapshotV3 =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
             images.extend(
                 crate::cluster::extract_cluster_manifest_images(legacy.manifest_json.as_bytes())
                     .context("decoding embedded manifest_json in saved cluster snapshot")?,
@@ -2149,18 +2152,15 @@ impl ClusterSession {
             fs::create_dir_all(parent)?;
         }
         let encoded = encode_saved_snapshot(&saved)?;
-        // Register the GC root marker BEFORE publishing the final snapshot file
-        // so a failure or interruption never leaves an unregistered usable
-        // snapshot on disk (#1013). Pass `follow_leaf_symlink = false` because
-        // `write_atomic` atomically renames over `path` itself (replacing any
-        // leaf symlink rather than writing through it, #1066).
-        let (root_file, created_root) = register_snapshot_root(&self.home, path, false)?;
-        if let Err(e) = crate::image::write_atomic(path, &encoded) {
-            if created_root {
-                let _ = fs::remove_file(&root_file);
-            }
-            return Err(e);
-        }
+        // Register and durably fsync the GC root marker BEFORE publishing the
+        // final snapshot file so neither a crash nor a concurrent writer can
+        // leave an unregistered snapshot on disk (#1013, #1066, #1136, #1137).
+        // If `write_atomic` fails, leaving the marker is safe because `gc`
+        // automatically sweeps stale markers whose target does not exist,
+        // while never racing with a concurrent successful writer.
+        let _ = register_snapshot_root(&self.home, path, false)?;
+        crate::image::write_atomic(path, &encoded)?;
+        sync_parent_dir(path)?;
         Ok((label, snap.cluster_ns, snap.cluster_step))
     }
 
@@ -2624,7 +2624,18 @@ fn register_snapshot_root(
     let root_file = roots_dir.join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
     let existed = root_file.exists();
     crate::image::write_atomic(&root_file, path_bytes)?;
+    sync_parent_dir(&root_file)?;
     Ok((root_file, !existed))
+}
+
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let f = File::open(dir).with_context(|| format!("opening directory {} for sync", dir.display()))?;
+    f.sync_all()
+        .with_context(|| format!("syncing directory {}", dir.display()))
 }
 
 fn resolve_parent_only(path: &Path) -> PathBuf {

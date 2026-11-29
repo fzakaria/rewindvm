@@ -522,6 +522,22 @@ impl Machine {
     }
 
     /// Sets the vCPU, the interrupt controllers and the monitor's state to
+    pub(crate) fn validate_state(
+        &self,
+        cpu: &CpuState,
+        _irqchips: &[Vec<u8>],
+        _devices: &DeviceState,
+    ) -> Result<()> {
+        let _ = unpod::<kvm_mp_state>(&cpu.mp_state)?;
+        let _ = unpod::<kvm_regs>(&cpu.regs)?;
+        let _ = unpod::<kvm_sregs>(&cpu.sregs)?;
+        let _ = unpod::<kvm_xsave>(&cpu.xsave)?;
+        let _ = unpod::<kvm_xcrs>(&cpu.xcrs)?;
+        let _ = unpod::<kvm_debugregs>(&cpu.debugregs)?;
+        let _ = unpod::<kvm_lapic_state>(&cpu.lapic)?;
+        Ok(())
+    }
+
     /// what a keyframe or checkpoint kept, on a machine that has not run
     /// since or has its pending exit completed. The guest's branch counter
     /// opens again from the kept count the next time the machine runs.

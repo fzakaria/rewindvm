@@ -478,6 +478,27 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn validate_state(
+        &self,
+        cpu: &CpuState,
+        _irqchips: &[Vec<u8>],
+        _devices: &DeviceState,
+    ) -> Result<()> {
+        if cpu.regs.len() != 35 {
+            bail!(
+                "ARM64 keyframe holds {} core registers; expected 35",
+                cpu.regs.len()
+            );
+        }
+        if cpu.simd.len() != 32 {
+            bail!(
+                "ARM64 keyframe holds {} SIMD registers; expected 32",
+                cpu.simd.len()
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_state(
         &mut self,
         cpu: &CpuState,

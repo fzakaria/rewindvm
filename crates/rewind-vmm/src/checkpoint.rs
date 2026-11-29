@@ -461,6 +461,57 @@ impl Machine {
         Ok(())
     }
 
+    /// Returns the unique non-zero page hashes that an in-place restore to
+    /// `chain` actually needs to fetch from a [`Pages`] store (strictly
+    /// O(dirty pages)), preserving drained dirty pages in `monitor_dirty_pages`
+    /// so subsequent delta keyframes remain complete (#1128, #1130).
+    pub(crate) fn needed_in_place_hashes(
+        &mut self,
+        chain: &[&crate::snapshot::Keyframe],
+    ) -> Result<Vec<[u8; 32]>> {
+        let last = chain.last().context("restoring from no keyframes")?;
+        if chain[0].parent.is_some() {
+            anyhow::bail!("a keyframe chain must start with a full keyframe");
+        }
+        if !matches!(self.origin, Origin::Restored(_)) {
+            anyhow::bail!("a machine that booted cannot be restored in place");
+        }
+        self.validate_state(&last.cpu, &last.irqchips, &last.devices)?;
+        let drained = self.dirty_pages()?;
+        self.dev.monitor_dirty_pages.extend(drained);
+
+        let mut written = self.checkpoints.since.clone();
+        for stretch in &self.checkpoints.tree.written {
+            written.extend(stretch);
+        }
+        written.extend(self.dev.monitor_dirty_pages.iter().map(|&p| p as Page));
+        written.extend(self.shared_page());
+        written.extend(
+            last.devices
+                .shared
+                .and_then(|s| s.checked_sub(RAM_BASE))
+                .map(|off| (off as usize / PAGE_SIZE) as Page),
+        );
+
+        let ram_pages = self.dev.ram.len() / PAGE_SIZE;
+        let new = crate::snapshot::final_pages(chain.iter().copied(), ram_pages)?;
+        let Origin::Restored(old) = &self.origin else {
+            unreachable!("checked to be restored above");
+        };
+        let rewrite = to_rewrite(old, &new, &written);
+        let mut seen = std::collections::HashSet::new();
+        let mut needed = Vec::new();
+        for (_, hash) in rewrite {
+            if let Some(h) = hash
+                && h != crate::snapshot::ZERO_PAGE
+                && seen.insert(h)
+            {
+                needed.push(h);
+            }
+        }
+        Ok(needed)
+    }
+
     /// Stages an incremental in-place restore reading strictly the O(dirty)
     /// pages that differ between the machine's current origin/dirty set and
     /// `chain`, without mutating guest RAM, CPU state, `origin`, or checkpoints.
@@ -478,9 +529,13 @@ impl Machine {
         if !matches!(self.origin, Origin::Restored(_)) {
             anyhow::bail!("a machine that booted cannot be restored in place");
         }
-        // Draining the hypervisor dirty log appends into `self.checkpoints.since`
-        // without altering guest RAM, CPU state, or existing checkpoints.
-        self.dirty_pages()?;
+        self.validate_state(&last.cpu, &last.irqchips, &last.devices)?;
+        // Draining the hypervisor dirty log appends into `self.checkpoints.since`,
+        // AND we keep the drained pages in `monitor_dirty_pages` until commit so
+        // if staging fails or is discarded, the next delta keyframe still captures
+        // every modified page (#1128).
+        let drained = self.dirty_pages()?;
+        self.dev.monitor_dirty_pages.extend(drained);
 
         let mut written = self.checkpoints.since.clone();
         for stretch in &self.checkpoints.tree.written {
@@ -534,16 +589,40 @@ impl Machine {
     }
 
     /// Commits a [`StagedInPlaceRestore`] prepared by
-    /// [`Machine::stage_restore_in_place`] into live guest RAM and vCPU state.
+    /// [`Machine::stage_restore_in_place`] into live guest RAM and vCPU state,
+    /// rolling back overwritten RAM, `origin`, `checkpoints`, and CPU/device
+    /// state if `apply_state` or `resume_records` fails (#1126).
     pub(crate) fn apply_staged_restore_in_place(
         &mut self,
         staged: StagedInPlaceRestore,
     ) -> Result<usize> {
+        self.validate_state(&staged.cpu, &staged.irqchips, &staged.devices)?;
         self.complete_pending_exit()?;
+        let (old_cpu, old_irqchips, old_devices) = self.state()?;
+        let old_monitor_dirty = self.dev.monitor_dirty_pages.clone();
         let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
         for physical in int3s {
             self.remove_int3(physical)?;
         }
+
+        // Snapshot only the O(dirty) pages about to be overwritten so a
+        // hypervisor failure in `apply_state` rolls back guest RAM cleanly (#1126).
+        let mut saved_zero_bytes = vec![0u8; staged.zero_pages.len() * PAGE_SIZE];
+        let mut saved_read_bytes = vec![0u8; staged.read_pages.len() * PAGE_SIZE];
+        {
+            let ram = self.dev.ram.as_slice();
+            for (i, &page) in staged.zero_pages.iter().enumerate() {
+                let at = page as usize * PAGE_SIZE;
+                saved_zero_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]
+                    .copy_from_slice(&ram[at..at + PAGE_SIZE]);
+            }
+            for (i, &page) in staged.read_pages.iter().enumerate() {
+                let at = page as usize * PAGE_SIZE;
+                saved_read_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]
+                    .copy_from_slice(&ram[at..at + PAGE_SIZE]);
+            }
+        }
+
         self.dev.monitor_dirty_pages.clear();
         for &page in &staged.zero_pages {
             self.dev.ram.mark_page(page as usize);
@@ -561,13 +640,31 @@ impl Machine {
             let src = i * PAGE_SIZE;
             ram[at..at + PAGE_SIZE].copy_from_slice(&staged.staged_bytes[src..src + PAGE_SIZE]);
         }
-        self.origin = Origin::Restored(staged.new_origin);
 
-        // The checkpoints were over the old origin; the dirty log was already
-        // drained above and no vCPU execution occurred while restoring pages.
-        self.checkpoints = Checkpoints::default();
-        self.apply_state(&staged.cpu, &staged.irqchips, &staged.devices)?;
-        self.resume_records(&staged.trace, staged.devices.step)?;
+        let old_origin = std::mem::replace(&mut self.origin, Origin::Restored(staged.new_origin));
+        let old_checkpoints = std::mem::take(&mut self.checkpoints);
+
+        let apply_res = self
+            .apply_state(&staged.cpu, &staged.irqchips, &staged.devices)
+            .and_then(|()| self.resume_records(&staged.trace, staged.devices.step));
+        if let Err(e) = apply_res {
+            let ram = self.dev.ram.as_mut_slice();
+            for (i, &page) in staged.zero_pages.iter().enumerate() {
+                let at = page as usize * PAGE_SIZE;
+                ram[at..at + PAGE_SIZE]
+                    .copy_from_slice(&saved_zero_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
+            }
+            for (i, &page) in staged.read_pages.iter().enumerate() {
+                let at = page as usize * PAGE_SIZE;
+                ram[at..at + PAGE_SIZE]
+                    .copy_from_slice(&saved_read_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
+            }
+            self.origin = old_origin;
+            self.checkpoints = old_checkpoints;
+            let _ = self.apply_state(&old_cpu, &old_irqchips, &old_devices);
+            self.dev.monitor_dirty_pages = old_monitor_dirty;
+            return Err(e);
+        }
         Ok(staged.rewritten)
     }
 

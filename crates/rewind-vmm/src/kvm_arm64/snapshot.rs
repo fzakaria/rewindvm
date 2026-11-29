@@ -477,6 +477,18 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn validate_state(
+        &self,
+        cpu: &CpuState,
+        _irqchips: &[Vec<u8>],
+        _devices: &DeviceState,
+    ) -> Result<()> {
+        if cpu.regs.is_empty() {
+            bail!("ARM64 KVM keyframe holds no CPU registers");
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_state(
         &mut self,
         cpu: &CpuState,

@@ -361,15 +361,22 @@ pub(crate) fn alive(pid: u32) -> bool {
 /// holds the home alone, so no process is packing or importing here now;
 /// a leftover whose process id is alive, as another program's by now,
 /// waits for a later collection.
-/// Parses the writer PID from an exact generated spill filename of the form
-/// `rewind-{xfer,disk,base}-<pid>-<seq>.bin` where `<pid>` and `<seq>` are
-/// strictly ASCII decimal integers. Rejects any unrelated user filename (#1069).
-fn parse_spill_temp_pid(name: &str) -> Option<u32> {
-    let rest = name
-        .strip_prefix("rewind-xfer-")
-        .or_else(|| name.strip_prefix("rewind-disk-"))
-        .or_else(|| name.strip_prefix("rewind-base-"))?;
-    let stem = rest.strip_suffix(".bin")?;
+/// Parses the writer PID from an exact generated spill entry of the form
+/// `rewind-{xfer,disk,base}-<pid>-<seq>.bin` (regular file) or
+/// `rewind-xfer-<pid>-<seq>.d` (private transfer dir) where `<pid>` and `<seq>`
+/// are strictly ASCII decimal integers. Rejects any unrelated user entry (#1069).
+fn parse_spill_temp_pid(name: &str, is_dir: bool) -> Option<u32> {
+    let (rest, suffix) = if is_dir {
+        (name.strip_prefix("rewind-xfer-")?, ".d")
+    } else {
+        (
+            name.strip_prefix("rewind-xfer-")
+                .or_else(|| name.strip_prefix("rewind-disk-"))
+                .or_else(|| name.strip_prefix("rewind-base-"))?,
+            ".bin",
+        )
+    };
+    let stem = rest.strip_suffix(suffix)?;
     let (pid_str, seq_str) = stem.split_once('-')?;
     if pid_str.is_empty()
         || seq_str.is_empty()
@@ -471,23 +478,30 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
             for entry in entries {
                 let entry = entry?;
                 let path = entry.path();
-                if !entry.file_type()?.is_file() {
+                let ft = entry.file_type()?;
+                let is_dir = ft.is_dir();
+                if !ft.is_file() && !is_dir {
                     continue;
                 }
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if let Some(pid) = parse_spill_temp_pid(name)
+                if let Some(pid) = parse_spill_temp_pid(name, is_dir)
                     && !alive(pid)
                 {
-                    let meta = entry.metadata()?;
-                    if used_images.contains(&(meta.dev(), meta.ino())) {
-                        continue;
+                    if is_dir {
+                        let bytes = crate::home::bytes_under(&path);
+                        found.push(Leftover { path, bytes });
+                    } else {
+                        let meta = entry.metadata()?;
+                        if used_images.contains(&(meta.dev(), meta.ino())) {
+                            continue;
+                        }
+                        found.push(Leftover {
+                            path,
+                            bytes: meta.len(),
+                        });
                     }
-                    found.push(Leftover {
-                        path,
-                        bytes: meta.len(),
-                    });
                 }
             }
         }
@@ -1354,13 +1368,14 @@ mod tests {
         fs::write(&ckf_path, &orig_ckf).unwrap();
 
         // Damaging embedded manifest_json inside an exported snapshot (invalid
-        // JSON, missing `nodes`, or a typo in a required `spec` / `image` key)
-        // must fail closed (#859, #1012, #1068).
+        // JSON, missing `nodes`, typo in required `spec` / `image` key, or
+        // `disk_image_hash` without `disk_image`) must fail closed (#859, #1012, #1068, #1134).
         for bad_json in [
             "{not-json",
             "{}",
             r#"{"nodes":[{"spex":{"image":null}}]}"#,
             r#"{"nodes":[{"spec":{"imagx":null}}]}"#,
+            r#"{"nodes":[{"spec":{"image":null},"disk_imagx":"/tmp/x","disk_image_hash":"abc"}]}"#,
         ] {
             let mut bad_manifest_snap = exported.clone();
             bad_manifest_snap.manifest_json = bad_json.into();
@@ -1373,6 +1388,14 @@ mod tests {
                 "GC must fail closed when an exported snapshot has manifest_json={bad_json}"
             );
         }
+        // Trailing bytes on a keyframe/snapshot (e.g. damaged node count) must fail closed (#1135).
+        let mut trailing_snap = snap_bytes.clone();
+        trailing_snap.push(0x42);
+        fs::write(&exported_snap, &trailing_snap).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when an exported snapshot has trailing bytes"
+        );
         fs::write(&exported_snap, &snap_bytes).unwrap();
 
         // Interrupted dead-PID disk transfer/spill files and root-marker temp file
