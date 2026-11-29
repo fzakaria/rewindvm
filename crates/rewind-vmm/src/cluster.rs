@@ -36,6 +36,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::CheckpointId;
+use crate::coverage::{BuggifyConfig, Coverage};
 use crate::disk::{DiskCheckpoint, DiskFaultConfig};
 use crate::net::{
     DropReason, FaultAction, FaultKind, HidEvent, InFlightFrame, LinkOverride, NemesisConfig,
@@ -233,6 +234,10 @@ pub struct ClusterNodeKeyframe {
     pub reset_io_next: bool,
     pub disk: Option<crate::disk::DiskSnapshot>,
     pub pending_rx: Vec<InFlightFrame>,
+    /// Coverage of the node's earlier boots, which a crash wiped from its
+    /// region; see [`Cluster::coverage`].
+    #[serde(default)]
+    pub coverage_carry: Option<Box<Coverage>>,
 }
 
 /// Whole-cluster snapshot at a deterministic cluster point, sharing the same
@@ -802,6 +807,11 @@ enum WorkerReq {
         events: Vec<HidEvent>,
     },
     ReadFramebuffer,
+    ReadCoverage,
+    WriteCoverage {
+        offset: usize,
+        bytes: Vec<u8>,
+    },
     KeyframeDirect {
         parent: Option<u64>,
         store_path: PathBuf,
@@ -861,6 +871,8 @@ enum WorkerResp {
     DiskStats(Option<crate::disk::DiskStats>),
     DiskSnapshot(Box<Result<Option<DiskSnapshotPayload>>>),
     Framebuffer(Box<Result<Option<FramebufferFrame>>>),
+    Coverage(Box<Result<Option<Vec<u8>>>>),
+    CoverageWritten(Result<()>),
     Checkpointed(Result<(Option<CheckpointId>, Option<usize>)>),
     Rewound(Result<(Option<NodeMeta>, usize)>),
     RamHash(Option<[u8; 32]>),
@@ -1193,6 +1205,20 @@ fn worker_loop(
                 };
                 WorkerResp::Framebuffer(Box::new(res))
             }
+            WorkerReq::ReadCoverage => {
+                let res = match machine.as_ref() {
+                    Some(m) => m.read_coverage_region(),
+                    None => Ok(None),
+                };
+                WorkerResp::Coverage(Box::new(res))
+            }
+            WorkerReq::WriteCoverage { offset, bytes } => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.write_coverage_region(offset, &bytes),
+                    None => Ok(()),
+                };
+                WorkerResp::CoverageWritten(res)
+            }
             WorkerReq::KeyframeDirect { parent, store_path } => {
                 let res = match machine.as_mut() {
                     Some(m) => store_cache.open(&store_path).and_then(|store| {
@@ -1499,6 +1525,11 @@ mod proc_worker {
             events: Vec<HidEvent>,
         },
         ReadFramebuffer,
+        ReadCoverage,
+        WriteCoverage {
+            offset: usize,
+            bytes: Vec<u8>,
+        },
         KeyframeDirect {
             parent: Option<u64>,
             store_path: PathBuf,
@@ -1553,6 +1584,8 @@ mod proc_worker {
         DiskStats(Option<crate::disk::DiskStats>),
         DiskSnapshot(Box<std::result::Result<Option<DiskSnapshotPayload>, String>>),
         Framebuffer(Box<std::result::Result<Option<FramebufferFrame>, String>>),
+        Coverage(Box<std::result::Result<Option<Vec<u8>>, String>>),
+        CoverageWritten(std::result::Result<(), String>),
         Checkpointed(std::result::Result<(Option<CheckpointId>, Option<usize>), String>),
         Rewound(std::result::Result<(Option<NodeMeta>, usize), String>),
         RamHash(Option<[u8; 32]>),
@@ -1683,6 +1716,12 @@ mod proc_worker {
                                     WireResp::Framebuffer(r) => WorkerResp::Framebuffer(Box::new(
                                         (*r).map_err(|e| anyhow!(e)),
                                     )),
+                                    WireResp::Coverage(r) => WorkerResp::Coverage(Box::new(
+                                        (*r).map_err(|e| anyhow!(e)),
+                                    )),
+                                    WireResp::CoverageWritten(r) => {
+                                        WorkerResp::CoverageWritten(r.map_err(|e| anyhow!(e)))
+                                    }
                                     WireResp::Checkpointed(r) => {
                                         WorkerResp::Checkpointed(r.map_err(|e| anyhow!(e)))
                                     }
@@ -1788,6 +1827,10 @@ mod proc_worker {
                 WorkerReq::SendInput { data } => WireReq::SendInput { data },
                 WorkerReq::SendHid { events } => WireReq::SendHid { events },
                 WorkerReq::ReadFramebuffer => WireReq::ReadFramebuffer,
+                WorkerReq::ReadCoverage => WireReq::ReadCoverage,
+                WorkerReq::WriteCoverage { offset, bytes } => {
+                    WireReq::WriteCoverage { offset, bytes }
+                }
                 WorkerReq::KeyframeDirect { parent, store_path } => {
                     WireReq::KeyframeDirect { parent, store_path }
                 }
@@ -2120,6 +2163,20 @@ mod proc_worker {
                         None => Ok(None),
                     };
                     WireResp::Framebuffer(Box::new(res.map_err(|e| format!("{e:#}"))))
+                }
+                WireReq::ReadCoverage => {
+                    let res = match machine.as_ref() {
+                        Some(m) => m.read_coverage_region(),
+                        None => Ok(None),
+                    };
+                    WireResp::Coverage(Box::new(res.map_err(|e| format!("{e:#}"))))
+                }
+                WireReq::WriteCoverage { offset, bytes } => {
+                    let res = match machine.as_mut() {
+                        Some(m) => m.write_coverage_region(offset, &bytes),
+                        None => Ok(()),
+                    };
+                    WireResp::CoverageWritten(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::KeyframeDirect { parent, store_path } => {
                     let res = match machine.as_mut() {
@@ -2466,7 +2523,7 @@ pub struct BranchConfig {
     /// Effective nemesis configuration for this branch (`None` disables nemesis).
     #[serde(default)]
     pub nemesis: Option<NemesisConfig>,
-    /// Whether `http://rewind/buggify/<name>` is enabled for this branch.
+    /// Whether BUGGIFY is on for this branch.
     #[serde(default)]
     pub buggify_enabled: bool,
     /// Optional directed link mutations (latency, jitter, drop, duplication).
@@ -2511,6 +2568,7 @@ struct NodeCheckpointState {
     reset_io_next: bool,
     last_stop: Option<Stop>,
     pending_rx: VecDeque<InFlightFrame>,
+    coverage_carry: Option<Box<Coverage>>,
     base_seed: u64,
 }
 
@@ -2561,6 +2619,10 @@ struct LiveNode {
     last_stop: Option<Stop>,
     /// Frames that arrived while the guest RX ring was full, before setup, or while paused.
     pending_rx: VecDeque<InFlightFrame>,
+    /// Coverage of the node's earlier boots: a crash takes the node's RAM,
+    /// coverage region included, so its counts are kept here and added to
+    /// what the next boot counts.
+    coverage_carry: Option<Box<Coverage>>,
 }
 
 /// Pure, path-independent conversion from cluster virtual time to local virtual
@@ -2825,6 +2887,7 @@ impl LiveNode {
     }
 
     fn crash(&mut self) -> Result<()> {
+        self.coverage_carry = self.coverage()?.map(Box::new);
         let steps = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if let Some(d) = &self.disk {
@@ -2857,6 +2920,81 @@ impl LiveNode {
         self.paused = false;
         self.pending_rx.clear();
         Ok(())
+    }
+
+    /// The node's coverage region's bytes, None when it has no live VM or
+    /// no region.
+    fn read_coverage_region(&self) -> Result<Option<Vec<u8>>> {
+        match &self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref() {
+                Some(m) => m.read_coverage_region(),
+                None => Ok(None),
+            },
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(None);
+                }
+                w.send(WorkerReq::ReadCoverage)?;
+                match w.recv()? {
+                    WorkerResp::Coverage(res) => *res,
+                    _ => bail!(
+                        "unexpected response to ReadCoverage from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Writes into the node's coverage region; nothing when it has no live
+    /// VM or no region.
+    fn write_coverage_region(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        if !self.cfg.config.coverage {
+            return Ok(());
+        }
+        match &mut self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref_mut() {
+                Some(m) => m.write_coverage_region(offset, bytes),
+                None => Ok(()),
+            },
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(());
+                }
+                w.send(WorkerReq::WriteCoverage {
+                    offset,
+                    bytes: bytes.to_vec(),
+                })?;
+                match w.recv()? {
+                    WorkerResp::CoverageWritten(res) => res,
+                    _ => bail!(
+                        "unexpected response to WriteCoverage from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The node's coverage over all its boots: its region now, with what
+    /// earlier boots counted before a crash took their RAM.
+    fn coverage(&self) -> Result<Option<Coverage>> {
+        let now = self
+            .read_coverage_region()?
+            .and_then(|bytes| Coverage::parse(&bytes));
+        Ok(match (now, &self.coverage_carry) {
+            (Some(mut now), Some(carry)) => {
+                now.absorb(carry);
+                Some(now)
+            }
+            (Some(now), None) => Some(now),
+            (None, carry) => carry.as_deref().cloned(),
+        })
+    }
+
+    /// Writes BUGGIFY's settings into the node's coverage region.
+    fn set_buggify(&mut self, cfg: &BuggifyConfig) -> Result<()> {
+        self.write_coverage_region(crate::coverage::HDR_BUGGIFY_ENABLED, &cfg.encode())
     }
 
     fn disk_stats(&self) -> Result<Option<crate::disk::DiskStats>> {
@@ -3435,6 +3573,7 @@ impl Cluster {
                     reset_io_next: false,
                     last_stop: None,
                     pending_rx: VecDeque::new(),
+                    coverage_carry: None,
                 });
             }
         } else {
@@ -3477,12 +3616,13 @@ impl Cluster {
                     reset_io_next: false,
                     last_stop: None,
                     pending_rx: VecDeque::new(),
+                    coverage_carry: None,
                 });
             }
         }
 
         let switch = NetSwitch::new(config.network.clone());
-        Ok(Cluster {
+        let mut cluster = Cluster {
             config,
             dirty_log,
             nodes,
@@ -3491,7 +3631,9 @@ impl Cluster {
             cluster_step: 0,
             min_skew_ns,
             checkpoints: Vec::new(),
-        })
+        };
+        cluster.push_buggify()?;
+        Ok(cluster)
     }
 
     /// Restores a cluster from a chain of [`ClusterKeyframe`]s (full first,
@@ -3596,6 +3738,7 @@ impl Cluster {
                     reset_io_next: last_nk.reset_io_next,
                     last_stop: None,
                     pending_rx: last_nk.pending_rx.iter().cloned().collect(),
+                    coverage_carry: last_nk.coverage_carry.clone(),
                 };
                 if last_nk.disk.is_some() {
                     live.restore_disk(last_nk.disk.clone(), pages)?;
@@ -3705,6 +3848,7 @@ impl Cluster {
                 reset_io_next: last_nk.reset_io_next,
                 last_stop: None,
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
+                coverage_carry: last_nk.coverage_carry.clone(),
             };
             if last_nk.disk.is_some() {
                 live.restore_disk(last_nk.disk.clone(), pages)?;
@@ -3783,6 +3927,7 @@ impl Cluster {
                 reset_io_next: node.reset_io_next,
                 last_stop: node.last_stop,
                 pending_rx: node.pending_rx.clone(),
+                coverage_carry: node.coverage_carry.clone(),
                 base_seed: node.cfg.base_seed,
             });
         }
@@ -3974,6 +4119,7 @@ impl Cluster {
             node.reset_io_next = ncp.reset_io_next;
             node.last_stop = ncp.last_stop;
             node.pending_rx = ncp.pending_rx.clone();
+            node.coverage_carry = ncp.coverage_carry.clone();
             node.cfg.base_seed = node_base_seeds[idx];
         }
 
@@ -3996,6 +4142,7 @@ impl Cluster {
                 b.buggify_enabled,
                 &b.link_overrides,
             );
+            self.push_buggify()?;
         }
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
@@ -5007,6 +5154,7 @@ impl Cluster {
             node.reset_io_next = last_nk.reset_io_next;
             node.last_stop = None;
             node.pending_rx = last_nk.pending_rx.iter().cloned().collect();
+            node.coverage_carry = last_nk.coverage_carry.clone();
             if let Some((_, local_staged)) = staged_disks[idx].take() {
                 node.commit_staged_disk(local_staged)?;
             }
@@ -5274,6 +5422,7 @@ impl Cluster {
                 reset_io_next: node.reset_io_next,
                 disk,
                 pending_rx: node.pending_rx.iter().cloned().collect(),
+                coverage_carry: node.coverage_carry.clone(),
             });
         }
         Ok(ClusterKeyframe {
@@ -5370,12 +5519,67 @@ impl Cluster {
         self.switch.buggify_enabled()
     }
 
-    pub fn buggify_sites(&self) -> &std::collections::BTreeMap<String, bool> {
-        self.switch.buggify_sites()
+    /// Every node's coverage over all its boots, read straight from guest
+    /// memory: no exit, nothing asked of a guest. None for a node without a
+    /// coverage region, or whose region holds nothing yet.
+    pub fn coverage(&self) -> Result<Vec<Option<Coverage>>> {
+        self.nodes.iter().map(LiveNode::coverage).collect()
     }
 
-    pub fn probes(&self) -> &std::collections::BTreeMap<String, u64> {
-        self.switch.probes()
+    /// The BUGGIFY sites the nodes drew, by name, with whether each is
+    /// active (on any node).
+    pub fn buggify_sites(&self) -> Result<std::collections::BTreeMap<String, bool>> {
+        let mut sites = std::collections::BTreeMap::new();
+        for cov in self.coverage()?.into_iter().flatten() {
+            for (name, active) in cov.buggify_sites() {
+                *sites.entry(name).or_insert(false) |= active;
+            }
+        }
+        Ok(sites)
+    }
+
+    /// The probes the nodes hit, by name, with their hits summed over the
+    /// nodes.
+    pub fn probes(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let mut probes = std::collections::BTreeMap::new();
+        for cov in self.coverage()?.into_iter().flatten() {
+            for (name, hits) in cov.probes() {
+                *probes.entry(name).or_insert(0) += hits;
+            }
+        }
+        Ok(probes)
+    }
+
+    /// Writes the switch's BUGGIFY settings into every live node's coverage
+    /// region, which the guests' BUGGIFY calls read.
+    fn push_buggify(&mut self) -> Result<()> {
+        let cfg = self.switch.buggify();
+        for node in &mut self.nodes {
+            node.set_buggify(&cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Forces the BUGGIFY site of name hash `hash` on or off on every node
+    /// whose guests have already called it, as an exploration's mutation
+    /// does. Returns how many nodes had the site.
+    pub fn force_buggify_site(&mut self, hash: u64, active: bool) -> Result<usize> {
+        let state = if active {
+            crate::coverage::STATE_ACTIVE
+        } else {
+            crate::coverage::STATE_INACTIVE
+        };
+        let mut forced = 0;
+        for node in &mut self.nodes {
+            let Some(region) = node.read_coverage_region()? else {
+                continue;
+            };
+            if let Some(off) = crate::coverage::site_offset(&region, hash) {
+                node.write_coverage_region(off + crate::coverage::SITE_STATE, &[state])?;
+                forced += 1;
+            }
+        }
+        Ok(forced)
     }
 
     pub fn node_outcomes(&self) -> Vec<ClusterNodeOutcome> {
@@ -6456,10 +6660,12 @@ impl Cluster {
                     self.nodes[idx].send_hid(events)?;
                 }
             }
+            FaultAction::Buggify => self.push_buggify()?,
             FaultAction::Restart(idx) => {
                 let boot_ns = at_ns.max(self.cluster_ns);
                 let min_skew_ns = self.min_skew_ns;
                 let dirty_log = self.dirty_log;
+                let buggify = self.switch.buggify();
                 if let Some(node) = self.nodes.get_mut(idx) {
                     node.boot_count += 1;
                     let mut cfg = node.cfg.config.clone();
@@ -6468,6 +6674,7 @@ impl Cluster {
                     cfg.epoch = cfg.epoch.saturating_add(boot_ns / 1_000_000_000);
                     let initial_local = (node.cfg.clock_skew_ns - min_skew_ns).max(0) as u64;
                     node.boot_fresh(cfg, dirty_log, boot_ns, initial_local)?;
+                    node.set_buggify(&buggify)?;
                     events.push(NetEvent::NodeRestart {
                         ns: boot_ns,
                         node: idx,

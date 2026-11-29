@@ -295,6 +295,14 @@ struct rewind_shared {
 	u32 blk_enabled;
 	u32 blk_pad;
 	u64 blk_sectors;
+	/*
+	 * The coverage region (/dev/rewind-cov): RAM the monitor keeps out of
+	 * the kernel's memory map, at cov_addr for cov_size bytes, or 0 when
+	 * the machine has none. Set during setup.
+	 */
+	u64 cov_addr;
+	u32 cov_size;
+	u32 cov_pad;
 };
 
 #define REWIND_PENDING_TIMER	BIT(0)
@@ -1801,6 +1809,40 @@ static struct miscdevice rewind_devices[] = {
 	{ MISC_DYNAMIC_MINOR, "rewind-console", &rewind_term_fops, .mode = 0600 },
 };
 
+/*
+ * /dev/rewind-cov: the coverage region. Every process that maps it shares
+ * the same pages, which code probes, BUGGIFY sites and sanitizer coverage
+ * counters write with plain stores, and which the monitor reads straight
+ * from guest memory. A write to it is no exit, so probing a program does not
+ * move a single step. The region is RAM, so a keyframe, a checkpoint and a
+ * fork carry it like the rest of the guest's memory. Only a shared mapping
+ * makes sense: a private copy would count where the monitor never looks.
+ */
+static int rewind_cov_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	u64 addr = READ_ONCE(rewind_shared.cov_addr);
+	u64 size = READ_ONCE(rewind_shared.cov_size);
+	u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	u64 len = vma->vm_end - vma->vm_start;
+
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	if (off >= size || len > size - off)
+		return -EINVAL;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return remap_pfn_range(vma, vma->vm_start, PHYS_PFN(addr + off), len,
+			       vma->vm_page_prot);
+}
+
+static const struct file_operations rewind_cov_fops = {
+	.owner	= THIS_MODULE,
+	.mmap	= rewind_cov_mmap,
+};
+
+static struct miscdevice rewind_cov_device = {
+	MISC_DYNAMIC_MINOR, "rewind-cov", &rewind_cov_fops, .mode = 0666,
+};
+
 #define REWIND_TTY_LINES	2
 #define REWIND_TTY_ROOM		65536
 
@@ -1934,6 +1976,15 @@ static int __init rewind_events_init(void)
 
 	if (READ_ONCE(rewind_shared.blk_enabled)) {
 		err = rewind_blk_init();
+		if (err)
+			return err;
+	}
+
+	BUILD_BUG_ON(offsetof(struct rewind_shared, cov_addr) != 3632);
+	BUILD_BUG_ON(offsetof(struct rewind_shared, cov_size) != 3640);
+	BUILD_BUG_ON(sizeof(struct rewind_shared) > PAGE_SIZE);
+	if (READ_ONCE(rewind_shared.cov_addr)) {
+		err = misc_register(&rewind_cov_device);
 		if (err)
 			return err;
 	}

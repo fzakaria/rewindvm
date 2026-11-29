@@ -1,0 +1,222 @@
+"""Probes and BUGGIFY inside a cluster VM: plain stores into ``/dev/rewind-cov``.
+
+The coverage region is RAM every process of a node maps shared. A probe
+counts a hit in it and BUGGIFY reads its settings from it, so neither makes
+an exit: neither moves a step, a schedule's perturbations, or costs more
+than a few dictionary lookups and stores, and both can go in hot loops::
+
+    from rewind.guest import buggify, probe
+
+    probe("recovery-complete")
+    if buggify("slow-commit"):
+        time.sleep(0.1)
+
+The layout is in ``crates/rewind-vmm/src/coverage.rs``, which the monitor
+reads it with; the numbers here must agree with it. Outside Rewind there is
+no ``/dev/rewind-cov``, ``probe`` does nothing and ``buggify`` is false.
+
+A guest switches tasks only where it makes an exit, and nothing here makes
+one, so a lookup or an insert into the region's table is never interleaved
+with another process's; a lock keeps this process's threads apart.
+
+Pure Python standard library, for guests with nothing else installed.
+"""
+
+from __future__ import annotations
+
+import mmap
+import os
+import struct
+import threading
+from typing import Dict, Optional
+
+DEVICE = "/dev/rewind-cov"
+SIZE = 128 << 10
+MAGIC = int.from_bytes(b"RCOV", "little")
+VERSION = 1
+BUGGIFY_ENABLED = 8
+BUGGIFY_ACTIVATE_PPM = 12
+BUGGIFY_FIRE_PPM = 16
+BUGGIFY_SEED = 24
+NAMES_USED = 32
+SITES_FULL = 36
+NAMES_FULL = 40
+SITES_OFFSET = 0x1000
+SITE_SIZE = 32
+SITES = 1024
+NAMES_OFFSET = 0x9000
+NAMES_LEN = 0x7000
+MAP_OFFSET = 0x10000
+SITE_NAME_OFF = 8
+SITE_NAME_LEN = 12
+SITE_KIND = 14
+SITE_STATE = 15
+SITE_CALLS = 16
+SITE_HITS = 24
+KIND_PROBE = 1
+KIND_BUGGIFY = 2
+STATE_UNDRAWN = 0
+STATE_INACTIVE = 1
+STATE_ACTIVE = 2
+NO_NAME = 0xFFFFFFFF
+_MASK = (1 << 64) - 1
+
+_U32 = struct.Struct("<I")
+_U64 = struct.Struct("<Q")
+
+
+def name_hash(name: str) -> int:
+    """A site's name hash: 64-bit FNV-1a of its UTF-8, with 0 moved to 1."""
+    h = 0xCBF29CE484222325
+    for b in name.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & _MASK
+    return h or 1
+
+
+def _draw(seed: int, h: int, call: int) -> int:
+    z = (seed ^ h ^ (call * 0x9E3779B97F4A7C15)) & _MASK
+    z = (z + 0x9E3779B97F4A7C15) & _MASK
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK
+    return z ^ (z >> 31)
+
+
+class _Region:
+    def __init__(self, m: mmap.mmap) -> None:
+        self.m = m
+        self.lock = threading.Lock()
+        # Site name -> (hash, table entry offset, or -1 where the table
+        # had no room).
+        self.sites: Dict[str, tuple] = {}
+
+    def u32(self, off: int) -> int:
+        return _U32.unpack_from(self.m, off)[0]
+
+    def u64(self, off: int) -> int:
+        return _U64.unpack_from(self.m, off)[0]
+
+    def set_u32(self, off: int, v: int) -> None:
+        _U32.pack_into(self.m, off, v & 0xFFFFFFFF)
+
+    def set_u64(self, off: int, v: int) -> None:
+        _U64.pack_into(self.m, off, v & _MASK)
+
+    def site(self, name: str, kind: int) -> tuple:
+        """The site's hash and entry offset, made if new and marked as of `kind`."""
+        cached = self.sites.get(name)
+        if cached is not None and cached[1] >= 0:
+            e = cached[1]
+            if not self.m[e + SITE_KIND] & kind:
+                self.m[e + SITE_KIND] |= kind
+            return cached
+        if cached is not None:
+            return cached
+        h = name_hash(name)
+        start = h % SITES
+        found = -1
+        for i in range(SITES):
+            e = SITES_OFFSET + ((start + i) % SITES) * SITE_SIZE
+            have = self.u64(e)
+            if have == 0:
+                self.set_u64(e, h)
+                self._store_name(e, name)
+                have = h
+            if have == h:
+                self.m[e + SITE_KIND] |= kind
+                found = e
+                break
+        if found < 0:
+            self.set_u32(SITES_FULL, self.u32(SITES_FULL) + 1)
+        self.sites[name] = (h, found)
+        return h, found
+
+    def _store_name(self, e: int, name: str) -> None:
+        raw = name.encode("utf-8")[:0xFFFF]
+        at = self.u32(NAMES_USED)
+        self.set_u32(NAMES_USED, at + len(raw))
+        if at <= NAMES_LEN and len(raw) <= NAMES_LEN - at:
+            self.m[NAMES_OFFSET + at : NAMES_OFFSET + at + len(raw)] = raw
+            off = at
+        else:
+            self.set_u32(NAMES_FULL, self.u32(NAMES_FULL) + 1)
+            off = NO_NAME
+        struct.pack_into("<H", self.m, e + SITE_NAME_LEN, len(raw))
+        self.set_u32(e + SITE_NAME_OFF, off)
+
+
+_region: Optional[_Region] = None
+_tried = False
+_init_lock = threading.Lock()
+
+
+def _get() -> Optional[_Region]:
+    global _region, _tried
+    if _tried:
+        return _region
+    with _init_lock:
+        if not _tried:
+            try:
+                fd = os.open(DEVICE, os.O_RDWR | os.O_CLOEXEC)
+            except OSError:
+                fd = -1
+            if fd >= 0:
+                try:
+                    m = mmap.mmap(fd, SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+                finally:
+                    os.close(fd)
+                if (
+                    _U32.unpack_from(m, 0)[0] == MAGIC
+                    and _U32.unpack_from(m, 4)[0] == VERSION
+                ):
+                    _region = _Region(m)
+                else:
+                    m.close()
+            _tried = True
+    return _region
+
+
+def probe(name: str) -> None:
+    """Counts a hit of the probe named `name` (``CODE_PROBE``). No exit."""
+    r = _get()
+    if r is None:
+        return
+    with r.lock:
+        h, e = r.site(name, KIND_PROBE)
+        if e >= 0:
+            r.set_u64(e + SITE_HITS, r.u64(e + SITE_HITS) + 1)
+        slot = MAP_OFFSET + (h >> 48)
+        c = r.m[slot]
+        if c != 0xFF:
+            r.m[slot] = c + 1
+
+
+def buggify(name: str, p: Optional[float] = None) -> bool:
+    """Whether the BUGGIFY site named `name` fires on this call. No exit.
+
+    False unless the exploring host turned BUGGIFY on. Then the site is
+    active in this branch or not, a draw of the branch's seed and the
+    site's name, and an active site fires on `p` (0 to 1) of its calls, or
+    on the host's default share (a quarter) when `p` is None.
+    """
+    r = _get()
+    if r is None:
+        return False
+    with r.lock:
+        if r.u32(BUGGIFY_ENABLED) == 0:
+            return False
+        h, e = r.site(name, KIND_BUGGIFY)
+        if e < 0:
+            return False
+        seed = r.u64(BUGGIFY_SEED)
+        state = r.m[e + SITE_STATE]
+        if state == STATE_UNDRAWN:
+            activate = r.u32(BUGGIFY_ACTIVATE_PPM)
+            state = STATE_ACTIVE if _draw(seed, h, 0) % 1_000_000 < activate else STATE_INACTIVE
+            r.m[e + SITE_STATE] = state
+        if state != STATE_ACTIVE:
+            return False
+        call = r.u64(e + SITE_CALLS) + 1
+        r.set_u64(e + SITE_CALLS, call)
+        ppm = r.u32(BUGGIFY_FIRE_PPM) if p is None else int(max(0.0, min(1.0, p)) * 1_000_000 + 0.5)
+        return _draw(seed, h, call) % 1_000_000 < ppm

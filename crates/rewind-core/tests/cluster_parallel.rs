@@ -558,7 +558,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
     // Restore `after-part` -> partition MUST still be active!
     session.restore(&snap_b).expect("restore snap_b");
     assert!(
-        !session.status().active_partitions.is_empty(),
+        !session.status().unwrap().active_partitions.is_empty(),
         "restoring snapshot taken immediately after partition must keep partition active"
     );
     session
@@ -581,7 +581,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
 
     // Restore `before-part` -> partition must be gone -> P2 succeeds!
     session.restore(&snap_a).expect("restore snap_a");
-    assert!(session.status().active_partitions.is_empty());
+    assert!(session.status().unwrap().active_partitions.is_empty());
     session
         .release_barrier("phase2", Some("cli"), 200, None, Vec::new())
         .expect("release phase2 ok");

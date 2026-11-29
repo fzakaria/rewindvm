@@ -1375,6 +1375,9 @@ pub fn prepare_cluster(
         cfg.disk_image_hash = disk_image_hash_bytes;
         cfg.disk_dir = Some(home.disks());
         cfg.nested_kvm = n.nested_kvm;
+        // Every cluster node has a coverage region: its probes, BUGGIFY
+        // sites and sanitizer counters are what exploration reads.
+        cfg.coverage = true;
 
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
         node_manifests.push(ClusterNodeManifest {
@@ -1568,6 +1571,9 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
         cfg.disk_image_hash = disk_image_hash;
         cfg.disk_dir = Some(home.disks());
         cfg.nested_kvm = n.nested_kvm;
+        // Every cluster node has a coverage region: its probes, BUGGIFY
+        // sites and sanitizer counters are what exploration reads.
+        cfg.coverage = true;
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
             config: cfg,
@@ -2476,8 +2482,8 @@ impl ClusterRun {
         });
         manifest.verdict = verdict;
         manifest.trace_hash = Some(hasher.finalize().to_hex().to_string());
-        manifest.probes = cluster.probes().clone();
-        manifest.buggify_sites = cluster.buggify_sites().clone();
+        manifest.probes = cluster.probes()?;
+        manifest.buggify_sites = cluster.buggify_sites()?;
 
         crate::image::write_atomic(
             &dir.join(CLUSTER_MANIFEST),

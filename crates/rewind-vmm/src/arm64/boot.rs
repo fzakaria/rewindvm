@@ -31,6 +31,8 @@ pub struct BootSpec<'a> {
     pub pmem_len: u64,
     pub extras_len: u64,
     pub fb: Option<crate::FramebufferConfig>,
+    /// Whether the coverage region is reserved below the framebuffer.
+    pub coverage: bool,
     /// Optional GICv3 region layout `(dist_base, dist_size, redist_base, redist_size)`
     /// for nested virtualization (EL2 + GICv3).
     pub gic: Option<(u64, u64, u64, u64)>,
@@ -90,15 +92,16 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         .checked_add(effective_size)
         .ok_or_else(|| anyhow::anyhow!("kernel size overflow"))?;
     let ram_len = ram.len() as u64;
-    let (usable_ram_len, framebuffer) = if let Some(fb) = spec.fb {
-        let (info, fb_off, alloc_size) = crate::framebuffer_layout(RAM_BASE, ram_len, fb)?;
-        (
-            fb_off,
-            Some((info.addr, alloc_size, info.width, info.height, info.stride)),
-        )
-    } else {
-        (ram_len, None)
-    };
+    // The top of RAM: the framebuffer, if the machine has a display, and
+    // the coverage region below it, both left out of the `/memory` node.
+    let top = crate::top_of_ram(RAM_BASE, ram_len, spec.fb, spec.coverage)?;
+    let usable_ram_len = top.usable_end;
+    let framebuffer = top
+        .fb
+        .map(|(info, _, alloc_size)| (info.addr, alloc_size, info.width, info.height, info.stride));
+    if let Some((_, off)) = top.coverage {
+        ram.write(off, &crate::coverage::boot_header())?;
+    }
     if kernel_end > usable_ram_len {
         bail!("kernel ({effective_size} bytes) does not fit in {usable_ram_len} bytes of RAM");
     }

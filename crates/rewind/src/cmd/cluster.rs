@@ -118,7 +118,7 @@ pub(crate) struct ClusterCommonArgs {
     /// Enable schedule-driven nemesis (random partitions, heals, node crashes & restarts).
     #[arg(long)]
     pub(crate) nemesis: bool,
-    /// Enable deterministic `http://rewind/buggify/<name>` fault injection.
+    /// Turn BUGGIFY on: guests' BUGGIFY sites fire, drawn from the seed.
     #[arg(long)]
     pub(crate) buggify: bool,
     /// Host wall-clock timeout in seconds.
@@ -170,7 +170,7 @@ pub(crate) struct ClusterCheckArgs {
     /// Enable schedule-driven nemesis on perturbed runs (schedule > 0).
     #[arg(long)]
     pub(crate) nemesis: bool,
-    /// Enable deterministic `http://rewind/buggify/<name>` on perturbed runs (schedule > 0).
+    /// Turn BUGGIFY on in perturbed runs (schedule > 0).
     #[arg(long)]
     pub(crate) buggify: bool,
     /// Parallel script executions across host cores.
@@ -221,7 +221,7 @@ pub(crate) struct ClusterExploreArgs {
     /// Enable schedule-driven nemesis across branches.
     #[arg(long)]
     pub(crate) nemesis: bool,
-    /// Enable deterministic `http://rewind/buggify/<name>` across branches.
+    /// Turn BUGGIFY on in every branch.
     #[arg(long)]
     pub(crate) buggify: bool,
     /// Override branch network jitter in milliseconds.

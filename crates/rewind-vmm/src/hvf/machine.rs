@@ -172,12 +172,7 @@ impl Machine {
         let interrupt = interrupt::Shared::new(vcpu.id());
         let dirty = DirtyTracker::new(ram.len(), dirty_log == DirtyLog::On);
 
-        let fb_region = config
-            .fb
-            .map(|fb| {
-                crate::framebuffer_layout(RAM_BASE, ram.len() as u64, fb).map(|(info, _, _)| info)
-            })
-            .transpose()?;
+        let top = crate::top_of_ram(RAM_BASE, ram.len() as u64, config.fb, config.coverage)?;
 
         Ok(Machine {
             vcpu,
@@ -202,7 +197,8 @@ impl Machine {
                 event_pending: false,
                 event_buffer: Vec::new(),
                 net_config: config.net,
-                fb_region,
+                fb_region: top.fb.map(|(info, _, _)| info),
+                cov_region: top.coverage.map(|(info, _)| info),
                 disk: crate::disk::VirtualDisk::from_config(
                     config.disk_mib,
                     config.disk_image.as_deref(),
@@ -256,33 +252,38 @@ impl Machine {
         Ok(m)
     }
 
+    /// What boot loads for a machine of `config` with these memory slots,
+    /// `kernel` its kernel's bytes. It takes the machine's fields rather
+    /// than the machine, so boot can write into the machine's RAM.
+    fn boot_spec<'a>(
+        config: &'a Config,
+        kernel: &'a [u8],
+        pmem: Option<&Mapping>,
+        extras: Option<&Mapping>,
+        gic: Option<(u64, u64, u64, u64)>,
+    ) -> BootSpec<'a> {
+        BootSpec {
+            kernel,
+            initrd: &config.initrd,
+            cmdline: &config.cmdline,
+            seed: config.seed,
+            pmem_len: pmem.map_or(0, |p| p.len() as u64),
+            extras_len: extras.map_or(0, |e| e.len() as u64),
+            fb: config.fb,
+            coverage: config.coverage,
+            gic,
+        }
+    }
+
     fn write_boot_ram(&mut self) -> Result<boot::BootAddresses> {
         let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
-        let spec = BootSpec {
-            kernel: &kernel,
-            initrd: &self.config.initrd,
-            cmdline: &self.config.cmdline,
-            seed: self.config.seed,
-            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
-            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
-            fb: self.config.fb,
-            gic: self.vm.gic_layout(),
-        };
+        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref(), self.vm.gic_layout());
         boot::load_into(&mut self.dev.ram, &spec)
     }
 
     pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
         let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
-        let spec = BootSpec {
-            kernel: &kernel,
-            initrd: &self.config.initrd,
-            cmdline: &self.config.cmdline,
-            seed: self.config.seed,
-            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
-            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
-            fb: self.config.fb,
-            gic: self.vm.gic_layout(),
-        };
+        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref(), self.vm.gic_layout());
         let mut target = crate::memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
         boot::load_into(&mut target, &spec)?;
         Ok(())
@@ -1159,6 +1160,7 @@ mod tests {
             disk_image_hash: None,
             disk_dir: None,
             nested_kvm: false,
+            coverage: false,
         }
     }
 

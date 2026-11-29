@@ -77,7 +77,7 @@ python3 examples/cluster/foundationdb_sim.py --scenario all --replay
 
 To exercise all six FoundationDB-inspired Rewind simulation primitives (clogging,
 pause/resume, dynamic clock faults, quiet/settle nemesis, fault-domain locality,
-and `http://rewind` `BUGGIFY` + `CODE_PROBE`) using only Python:
+and `BUGGIFY` + `CODE_PROBE`, plain stores into `/dev/rewind-cov`) using only Python:
 
 ```bash
 python3 examples/cluster/fdb_sim_primitives.py

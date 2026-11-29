@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: MIT
+//! Probes and BUGGIFY: plain stores into the coverage region,
+//! `/dev/rewind-cov`, which cost no exit at all, so they can go in hot
+//! loops. Its layout is in crates/rewind-vmm/src/coverage.rs, which the
+//! monitor reads it with; the numbers here must agree with it.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+const DEVICE: &str = "/dev/rewind-cov";
+const SIZE: usize = 128 << 10;
+const MAGIC: u32 = u32::from_le_bytes(*b"RCOV");
+const VERSION: u32 = 1;
+const BUGGIFY_ENABLED: usize = 8;
+const BUGGIFY_ACTIVATE_PPM: usize = 12;
+const BUGGIFY_FIRE_PPM: usize = 16;
+const BUGGIFY_SEED: usize = 24;
+const NAMES_USED: usize = 32;
+const SITES_FULL: usize = 36;
+const NAMES_FULL: usize = 40;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const SANCOV_MODULES: usize = 44;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const SANCOV_PARTIAL: usize = 48;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const SANCOV_LOST: usize = 56;
+const SITES_OFFSET: usize = 0x1000;
+const SITE_SIZE: usize = 32;
+const SITES: usize = 1024;
+const NAMES_OFFSET: usize = 0x9000;
+const NAMES_LEN: usize = 0x7000;
+const MAP_OFFSET: usize = 0x10000;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MAP_LEN: usize = 0x10000;
+const SITE_NAME_OFF: usize = 8;
+const SITE_NAME_LEN: usize = 12;
+const SITE_KIND: usize = 14;
+const SITE_STATE: usize = 15;
+const SITE_CALLS: usize = 16;
+const SITE_HITS: usize = 24;
+/// A site's kind, as its table entry and its `rewind_sites` record say.
+pub const KIND_PROBE: u8 = 1;
+pub const KIND_BUGGIFY: u8 = 2;
+const STATE_UNDRAWN: u8 = 0;
+const STATE_INACTIVE: u8 = 1;
+const STATE_ACTIVE: u8 = 2;
+const NO_NAME: u32 = u32::MAX;
+
+/// A site's name hash: 64-bit FNV-1a, with 0 moved to 1. A `const fn`, so
+/// the macros hash at compile time.
+pub const fn name_hash(name: &str) -> u64 {
+    let b = name.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < b.len() {
+        h ^= b[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// A site's record in the binary's `rewind_sites` section: its kind, its
+/// name and a NUL, so a host can list every site a program has from the
+/// binary alone.
+pub const fn site_record<const N: usize>(kind: u8, name: &str) -> [u8; N] {
+    let b = name.as_bytes();
+    assert!(N == b.len() + 2, "a site record is its kind, its name and a NUL");
+    let mut out = [0u8; N];
+    out[0] = kind;
+    let mut i = 0;
+    while i < b.len() {
+        out[i + 1] = b[i];
+        i += 1;
+    }
+    out
+}
+
+const fn draw(seed: u64, hash: u64, call: u64) -> u64 {
+    let mut z = seed ^ hash ^ call.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use std::ffi::{c_int, c_long, c_void};
+
+    pub const PROT_READ: c_int = 1;
+    pub const PROT_WRITE: c_int = 2;
+    pub const MAP_SHARED: c_int = 1;
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    pub const MAP_FIXED: c_int = 0x10;
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    pub const SC_PAGESIZE: c_int = 30;
+
+    unsafe extern "C" {
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            off: i64,
+        ) -> *mut c_void;
+        #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+        pub fn sysconf(name: c_int) -> c_long;
+    }
+
+    pub fn failed(p: *mut c_void) -> bool {
+        p as isize == -1
+    }
+}
+
+/// The mapped region; None outside Rewind.
+#[derive(Clone, Copy)]
+struct Region(*mut u8);
+
+// SAFETY: the region is shared memory every access to which is atomic.
+unsafe impl Send for Region {}
+unsafe impl Sync for Region {}
+
+impl Region {
+    fn at<T>(self, off: usize) -> &'static T {
+        // SAFETY: `off` is inside the 128 KiB mapping and aligned for `T`,
+        // which the layout's offsets are; the mapping lives as long as the
+        // process.
+        unsafe { &*self.0.add(off).cast::<T>() }
+    }
+
+    fn u32(self, off: usize) -> &'static AtomicU32 {
+        self.at(off)
+    }
+
+    fn u64(self, off: usize) -> &'static AtomicU64 {
+        self.at(off)
+    }
+
+    fn u8(self, off: usize) -> &'static AtomicU8 {
+        self.at(off)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_region() -> Option<Region> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(DEVICE)
+        .ok()?;
+    // SAFETY: a fresh shared mapping of the device, which aliases nothing
+    // in this process.
+    let p = unsafe {
+        sys::mmap(
+            std::ptr::null_mut(),
+            SIZE,
+            sys::PROT_READ | sys::PROT_WRITE,
+            sys::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if sys::failed(p) {
+        return None;
+    }
+    let region = Region(p.cast());
+    (region.u32(0).load(Ordering::Acquire) == MAGIC
+        && region.u32(4).load(Ordering::Acquire) == VERSION)
+        .then_some(region)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn map_region() -> Option<Region> {
+    None
+}
+
+fn region() -> Option<Region> {
+    static REGION: OnceLock<Option<Region>> = OnceLock::new();
+    *REGION.get_or_init(map_region)
+}
+
+/// A call site: its name, hash and kind, and its table entry once looked
+/// up. A null pointer means not looked up yet, and a pointer to the region
+/// itself that the table had no room.
+pub struct Site {
+    name: &'static str,
+    hash: u64,
+    kind: u8,
+    entry: AtomicPtr<u8>,
+}
+
+impl Site {
+    pub const fn new(name: &'static str, kind: u8) -> Site {
+        Site {
+            name,
+            hash: name_hash(name),
+            kind,
+            entry: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    fn entry(&self, r: Region) -> Option<usize> {
+        let mut e = self.entry.load(Ordering::Acquire);
+        if e.is_null() {
+            e = find(r, self.hash, self.name, self.kind).map_or(r.0, |off| {
+                // SAFETY: an offset inside the mapping.
+                unsafe { r.0.add(off) }
+            });
+            self.entry.store(e, Ordering::Release);
+        }
+        (e != r.0).then(|| e as usize - r.0 as usize)
+    }
+
+    /// Counts a hit of this probe.
+    pub fn probe(&self) {
+        let Some(r) = region() else {
+            return;
+        };
+        if let Some(e) = self.entry(r) {
+            r.u64(e + SITE_HITS).fetch_add(1, Ordering::Relaxed);
+        }
+        let counter = r.u8(MAP_OFFSET + (self.hash >> 48) as usize);
+        let c = counter.load(Ordering::Relaxed);
+        if c != u8::MAX {
+            counter.store(c + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this BUGGIFY site fires on this call: on `ppm` parts per
+    /// million of its calls, or the host's default chance when None.
+    pub fn buggify(&self, ppm: Option<u32>) -> bool {
+        let Some(r) = region() else {
+            return false;
+        };
+        if r.u32(BUGGIFY_ENABLED).load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let Some(e) = self.entry(r) else {
+            return false;
+        };
+        let seed = r.u64(BUGGIFY_SEED).load(Ordering::Relaxed);
+        let state = r.u8(e + SITE_STATE);
+        let mut s = state.load(Ordering::Acquire);
+        if s == STATE_UNDRAWN {
+            let activate = r.u32(BUGGIFY_ACTIVATE_PPM).load(Ordering::Relaxed);
+            let drawn = if draw(seed, self.hash, 0) % 1_000_000 < u64::from(activate) {
+                STATE_ACTIVE
+            } else {
+                STATE_INACTIVE
+            };
+            s = match state.compare_exchange(STATE_UNDRAWN, drawn, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => drawn,
+                Err(now) => now,
+            };
+        }
+        if s != STATE_ACTIVE {
+            return false;
+        }
+        let call = r.u64(e + SITE_CALLS).fetch_add(1, Ordering::Relaxed) + 1;
+        let ppm = ppm.unwrap_or_else(|| r.u32(BUGGIFY_FIRE_PPM).load(Ordering::Relaxed));
+        draw(seed, self.hash, call) % 1_000_000 < u64::from(ppm)
+    }
+}
+
+/// The offset of the table entry for `hash`, made if new and marked as of
+/// `kind`; None when the table is full.
+fn find(r: Region, hash: u64, name: &str, kind: u8) -> Option<usize> {
+    let start = (hash as usize) % SITES;
+    for i in 0..SITES {
+        let e = SITES_OFFSET + ((start + i) % SITES) * SITE_SIZE;
+        let slot = r.u64(e);
+        let mut h = slot.load(Ordering::Acquire);
+        if h == 0 {
+            match slot.compare_exchange(0, hash, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => store_name(r, e, name),
+                Err(now) => h = now,
+            }
+        }
+        if h == 0 || h == hash {
+            r.u8(e + SITE_KIND).fetch_or(kind, Ordering::Relaxed);
+            return Some(e);
+        }
+    }
+    r.u32(SITES_FULL).fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+fn store_name(r: Region, e: usize, name: &str) {
+    let len = name.len().min(0xffff);
+    let at = r.u32(NAMES_USED).fetch_add(len as u32, Ordering::Relaxed) as usize;
+    let off = if at <= NAMES_LEN && len <= NAMES_LEN - at {
+        for (i, b) in name.as_bytes()[..len].iter().enumerate() {
+            r.u8(NAMES_OFFSET + at + i).store(*b, Ordering::Relaxed);
+        }
+        at as u32
+    } else {
+        r.u32(NAMES_FULL).fetch_add(1, Ordering::Relaxed);
+        NO_NAME
+    };
+    let len16 = len as u16;
+    r.u8(e + SITE_NAME_LEN).store(len16 as u8, Ordering::Relaxed);
+    r.u8(e + SITE_NAME_LEN + 1).store((len16 >> 8) as u8, Ordering::Relaxed);
+    r.u32(e + SITE_NAME_OFF).store(off, Ordering::Release);
+}
+
+/// `probe!("id")`: counts a hit of the probe named `id`, a string literal.
+/// No exit.
+#[macro_export]
+macro_rules! probe {
+    ($id:literal $(,)?) => {{
+        #[unsafe(link_section = "rewind_sites")]
+        #[used]
+        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_PROBE, $id);
+        static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_PROBE);
+        SITE.probe()
+    }};
+}
+
+/// `buggify!("id")` or `buggify!("id", p)`: whether the BUGGIFY site named
+/// `id` fires here, with the host's default chance or on `p` (0 to 1) of
+/// its calls. False unless the exploring host turned BUGGIFY on. No exit.
+#[macro_export]
+macro_rules! buggify {
+    ($id:literal $(,)?) => {{
+        #[unsafe(link_section = "rewind_sites")]
+        #[used]
+        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
+        static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
+        SITE.buggify(::std::option::Option::None)
+    }};
+    ($id:literal, $p:expr $(,)?) => {{
+        #[unsafe(link_section = "rewind_sites")]
+        #[used]
+        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
+        static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
+        SITE.buggify(::std::option::Option::Some((($p) * 1_000_000.0 + 0.5) as u32))
+    }};
+}
+
+/// Sanitizer coverage into the counter map, with the `sancov` feature: a
+/// program built with rustc's inline 8-bit edge counters
+/// (`-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3
+/// -Cllvm-args=-sanitizer-coverage-inline-8bit-counters
+/// -Cllvm-args=-sanitizer-coverage-pc-table`, and
+/// `-Clink-arg=-Wl,-T,sdk/c/rewind-cov.ld`) counts every edge in the region,
+/// as sdk/c/rewind-cov.c does for C.
+#[cfg(all(feature = "sancov", target_os = "linux"))]
+mod sancov {
+    use super::*;
+
+    /// # Safety
+    ///
+    /// Called by the compiler's start-up code with the bounds of the
+    /// binary's counter section, nothing else.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
+        use std::os::fd::AsRawFd;
+        if start >= stop {
+            return;
+        }
+        let Some(r) = region() else {
+            return;
+        };
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(DEVICE) else {
+            return;
+        };
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { sys::sysconf(sys::SC_PAGESIZE) } as usize;
+        let (start, stop) = (start as usize, stop as usize);
+        let first = start.next_multiple_of(page);
+        let last = stop & !(page - 1);
+        let chunks = MAP_LEN / page;
+        let mut lost = (stop - start) as u64;
+        if first < last {
+            lost = ((first - start) + (stop - last)) as u64;
+            let mut at = first;
+            while at < last {
+                let chunk = ((at - first) / page) % chunks;
+                let len = ((chunks - chunk) * page).min(last - at);
+                // SAFETY: the pages hold only the counters, which the
+                // compiler reads and writes through this address alone.
+                let p = unsafe {
+                    sys::mmap(
+                        at as *mut _,
+                        len,
+                        sys::PROT_READ | sys::PROT_WRITE,
+                        sys::MAP_SHARED | sys::MAP_FIXED,
+                        file.as_raw_fd(),
+                        (MAP_OFFSET + chunk * page) as i64,
+                    )
+                };
+                if sys::failed(p) {
+                    lost += (last - at) as u64;
+                    break;
+                }
+                at += len;
+            }
+        }
+        r.u32(SANCOV_MODULES).fetch_add(1, Ordering::Relaxed);
+        if lost > 0 {
+            r.u32(SANCOV_PARTIAL).fetch_add(1, Ordering::Relaxed);
+            r.u64(SANCOV_LOST).fetch_add(lost, Ordering::Relaxed);
+        }
+    }
+
+    /// The pc-table stays in the binary, for naming edges offline.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __sanitizer_cov_pcs_init(_beg: *const usize, _end: *const usize) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hash and the draw are the monitor's
+    /// (crates/rewind-vmm/src/coverage.rs pins the same values).
+    #[test]
+    fn hash_matches_the_monitor() {
+        assert_eq!(name_hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(name_hash("a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn a_site_record_is_kind_name_nul() {
+        let r: [u8; 5] = site_record(KIND_PROBE, "abc");
+        assert_eq!(r, [1, b'a', b'b', b'c', 0]);
+    }
+
+    /// Outside Rewind every call does nothing.
+    #[test]
+    fn outside_rewind_nothing_fires() {
+        crate::probe!("unit-test-probe");
+        assert!(!crate::buggify!("unit-test-site"));
+        assert!(!crate::buggify!("unit-test-site-p", 1.0));
+    }
+}
