@@ -423,13 +423,16 @@ struct WarmCluster {
     cluster: Cluster,
     root: ClusterCheckpointId,
     root_ns: u64,
+    /// Monotonic VM generation per node at `self.root` so `keep_fork` skips
+    /// fork-checkpoint caching whenever any node has rebooted since the root.
+    root_vm_gens: Vec<u64>,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
     /// Checkpoints at the moments runs forked their parents, the most
     /// recently used last: a run forking a parent where an earlier run on
     /// this worker forked it starts from there instead of replaying the
     /// parent from the root.
-    forks: Vec<Fork>,
+    forks: ForkCache<ClusterCheckpointId>,
     /// Tracks whether any guest has registered sancov edge counters.
     sancov_sampling: SancovSampling,
 }
@@ -441,12 +444,66 @@ const KEPT_FORKS: usize = 32;
 /// A run's state at the moment its last step forks it: the cluster's, and
 /// what the run had seen by then, so a run started from it is the run a
 /// replay from the root would be.
-struct Fork {
+struct Fork<C> {
     /// The steps before the fork and its moment, hashed.
     key: u64,
-    checkpoint: ClusterCheckpointId,
+    checkpoint: C,
     observer: InMemoryJudgeObserver,
     sampler: Sampler,
+}
+
+/// LRU cache of fork checkpoints that preserves transactional ownership:
+/// cache-hit rewind and eviction release run BEFORE mutating the cache list
+/// so a failure never orphans a live checkpoint (#1353).
+struct ForkCache<C> {
+    entries: Vec<Fork<C>>,
+}
+
+impl<C> Default for ForkCache<C> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<C: Copy> ForkCache<C> {
+    fn position(&self, key: u64) -> Option<usize> {
+        self.entries.iter().position(|f| f.key == key)
+    }
+
+    /// Rewinds to `entries[idx]` BEFORE moving it to the MRU position so a
+    /// failed rewind never removes or orphans the entry (#1353).
+    fn rewind_hit<T>(
+        &mut self,
+        idx: usize,
+        rewind: impl FnOnce(C) -> Result<T>,
+    ) -> Result<(T, InMemoryJudgeObserver, Sampler)> {
+        let cp = self.entries[idx].checkpoint;
+        let out = rewind(cp)?;
+        let fork = self.entries.remove(idx);
+        let (observer, sampler) = (fork.observer.clone(), fork.sampler.clone());
+        self.entries.push(fork);
+        Ok((out, observer, sampler))
+    }
+
+    /// Inserts `fork` as MRU and, when above `max_kept`, releases the LRU
+    /// checkpoint BEFORE removing `entries[0]` so a failed release never
+    /// orphans the evicted entry (#1353).
+    fn insert_and_evict(
+        &mut self,
+        fork: Fork<C>,
+        max_kept: usize,
+        release: impl FnOnce(C) -> Result<()>,
+    ) -> Result<()> {
+        self.entries.push(fork);
+        if self.entries.len() > max_kept {
+            let old_cp = self.entries[0].checkpoint;
+            release(old_cp)?;
+            self.entries.remove(0);
+        }
+        Ok(())
+    }
 }
 
 /// The key of the state a run reaches when it has run `steps` but the last,
@@ -473,7 +530,7 @@ impl WarmCluster {
             .collect::<Result<_>>()
             .context("decoding explore branch config")?;
         let key = fork_key(raw_steps).filter(|_| steps.len() > 1);
-        let kept = key.and_then(|k| self.forks.iter().position(|f| f.key == k));
+        let kept = key.and_then(|k| self.forks.position(k));
 
         let started = Instant::now();
         let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
@@ -482,10 +539,8 @@ impl WarmCluster {
             Some(i) => {
                 // Start where an earlier run forked the same parent, and
                 // keep the fork the most recently used.
-                let fork = self.forks.remove(i);
-                let stats = self.cluster.rewind(fork.checkpoint)?;
-                let (observer, sampler) = (fork.observer.clone(), fork.sampler.clone());
-                self.forks.push(fork);
+                let cluster = &mut self.cluster;
+                let (stats, observer, sampler) = self.forks.rewind_hit(i, |cp| cluster.rewind(cp))?;
                 (stats, observer, sampler, &steps[steps.len() - 1..])
             }
             None => (
@@ -592,18 +647,21 @@ impl WarmCluster {
         observer: &InMemoryJudgeObserver,
         sampler: &Sampler,
     ) -> Result<()> {
+        // Skip fork-checkpoint caching when any node has rebooted since the
+        // warm root so cached forks never pin rebooted VM instances (#1348).
+        if self.cluster.node_vm_gens() != self.root_vm_gens {
+            return Ok(());
+        }
         let checkpoint = self.cluster.checkpoint()?;
-        self.forks.push(Fork {
+        let fork = Fork {
             key,
             checkpoint,
             observer: observer.clone(),
             sampler: sampler.clone(),
-        });
-        if self.forks.len() > KEPT_FORKS {
-            let old = self.forks.remove(0);
-            self.cluster.release_checkpoint(old.checkpoint)?;
-        }
-        Ok(())
+        };
+        let cluster = &mut self.cluster;
+        self.forks
+            .insert_and_evict(fork, KEPT_FORKS, |old| cluster.release_checkpoint(old))
     }
 }
 
@@ -662,14 +720,16 @@ pub fn run_explore_worker_stdio() -> Result<()> {
         }
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
+        let root_vm_gens = cluster.node_vm_gens();
         Ok((
             WarmCluster {
                 cluster,
                 root,
                 root_ns,
+                root_vm_gens,
                 node_meta,
                 stop_when,
-                forks: Vec::new(),
+                forks: ForkCache::default(),
                 sancov_sampling: SancovSampling::default(),
             },
             boot_started.elapsed().as_millis() as u64,
@@ -2568,5 +2628,54 @@ mod tests {
             assert!(median(&guided20) < 500, "{guided20:?}");
             assert!(median(&noisy100) < 500, "{noisy100:?}");
         }
+    }
+
+    /// Finding #1353: a failed rewind on a cache hit or a failed release on
+    /// eviction must NOT remove or orphan the cached `Fork` entry.
+    #[test]
+    fn fork_cache_preserves_entries_when_rewind_or_release_fails() {
+        let mk_fork = |key: u64, cp: u64| Fork {
+            key,
+            checkpoint: cp,
+            observer: InMemoryJudgeObserver::new(1),
+            sampler: Sampler::default(),
+        };
+        let mut cache: ForkCache<u64> = ForkCache::default();
+        cache
+            .insert_and_evict(mk_fork(10, 100), 2, |_| Ok(()))
+            .unwrap();
+        cache
+            .insert_and_evict(mk_fork(20, 200), 2, |_| Ok(()))
+            .unwrap();
+        assert_eq!(cache.entries.len(), 2);
+
+        // Failed cache-hit rewind must leave entry 0 in place (not removed).
+        let idx = cache.position(10).expect("key 10 present");
+        let err = cache.rewind_hit(idx, |_| -> Result<u64> { bail!("injected rewind failure") });
+        assert!(err.is_err());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.entries[0].key, 10);
+        assert_eq!(cache.entries[0].checkpoint, 100);
+        assert_eq!(cache.entries[1].key, 20);
+
+        // Subsequent retry succeeds and promotes key 10 to MRU.
+        let (val, _, _) = cache.rewind_hit(0, |cp| Ok(cp + 1)).unwrap();
+        assert_eq!(val, 101);
+        assert_eq!(cache.entries[0].key, 20);
+        assert_eq!(cache.entries[1].key, 10);
+
+        // Failed eviction release must NOT remove LRU entry (key 20, cp 200).
+        let mut seen_evict = None;
+        let err = cache.insert_and_evict(mk_fork(30, 300), 2, |old| {
+            seen_evict = Some(old);
+            bail!("injected release failure")
+        });
+        assert!(err.is_err());
+        assert_eq!(seen_evict, Some(200));
+        assert_eq!(
+            cache.entries.iter().map(|f| f.checkpoint).collect::<Vec<_>>(),
+            vec![200, 100, 300],
+            "LRU checkpoint 200 must remain tracked after failed release"
+        );
     }
 }

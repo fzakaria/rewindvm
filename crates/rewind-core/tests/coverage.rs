@@ -706,6 +706,147 @@ fn cached_fork_across_node_restart_restores_each_boot_and_releases_cleanly() {
     );
 }
 
+/// Finding #1348: sibling branches that both rewind to boot 1 and restart into
+/// boot 2 receive distinct monotonic `vm_gen`s so rewinding branch A while
+/// branch B is active restores branch A's exact CPU/RAM rather than B's.
+#[test]
+fn sibling_reboots_keep_distinct_vm_gens_across_rewind() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root_dir = TempDir::new("root-sibling-reboot");
+    build_program(
+        &root_dir.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("home-sibling-reboot");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root_dir.0, &["phases"]);
+
+    // Boot 1 (vm_gen 1): warm up and take `root_cp`.
+    assert_eq!(
+        c.run(&mut Noop, Some(20_000_000), None)
+            .expect("boot 1 warm")
+            .stop,
+        ClusterStop::Paused
+    );
+    assert_eq!(c.node_boot_count(0), 1);
+    assert_eq!(c.node_vm_gens(), vec![1]);
+    let root_cp = c.checkpoint().expect("root checkpoint");
+    let root_ram = c.ram_hashes().expect("root ram");
+
+    // Branch A: crash + restart into boot 2 (vm_gen 2), run 20ms, checkpoint A.
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Crash { node: 0 }, &mut Noop)
+        .expect("crash A");
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Restart { node: 0 }, &mut Noop)
+        .expect("restart A");
+    assert_eq!(c.node_boot_count(0), 2);
+    assert_eq!(c.node_vm_gens(), vec![2]);
+    let branch_a = BranchConfig {
+        seed: 101,
+        ..Default::default()
+    };
+    c.branch_in_place(&branch_a).expect("branch A");
+    assert_eq!(
+        c.run(&mut Noop, Some(c.cluster_ns() + 20_000_000), None)
+            .expect("run A")
+            .stop,
+        ClusterStop::Paused
+    );
+    let cp_a = c.checkpoint().expect("checkpoint A");
+    let ram_a = c.ram_hashes().expect("ram A");
+
+    // Rewind to root (boot 1, vm_gen 1), then Branch B: crash + restart into
+    // boot 2 (vm_gen 3!), run 30ms with a different seed, checkpoint B.
+    c.rewind(root_cp).expect("rewind to root");
+    assert_eq!(c.node_boot_count(0), 1);
+    assert_eq!(c.node_vm_gens(), vec![1]);
+    assert_eq!(c.ram_hashes().expect("root ram check"), root_ram);
+
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Crash { node: 0 }, &mut Noop)
+        .expect("crash B");
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Restart { node: 0 }, &mut Noop)
+        .expect("restart B");
+    assert_eq!(c.node_boot_count(0), 2);
+    assert_eq!(c.node_vm_gens(), vec![3]);
+    let branch_b = BranchConfig {
+        seed: 202,
+        ..Default::default()
+    };
+    c.branch_in_place(&branch_b).expect("branch B");
+    assert_eq!(
+        c.run(&mut Noop, Some(c.cluster_ns() + 30_000_000), None)
+            .expect("run B")
+            .stop,
+        ClusterStop::Paused
+    );
+    let cp_b = c.checkpoint().expect("checkpoint B");
+    let ram_b = c.ram_hashes().expect("ram B");
+    assert_ne!(ram_a, ram_b, "sibling boots A and B must have distinct RAM");
+
+    // Rewind to A while B (same boot_count == 2!) is active: must restore A's
+    // exact vm_gen and RAM, NOT B's.
+    c.rewind(cp_a).expect("rewind to sibling A while B is active");
+    assert_eq!(c.node_boot_count(0), 2);
+    assert_eq!(c.node_vm_gens(), vec![2]);
+    assert_eq!(c.ram_hashes().expect("ram after rewind to A"), ram_a);
+
+    // Rewind back to B while A is active: must restore B's exact vm_gen and RAM.
+    c.rewind(cp_b).expect("rewind to sibling B while A is active");
+    assert_eq!(c.node_boot_count(0), 2);
+    assert_eq!(c.node_vm_gens(), vec![3]);
+    assert_eq!(c.ram_hashes().expect("ram after rewind to B"), ram_b);
+
+    // Return to root and release both sibling branches cleanly.
+    c.rewind(root_cp).expect("return to root");
+    c.release_checkpoint(cp_a).expect("release A");
+    c.release_checkpoint(cp_b).expect("release B");
+    assert!(c.rewind(cp_a).is_err());
+    assert!(c.rewind(cp_b).is_err());
+    c.rewind(root_cp).expect("root still rewindable");
+}
+
+/// Finding #1354: taking and releasing 500 checkpoints on a live KVM cluster
+/// keeps both cluster and machine checkpoint maps bounded at size 1 (root only)
+/// and permanently rejects released checkpoint IDs.
+#[test]
+fn sparse_checkpoint_tables_stay_bounded_over_500_cycles() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root_dir = TempDir::new("root-sparse-500");
+    build_program(
+        &root_dir.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("home-sparse-500");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root_dir.0, &["phases"]);
+    assert_eq!(
+        c.run(&mut Noop, Some(15_000_000), None)
+            .expect("warm up")
+            .stop,
+        ClusterStop::Paused
+    );
+    let root_cp = c.checkpoint().expect("root checkpoint");
+    let mut released = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let fork = c.checkpoint().expect("take fork");
+        c.rewind(root_cp).expect("rewind to root");
+        c.release_checkpoint(fork).expect("release fork");
+        released.push(fork);
+    }
+    assert_eq!(c.live_checkpoint_count(), 1);
+    assert_eq!(c.local_checkpoint_table_sizes(0), Some((1, 1, 0)));
+    for old in released {
+        assert!(c.rewind(old).is_err());
+        assert!(c.release_checkpoint(old).is_err());
+    }
+    c.rewind(root_cp).expect("root remains rewindable");
+}
+
 /// A program built with the C SDK names every site it has in its
 /// `rewind_sites` section, so the host can list them without running it.
 /// (Guest programs are Linux ELF; the host's compiler makes one only there.)

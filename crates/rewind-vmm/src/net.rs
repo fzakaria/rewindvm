@@ -272,7 +272,6 @@ pub struct InFlightFrame {
 /// Action the switch instructs the cluster coordinator to perform on a VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FaultAction {
-    Crash(usize),
     Restart(usize),
     Pause(usize),
     Resume(usize),
@@ -557,6 +556,11 @@ impl NetSwitch {
         for l in link_overrides {
             self.links.insert((l.from, l.to), l.clone());
         }
+    }
+
+    /// Current effective switch configuration (including any branch mutations).
+    pub fn config(&self) -> &NetSwitchConfig {
+        &self.config
     }
 
     /// Captures the switch's full state for a cluster keyframe.
@@ -1086,6 +1090,40 @@ impl NetSwitch {
     }
 
     /// Fires at most one due step-pinned interactive fault at
+    /// `(cluster_ns, cluster_step)`, running `on_crash` before committing a
+    /// `FaultKind::Crash` to switch state or emitting `NetEvent::NodeCrash`.
+    pub fn fire_next_pinned_fault_with<F, E>(
+        &mut self,
+        cluster_ns: u64,
+        cluster_step: u64,
+        events: &mut Vec<NetEvent>,
+        mut on_crash: F,
+    ) -> Result<Option<(u64, Vec<FaultAction>)>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        let Some(fault) = self.pinned_faults.get(self.next_pinned_fault_idx).cloned() else {
+            return Ok(None);
+        };
+        let Some(step) = fault.at_step else {
+            return Ok(None);
+        };
+        if cluster_step < step || cluster_ns < fault.at_ns {
+            return Ok(None);
+        }
+        let mut actions = Vec::new();
+        self.apply_fault(
+            fault.at_ns,
+            &fault.kind,
+            events,
+            &mut actions,
+            &mut on_crash,
+        )?;
+        self.next_pinned_fault_idx += 1;
+        Ok(Some((fault.at_ns, actions)))
+    }
+
+    /// Fires at most one due step-pinned interactive fault at
     /// `(cluster_ns, cluster_step)`, returning its timestamp and any VM actions.
     pub fn fire_next_pinned_fault(
         &mut self,
@@ -1093,24 +1131,24 @@ impl NetSwitch {
         cluster_step: u64,
         events: &mut Vec<NetEvent>,
     ) -> Option<(u64, Vec<FaultAction>)> {
-        let fault = self.pinned_faults.get(self.next_pinned_fault_idx)?.clone();
-        let step = fault.at_step?;
-        if cluster_step < step || cluster_ns < fault.at_ns {
-            return None;
-        }
-        self.next_pinned_fault_idx += 1;
-        let mut actions = Vec::new();
-        self.apply_fault(fault.at_ns, &fault.kind, events, &mut actions);
-        Some((fault.at_ns, actions))
+        let Ok(res) = self.fire_next_pinned_fault_with(cluster_ns, cluster_step, events, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        res
     }
 
     /// Fires all time-scheduled faults and nemesis ticks due at or before
-    /// `up_to_ns`, returning `(at_ns, FaultAction)` pairs for VM crash/restart.
-    pub fn fire_due_timed_faults(
+    /// `up_to_ns`, running `on_crash` before committing any `FaultKind::Crash`
+    /// to switch state or emitting `NetEvent::NodeCrash`.
+    pub fn fire_due_timed_faults_with<F, E>(
         &mut self,
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
-    ) -> Vec<(u64, FaultAction)> {
+        mut on_crash: F,
+    ) -> Result<Vec<(u64, FaultAction)>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
         let mut actions = Vec::new();
 
         // 1. Time-scheduled scripted faults
@@ -1118,9 +1156,15 @@ impl NetSwitch {
             if fault.at_ns > up_to_ns {
                 break;
             }
-            self.next_timed_fault_idx += 1;
             let mut fault_actions = Vec::new();
-            self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions);
+            self.apply_fault(
+                fault.at_ns,
+                &fault.kind,
+                events,
+                &mut fault_actions,
+                &mut on_crash,
+            )?;
+            self.next_timed_fault_idx += 1;
             for a in fault_actions {
                 actions.push((fault.at_ns, a));
             }
@@ -1137,12 +1181,13 @@ impl NetSwitch {
                     self.next_nemesis_ns = u64::MAX;
                     break;
                 }
-                self.next_nemesis_ns = t.saturating_add(tick);
                 if !self.config.fault_window.contains(&t) {
+                    self.next_nemesis_ns = t.saturating_add(tick);
                     continue;
                 }
                 let mut tick_actions = Vec::new();
-                self.run_nemesis_tick(t, &nem, events, &mut tick_actions);
+                self.run_nemesis_tick(t, &nem, events, &mut tick_actions, &mut on_crash)?;
+                self.next_nemesis_ns = t.saturating_add(tick);
                 for a in tick_actions {
                     actions.push((t, a));
                 }
@@ -1152,7 +1197,38 @@ impl NetSwitch {
             }
         }
 
-        actions
+        Ok(actions)
+    }
+
+    /// Fires all time-scheduled faults and nemesis ticks due at or before
+    /// `up_to_ns`, returning `(at_ns, FaultAction)` pairs for VM actions.
+    pub fn fire_due_timed_faults(
+        &mut self,
+        up_to_ns: u64,
+        events: &mut Vec<NetEvent>,
+    ) -> Vec<(u64, FaultAction)> {
+        let Ok(res) = self.fire_due_timed_faults_with(up_to_ns, events, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        res
+    }
+
+    /// Immediately applies an interactive fault at virtual time `at_ns`,
+    /// running `on_crash` before committing a `FaultKind::Crash` to switch
+    /// state or emitting `NetEvent::NodeCrash`.
+    pub fn apply_immediate_fault_with<F, E>(
+        &mut self,
+        at_ns: u64,
+        kind: &FaultKind,
+        events: &mut Vec<NetEvent>,
+        mut on_crash: F,
+    ) -> Result<Vec<FaultAction>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        let mut actions = Vec::new();
+        self.apply_fault(at_ns, kind, events, &mut actions, &mut on_crash)?;
+        Ok(actions)
     }
 
     /// Immediately applies an interactive fault at virtual time `at_ns`.
@@ -1162,18 +1238,23 @@ impl NetSwitch {
         kind: &FaultKind,
         events: &mut Vec<NetEvent>,
     ) -> Vec<FaultAction> {
-        let mut actions = Vec::new();
-        self.apply_fault(at_ns, kind, events, &mut actions);
-        actions
+        let Ok(res) = self.apply_immediate_fault_with(at_ns, kind, events, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        res
     }
 
-    fn apply_fault(
+    fn apply_fault<F, E>(
         &mut self,
         at_ns: u64,
         kind: &FaultKind,
         events: &mut Vec<NetEvent>,
         actions: &mut Vec<FaultAction>,
-    ) {
+        on_crash: &mut F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
         match kind {
             FaultKind::Partition { groups } => {
                 self.blocked.clear();
@@ -1363,7 +1444,9 @@ impl NetSwitch {
                 }
             }
             FaultKind::Crash { node } => {
-                if *node < self.config.node_count && self.crashed.insert(*node) {
+                if *node < self.config.node_count && !self.crashed.contains(node) {
+                    on_crash(*node)?;
+                    self.crashed.insert(*node);
                     self.paused.remove(node);
                     self.control.drop_node(*node);
                     self.stats.crashes += 1;
@@ -1371,7 +1454,6 @@ impl NetSwitch {
                         ns: at_ns,
                         node: *node,
                     });
-                    actions.push(FaultAction::Crash(*node));
                 }
             }
             FaultKind::Restart { node } => {
@@ -1486,15 +1568,20 @@ impl NetSwitch {
                 self.enqueue_control_frames(out.frames);
             }
         }
+        Ok(())
     }
 
-    fn run_nemesis_tick(
+    fn run_nemesis_tick<F, E>(
         &mut self,
         at_ns: u64,
         nem: &NemesisConfig,
         events: &mut Vec<NetEvent>,
         actions: &mut Vec<FaultAction>,
-    ) {
+        on_crash: &mut F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
         let seed = self.config.seed;
         // Partition or heal
         if self.blocked.is_empty() {
@@ -1515,14 +1602,15 @@ impl NetSwitch {
                         },
                         events,
                         actions,
-                    );
+                        on_crash,
+                    )?;
                 }
             }
         } else if nem.heal_prob_ppm > 0 {
             let draw =
                 (nemesis_draw(seed, at_ns, NEMESIS_HEAL_ROLL) % u64::from(PPM_SCALE)) as u32;
             if draw < nem.heal_prob_ppm {
-                self.apply_fault(at_ns, &FaultKind::Heal, events, actions);
+                self.apply_fault(at_ns, &FaultKind::Heal, events, actions, on_crash)?;
             }
         }
 
@@ -1548,8 +1636,14 @@ impl NetSwitch {
                     let pick = crashed_eligible[(nemesis_draw(seed, at_ns, NEMESIS_RESTART_PICK)
                         as usize)
                         % crashed_eligible.len()];
-                    self.apply_fault(at_ns, &FaultKind::Restart { node: pick }, events, actions);
-                    return;
+                    self.apply_fault(
+                        at_ns,
+                        &FaultKind::Restart { node: pick },
+                        events,
+                        actions,
+                        on_crash,
+                    )?;
+                    return Ok(());
                 }
             }
 
@@ -1563,7 +1657,13 @@ impl NetSwitch {
                     let pick = live_eligible[(nemesis_draw(seed, at_ns, NEMESIS_CRASH_PICK)
                         as usize)
                         % live_eligible.len()];
-                    self.apply_fault(at_ns, &FaultKind::Crash { node: pick }, events, actions);
+                    self.apply_fault(
+                        at_ns,
+                        &FaultKind::Crash { node: pick },
+                        events,
+                        actions,
+                        on_crash,
+                    )?;
                 }
             }
 
@@ -1586,7 +1686,8 @@ impl NetSwitch {
                         },
                         events,
                         actions,
-                    );
+                        on_crash,
+                    )?;
                 }
             }
 
@@ -1609,7 +1710,13 @@ impl NetSwitch {
                         let pick = paused_eligible[(nemesis_draw(seed, at_ns, NEMESIS_RESUME_PICK)
                             as usize)
                             % paused_eligible.len()];
-                        self.apply_fault(at_ns, &FaultKind::Resume { node: pick }, events, actions);
+                        self.apply_fault(
+                            at_ns,
+                            &FaultKind::Resume { node: pick },
+                            events,
+                            actions,
+                            on_crash,
+                        )?;
                     }
                 } else {
                     let unpaused_live: Vec<usize> = live_eligible
@@ -1630,12 +1737,14 @@ impl NetSwitch {
                                 &FaultKind::Pause { node: pick },
                                 events,
                                 actions,
-                            );
+                                on_crash,
+                            )?;
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 
