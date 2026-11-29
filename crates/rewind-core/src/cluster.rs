@@ -4089,4 +4089,84 @@ mod pcap_tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn manifest_disk_image_pair_validation_is_symmetric_across_gc_and_restore() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-manifest-pair-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::at(dir.join("home")).unwrap();
+        let kernel = dir.join("Image");
+        let initrd = dir.join("initrd");
+        let disk_img = dir.join("base.img");
+        fs::write(&kernel, b"fake-kernel").unwrap();
+        fs::write(&initrd, b"fake-initrd").unwrap();
+        fs::write(&disk_img, vec![0x5Au8; 4096]).unwrap();
+        let good_hash =
+            blake3::Hash::from(rewind_vmm::disk::hash_file(&disk_img).unwrap())
+                .to_hex()
+                .to_string();
+
+        let guest = Guest {
+            kernel,
+            initrd,
+            kernel_debug: None,
+        };
+        let spec_file: ClusterSpecFile = serde_json::from_str(
+            r#"{
+                "name": "pair-check",
+                "nodes": [
+                    { "name": "n1", "command": ["/bin/true"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let opts = ClusterRunOptions {
+            epoch: Some(1_700_000_000),
+            ..ClusterRunOptions::default()
+        };
+        let mut prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
+
+        // 1. Older manifests with neither `disk_image` nor `disk_image_hash` are valid.
+        prepared.manifest.nodes[0].disk_image = None;
+        prepared.manifest.nodes[0].disk_image_hash = None;
+        let json_none = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert!(extract_cluster_manifest_images(&json_none).is_ok());
+        assert!(config_from_manifest(&home, &prepared.manifest).is_ok());
+
+        // 2. Complete matching pair succeeds in both GC and restore.
+        prepared.manifest.nodes[0].disk_image = Some(disk_img.clone());
+        prepared.manifest.nodes[0].disk_image_hash = Some(good_hash.clone());
+        let json_both = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert_eq!(
+            extract_cluster_manifest_images(&json_both).unwrap(),
+            vec![disk_img.clone()]
+        );
+        assert!(config_from_manifest(&home, &prepared.manifest).is_ok());
+
+        // 3. `disk_image` without `disk_image_hash` fails in BOTH GC and restore (#1161).
+        prepared.manifest.nodes[0].disk_image = Some(disk_img.clone());
+        prepared.manifest.nodes[0].disk_image_hash = None;
+        let json_img_only = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert!(extract_cluster_manifest_images(&json_img_only).is_err());
+        assert!(config_from_manifest(&home, &prepared.manifest).is_err());
+
+        // 4. `disk_image_hash` without `disk_image` fails in BOTH GC and restore (#1161).
+        prepared.manifest.nodes[0].disk_image = None;
+        prepared.manifest.nodes[0].disk_image_hash = Some(good_hash.clone());
+        let json_hash_only = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert!(extract_cluster_manifest_images(&json_hash_only).is_err());
+        assert!(config_from_manifest(&home, &prepared.manifest).is_err());
+
+        // 5. Mutating the base image on disk causes restore to reject the manifest.
+        prepared.manifest.nodes[0].disk_image = Some(disk_img.clone());
+        prepared.manifest.nodes[0].disk_image_hash = Some(good_hash);
+        fs::write(&disk_img, vec![0xA5u8; 4096]).unwrap();
+        assert!(config_from_manifest(&home, &prepared.manifest).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

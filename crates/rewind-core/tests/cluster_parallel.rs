@@ -873,3 +873,341 @@ fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
     assert!(ok_exit.exited && ok_exit.exit_code == Some(0));
     assert!(ok_exit.deadlock.is_none());
 }
+
+#[derive(Default)]
+struct InMemPages {
+    pages: std::collections::HashMap<[u8; 32], Vec<u8>>,
+}
+
+impl rewind_vmm::snapshot::Pages for InMemPages {
+    fn put_all(&mut self, pages: &[&[u8]]) -> anyhow::Result<Vec<[u8; 32]>> {
+        let mut out = Vec::with_capacity(pages.len());
+        for &p in pages {
+            let h = *blake3::hash(p).as_bytes();
+            self.pages.entry(h).or_insert_with(|| p.to_vec());
+            out.push(h);
+        }
+        Ok(out)
+    }
+
+    fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> anyhow::Result<()> {
+        let data = self
+            .pages
+            .get(hash)
+            .ok_or_else(|| anyhow::anyhow!("missing test page"))?;
+        out.copy_from_slice(data);
+        Ok(())
+    }
+}
+
+struct FailingPutPages;
+
+impl rewind_vmm::snapshot::Pages for FailingPutPages {
+    fn put_all(&mut self, _pages: &[&[u8]]) -> anyhow::Result<Vec<[u8; 32]>> {
+        anyhow::bail!("injected put_all failure")
+    }
+
+    fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::bail!("injected get failure")
+    }
+}
+
+#[test]
+fn restore_in_place_failure_preserves_siblings_checkpoints_and_worker_sync() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("restore-rollback-2node");
+    let spec = ClusterSpecFile {
+        name: "rollback-2node".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![
+            node_spec("n0", "10.0.0.1", "service", "sleep 2; echo n0", 0, 0),
+            node_spec("n1", "10.0.0.2", "service", "sleep 2; echo n1", 0, 0),
+        ],
+    };
+    let opts = ClusterRunOptions {
+        seed: 7,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..ClusterRunOptions::default()
+    };
+    let mut prepared =
+        prepare_cluster(&tmp.home, &guest, &spec, PathBuf::from(".").as_path(), "{}", &opts)
+            .expect("prepare");
+    prepared.cluster_config.parallel = true;
+
+    let mut cluster =
+        Cluster::boot(prepared.cluster_config.clone(), DirtyLog::On).expect("boot 2-node");
+    let mut obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cluster.run(&mut obs, Some(150_000_000), None).expect("run 150ms");
+
+    let mut pages = InMemPages::default();
+    let kf0 = cluster
+        .keyframe(&mut pages, None, &[None, None])
+        .expect("kf0");
+
+    let _ = cluster
+        .run(&mut obs, Some(220_000_000), None)
+        .expect("run 220ms");
+    let cp = cluster.checkpoint().expect("checkpoint");
+    let pre_steps = [cluster.node_steps(0), cluster.node_steps(1)];
+    let pre_ns = cluster.cluster_ns();
+    let pre_hashes = cluster.ram_hashes().expect("pre ram hashes");
+    let traces = vec![Vec::new(), Vec::new()];
+
+    // Fault 1: Corrupt node 1's keyframe by zeroing all its non-zero pages
+    // (wiping the guest PV shared interface version) while node 0 is valid ->
+    // restore must fail atomically without moving node 0 (#1151).
+    let mut bad_iface = kf0.clone();
+    if let Some(nk) = bad_iface.nodes[1].keyframe.as_mut() {
+        nk.pages.clear();
+    }
+    assert!(
+        cluster
+            .restore_in_place(&[bad_iface], &pages, &traces)
+            .is_err(),
+        "corrupt sibling PV interface must fail restore_in_place"
+    );
+    assert_eq!(cluster.cluster_ns(), pre_ns);
+    assert_eq!([cluster.node_steps(0), cluster.node_steps(1)], pre_steps);
+    assert_eq!(cluster.ram_hashes().expect("post fault1 hashes"), pre_hashes);
+
+    // Fault 2: Missing page hash on node 1 -> restore fails, siblings untouched.
+    let mut bad_page = kf0.clone();
+    if let Some(nk) = bad_page.nodes[1].keyframe.as_mut() {
+        nk.pages.push((0, [0xEEu8; 32]));
+    }
+    assert!(
+        cluster
+            .restore_in_place(&[bad_page], &pages, &traces)
+            .is_err(),
+        "missing sibling page must fail restore_in_place"
+    );
+    assert_eq!(cluster.cluster_ns(), pre_ns);
+    assert_eq!([cluster.node_steps(0), cluster.node_steps(1)], pre_steps);
+    assert_eq!(cluster.ram_hashes().expect("post fault2 hashes"), pre_hashes);
+
+    // Fault 3: Failing Pages::put_all in Cluster::keyframe must drain ALL
+    // workers so the next IPC call does not read a stale reply (#1164).
+    let mut bad_pages = FailingPutPages;
+    assert!(cluster.keyframe(&mut bad_pages, None, &[None, None]).is_err());
+    assert_eq!(cluster.ram_hashes().expect("post keyframe-err hashes"), pre_hashes);
+
+    // Pre-failure checkpoint still rewinds cleanly without panicking.
+    let _ = cluster.rewind(cp).expect("rewind after failed restores");
+    assert_eq!([cluster.node_steps(0), cluster.node_steps(1)], pre_steps);
+
+    // Valid restore_in_place succeeds and invalidates pre-restore checkpoints
+    // so rewinding `cp` returns a clean Err instead of panicking (#1163).
+    let _ = cluster
+        .restore_in_place(std::slice::from_ref(&kf0), &pages, &traces)
+        .expect("valid restore_in_place");
+    assert!(
+        cluster.rewind(cp).is_err(),
+        "pre-restore checkpoint must be invalidated after restore_in_place"
+    );
+    let cp2 = cluster.checkpoint().expect("post-restore checkpoint");
+    assert_ne!(cp2, cp);
+    let _ = cluster.rewind(cp2).expect("new checkpoint rewinds cleanly");
+
+    // Fresh Cluster::restore with a diskless keyframe must NOT attach a boot-
+    // time configured disk (#1159).
+    let mut cfg_with_disk = prepared.cluster_config.clone();
+    cfg_with_disk.nodes[0].config.disk_mib = Some(4);
+    let restored_diskless =
+        Cluster::restore(cfg_with_disk, &[kf0], &pages, &traces, DirtyLog::On)
+            .expect("restore diskless over disk config");
+    assert!(
+        restored_diskless
+            .node_disk_stats(0)
+            .expect("disk stats")
+            .is_none(),
+        "diskless snapshot must not attach boot-time disk (#1159)"
+    );
+}
+
+#[test]
+fn local_full_restore_failure_preserves_vm_and_checkpoints() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("local-full-restore-rollback");
+    let spec = ClusterSpecFile {
+        name: "local-rollback".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo n0", 0, 0)],
+    };
+    let opts = ClusterRunOptions {
+        seed: 11,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..ClusterRunOptions::default()
+    };
+    let mut prepared =
+        prepare_cluster(&tmp.home, &guest, &spec, PathBuf::from(".").as_path(), "{}", &opts)
+            .expect("prepare");
+    prepared.cluster_config.parallel = false;
+
+    let mut cluster =
+        Cluster::boot(prepared.cluster_config, DirtyLog::On).expect("boot 1-node local");
+    let mut obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let _ = cluster.run(&mut obs, Some(150_000_000), None).expect("run 150ms");
+
+    let mut pages = InMemPages::default();
+    let kf0 = cluster.keyframe(&mut pages, None, &[None]).expect("kf0");
+    let _ = cluster
+        .run(&mut obs, Some(220_000_000), None)
+        .expect("run 220ms");
+    let cp = cluster.checkpoint().expect("checkpoint");
+    let pre_steps = cluster.node_steps(0);
+    let pre_hashes = cluster.ram_hashes().expect("pre hashes");
+    let traces = vec![Vec::new()];
+
+    // Force the local Full-restore path by bumping `boot_count` on a corrupt
+    // target (zeroed PV shared page) -> must fail without destroying the local
+    // VM or losing its checkpoint tree (#1152, #1153).
+    let mut bad_full = kf0.clone();
+    bad_full.nodes[0].boot_count += 1;
+    if let Some(nk) = bad_full.nodes[0].keyframe.as_mut() {
+        nk.pages.clear();
+    }
+    assert!(
+        cluster
+            .restore_in_place(&[bad_full], &pages, &traces)
+            .is_err()
+    );
+    assert!(!cluster.node_is_crashed(0));
+    assert_eq!(cluster.node_steps(0), pre_steps);
+    assert_eq!(cluster.ram_hashes().expect("post hashes"), pre_hashes);
+    let _ = cluster
+        .rewind(cp)
+        .expect("checkpoint rewind must still succeed after failed local full restore (#1153)");
+}
+
+#[test]
+fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkpoints() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("session-save-dir-gc");
+    let spec = ClusterSpecFile {
+        name: "save-dir-gc".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
+    };
+    let opts = ClusterRunOptions {
+        seed: 19,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..ClusterRunOptions::default()
+    };
+
+    let existing_dir = tmp.dir.join("already-a-directory");
+    fs::create_dir_all(&existing_dir).unwrap();
+
+    {
+        let mut session = ClusterSession::start(
+            tmp.home.clone(),
+            &guest,
+            &spec,
+            PathBuf::from(".").as_path(),
+            &opts,
+        )
+        .expect("session start");
+        let _ = session
+            .advance(Some(150_000_000), None, None)
+            .expect("advance 150ms");
+        let (snap_name, _, _) = session.snapshot(Some("s0".into())).expect("snapshot");
+        let _ = session
+            .advance(Some(50_000_000), None, None)
+            .expect("advance 50ms");
+        let (cp_name, _, _) = session.checkpoint(Some("cp0".into())).expect("checkpoint");
+
+        // Saving to an existing directory must fail BEFORE registering a GC
+        // root marker (#1157).
+        assert!(
+            session
+                .save_snapshot(Some(snap_name.clone()), &existing_dir)
+                .is_err(),
+            "save_snapshot to an existing directory must fail"
+        );
+
+        // Restoring `s0` must invalidate `cp0` cleanly (Err, no panic, #1163).
+        let _ = session.restore(&snap_name).expect("restore s0");
+        assert!(
+            session.rewind(&cp_name, None).is_err(),
+            "pre-restore named checkpoint must return Err after session restore (#1163)"
+        );
+    }
+
+    // GC must succeed on the same home after the failed directory save (#1157).
+    rewind_core::gc::collect(&tmp.home, rewind_core::gc::Act::DryRun)
+        .expect("GC must not be blocked after failed save_snapshot to directory");
+}
