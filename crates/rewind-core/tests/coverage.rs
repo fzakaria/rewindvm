@@ -479,6 +479,8 @@ fn a_lineage_branched_in_place_repeats_exactly() {
 
 /// A program built with the C SDK names every site it has in its
 /// `rewind_sites` section, so the host can list them without running it.
+/// (Guest programs are Linux ELF; the host's compiler makes one only there.)
+#[cfg(target_os = "linux")]
 #[test]
 fn the_binary_names_its_sites() {
     let root = TempDir::new("root");

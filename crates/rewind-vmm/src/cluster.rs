@@ -235,8 +235,11 @@ pub struct ClusterNodeKeyframe {
     pub disk: Option<crate::disk::DiskSnapshot>,
     pub pending_rx: Vec<InFlightFrame>,
     /// Coverage of the node's earlier boots, which a crash wiped from its
-    /// region; see [`Cluster::coverage`].
-    #[serde(default)]
+    /// region; see [`Cluster::coverage`]. Not in the keyframe's bincode,
+    /// which keeps the layout keyframes had before coverage regions: the
+    /// `.ckf` file carries it after the keyframe (`rewind-core`'s
+    /// `encode_keyframe`).
+    #[serde(skip)]
     pub coverage_carry: Option<Box<Coverage>>,
 }
 

@@ -520,8 +520,11 @@ struct SessionCheckpoint {
 
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION_V3: u32 = 3;
-/// 5: as the cluster keyframe's version 5 (no BUGGIFY draws or probe counts
-/// in the switch's control plane, a node's coverage carried across boots).
+const SAVED_SNAP_VERSION_V4: u32 = 4;
+/// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
+/// coverage. 5: the same, then each keyframe's nodes' coverage carried from
+/// earlier boots, as a cluster keyframe file's version 5 has it. 3 and 4 still
+/// decode, with nothing carried.
 const SAVED_SNAP_VERSION: u32 = 5;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
@@ -555,6 +558,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
     let mut out = SAVED_SNAP_MAGIC.to_vec();
     out.extend_from_slice(&SAVED_SNAP_VERSION.to_le_bytes());
     out.extend_from_slice(&bincode::serialize(snap)?);
+    let carries: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::keyframe_carries)
+        .collect();
+    out.extend_from_slice(&bincode::serialize(&carries)?);
     Ok(out)
 }
 
@@ -588,7 +597,24 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedCluster
             .expect("four bytes"),
     );
     match version {
-        SAVED_SNAP_VERSION => crate::cluster::bincode_deserialize_exact(&bytes[hdr..]),
+        SAVED_SNAP_VERSION => {
+            let mut rest = &bytes[hdr..];
+            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+                crate::cluster::bincode_deserialize_exact(rest)?;
+            if carries.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries coverage for {} keyframes, has {}",
+                    carries.len(),
+                    snap.keyframes.len()
+                );
+            }
+            for (kf, c) in snap.keyframes.iter_mut().zip(carries) {
+                crate::cluster::restore_carries(kf, c)?;
+            }
+            Ok(snap)
+        }
+        SAVED_SNAP_VERSION_V4 => crate::cluster::bincode_deserialize_exact(&bytes[hdr..]),
         SAVED_SNAP_VERSION_V3 => {
             let legacy: LegacySavedClusterSnapshotV3 =
                 crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
@@ -622,7 +648,7 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedCluster
 
 /// Extracts all live store page hashes (guest RAM + disk blocks) and referenced
 /// image paths (`spec.image` + `disk_image`) from a saved cluster snapshot file,
-/// supporting both v4 and legacy v3 snapshots for `rewind gc`.
+/// supporting v5, v4, and legacy v3 snapshots for `rewind gc`.
 pub(crate) fn decode_saved_snapshot_live_assets(
     bytes: &[u8],
 ) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
@@ -639,6 +665,26 @@ pub(crate) fn decode_saved_snapshot_live_assets(
     let mut images = Vec::new();
     match version {
         SAVED_SNAP_VERSION => {
+            let mut rest = &bytes[hdr..];
+            let snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+                crate::cluster::bincode_deserialize_exact(rest)?;
+            if carries.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries coverage for {} keyframes, has {}",
+                    carries.len(),
+                    snap.keyframes.len()
+                );
+            }
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
+                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
+            );
+            for ckf in &snap.keyframes {
+                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
+            }
+        }
+        SAVED_SNAP_VERSION_V4 => {
             let snap: SavedClusterSnapshot =
                 crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
             images.extend(

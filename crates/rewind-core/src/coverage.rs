@@ -148,21 +148,16 @@ pub fn slot_names(names: &BTreeMap<u64, String>) -> BTreeMap<u16, Vec<String>> {
 /// included; a program without SDK sites has none.
 pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
     use anyhow::{Context, bail};
-    let u16_at = |off: usize| -> anyhow::Result<u16> {
-        Ok(u16::from_le_bytes(
-            elf.get(off..off + 2).context("truncated ELF")?.try_into()?,
-        ))
+    // The bytes at `off` for `len`, or an error where the file says to look
+    // past its end (or past the address space, in a corrupt file).
+    let span = |off: usize, len: usize| -> anyhow::Result<&[u8]> {
+        off.checked_add(len)
+            .and_then(|end| elf.get(off..end))
+            .context("the ELF names bytes past its end")
     };
-    let u32_at = |off: usize| -> anyhow::Result<u32> {
-        Ok(u32::from_le_bytes(
-            elf.get(off..off + 4).context("truncated ELF")?.try_into()?,
-        ))
-    };
-    let u64_at = |off: usize| -> anyhow::Result<u64> {
-        Ok(u64::from_le_bytes(
-            elf.get(off..off + 8).context("truncated ELF")?.try_into()?,
-        ))
-    };
+    let u16_at = |off: usize| -> anyhow::Result<u16> { Ok(u16::from_le_bytes(span(off, 2)?.try_into()?)) };
+    let u32_at = |off: usize| -> anyhow::Result<u32> { Ok(u32::from_le_bytes(span(off, 4)?.try_into()?)) };
+    let u64_at = |off: usize| -> anyhow::Result<u64> { Ok(u64::from_le_bytes(span(off, 8)?.try_into()?)) };
     if elf.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
         bail!("not a little-endian 64-bit ELF");
     }
@@ -171,13 +166,14 @@ pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
     let shnum = u16_at(0x3c)? as usize;
     let shstrndx = u16_at(0x3e)? as usize;
     let section = |i: usize| -> anyhow::Result<(u32, usize, usize)> {
-        let at = shoff + i * shentsize;
+        let at = i
+            .checked_mul(shentsize)
+            .and_then(|o| o.checked_add(shoff))
+            .context("the ELF's section headers overflow")?;
         Ok((u32_at(at)?, u64_at(at + 0x18)? as usize, u64_at(at + 0x20)? as usize))
     };
     let (_, strtab, strtab_len) = section(shstrndx)?;
-    let names = elf
-        .get(strtab..strtab + strtab_len)
-        .context("section names past the end of the ELF")?;
+    let names = span(strtab, strtab_len)?;
     let mut sites = Vec::new();
     for i in 0..shnum {
         let (name_off, off, len) = section(i)?;
@@ -188,7 +184,7 @@ pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
         if name != b"rewind_sites" {
             continue;
         }
-        let data = elf.get(off..off + len).context("rewind_sites past the end of the ELF")?;
+        let data = span(off, len)?;
         for record in data.split(|b| *b == 0).filter(|r| r.len() > 1) {
             sites.push((record[0], String::from_utf8_lossy(&record[1..]).into_owned()));
         }
@@ -284,5 +280,10 @@ mod tests {
             [(1, "loop".to_string()), (2, "slow-commit".to_string())]
         );
         assert!(sites_in_elf(b"#!/bin/sh").is_err());
+        // A section header pointing past the address space is an error, not
+        // a panic.
+        let mut bad = elf.clone();
+        bad[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(sites_in_elf(&bad).is_err());
     }
 }
