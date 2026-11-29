@@ -559,22 +559,26 @@ struct WarmCluster {
     sancov_sampling: SancovSampling,
 }
 
-/// How many fork moments a worker keeps checkpoints of. Each holds the
-/// pages the cluster wrote between the root and the moment.
-const KEPT_FORKS: usize = 32;
+/// How many fork moments a worker keeps checkpoints of. Each holds only the
+/// dirty-page delta over its parent checkpoint in the worker's prefix tree.
+const KEPT_FORKS: usize = 48;
 
-/// A run's state at the moment its last step forks it: the cluster's, and
-/// what the run had seen by then, so a run started from it is the run a
-/// replay from the root would be.
+/// A run's state right before a branch step forks its parent: the cluster's
+/// checkpoint, the exact step prefix applied before it, and the observer and
+/// sampler state at that moment.
 struct Fork<C> {
-    /// The steps before the fork and its moment, hashed.
-    key: u64,
+    /// Branch steps applied before this checkpoint (`raw_steps[..prefix.len()]`).
+    prefix: Vec<(u64, String)>,
+    /// The target timestamp passed to `run_sampled` when reaching this fork.
+    requested_at_ns: u64,
+    /// Actual `cluster.cluster_ns()` at the moment the checkpoint was taken.
+    cluster_ns: u64,
     checkpoint: C,
     observer: InMemoryJudgeObserver,
     sampler: Sampler,
     /// True once eviction release has started for this entry; prevents
     /// cache hits from rewinding to a half-released checkpoint while keeping
-    /// the entry at index 0 so eviction release can be retried.
+    /// the entry tracked so eviction release can be retried.
     releasing: bool,
 }
 
@@ -594,10 +598,27 @@ impl<C> Default for ForkCache<C> {
 }
 
 impl<C: Copy> ForkCache<C> {
-    fn position(&self, key: u64) -> Option<usize> {
+    fn has_exact(&self, prefix: &[(u64, String)], requested_at_ns: u64) -> bool {
         self.entries
             .iter()
-            .position(|f| f.key == key && !f.releasing)
+            .any(|f| !f.releasing && f.requested_at_ns == requested_at_ns && f.prefix.as_slice() == prefix)
+    }
+
+    fn best_fork(&self, raw_steps: &[(u64, String)]) -> Option<(usize, usize)> {
+        let mut live_indices = Vec::with_capacity(self.entries.len());
+        let mut metas = Vec::with_capacity(self.entries.len());
+        for (idx, f) in self.entries.iter().enumerate() {
+            if f.releasing {
+                continue;
+            }
+            live_indices.push(idx);
+            metas.push(ForkMeta {
+                prefix: &f.prefix,
+                requested_at_ns: f.requested_at_ns,
+                cluster_ns: f.cluster_ns,
+            });
+        }
+        select_best_fork(&metas, raw_steps).map(|(meta_idx, resume_idx)| (live_indices[meta_idx], resume_idx))
     }
 
     /// Rewinds to `entries[idx]` BEFORE moving it to the MRU position so a
@@ -615,41 +636,86 @@ impl<C: Copy> ForkCache<C> {
         Ok((out, observer, sampler))
     }
 
-    /// Inserts `fork` as MRU and, while above `max_kept`, releases the LRU
-    /// checkpoint BEFORE removing `entries[0]` so a failed release never
-    /// orphans the evicted entry (#1353). On release failure, marks the
-    /// oldest entry `releasing = true` so lookups never rewind to it while
-    /// future evictions retry releasing it and drain back down to `max_kept`.
+    /// Inserts `fork` as MRU and, while above `max_kept`, releases the oldest
+    /// releasable leaf checkpoint BEFORE removing it so a failed release never
+    /// orphans the evicted entry (#1353). On release failure, marks the entry
+    /// `releasing = true` so lookups never rewind to it while future evictions
+    /// retry releasing it and drain back down to `max_kept`.
     fn insert_and_evict(
         &mut self,
         fork: Fork<C>,
         max_kept: usize,
+        mut can_release: impl FnMut(C) -> bool,
         mut release: impl FnMut(C) -> Result<()>,
     ) -> Result<()> {
         self.entries.push(fork);
         while self.entries.len() > max_kept {
-            let old_cp = self.entries[0].checkpoint;
+            let Some(evict_idx) = self
+                .entries
+                .iter()
+                .position(|f| f.releasing)
+                .or_else(|| self.entries.iter().position(|f| can_release(f.checkpoint)))
+            else {
+                break;
+            };
+            let old_cp = self.entries[evict_idx].checkpoint;
             if let Err(err) = release(old_cp) {
-                self.entries[0].releasing = true;
+                self.entries[evict_idx].releasing = true;
                 return Err(err);
             }
-            self.entries.remove(0);
+            self.entries.remove(evict_idx);
         }
         Ok(())
     }
 }
 
-/// The key of the state a run reaches when it has run `steps` but the last,
-/// and on to the last's moment: two runs with one key are in one state
-/// there, the cluster being deterministic.
-fn fork_key(steps: &[(u64, String)]) -> Option<u64> {
-    let (last, before) = steps.split_last()?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&(before, last.0), &mut h);
-    Some(std::hash::Hasher::finish(&h))
+struct ForkMeta<'a> {
+    prefix: &'a [(u64, String)],
+    requested_at_ns: u64,
+    cluster_ns: u64,
+}
+
+/// Picks the cached fork covering the deepest reusable prefix of `raw_steps`.
+/// A fork is reusable when `1 <= m < raw_steps.len()`,
+/// `raw_steps[..m] == fork.prefix`, and either `fork.requested_at_ns == raw_steps[m].0`
+/// (exact step boundary) or `fork.cluster_ns <= raw_steps[m].0` (earlier point
+/// along the same prefix). Among reusable forks, prefers the one furthest along
+/// in virtual time, breaking ties by prefix length then exact boundary match.
+fn select_best_fork(
+    forks: &[ForkMeta<'_>],
+    raw_steps: &[(u64, String)],
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, (u64, usize, bool))> = None;
+    for (idx, fork) in forks.iter().enumerate() {
+        let m = fork.prefix.len();
+        if m == 0 || m >= raw_steps.len() {
+            continue;
+        }
+        if raw_steps[..m] != fork.prefix[..] {
+            continue;
+        }
+        let target_ns = raw_steps[m].0;
+        let exact = fork.requested_at_ns == target_ns;
+        if !exact && fork.cluster_ns > target_ns {
+            continue;
+        }
+        let rank = (fork.cluster_ns, m, exact);
+        if best.is_none_or(|(_, _, b)| rank > b) {
+            best = Some((idx, m, rank));
+        }
+    }
+    best.map(|(idx, m, _)| (idx, m))
 }
 
 impl WarmCluster {
+    fn has_exact_fork(&self, prefix: &[(u64, String)], requested_at_ns: u64) -> bool {
+        self.forks.has_exact(prefix, requested_at_ns)
+    }
+
+    fn best_fork(&self, raw_steps: &[(u64, String)]) -> Option<(usize, usize)> {
+        self.forks.best_fork(raw_steps)
+    }
+
     fn run(
         &mut self,
         raw_steps: &[(u64, String)],
@@ -662,25 +728,26 @@ impl WarmCluster {
             .map(|(at, json)| Ok((*at, serde_json::from_str(json)?)))
             .collect::<Result<_>>()
             .context("decoding explore branch config")?;
-        let key = fork_key(raw_steps).filter(|_| steps.len() > 1);
-        let kept = key.and_then(|k| self.forks.position(k));
+        let kept = (steps.len() > 1)
+            .then(|| self.best_fork(raw_steps))
+            .flatten();
 
         let started = Instant::now();
         let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
         let t_rewind = Instant::now();
-        let (stats, mut observer, mut sampler, todo) = match kept {
-            Some(i) => {
-                // Start where an earlier run forked the same parent, and
-                // keep the fork the most recently used.
+        let (stats, mut observer, mut sampler, start_idx) = match kept {
+            Some((i, resume_idx)) => {
+                // Start from the deepest cached prefix checkpoint on this
+                // worker and promote it to most recently used.
                 let cluster = &mut self.cluster;
                 let (stats, observer, sampler) = self.forks.rewind_hit(i, |cp| cluster.rewind(cp))?;
-                (stats, observer, sampler, &steps[steps.len() - 1..])
+                (stats, observer, sampler, resume_idx)
             }
             None => (
                 self.cluster.rewind(self.root)?,
                 self.root_observer.clone(),
                 Sampler::default(),
-                &steps[..],
+                0,
             ),
         };
         let effective_sample_ns = self
@@ -688,7 +755,7 @@ impl WarmCluster {
             .effective_sample_ns(sample_ns, sancov_seen);
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut outcome = None;
-        for (i, (at_ns, branch)) in todo.iter().enumerate() {
+        for (step_idx, (at_ns, branch)) in steps.iter().enumerate().skip(start_idx) {
             if *at_ns > self.cluster.cluster_ns() {
                 let out = run_sampled(
                     &mut self.cluster,
@@ -703,11 +770,14 @@ impl WarmCluster {
                     break;
                 }
             }
-            if kept.is_none()
-                && i + 1 == todo.len()
-                && let Some(key) = key
-            {
-                self.keep_fork(key, &observer, &sampler)?;
+            if step_idx >= 1 && !self.has_exact_fork(&raw_steps[..step_idx], *at_ns) {
+                self.keep_fork(
+                    raw_steps[..step_idx].to_vec(),
+                    *at_ns,
+                    self.cluster.cluster_ns(),
+                    &observer,
+                    &sampler,
+                )?;
             }
             self.cluster.branch_in_place(branch)?;
         }
@@ -815,12 +885,14 @@ impl WarmCluster {
         ))
     }
 
-    /// Checkpoints the cluster where it is, the moment a run's last step
-    /// forks its parent, under `key`, and lets the least recently used
-    /// checkpoint go past [`KEPT_FORKS`].
+    /// Checkpoints the cluster where it is, right before a branch step forks
+    /// `prefix` at `requested_at_ns`, evicting the least recently used
+    /// releasable leaf checkpoint once [`KEPT_FORKS`] is reached.
     fn keep_fork(
         &mut self,
-        key: u64,
+        prefix: Vec<(u64, String)>,
+        requested_at_ns: u64,
+        cluster_ns: u64,
         observer: &InMemoryJudgeObserver,
         sampler: &Sampler,
     ) -> Result<()> {
@@ -829,17 +901,32 @@ impl WarmCluster {
         if self.cluster.node_vm_gens() != self.root_vm_gens {
             return Ok(());
         }
+        if self.forks.entries.len() >= KEPT_FORKS
+            && !self
+                .forks
+                .entries
+                .iter()
+                .any(|f| f.releasing || self.cluster.can_release_checkpoint(f.checkpoint))
+        {
+            return Ok(());
+        }
         let checkpoint = self.cluster.checkpoint()?;
         let fork = Fork {
-            key,
+            prefix,
+            requested_at_ns,
+            cluster_ns,
             checkpoint,
             observer: observer.clone(),
             sampler: sampler.clone(),
             releasing: false,
         };
         let cluster = &mut self.cluster;
-        self.forks
-            .insert_and_evict(fork, KEPT_FORKS, |old| cluster.release_checkpoint(old))
+        self.forks.insert_and_evict(
+            fork,
+            KEPT_FORKS,
+            |old| cluster.can_release_checkpoint(old),
+            |old| cluster.release_checkpoint(old),
+        )
     }
 }
 
@@ -1435,24 +1522,74 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn worker_has_cached(&self, wid: usize, parent: usize, at_ns: u64) -> bool {
-        self.worker_cache
-            .get(wid)
-            .is_some_and(|c| c.contains(&(parent, at_ns)))
+    /// Furthest virtual timestamp (`>= self.root_ns`, `<= at_ns`) already
+    /// cached on worker `wid` along `entry`'s lineage prefix. Returns
+    /// `self.root_ns` on a cache miss, `at_ns` on an exact hit, and an
+    /// intermediate timestamp when a shallower ancestor or earlier point on the
+    /// same parent is warm.
+    fn worker_cached_ns(&self, wid: usize, entry: usize, at_ns: u64) -> u64 {
+        let Some(cache) = self.worker_cache.get(wid) else {
+            return self.root_ns;
+        };
+        let mut best = self.root_ns;
+        let target_lineage = &self.corpus[entry].report.lineage;
+        let mut cur = Some(entry);
+        let mut max_ns = at_ns;
+        while let Some(id) = cur {
+            let cur_lineage = &self.corpus[id].report.lineage;
+            let is_prefix = cur_lineage.len() <= target_lineage.len()
+                && target_lineage[..cur_lineage.len()] == cur_lineage[..];
+            if is_prefix {
+                for &(cached_entry, cached_at) in cache {
+                    if cached_entry == id && cached_at <= max_ns && cached_at > best {
+                        best = cached_at;
+                    }
+                }
+                if cur_lineage.len() > 1 {
+                    max_ns = max_ns.min(cur_lineage.last().map_or(max_ns, |s| s.from_ns));
+                }
+            }
+            cur = self.corpus[id].report.parent;
+        }
+        best.min(at_ns)
     }
 
-    fn note_worker_cache(&mut self, wid: usize, parent: usize, at_ns: u64) {
+    fn push_worker_cache_entry(&mut self, wid: usize, entry: usize, at_ns: u64) {
         if self.worker_cache.len() <= wid {
             self.worker_cache.resize_with(wid + 1, Vec::new);
         }
         let cache = &mut self.worker_cache[wid];
-        if let Some(pos) = cache.iter().position(|&k| k == (parent, at_ns)) {
+        if let Some(pos) = cache.iter().position(|&k| k == (entry, at_ns)) {
             cache.remove(pos);
         }
-        cache.push((parent, at_ns));
+        cache.push((entry, at_ns));
         if cache.len() > KEPT_FORKS {
             cache.remove(0);
         }
+    }
+
+    fn note_worker_cache(&mut self, wid: usize, parent: usize, at_ns: u64) {
+        // Mirror `WarmCluster::run`, which caches intermediate step boundaries
+        // along `parent`'s lineage prefix before caching `(parent, at_ns)`.
+        let mut chain = Vec::new();
+        let target_lineage = &self.corpus[parent].report.lineage;
+        let mut cur = parent;
+        while let Some(anc) = self.corpus[cur].report.parent {
+            let cur_lineage = &self.corpus[cur].report.lineage;
+            let anc_lineage = &self.corpus[anc].report.lineage;
+            if anc_lineage.len() < cur_lineage.len()
+                && cur_lineage.len() <= target_lineage.len()
+                && target_lineage[..anc_lineage.len()] == anc_lineage[..]
+            {
+                let step_ns = cur_lineage.last().map_or(self.root_ns, |s| s.from_ns);
+                chain.push((anc, step_ns));
+            }
+            cur = anc;
+        }
+        for (anc, step_ns) in chain.into_iter().rev() {
+            self.push_worker_cache_entry(wid, anc, step_ns);
+        }
+        self.push_worker_cache_entry(wid, parent, at_ns);
     }
 
     /// Adaptive fork burst size for `(target, parent)`: fresh or deeper
@@ -1716,15 +1853,16 @@ impl<'a> Search<'a> {
                     let progress = ((pt.value as f64 + 1.0) / (best + 1.0)).powi(2);
                     let entry = &self.corpus[pt.entry];
                     let base = full_ms(entry);
-                    let expected = if self.worker_has_cached(wid, pt.entry, pt.at_ns) {
-                        let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
-                        let tail = entry.end_ns.saturating_sub(pt.at_ns).max(1) as f64;
-                        base * (tail / span).clamp(0.15, 1.0)
+                    let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
+                    let cached_ns = self.worker_cached_ns(wid, pt.entry, pt.at_ns);
+                    let expected = if cached_ns > root_ns {
+                        let replay = pt.at_ns.saturating_sub(cached_ns);
+                        let tail = entry.end_ns.saturating_sub(pt.at_ns);
+                        base * (replay.saturating_add(tail) as f64 / span).clamp(0.15, 1.0)
                     } else {
                         base
                     };
                     let cost = (expected / mean_ms).clamp(0.1, 10.0);
-                    let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let runway =
                         (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let picks = f64::from(pt.picks);
@@ -1814,15 +1952,16 @@ impl<'a> Search<'a> {
                 let (entry_idx, t) = self.earliest[f];
                 let entry = &self.corpus[entry_idx];
                 let base = full_ms(entry);
-                let expected = if self.worker_has_cached(wid, entry_idx, t) {
-                    let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
-                    let tail = entry.end_ns.saturating_sub(t).max(1) as f64;
-                    base * (tail / span).clamp(0.15, 1.0)
+                let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
+                let cached_ns = self.worker_cached_ns(wid, entry_idx, t);
+                let expected = if cached_ns > root_ns {
+                    let replay = t.saturating_sub(cached_ns);
+                    let tail = entry.end_ns.saturating_sub(t);
+                    base * (replay.saturating_add(tail) as f64 / span).clamp(0.15, 1.0)
                 } else {
                     base
                 };
                 let cost = (expected / mean_ms).clamp(0.1, 10.0);
-                let span = entry.end_ns.saturating_sub(self.root_ns).max(1) as f64;
                 let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.05, 1.0);
                 let decay = (1.0 + picks) * (1.0 + picks);
                 (*f, first * rarity * runway * (1.0 + wins) / decay / cost)
@@ -3241,6 +3380,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn best_fork_matches_exact_ancestor_and_earlier_time() {
+        let s0 = (0u64, "step0".to_string());
+        let s1 = (5_000u64, "step1".to_string());
+        let s2 = (9_000u64, "step2".to_string());
+        let p_a = vec![s0.clone()];
+        let p_b = vec![s0.clone(), s1.clone()];
+        let p_other = vec![(0u64, "other0".to_string())];
+        let forks = vec![
+            // Fork 0: prefix [s0], paused at 3_000 (overshot to 3_005)
+            ForkMeta {
+                prefix: &p_a,
+                requested_at_ns: 3_000,
+                cluster_ns: 3_005,
+            },
+            // Fork 1: prefix [s0], exact boundary at 5_000 (overshot to 5_003)
+            ForkMeta {
+                prefix: &p_a,
+                requested_at_ns: 5_000,
+                cluster_ns: 5_003,
+            },
+            // Fork 2: prefix [s0, s1], exact boundary at 9_000 (overshot to 9_002)
+            ForkMeta {
+                prefix: &p_b,
+                requested_at_ns: 9_000,
+                cluster_ns: 9_002,
+            },
+            // Fork 3: unrelated prefix
+            ForkMeta {
+                prefix: &p_other,
+                requested_at_ns: 5_000,
+                cluster_ns: 5_000,
+            },
+        ];
+
+        // Exact depth-1 match hits Fork 1.
+        assert_eq!(
+            select_best_fork(&forks, &[s0.clone(), (5_000, "child".into())]),
+            Some((1, 1))
+        );
+        // Jittered later time on [s0] at 6_000 reuses Fork 1 (5_003 <= 6_000).
+        assert_eq!(
+            select_best_fork(&forks, &[s0.clone(), (6_000, "child".into())]),
+            Some((1, 1))
+        );
+        // Slightly earlier than Fork 1's overshoot (5_002 < 5_003) must NOT
+        // reuse Fork 1; falls back to Fork 0 (3_005 <= 5_002).
+        assert_eq!(
+            select_best_fork(&forks, &[s0.clone(), (5_002, "child".into())]),
+            Some((0, 1))
+        );
+        // Depth-2 child of [s0, s1] at 12_000 reuses Fork 2 (deepest prefix).
+        assert_eq!(
+            select_best_fork(&forks, &[s0.clone(), s1.clone(), (12_000, "grand".into())]),
+            Some((2, 2))
+        );
+        // Depth-2 child at 7_000 (before Fork 2's 9_002) falls back to ancestor Fork 1.
+        assert_eq!(
+            select_best_fork(&forks, &[s0.clone(), s1.clone(), (7_000, "grand".into())]),
+            Some((1, 1))
+        );
+        // Depth-3 grandchild [s0, s1, s2, s3] reuses Fork 2 at step index 2.
+        assert_eq!(
+            select_best_fork(&forks, &[s0, s1, s2, (15_000, "great".into())]),
+            Some((2, 2))
+        );
+        // Root-only run (len 1) never matches a fork.
+        assert_eq!(select_best_fork(&forks, &[(0, "step0".into())]), None);
+    }
+
+    #[test]
+    fn worker_cached_ns_credits_ancestor_and_earlier_time() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 100, 1, 1);
+        let root_job = s.next_job().expect("root");
+        s.take(root_job, result(&[(feature(1), 5_000)], 10_000));
+        // Fork entry 0 at 5_000 to create child entry 1 reaching probe 2 at 8_000.
+        let child_job = s.fork_from(0, 5_000, 0);
+        s.take(
+            child_job,
+            result(&[(feature(1), 5_000), (feature(2), 8_000)], 10_000),
+        );
+
+        // Cold worker gets root_ns.
+        assert_eq!(s.worker_cached_ns(0, 1, 8_000), 100);
+        // Caching (parent=0, at=5_000) credits child entry 1 up to 5_000 and
+        // jittered forks of entry 0 at 6_500 up to 5_000.
+        s.note_worker_cache(0, 0, 5_000);
+        assert_eq!(s.worker_cached_ns(0, 0, 6_500), 5_000);
+        assert_eq!(s.worker_cached_ns(0, 1, 8_000), 5_000);
+        // Caching (parent=1, at=8_000) gives exact hit on entry 1 at 8_000 and
+        // preserves ancestor (0, 5_000).
+        s.note_worker_cache(1, 1, 8_000);
+        assert_eq!(s.worker_cached_ns(1, 1, 8_000), 8_000);
+        assert_eq!(s.worker_cached_ns(1, 0, 5_000), 5_000);
+    }
+
     /// A flat sweep numbers seeds and schedules as before, from the root.
     #[test]
     fn flat_search_branches_only_the_root() {
@@ -3700,8 +3936,11 @@ mod tests {
     /// eviction must NOT remove or orphan the cached `Fork` entry.
     #[test]
     fn fork_cache_preserves_entries_when_rewind_or_release_fails() {
+        let mk_steps = |key: u64| vec![(0u64, format!("step-{key}")), (1_000, "child".into())];
         let mk_fork = |key: u64, cp: u64| Fork {
-            key,
+            prefix: vec![(0u64, format!("step-{key}"))],
+            requested_at_ns: 1_000,
+            cluster_ns: 1_000,
             checkpoint: cp,
             observer: InMemoryJudgeObserver::new(1),
             sampler: Sampler::default(),
@@ -3709,36 +3948,40 @@ mod tests {
         };
         let mut cache: ForkCache<u64> = ForkCache::default();
         cache
-            .insert_and_evict(mk_fork(10, 100), 2, |_| Ok(()))
+            .insert_and_evict(mk_fork(10, 100), 2, |_| true, |_| Ok(()))
             .unwrap();
         cache
-            .insert_and_evict(mk_fork(20, 200), 2, |_| Ok(()))
+            .insert_and_evict(mk_fork(20, 200), 2, |_| true, |_| Ok(()))
             .unwrap();
         assert_eq!(cache.entries.len(), 2);
 
         // Failed cache-hit rewind must leave entry 0 in place (not removed).
-        let idx = cache.position(10).expect("key 10 present");
+        let (idx, _) = cache.best_fork(&mk_steps(10)).expect("key 10 present");
         let err = cache.rewind_hit(idx, |_| -> Result<u64> { bail!("injected rewind failure") });
         assert!(err.is_err());
         assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.entries[0].key, 10);
         assert_eq!(cache.entries[0].checkpoint, 100);
-        assert_eq!(cache.entries[1].key, 20);
+        assert_eq!(cache.entries[1].checkpoint, 200);
 
         // Subsequent retry succeeds and promotes key 10 to MRU.
         let (val, _, _) = cache.rewind_hit(0, |cp| Ok(cp + 1)).unwrap();
         assert_eq!(val, 101);
-        assert_eq!(cache.entries[0].key, 20);
-        assert_eq!(cache.entries[1].key, 10);
+        assert_eq!(cache.entries[0].checkpoint, 200);
+        assert_eq!(cache.entries[1].checkpoint, 100);
 
         // Failed eviction release must NOT remove LRU entry (key 20, cp 200),
         // must mark it releasing so lookups skip it, and subsequent evictions
         // must retry releasing it and drain back down to `max_kept`.
         let mut seen_evict = None;
-        let err = cache.insert_and_evict(mk_fork(30, 300), 2, |old| {
-            seen_evict = Some(old);
-            bail!("injected release failure")
-        });
+        let err = cache.insert_and_evict(
+            mk_fork(30, 300),
+            2,
+            |_| true,
+            |old| {
+                seen_evict = Some(old);
+                bail!("injected release failure")
+            },
+        );
         assert!(err.is_err());
         assert_eq!(seen_evict, Some(200));
         assert_eq!(
@@ -3747,16 +3990,21 @@ mod tests {
             "LRU checkpoint 200 must remain tracked after failed release"
         );
         assert!(
-            cache.position(20).is_none(),
+            cache.best_fork(&mk_steps(20)).is_none(),
             "releasing LRU entry must not be selected for rewind"
         );
 
         let mut released_order = Vec::new();
         cache
-            .insert_and_evict(mk_fork(40, 400), 2, |old| {
-                released_order.push(old);
-                Ok(())
-            })
+            .insert_and_evict(
+                mk_fork(40, 400),
+                2,
+                |_| true,
+                |old| {
+                    released_order.push(old);
+                    Ok(())
+                },
+            )
             .expect("retry eviction drains both 200 and 100");
         assert_eq!(released_order, vec![200, 100]);
         assert_eq!(

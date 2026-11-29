@@ -552,6 +552,42 @@ fn a_lineage_branched_in_place_repeats_exactly() {
     c.branch_in_place(&b2).expect("second step");
     let out = run_to_end(&mut c);
     assert_eq!((out.nodes, out.cluster_ns, node_coverage(&c)), first);
+
+    // Prefix checkpoint reuse: rewind to an earlier mid-branch checkpoint
+    // (`fork_early` at 100 ms) without re-branching, advance to 150 ms, take a
+    // nested child checkpoint (`fork_mid`), and verify both bit-identical
+    // execution and leaf-only checkpoint release.
+    c.rewind(cp).expect("rewind to root");
+    c.branch_in_place(&b1).expect("first step");
+    c.run(&mut Noop, Some(100_000_000), None)
+        .expect("run to 100 ms");
+    let fork_early = c.checkpoint().expect("checkpoint at 100 ms");
+
+    c.rewind(fork_early).expect("rewind to 100 ms");
+    c.run(&mut Noop, Some(150_000_000), None)
+        .expect("advance from 100 ms to 150 ms");
+    let fork_mid = c.checkpoint().expect("nested checkpoint at 150 ms");
+    assert!(
+        !c.can_release_checkpoint(fork_early),
+        "parent checkpoint under fork_mid cannot be released"
+    );
+    assert!(
+        !c.can_release_checkpoint(fork_mid),
+        "anchor checkpoint cannot be released"
+    );
+    c.branch_in_place(&b2).expect("second step");
+    let resumed = run_to_end(&mut c);
+    assert_eq!((resumed.nodes, resumed.cluster_ns, node_coverage(&c)), first);
+
+    // Rewinding back to root makes the leaf `fork_mid` releasable first, and
+    // once `fork_mid` is gone its parent `fork_early` becomes releasable too.
+    c.rewind(cp).expect("rewind to root");
+    assert!(c.can_release_checkpoint(fork_mid));
+    assert!(!c.can_release_checkpoint(fork_early));
+    c.release_checkpoint(fork_mid).expect("release child leaf");
+    assert!(c.can_release_checkpoint(fork_early));
+    c.release_checkpoint(fork_early)
+        .expect("release former parent leaf");
 }
 
 /// Finding #1282 & #1291: every backend stamps cluster virtual time directly

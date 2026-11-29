@@ -5165,6 +5165,37 @@ impl Cluster {
         Ok(id)
     }
 
+    /// Whether [`Cluster::release_checkpoint`] can free `id` right now without
+    /// error on a sequential cluster: `id` is live (not releasing), and every
+    /// local node's active or parked machine checkpoint is a releasable leaf.
+    pub fn can_release_checkpoint(&self, id: ClusterCheckpointId) -> bool {
+        let Some(cp) = self.checkpoints.get(&id) else {
+            return false;
+        };
+        if cp.releasing {
+            return false;
+        }
+        self.nodes.iter().zip(&cp.nodes).all(|(node, ncp)| {
+            let Some(cp_id) = ncp.machine_cp else {
+                return true;
+            };
+            match &node.backend {
+                NodeBackend::Local(opt) => {
+                    if node.vm_gen == ncp.vm_gen
+                        && let Some(m) = opt.as_deref()
+                    {
+                        m.can_release_checkpoint(cp_id).is_ok()
+                    } else if let Some(parked) = node.parked_machines.get(&ncp.vm_gen) {
+                        parked.can_release_parked_checkpoint(cp_id).is_ok()
+                    } else {
+                        true
+                    }
+                }
+                NodeBackend::Worker(_) => true,
+            }
+        })
+    }
+
     /// Frees checkpoint `id`'s entire payload on every node, for good. Only a
     /// checkpoint no rewind can need any more can go: not the one the
     /// cluster last rewound to or took, and none a checkpoint still kept
@@ -5276,7 +5307,6 @@ impl Cluster {
                 }
             }
         }
-
         // Drain EVERY dispatched preflight reply unconditionally.
         #[cfg(not(target_os = "macos"))]
         for idx in preflight_pending {
