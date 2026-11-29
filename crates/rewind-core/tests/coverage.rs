@@ -537,9 +537,12 @@ fn a_lineage_branched_in_place_repeats_exactly() {
     }
 
     // It can go once the cluster is elsewhere, and is gone; the checkpoint
-    // the cluster last rewound to cannot.
+    // the cluster last rewound to cannot, and the rejected release must leave
+    // the root completely intact and rewindable.
     c.rewind(cp).expect("rewind");
     assert!(c.release_checkpoint(cp).is_err(), "the root is the anchor");
+    c.rewind(cp)
+        .expect("rejected release must leave root rewindable");
     c.release_checkpoint(fork).expect("release the fork");
     assert!(c.rewind(fork).is_err(), "a released checkpoint");
     assert!(c.release_checkpoint(fork).is_err(), "released already");
@@ -549,6 +552,158 @@ fn a_lineage_branched_in_place_repeats_exactly() {
     c.branch_in_place(&b2).expect("second step");
     let out = run_to_end(&mut c);
     assert_eq!((out.nodes, out.cluster_ns, node_coverage(&c)), first);
+}
+
+/// Finding #1282 & #1291: every backend stamps cluster virtual time directly
+/// into `HDR_NOW_NS` before each slice, so probe timestamps are non-zero and
+/// subsequent `StepClock` / `SetClockDrift` faults never rewrite historical
+/// probe crossing times.
+#[test]
+fn clock_step_and_drift_preserve_earlier_probe_timestamps() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root-clock");
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("home-clock");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root.0, &["phases"]);
+    let phase_a = coverage::name_hash(b"phase-a");
+
+    // Advance until `phase-a` is logged.
+    let mut t_before = None;
+    for step in 1..=40u64 {
+        let out = c
+            .run(&mut Noop, Some(step * 25_000_000), None)
+            .expect("run slice");
+        let crossings = node_coverage(&c).first_crossings();
+        if let Some(&t) = crossings.get(&(phase_a, coverage::bucket(1))) {
+            t_before = Some(t);
+            break;
+        }
+        if out.stop != ClusterStop::Paused {
+            break;
+        }
+    }
+    let t_before = t_before.expect("phase-a crossing logged");
+    assert!(t_before > 0, "probe timestamp must be stamped non-zero");
+
+    // Apply a large forward clock step and clock drift, then run to completion.
+    c.apply_fault_now(
+        &rewind_vmm::net::FaultKind::StepClock {
+            node: 0,
+            delta_ns: 500_000_000,
+        },
+        &mut Noop,
+    )
+    .expect("step clock");
+    c.apply_fault_now(
+        &rewind_vmm::net::FaultKind::SetClockDrift {
+            node: 0,
+            drift_ppm: 200_000,
+        },
+        &mut Noop,
+    )
+    .expect("set clock drift");
+    run_to_end(&mut c);
+
+    let crossings_after = node_coverage(&c).first_crossings();
+    assert_eq!(
+        crossings_after.get(&(phase_a, coverage::bucket(1))),
+        Some(&t_before),
+        "clock faults must not rewrite earlier probe timestamps"
+    );
+}
+
+/// Findings #1283, #1284, #1285, #1286: checkpoints taken before and after a
+/// node crash/restart belong to distinct boots; rewinding restores each boot's
+/// exact CPU/RAM/metadata, releasing a parked boot's last checkpoint drops
+/// that boot's VM, and `Machine::rewind_local` rejects a released leaf.
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_fork_across_node_restart_restores_each_boot_and_releases_cleanly() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root_dir = TempDir::new("root-reboot");
+    build_program(
+        &root_dir.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("home-reboot");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root_dir.0, &["phases"]);
+
+    // Boot 1: reach a warm point and take `root` checkpoint.
+    assert_eq!(
+        c.run(&mut Noop, Some(20_000_000), None)
+            .expect("boot 1 warm")
+            .stop,
+        ClusterStop::Paused
+    );
+    assert_eq!(c.node_boot_count(0), 1);
+    let root_cp = c.checkpoint().expect("boot 1 root checkpoint");
+    let root_ram = c.ram_hashes().expect("root ram hash");
+
+    // Crash boot 1 and restart into boot 2, run, and take `fork` checkpoint.
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Crash { node: 0 }, &mut Noop)
+        .expect("crash node 0");
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Restart { node: 0 }, &mut Noop)
+        .expect("restart node 0");
+    assert_eq!(c.node_boot_count(0), 2);
+    assert_eq!(
+        c.run(&mut Noop, Some(c.cluster_ns() + 20_000_000), None)
+            .expect("boot 2 warm")
+            .stop,
+        ClusterStop::Paused
+    );
+    let fork_cp = c.checkpoint().expect("boot 2 fork checkpoint");
+    let fork_ram = c.ram_hashes().expect("fork ram hash");
+    assert_ne!(root_ram, fork_ram, "boot 1 and boot 2 RAM must differ");
+
+    // Rewind to boot 2 fork while boot 2 is active, then to boot 1 root, then
+    // back to boot 2 fork: each must restore its own boot's RAM & boot_count.
+    c.rewind(fork_cp).expect("rewind to boot 2 fork");
+    assert_eq!(c.node_boot_count(0), 2);
+    assert_eq!(c.ram_hashes().expect("fork ram after rewind"), fork_ram);
+
+    c.rewind(root_cp).expect("rewind to boot 1 root");
+    assert_eq!(c.node_boot_count(0), 1);
+    assert_eq!(c.ram_hashes().expect("root ram after rewind"), root_ram);
+
+    c.rewind(fork_cp).expect("rewind back to boot 2 fork");
+    assert_eq!(c.node_boot_count(0), 2);
+    assert_eq!(c.ram_hashes().expect("fork ram second rewind"), fork_ram);
+
+    // Return to boot 1 root: rejected release of active root must not break it;
+    // releasing parked boot 2 fork succeeds and drops boot 2's parked VM.
+    c.rewind(root_cp).expect("return to boot 1 root");
+    assert!(c.release_checkpoint(root_cp).is_err());
+    c.rewind(root_cp)
+        .expect("root remains rewindable after rejected release");
+    c.release_checkpoint(fork_cp)
+        .expect("releasing parked boot 2 fork succeeds");
+    assert!(c.rewind(fork_cp).is_err(), "released fork cannot rewind");
+    assert!(
+        c.release_checkpoint(fork_cp).is_err(),
+        "already released fork cannot release again"
+    );
+
+    // Verify Machine::rewind_local directly rejects a released leaf (#1285).
+    let mut m = c.take_node_machine(0).expect("take boot 1 machine");
+    let base = m.checkpoint().expect("take base checkpoint");
+    let leaf = m.checkpoint().expect("take leaf checkpoint");
+    m.rewind_local(base).expect("rewind to base");
+    m.release_checkpoint(leaf).expect("release leaf");
+    assert!(
+        m.rewind_local(leaf).is_err(),
+        "Machine::rewind_local must reject a released checkpoint"
+    );
 }
 
 /// A program built with the C SDK names every site it has in its

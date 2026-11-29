@@ -59,14 +59,12 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
 const CKF_VERSION_V3: u32 = 3;
 const CKF_VERSION_V4: u32 = 4;
-const CKF_VERSION_FIRST_COVERAGE: u32 = 5;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
-/// keyframe bincode, before coverage. 5: the same, then each node's coverage
-/// carried from its earlier boots in the first coverage layout. 6: the same in
-/// its second layout (each module's edges, exact probe counts). 3, 4, and 5
-/// still decode, with nothing carried: a 5's carry has no meaning in the
-/// second layout.
-const CKF_VERSION: u32 = 6;
+/// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
+/// each node's coverage carried from earlier boots in the v3 coverage layout
+/// (edges, exact probe counts, bucket-crossing events). Unshipped dev versions
+/// 5 and 6 are rejected fail-closed.
+const CKF_VERSION: u32 = 7;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -166,7 +164,7 @@ pub(crate) fn restore_carries(
     Ok(())
 }
 
-/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes (supports v5, v4, and diskless v3).
+/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes (supports v7, v4, and diskless v3).
 pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
     decode_keyframe_inner(bytes, None)
 }
@@ -195,10 +193,14 @@ pub(crate) fn bincode_deserialize_exact<T: serde::de::DeserializeOwned>(slice: &
     Ok(val)
 }
 
-fn decode_keyframe_inner(
-    bytes: &[u8],
-    store: Option<&mut Store>,
-) -> Result<ClusterKeyframe> {
+enum DecodedKeyframeFile {
+    Current(ClusterKeyframe),
+    LegacyV3(LegacyClusterKeyframeV3),
+}
+
+/// Single authoritative decoder/validator shared by both keyframe restore and
+/// `rewind gc` live-asset scanning.
+fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
     let header_len = CKF_MAGIC.len() + 4;
     if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
         bail!("not a valid cluster keyframe file");
@@ -214,18 +216,25 @@ fn decode_keyframe_inner(
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = bincode_deserialize_exact(rest)?;
             restore_carries(&mut ckf, carries)?;
-            Ok(ckf)
+            Ok(DecodedKeyframeFile::Current(ckf))
         }
-        CKF_VERSION_FIRST_COVERAGE => {
-            let mut rest = &bytes[header_len..];
-            Ok(bincode::deserialize_from(&mut rest)?)
-        }
-        CKF_VERSION_V4 => bincode_deserialize_exact(&bytes[header_len..]),
-        CKF_VERSION_V3 => {
-            let legacy: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
-            convert_v3_keyframe(legacy, store)
-        }
+        CKF_VERSION_V4 => Ok(DecodedKeyframeFile::Current(bincode_deserialize_exact(
+            &bytes[header_len..],
+        )?)),
+        CKF_VERSION_V3 => Ok(DecodedKeyframeFile::LegacyV3(bincode_deserialize_exact(
+            &bytes[header_len..],
+        )?)),
         _ => bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})"),
+    }
+}
+
+fn decode_keyframe_inner(
+    bytes: &[u8],
+    store: Option<&mut Store>,
+) -> Result<ClusterKeyframe> {
+    match parse_keyframe_file(bytes)? {
+        DecodedKeyframeFile::Current(ckf) => Ok(ckf),
+        DecodedKeyframeFile::LegacyV3(legacy) => convert_v3_keyframe(legacy, store),
     }
 }
 
@@ -563,49 +572,17 @@ pub(crate) fn collect_v3_keyframe_live_assets(
 
 /// Extracts every non-zero content-addressed page hash (guest RAM and disk
 /// blocks) and every `disk.base_image` path referenced by a `.ckf` file,
-/// supporting both v4 and legacy v3 keyframes so `rewind gc` never sweeps pages
-/// or base images belonging to recorded clusters.
+/// sharing [`parse_keyframe_file`] with restore so `rewind gc` validates
+/// identically and fails closed on corrupt or unsupported keyframes.
 pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
-    let header_len = CKF_MAGIC.len() + 4;
-    if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
-        bail!("not a valid cluster keyframe file");
-    }
-    let version = u32::from_le_bytes(
-        bytes[CKF_MAGIC.len()..header_len]
-            .try_into()
-            .expect("four bytes"),
-    );
     let mut hashes = Vec::new();
     let mut images = Vec::new();
-    match version {
-        CKF_VERSION => {
-            let mut rest = &bytes[header_len..];
-            let ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Option<Box<Coverage>>> = bincode_deserialize_exact(rest)?;
-            if carries.len() != ckf.nodes.len() {
-                bail!(
-                    "cluster keyframe carries coverage for {} nodes, has {}",
-                    carries.len(),
-                    ckf.nodes.len()
-                );
-            }
+    match parse_keyframe_file(bytes)? {
+        DecodedKeyframeFile::Current(ckf) => {
             collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
         }
-        CKF_VERSION_FIRST_COVERAGE => {
-            let mut rest = &bytes[header_len..];
-            let ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
-        }
-        CKF_VERSION_V4 => {
-            let ckf: ClusterKeyframe = bincode_deserialize_exact(&bytes[header_len..])?;
-            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
-        }
-        CKF_VERSION_V3 => {
-            let ckf: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
+        DecodedKeyframeFile::LegacyV3(ckf) => {
             collect_v3_keyframe_live_assets(&ckf, &mut hashes);
-        }
-        other => {
-            bail!("cluster keyframe version {other} is not supported (expected {CKF_VERSION})");
         }
     }
     Ok((hashes, images))
@@ -1557,6 +1534,9 @@ pub(crate) fn compute_cluster_id(
             if let Some(m) = &n.disk_mount {
                 hasher.update(m.as_bytes());
             }
+        }
+        if n.coverage {
+            hasher.update(b"coverage=1");
         }
         hasher.update(n.spec.id().as_bytes());
     }
@@ -4266,7 +4246,7 @@ mod keyframe_file_tests {
         }
     }
 
-    /// A node's coverage carried from earlier boots survives the file.
+    /// A node's coverage carried from earlier boots survives the v7 file.
     #[test]
     fn a_keyframe_file_keeps_the_coverage_carry() {
         let mut carry = Coverage::default();
@@ -4275,6 +4255,7 @@ mod keyframe_file_tests {
         let back = decode_keyframe(&bytes).expect("decoding");
         assert_eq!(back.nodes[0].coverage_carry.as_deref(), Some(&carry));
         assert_eq!(back.nodes[0].boot_count, 2);
+        decode_keyframe_live_assets(&bytes).expect("gc accepts valid v7");
     }
 
     /// A file written before coverage regions, version 4, is the keyframe's
@@ -4287,19 +4268,113 @@ mod keyframe_file_tests {
         let back = decode_keyframe(&v4).expect("decoding a version 4 file");
         assert_eq!((back.cluster_step, back.nodes[0].step_base), (7, 3));
         assert_eq!(back.nodes[0].coverage_carry, None);
+        decode_keyframe_live_assets(&v4).expect("gc accepts valid v4");
     }
 
-    /// A file of the coverage region's first layout, version 5, decodes
-    /// carrying nothing: its carry's bytes, whatever they are, are not
-    /// read as the second layout's.
+    /// Unshipped dev versions (5, 6), truncated, trailing-garbage, 1-byte
+    /// corrupted, and node-count-mismatched keyframes are all rejected
+    /// identically by restore and `rewind gc`.
     #[test]
-    fn a_keyframe_file_of_the_first_coverage_layout_carries_nothing() {
-        let mut v5 = CKF_MAGIC.to_vec();
-        v5.extend_from_slice(&5u32.to_le_bytes());
-        v5.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
-        v5.extend_from_slice(&[0xff; 40]);
-        let back = decode_keyframe(&v5).expect("decoding a version 5 file");
-        assert_eq!(back.cluster_step, 7);
-        assert_eq!(back.nodes[0].coverage_carry, None);
+    fn corrupt_and_unshipped_keyframes_fail_closed_in_restore_and_gc() {
+        let mut carry = Coverage::default();
+        carry.edges.insert(0xa, vec![1, 2, 3]);
+        let good = encode_keyframe(&keyframe(Some(Box::new(carry)))).expect("encoding");
+
+        // Unshipped v5 and v6 must be rejected fail-closed.
+        for bad_ver in [5u32, 6u32] {
+            let mut raw = CKF_MAGIC.to_vec();
+            raw.extend_from_slice(&bad_ver.to_le_bytes());
+            raw.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
+            raw.extend_from_slice(&bincode::serialize(&vec![None::<Box<Coverage>>]).expect("carries"));
+            assert!(decode_keyframe(&raw).is_err(), "v{bad_ver} restore must fail");
+            assert!(
+                decode_keyframe_live_assets(&raw).is_err(),
+                "v{bad_ver} gc must fail"
+            );
+        }
+
+        // Trailing garbage byte on v7 must fail both restore and gc.
+        let mut trailing = good.clone();
+        trailing.push(0xaa);
+        assert!(decode_keyframe(&trailing).is_err());
+        assert!(decode_keyframe_live_assets(&trailing).is_err());
+
+        // Truncated v7 must fail both restore and gc.
+        let truncated = &good[..good.len() - 1];
+        assert!(decode_keyframe(truncated).is_err());
+        assert!(decode_keyframe_live_assets(truncated).is_err());
+
+        // Corrupted v7 carries length (2 carries for 1 node) must fail both.
+        let mut wrong_nodes = CKF_MAGIC.to_vec();
+        wrong_nodes.extend_from_slice(&CKF_VERSION.to_le_bytes());
+        wrong_nodes.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
+        wrong_nodes.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>, None::<Box<Coverage>>])
+                .expect("carries"),
+        );
+        assert!(decode_keyframe(&wrong_nodes).is_err());
+        assert!(decode_keyframe_live_assets(&wrong_nodes).is_err());
+
+        // 1-byte corruption in the header version fails both.
+        let mut flipped = good.clone();
+        flipped[CKF_MAGIC.len()] ^= 0x01;
+        assert!(decode_keyframe(&flipped).is_err());
+        assert!(decode_keyframe_live_assets(&flipped).is_err());
+    }
+
+    #[test]
+    fn compute_cluster_id_distinguishes_coverage_and_preserves_legacy() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-cov-id-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::at(dir.join("home")).unwrap();
+        let kernel = dir.join("Image");
+        let initrd = dir.join("initrd");
+        fs::write(&kernel, b"fake-kernel").unwrap();
+        fs::write(&initrd, b"fake-initrd").unwrap();
+        let guest = Guest {
+            kernel,
+            initrd,
+            kernel_debug: None,
+        };
+        let spec_file: ClusterSpecFile = serde_json::from_str(
+            r#"{
+                "name": "cov-id-check",
+                "nodes": [
+                    { "name": "n1", "command": ["/bin/true"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let opts = ClusterRunOptions {
+            epoch: Some(1_700_000_000),
+            ..ClusterRunOptions::default()
+        };
+        let prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
+        let mut legacy_nodes = prepared.manifest.nodes.clone();
+        legacy_nodes[0].coverage = false;
+        let mut cov_nodes = prepared.manifest.nodes.clone();
+        cov_nodes[0].coverage = true;
+
+        let id_legacy = compute_cluster_id(
+            &legacy_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        let id_cov = compute_cluster_id(
+            &cov_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        assert_ne!(id_legacy, id_cov, "coverage-enabled cluster must have distinct ID");
+        assert_eq!(id_cov, prepared.id);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

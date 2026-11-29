@@ -440,6 +440,7 @@ impl NetSwitch {
             config.control_ip,
             config.control_nodes.clone(),
             config.buggify_enabled,
+            config.seed,
         );
         NetSwitch {
             config,
@@ -493,6 +494,7 @@ impl NetSwitch {
         let control = crate::control::ControlPlane::restore(
             config.control_ip,
             config.control_nodes.clone(),
+            config.seed,
             state.control,
         );
         NetSwitch {
@@ -541,7 +543,7 @@ impl NetSwitch {
             self.config.jitter_ns = j;
         }
         self.config.buggify_enabled = buggify_enabled;
-        self.control.set_buggify(buggify_enabled);
+        self.control.reseed_buggify(seed, buggify_enabled);
         self.config.nemesis = nemesis;
         if let Some(nem) = &self.config.nemesis {
             self.nemesis_enabled = true;

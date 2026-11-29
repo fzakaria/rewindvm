@@ -215,6 +215,27 @@ pub const fn bucket(count: u64) -> u8 {
     }
 }
 
+/// The minimum hit count that enters a given single-bit AFL bucket.
+const fn bucket_min_hits(bucket_bit: u8) -> u64 {
+    match bucket_bit {
+        1 => 1,
+        2 => 2,
+        4 => 3,
+        8 => 4,
+        16 => 8,
+        32 => 16,
+        64 => 32,
+        128 => 128,
+        _ => 0,
+    }
+}
+
+/// Bitmask of every AFL bucket bit reachable with `count` hits.
+const fn buckets_up_to(count: u64) -> u8 {
+    let b = bucket(count);
+    if b == 0 { 0 } else { b | (b - 1) }
+}
+
 /// The site table entry a hash's probing starts from.
 pub const fn first_site(hash: u64) -> usize {
     (hash as usize) % SITES
@@ -495,8 +516,39 @@ impl Coverage {
             }
         }
         self.stats.add(&other.stats);
+        let mut reached: BTreeMap<u64, u8> = other
+            .sites
+            .iter()
+            .filter(|(_, s)| s.hits > 0)
+            .map(|(&h, s)| (h, buckets_up_to(s.hits)))
+            .collect();
         let mut events = other.events.clone();
-        events.append(&mut self.events);
+        for e in std::mem::take(&mut self.events) {
+            let earlier_hits = other.sites.get(&e.hash).map_or(0, |s| s.hits);
+            if earlier_hits == 0 {
+                *reached.entry(e.hash).or_insert(0) |= e.bucket;
+                events.push(e);
+                continue;
+            }
+            let delta = bucket_min_hits(e.bucket);
+            if delta == 0 {
+                continue;
+            }
+            let cum = earlier_hits.saturating_add(delta);
+            let done = reached.entry(e.hash).or_insert(0);
+            let new_bits = buckets_up_to(cum) & !*done;
+            for bit in 0..8u8 {
+                let b = 1u8 << bit;
+                if new_bits & b != 0 {
+                    events.push(Event {
+                        hash: e.hash,
+                        bucket: b,
+                        time_ns: e.time_ns,
+                    });
+                }
+            }
+            *done |= new_bits;
+        }
         self.events = events;
     }
 
@@ -956,5 +1008,32 @@ mod tests {
     fn name_hash_is_fnv1a() {
         assert_eq!(name_hash(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(name_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn absorb_synthesizes_cumulative_bucket_crossings_across_reboots() {
+        let h = name_hash(b"p");
+        let mut boot1 = Guest::booted();
+        boot1.probe("p");
+        boot1.event(h, bucket(1), 100);
+        boot1.probe("p");
+        boot1.event(h, bucket(2), 200);
+
+        let mut boot2 = Guest::booted();
+        boot2.probe("p");
+        boot2.event(h, bucket(1), 500);
+        boot2.probe("p");
+        boot2.event(h, bucket(2), 700);
+
+        let cov1 = Coverage::parse(&boot1.0).expect("valid boot1");
+        let mut cov2 = Coverage::parse(&boot2.0).expect("valid boot2");
+        cov2.absorb(&cov1);
+
+        assert_eq!(cov2.probes(), BTreeMap::from([("p".to_string(), 4)]));
+        let crossings = cov2.first_crossings();
+        assert_eq!(crossings.get(&(h, bucket(1))), Some(&100));
+        assert_eq!(crossings.get(&(h, bucket(2))), Some(&200));
+        assert_eq!(crossings.get(&(h, bucket(3))), Some(&500));
+        assert_eq!(crossings.get(&(h, bucket(4))), Some(&700));
     }
 }

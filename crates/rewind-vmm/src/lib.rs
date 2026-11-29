@@ -1092,10 +1092,6 @@ impl Machine {
         obs: &mut dyn Observer,
     ) -> Result<Outcome> {
         let until_step = self.dev.step.saturating_add(max_steps);
-        // Stamp events logged in this slice with the slice's horizon so a
-        // fork at the logged timestamp runs past the slice that fired the
-        // probe, rather than rewinding to before it.
-        self.set_coverage_now(horizon_ns)?;
         self.run_bounded(Some(until_step), Some(horizon_ns), allow_idle_skip, obs)
     }
 

@@ -23,7 +23,7 @@
 //! - Cluster keyframes capturing all nodes + the virtual switch state for
 //!   causally-exact seeking, node inspection, and cluster forking.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc::SyncSender;
@@ -450,8 +450,7 @@ fn build_page_source(chain: &[Keyframe], pages: &(dyn Pages + Sync)) -> Result<P
     if let Some(path) = pages.store_path() {
         return Ok(PageSource::StorePath(path.to_path_buf()));
     }
-    let mut page_hashes: std::collections::BTreeMap<u32, [u8; 32]> =
-        std::collections::BTreeMap::new();
+    let mut page_hashes: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
     for kf in chain {
         for &(page, hash) in &kf.pages {
             if hash == crate::snapshot::ZERO_PAGE {
@@ -666,7 +665,7 @@ fn worker_commit_staged_disk(
 #[allow(clippy::too_many_arguments, reason = "worker restore helper")]
 fn worker_restore_full(
     machine: &mut Option<Machine>,
-    parked_machine: &mut Option<Machine>,
+    parked_machines: &mut BTreeMap<u32, Machine>,
     shared_intr: &Arc<Mutex<Option<Interrupter>>>,
     store_cache: &mut WorkerStoreCache,
     config: &Config,
@@ -681,7 +680,7 @@ fn worker_restore_full(
         *g = None;
     }
     drop(machine.take());
-    drop(parked_machine.take());
+    parked_machines.clear();
     let mut m = match pages {
         PageSource::StorePath(path) => {
             let store = store_cache.open(&path)?;
@@ -750,9 +749,13 @@ enum WorkerReq {
         config: Box<Config>,
         dirty_log: DirtyLog,
         initial_local: u64,
+        boot_count: u32,
     },
     #[cfg(not(target_os = "macos"))]
-    Attach(Box<Machine>),
+    Attach {
+        machine: Box<Machine>,
+        boot_count: u32,
+    },
     #[cfg(target_os = "macos")]
     Restore {
         config: Box<Config>,
@@ -762,6 +765,7 @@ enum WorkerReq {
         dirty_log: DirtyLog,
         idle: bool,
         net_rx_pending: bool,
+        boot_count: u32,
     },
     #[cfg(not(target_os = "macos"))]
     StageRestoreFull {
@@ -772,6 +776,7 @@ enum WorkerReq {
         dirty_log: DirtyLog,
         idle: bool,
         net_rx_pending: bool,
+        boot_count: u32,
     },
     #[cfg(not(target_os = "macos"))]
     CommitStagedRestoreFull,
@@ -793,6 +798,7 @@ enum WorkerReq {
     ClearInPlaceRollback,
     RunSlice {
         horizon_local: u64,
+        horizon_cluster_ns: u64,
         max_steps: u64,
         step_base: u64,
         allow_idle_skip: bool,
@@ -842,12 +848,18 @@ enum WorkerReq {
     DiscardStagedDisk,
     SetDiskFaults(DiskFaultConfig),
     Checkpoint,
+    CanReleaseCheckpoint {
+        id: CheckpointId,
+        boot_count: u32,
+    },
     ReleaseCheckpoint {
         id: Option<CheckpointId>,
+        boot_count: u32,
         disk_cp: Option<usize>,
     },
     Rewind {
         id: Option<CheckpointId>,
+        boot_count: u32,
         disk_cp: Option<usize>,
         schedule: Option<rewind_trace::schedule::Schedule>,
         disk_faults: Option<DiskFaultConfig>,
@@ -971,13 +983,14 @@ fn worker_loop(
     shared_intr: Arc<Mutex<Option<Interrupter>>>,
 ) {
     let mut machine: Option<Machine> = None;
-    let mut parked_machine: Option<Machine> = None;
+    let mut current_boot: u32 = 0;
+    let mut parked_machines: BTreeMap<u32, Machine> = BTreeMap::new();
     let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
     let mut disk_checkpoints: Vec<Option<DiskCheckpoint>> = Vec::new();
     let mut staged_disk: Option<StagedWorkerDisk> = None;
     let mut staged_in_place: Option<StagedWorkerInPlace> = None;
     let mut in_place_rollback: Option<crate::checkpoint::InPlaceRollback> = None;
-    let mut staged_full: Option<(Machine, bool, bool)> = None;
+    let mut staged_full: Option<(Machine, bool, bool, u32)> = None;
     let mut store_cache = WorkerStoreCache::default();
 
     while let Ok(req) = req_rx.recv() {
@@ -986,6 +999,7 @@ fn worker_loop(
                 config,
                 dirty_log,
                 initial_local,
+                boot_count,
             } => {
                 let res = (|| -> Result<NodeMeta> {
                     if disk.is_none()
@@ -1015,17 +1029,27 @@ fn worker_loop(
                     if let Ok(mut g) = shared_intr.lock() {
                         *g = Some(m.interrupter());
                     }
+                    if let Some(prev) = machine.take()
+                        && prev.has_checkpoints()
+                    {
+                        parked_machines.insert(current_boot, prev);
+                    }
                     machine = Some(m);
+                    current_boot = boot_count;
                     Ok(meta)
                 })();
                 WorkerResp::Meta(res)
             }
-            WorkerReq::Attach(m) => {
+            WorkerReq::Attach {
+                machine: m,
+                boot_count,
+            } => {
                 let meta = NodeMeta::from_machine(&m);
                 if let Ok(mut g) = shared_intr.lock() {
                     *g = Some(m.interrupter());
                 }
                 machine = Some(*m);
+                current_boot = boot_count;
                 WorkerResp::Meta(Ok(meta))
             }
             WorkerReq::StageRestoreFull {
@@ -1036,6 +1060,7 @@ fn worker_loop(
                 dirty_log,
                 idle,
                 net_rx_pending,
+                boot_count,
             } => {
                 let res = (|| -> Result<Machine> {
                     match pages {
@@ -1054,7 +1079,7 @@ fn worker_loop(
                         m.set_cluster_mode(true);
                         m.set_idle(idle, net_rx_pending);
                         let meta = NodeMeta::from_machine(&m);
-                        staged_full = Some((m, idle, net_rx_pending));
+                        staged_full = Some((m, idle, net_rx_pending, boot_count));
                         WorkerResp::Meta(Ok(meta))
                     }
                     Err(e) => {
@@ -1065,13 +1090,14 @@ fn worker_loop(
             }
             WorkerReq::CommitStagedRestoreFull => {
                 let res = match staged_full.take() {
-                    Some((m, _, _)) => {
+                    Some((m, _, _, boot_count)) => {
                         if let Ok(mut g) = shared_intr.lock() {
                             *g = Some(m.interrupter());
                         }
                         let meta = NodeMeta::from_machine(&m);
-                        drop(parked_machine.take());
+                        parked_machines.clear();
                         machine = Some(m);
+                        current_boot = boot_count;
                         Ok(meta)
                     }
                     None => Err(anyhow!("worker has no staged full restore to commit")),
@@ -1143,10 +1169,12 @@ fn worker_loop(
             }
             WorkerReq::ClearInPlaceRollback => {
                 in_place_rollback = None;
+                parked_machines.clear();
                 WorkerResp::Unit
             }
             WorkerReq::RunSlice {
                 horizon_local,
+                horizon_cluster_ns,
                 max_steps,
                 step_base,
                 allow_idle_skip,
@@ -1157,7 +1185,15 @@ fn worker_loop(
                             step_base,
                             events: SliceEvents::default(),
                         };
-                        m.run_cluster_slice(horizon_local, max_steps, allow_idle_skip, &mut obs)
+                        m.set_coverage_now(horizon_cluster_ns)
+                            .and_then(|()| {
+                                m.run_cluster_slice(
+                                    horizon_local,
+                                    max_steps,
+                                    allow_idle_skip,
+                                    &mut obs,
+                                )
+                            })
                             .and_then(|outcome| {
                                 let outcome = SliceOutcome::from_outcome(outcome)?;
                                 let tx_frames = m.take_tx_frames();
@@ -1352,10 +1388,35 @@ fn worker_loop(
                 })();
                 WorkerResp::Checkpointed(res)
             }
-            WorkerReq::ReleaseCheckpoint { id, disk_cp } => {
+            WorkerReq::CanReleaseCheckpoint { id, boot_count } => {
+                let res = if current_boot == boot_count
+                    && let Some(m) = machine.as_ref()
+                {
+                    m.can_release_checkpoint(id)
+                } else if let Some(parked) = parked_machines.get(&boot_count) {
+                    parked.can_release_parked_checkpoint(id)
+                } else {
+                    Ok(())
+                };
+                WorkerResp::Released(res)
+            }
+            WorkerReq::ReleaseCheckpoint {
+                id,
+                boot_count,
+                disk_cp,
+            } => {
                 let res = (|| -> Result<()> {
-                    if let (Some(m), Some(id)) = (machine.as_mut(), id) {
-                        m.release_checkpoint(id)?;
+                    if let Some(cp_id) = id {
+                        if current_boot == boot_count
+                            && let Some(m) = machine.as_mut()
+                        {
+                            m.release_checkpoint(cp_id)?;
+                        } else if let Some(parked) = parked_machines.get_mut(&boot_count) {
+                            parked.release_parked_checkpoint(cp_id)?;
+                            if !parked.has_checkpoints() {
+                                parked_machines.remove(&boot_count);
+                            }
+                        }
                     }
                     if let Some(slot) = disk_cp.and_then(|i| disk_checkpoints.get_mut(i)) {
                         *slot = None;
@@ -1366,6 +1427,7 @@ fn worker_loop(
             }
             WorkerReq::Rewind {
                 id,
+                boot_count,
                 disk_cp,
                 schedule,
                 disk_faults,
@@ -1388,12 +1450,24 @@ fn worker_loop(
                     }
                     match id {
                         Some(cp_id) => {
-                            if let Some(parked) = parked_machine.take() {
+                            if !(current_boot == boot_count && machine.is_some()) {
+                                let parked = parked_machines.remove(&boot_count).with_context(
+                                    || {
+                                        format!(
+                                            "cannot rewind node: checkpointed VM for boot {boot_count} no longer live"
+                                        )
+                                    },
+                                )?;
                                 if let Ok(mut g) = shared_intr.lock() {
                                     *g = None;
                                 }
-                                drop(machine.take());
+                                if let Some(prev) = machine.take()
+                                    && prev.has_checkpoints()
+                                {
+                                    parked_machines.insert(current_boot, prev);
+                                }
                                 machine = Some(parked);
+                                current_boot = boot_count;
                             }
                             let m = machine
                                 .as_mut()
@@ -1416,10 +1490,10 @@ fn worker_loop(
                             }
                             if let Some(m) = machine.take()
                                 && m.has_checkpoints()
-                                && parked_machine.is_none()
                             {
-                                parked_machine = Some(m);
+                                parked_machines.insert(current_boot, m);
                             }
+                            current_boot = boot_count;
                             Ok((None, 0))
                         }
                     }
@@ -1446,6 +1520,7 @@ fn worker_loop(
                 if let Ok(mut g) = shared_intr.lock() {
                     *g = None;
                 }
+                parked_machines.clear();
                 let cps = std::mem::take(&mut disk_checkpoints);
                 let taken = machine.take().map(|mut m| {
                     m.release_counters();
@@ -1467,8 +1542,8 @@ fn worker_loop(
                     let steps = match machine.take() {
                         Some(m) => {
                             let s = m.step();
-                            if m.has_checkpoints() && parked_machine.is_none() {
-                                parked_machine = Some(m);
+                            if m.has_checkpoints() {
+                                parked_machines.insert(current_boot, m);
                             }
                             s
                         }
@@ -1483,7 +1558,7 @@ fn worker_loop(
                     *g = None;
                 }
                 drop(machine.take());
-                drop(parked_machine.take());
+                parked_machines.clear();
                 WorkerResp::Unit
             }
             WorkerReq::Shutdown => {
@@ -1491,7 +1566,7 @@ fn worker_loop(
                     *g = None;
                 }
                 drop(machine.take());
-                drop(parked_machine.take());
+                parked_machines.clear();
                 break;
             }
         };
@@ -1521,6 +1596,7 @@ mod proc_worker {
             config: Box<Config>,
             dirty_log: DirtyLog,
             initial_local: u64,
+            boot_count: u32,
         },
         Restore {
             config: Box<Config>,
@@ -1530,6 +1606,7 @@ mod proc_worker {
             dirty_log: DirtyLog,
             idle: bool,
             net_rx_pending: bool,
+            boot_count: u32,
         },
         NeededInPlaceHashes {
             chain: Vec<Keyframe>,
@@ -1547,6 +1624,7 @@ mod proc_worker {
         ClearInPlaceRollback,
         RunSlice {
             horizon_local: u64,
+            horizon_cluster_ns: u64,
             max_steps: u64,
             step_base: u64,
             allow_idle_skip: bool,
@@ -1596,12 +1674,18 @@ mod proc_worker {
         DiscardStagedDisk,
         SetDiskFaults(DiskFaultConfig),
         Checkpoint,
+        CanReleaseCheckpoint {
+            id: CheckpointId,
+            boot_count: u32,
+        },
         ReleaseCheckpoint {
             id: Option<CheckpointId>,
+            boot_count: u32,
             disk_cp: Option<usize>,
         },
         Rewind {
             id: Option<CheckpointId>,
+            boot_count: u32,
             disk_cp: Option<usize>,
             schedule: Option<rewind_trace::schedule::Schedule>,
             disk_faults: Option<DiskFaultConfig>,
@@ -1820,10 +1904,12 @@ mod proc_worker {
                     config,
                     dirty_log,
                     initial_local,
+                    boot_count,
                 } => WireReq::Boot {
                     config,
                     dirty_log,
                     initial_local,
+                    boot_count,
                 },
                 WorkerReq::Restore {
                     config,
@@ -1833,6 +1919,7 @@ mod proc_worker {
                     dirty_log,
                     idle,
                     net_rx_pending,
+                    boot_count,
                 } => WireReq::Restore {
                     config,
                     chain,
@@ -1841,6 +1928,7 @@ mod proc_worker {
                     dirty_log,
                     idle,
                     net_rx_pending,
+                    boot_count,
                 },
                 WorkerReq::NeededInPlaceHashes { chain } => WireReq::NeededInPlaceHashes { chain },
                 WorkerReq::StageRestoreInPlace {
@@ -1862,11 +1950,13 @@ mod proc_worker {
                 WorkerReq::ClearInPlaceRollback => WireReq::ClearInPlaceRollback,
                 WorkerReq::RunSlice {
                     horizon_local,
+                    horizon_cluster_ns,
                     max_steps,
                     step_base,
                     allow_idle_skip,
                 } => WireReq::RunSlice {
                     horizon_local,
+                    horizon_cluster_ns,
                     max_steps,
                     step_base,
                     allow_idle_skip,
@@ -1906,16 +1996,27 @@ mod proc_worker {
                 WorkerReq::DiscardStagedDisk => WireReq::DiscardStagedDisk,
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
-                WorkerReq::ReleaseCheckpoint { id, disk_cp } => {
-                    WireReq::ReleaseCheckpoint { id, disk_cp }
+                WorkerReq::CanReleaseCheckpoint { id, boot_count } => {
+                    WireReq::CanReleaseCheckpoint { id, boot_count }
                 }
+                WorkerReq::ReleaseCheckpoint {
+                    id,
+                    boot_count,
+                    disk_cp,
+                } => WireReq::ReleaseCheckpoint {
+                    id,
+                    boot_count,
+                    disk_cp,
+                },
                 WorkerReq::Rewind {
                     id,
+                    boot_count,
                     disk_cp,
                     schedule,
                     disk_faults,
                 } => WireReq::Rewind {
                     id,
+                    boot_count,
                     disk_cp,
                     schedule,
                     disk_faults,
@@ -2015,7 +2116,8 @@ mod proc_worker {
 
         let mut stdout = BufWriter::new(std::io::stdout().lock());
         let mut machine: Option<Machine> = None;
-        let mut parked_machine: Option<Machine> = None;
+        let mut current_boot: u32 = 0;
+        let mut parked_machines: BTreeMap<u32, Machine> = BTreeMap::new();
         let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
         let mut disk_checkpoints: Vec<Option<DiskCheckpoint>> = Vec::new();
         let mut staged_disk: Option<StagedWorkerDisk> = None;
@@ -2029,13 +2131,14 @@ mod proc_worker {
                     config,
                     dirty_log,
                     initial_local,
+                    boot_count,
                 } => {
                     // Destroy any previous VM before creating a new one (HVF 1-VM limit).
                     if let Ok(mut g) = shared_intr.lock() {
                         *g = None;
                     }
                     drop(machine.take());
-                    drop(parked_machine.take());
+                    parked_machines.clear();
                     let res = (|| -> Result<NodeMeta> {
                         if disk.is_none()
                             && (config.disk_mib.is_some() || config.disk_image.is_some())
@@ -2062,6 +2165,7 @@ mod proc_worker {
                             *g = Some(m.interrupter());
                         }
                         machine = Some(m);
+                        current_boot = boot_count;
                         Ok(meta)
                     })();
                     WireResp::Meta(res.map_err(|e| format!("{e:#}")))
@@ -2074,10 +2178,11 @@ mod proc_worker {
                     dirty_log,
                     idle,
                     net_rx_pending,
+                    boot_count,
                 } => {
                     let res = worker_restore_full(
                         &mut machine,
-                        &mut parked_machine,
+                        &mut parked_machines,
                         &shared_intr,
                         &mut store_cache,
                         &config,
@@ -2088,6 +2193,9 @@ mod proc_worker {
                         idle,
                         net_rx_pending,
                     );
+                    if res.is_ok() {
+                        current_boot = boot_count;
+                    }
                     WireResp::Meta(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::NeededInPlaceHashes { chain } => {
@@ -2151,10 +2259,12 @@ mod proc_worker {
                 }
                 WireReq::ClearInPlaceRollback => {
                     in_place_rollback = None;
+                    parked_machines.clear();
                     WireResp::Unit
                 }
                 WireReq::RunSlice {
                     horizon_local,
+                    horizon_cluster_ns,
                     max_steps,
                     step_base,
                     allow_idle_skip,
@@ -2165,7 +2275,15 @@ mod proc_worker {
                                 step_base,
                                 events: SliceEvents::default(),
                             };
-                            m.run_cluster_slice(horizon_local, max_steps, allow_idle_skip, &mut obs)
+                            m.set_coverage_now(horizon_cluster_ns)
+                                .and_then(|()| {
+                                    m.run_cluster_slice(
+                                        horizon_local,
+                                        max_steps,
+                                        allow_idle_skip,
+                                        &mut obs,
+                                    )
+                                })
                                 .and_then(|outcome| {
                                     let outcome = SliceOutcome::from_outcome(outcome)?;
                                     let tx_frames = m.take_tx_frames();
@@ -2364,10 +2482,35 @@ mod proc_worker {
                     .map_err(|e| format!("{e:#}"));
                     WireResp::Checkpointed(res)
                 }
-                WireReq::ReleaseCheckpoint { id, disk_cp } => {
+                WireReq::CanReleaseCheckpoint { id, boot_count } => {
+                    let res = if current_boot == boot_count
+                        && let Some(m) = machine.as_ref()
+                    {
+                        m.can_release_checkpoint(id)
+                    } else if let Some(parked) = parked_machines.get(&boot_count) {
+                        parked.can_release_parked_checkpoint(id)
+                    } else {
+                        Ok(())
+                    };
+                    WireResp::Released(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::ReleaseCheckpoint {
+                    id,
+                    boot_count,
+                    disk_cp,
+                } => {
                     let res = (|| -> Result<()> {
-                        if let (Some(m), Some(id)) = (machine.as_mut(), id) {
-                            m.release_checkpoint(id)?;
+                        if let Some(cp_id) = id {
+                            if current_boot == boot_count
+                                && let Some(m) = machine.as_mut()
+                            {
+                                m.release_checkpoint(cp_id)?;
+                            } else if let Some(parked) = parked_machines.get_mut(&boot_count) {
+                                parked.release_parked_checkpoint(cp_id)?;
+                                if !parked.has_checkpoints() {
+                                    parked_machines.remove(&boot_count);
+                                }
+                            }
                         }
                         if let Some(slot) = disk_cp.and_then(|i| disk_checkpoints.get_mut(i)) {
                             *slot = None;
@@ -2379,6 +2522,7 @@ mod proc_worker {
                 }
                 WireReq::Rewind {
                     id,
+                    boot_count,
                     disk_cp,
                     schedule,
                     disk_faults,
@@ -2401,12 +2545,24 @@ mod proc_worker {
                         }
                         match id {
                             Some(cp_id) => {
-                                if let Some(parked) = parked_machine.take() {
+                                if !(current_boot == boot_count && machine.is_some()) {
+                                    let parked = parked_machines.remove(&boot_count).with_context(
+                                        || {
+                                            format!(
+                                                "cannot rewind macOS node: VM for boot {boot_count} was dropped during reboot"
+                                            )
+                                        },
+                                    )?;
                                     if let Ok(mut g) = shared_intr.lock() {
                                         *g = None;
                                     }
-                                    drop(machine.take());
+                                    if let Some(prev) = machine.take()
+                                        && prev.has_checkpoints()
+                                    {
+                                        parked_machines.insert(current_boot, prev);
+                                    }
                                     machine = Some(parked);
+                                    current_boot = boot_count;
                                 }
                                 let m = machine.as_mut().context(
                                     "cannot rewind macOS node: VM was dropped during reboot",
@@ -2429,10 +2585,10 @@ mod proc_worker {
                                 }
                                 if let Some(m) = machine.take()
                                     && m.has_checkpoints()
-                                    && parked_machine.is_none()
                                 {
-                                    parked_machine = Some(m);
+                                    parked_machines.insert(current_boot, m);
                                 }
+                                current_boot = boot_count;
                                 Ok((None, 0))
                             }
                         }
@@ -2470,8 +2626,8 @@ mod proc_worker {
                         let steps = match machine.take() {
                             Some(m) => {
                                 let s = m.step();
-                                if m.has_checkpoints() && parked_machine.is_none() {
-                                    parked_machine = Some(m);
+                                if m.has_checkpoints() {
+                                    parked_machines.insert(current_boot, m);
                                 }
                                 s
                             }
@@ -2486,7 +2642,7 @@ mod proc_worker {
                         *g = None;
                     }
                     drop(machine.take());
-                    drop(parked_machine.take());
+                    parked_machines.clear();
                     WireResp::Unit
                 }
                 WireReq::Interrupt => continue,
@@ -2495,7 +2651,7 @@ mod proc_worker {
                         *g = None;
                     }
                     drop(machine.take());
-                    drop(parked_machine.take());
+                    parked_machines.clear();
                     break;
                 }
             };
@@ -2722,17 +2878,16 @@ struct ClusterCheckpoint {
     cluster_ns: u64,
     cluster_step: u64,
     nodes: Vec<NodeCheckpointState>,
-    /// Released by [`Cluster::release_checkpoint`]: its pages are gone.
-    released: bool,
 }
 
 /// Live runtime state of one node in the cluster.
 struct LiveNode {
     cfg: ClusterNodeConfig,
     backend: NodeBackend,
-    /// Checkpointed inline VM parked across `crash()` / `restart()` so
-    /// [`Cluster::rewind`] restores it in place without a cold reboot.
-    parked_machine: Option<Box<Machine>>,
+    /// Checkpointed inline VMs keyed by `boot_count`, parked across
+    /// `crash()` / `restart()` / `rewind()` so [`Cluster::rewind`] restores
+    /// each boot's exact VM in place without a cold reboot.
+    parked_machines: BTreeMap<u32, Box<Machine>>,
     /// Persistent disk owned inline for `NodeBackend::Local` (for `Worker`, the
     /// worker thread/process owns the disk directly across reboots).
     disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
@@ -3034,7 +3189,7 @@ impl LiveNode {
     }
 
     fn crash(&mut self) -> Result<()> {
-        self.coverage_carry = self.coverage()?.map(Box::new);
+        let next_carry = self.coverage()?.map(Box::new);
         let steps = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if let Some(d) = &self.disk {
@@ -3046,8 +3201,8 @@ impl LiveNode {
                 match opt.take() {
                     Some(m) => {
                         let s = m.step();
-                        if m.has_checkpoints() && self.parked_machine.is_none() {
-                            self.parked_machine = Some(m);
+                        if m.has_checkpoints() {
+                            self.parked_machines.insert(self.boot_count, m);
                         }
                         s
                     }
@@ -3062,6 +3217,7 @@ impl LiveNode {
                 }
             }
         };
+        self.coverage_carry = next_carry;
         self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
         self.meta = None;
         self.paused = false;
@@ -3124,18 +3280,14 @@ impl LiveNode {
     }
 
     /// The node's coverage over all its boots: its region now, with what
-    /// earlier boots counted before a crash took their RAM. The guest stamps
-    /// events with the node's local clock; they come back in cluster time.
+    /// earlier boots counted before a crash took their RAM. Slice horizons are
+    /// stamped into `HDR_NOW_NS` in cluster virtual time directly before each
+    /// slice so later clock steps or drift changes never rewrite historical
+    /// event timestamps.
     fn coverage(&self) -> Result<Option<Coverage>> {
         let now = self
             .read_coverage_region()?
-            .and_then(|bytes| Coverage::parse(&bytes))
-            .map(|mut cov| {
-                for e in &mut cov.events {
-                    e.time_ns = self.local_to_cluster_ns(e.time_ns);
-                }
-                cov
-            });
+            .and_then(|bytes| Coverage::parse(&bytes));
         Ok(match (now, &self.coverage_carry) {
             (Some(mut now), Some(carry)) => {
                 now.absorb(carry);
@@ -3426,6 +3578,7 @@ impl LiveNode {
                     config: Box::new(cfg),
                     dirty_log,
                     initial_local,
+                    boot_count: self.boot_count,
                 })?;
                 match w.recv()? {
                     WorkerResp::Meta(res) => res.with_context(|| {
@@ -3454,7 +3607,10 @@ impl LiveNode {
 
     fn take_machine(&mut self) -> Result<Machine> {
         let taken = match &mut self.backend {
-            NodeBackend::Local(opt) => opt.take().map(|m| *m),
+            NodeBackend::Local(opt) => {
+                self.parked_machines.clear();
+                opt.take().map(|m| *m)
+            }
             NodeBackend::Worker(w) => {
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -3728,6 +3884,7 @@ impl Cluster {
                     config: Box::new(node_cfg.config.clone()),
                     dirty_log,
                     initial_local,
+                    boot_count: 1,
                 })?;
                 workers.push(worker);
                 initial_locals.push(initial_local);
@@ -3746,7 +3903,7 @@ impl Cluster {
                 nodes.push(LiveNode {
                     cfg: node_cfg.clone(),
                     backend: NodeBackend::Worker(worker),
-                    parked_machine: None,
+                    parked_machines: BTreeMap::new(),
                     disk: None,
                     disk_checkpoints: Vec::new(),
                     meta: Some(meta),
@@ -3789,7 +3946,7 @@ impl Cluster {
                 nodes.push(LiveNode {
                     cfg: node_cfg.clone(),
                     backend: NodeBackend::Local(Some(Box::new(m))),
-                    parked_machine: None,
+                    parked_machines: BTreeMap::new(),
                     disk,
                     disk_checkpoints: Vec::new(),
                     meta: Some(meta),
@@ -3880,6 +4037,7 @@ impl Cluster {
                         dirty_log,
                         idle: last_nk.idle,
                         net_rx_pending: last_nk.net_rx_pending,
+                        boot_count: last_nk.boot_count,
                     })?;
                     live_flags.push(true);
                 } else {
@@ -3911,7 +4069,7 @@ impl Cluster {
                 let mut live = LiveNode {
                     cfg: node_cfg.clone(),
                     backend: NodeBackend::Worker(worker),
-                    parked_machine: None,
+                    parked_machines: BTreeMap::new(),
                     disk: None,
                     disk_checkpoints: Vec::new(),
                     meta,
@@ -3999,7 +4157,10 @@ impl Cluster {
             let (backend, meta) = if parallel_workers {
                 let worker = NodeWorker::spawn(idx, node_cfg.name.clone())?;
                 let meta = if let Some(m) = machine {
-                    worker.send(WorkerReq::Attach(Box::new(m)))?;
+                    worker.send(WorkerReq::Attach {
+                        machine: Box::new(m),
+                        boot_count: last_nk.boot_count,
+                    })?;
                     match worker.recv()? {
                         WorkerResp::Meta(res) => Some(res?),
                         _ => bail!("unexpected response to Attach from node {}", node_cfg.name),
@@ -4021,7 +4182,7 @@ impl Cluster {
             let mut live = LiveNode {
                 cfg: node_cfg.clone(),
                 backend,
-                parked_machine: None,
+                parked_machines: BTreeMap::new(),
                 disk: None,
                 disk_checkpoints: Vec::new(),
                 meta,
@@ -4126,37 +4287,83 @@ impl Cluster {
             cluster_ns: self.cluster_ns,
             cluster_step: self.cluster_step,
             nodes: node_states,
-            released: false,
         }));
         Ok(id)
     }
 
-    /// Frees checkpoint `id`'s pages on every node, for good. Only a
+    /// Frees checkpoint `id`'s entire payload on every node, for good. Only a
     /// checkpoint no rewind can need any more can go: not the one the
     /// cluster last rewound to or took, and none a checkpoint still kept
     /// was taken over (see [`Machine::release_checkpoint`]).
+    ///
+    /// Two-phase transactional: Phase 1 validates releasability across every
+    /// node with zero state mutation; Phase 2 commits the release on all nodes
+    /// and drops the `ClusterCheckpoint` slot.
     pub fn release_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
-        let Some(Some(cp)) = self.checkpoints.get_mut(id.0) else {
-            bail!("unknown or invalidated cluster checkpoint {id:?}");
+        let Some(Some(cp)) = self.checkpoints.get(id.0) else {
+            bail!("unknown, invalidated, or released cluster checkpoint {id:?}");
         };
-        if cp.released {
-            bail!("cluster checkpoint {id:?} is released already");
-        }
-        cp.released = true;
-        let states: Vec<(Option<CheckpointId>, Option<usize>)> = cp
+        let targets: Vec<(Option<CheckpointId>, u32, Option<usize>)> = cp
             .nodes
-            .iter_mut()
-            .map(|n| {
-                n.local_disk_cp = None;
-                n.coverage_carry = None;
-                (n.machine_cp, n.worker_disk_cp)
-            })
+            .iter()
+            .map(|n| (n.machine_cp, n.boot_count, n.worker_disk_cp))
             .collect();
-        for (node, (machine_cp, disk_cp)) in self.nodes.iter_mut().zip(states) {
+
+        // Phase 1: read-only validation across all nodes with zero mutation.
+        for (node, &(machine_cp, boot_count, _)) in self.nodes.iter().zip(&targets) {
+            let Some(cp_id) = machine_cp else {
+                continue;
+            };
+            match &node.backend {
+                NodeBackend::Local(opt) => {
+                    if node.boot_count == boot_count
+                        && let Some(m) = opt.as_deref()
+                    {
+                        m.can_release_checkpoint(cp_id).with_context(|| {
+                            format!("checking checkpoint release on node {}", node.cfg.name)
+                        })?;
+                    } else if let Some(parked) = node.parked_machines.get(&boot_count) {
+                        parked.can_release_parked_checkpoint(cp_id).with_context(|| {
+                            format!(
+                                "checking parked boot {} checkpoint release on node {}",
+                                boot_count, node.cfg.name
+                            )
+                        })?;
+                    }
+                }
+                NodeBackend::Worker(w) => {
+                    w.send(WorkerReq::CanReleaseCheckpoint {
+                        id: cp_id,
+                        boot_count,
+                    })?;
+                    match w.recv()? {
+                        WorkerResp::Released(r) => r.with_context(|| {
+                            format!("checking checkpoint release on node {}", node.cfg.name)
+                        })?,
+                        _ => bail!(
+                            "unexpected response to CanReleaseCheckpoint from node {}",
+                            node.cfg.name
+                        ),
+                    }
+                }
+            }
+        }
+
+        // Phase 2: every node validated; commit release and drop payload.
+        for (node, (machine_cp, boot_count, disk_cp)) in self.nodes.iter_mut().zip(targets) {
             match &mut node.backend {
                 NodeBackend::Local(opt) => {
-                    if let (Some(m), Some(cp)) = (opt.as_deref_mut(), machine_cp) {
-                        m.release_checkpoint(cp)?;
+                    if let Some(cp_id) = machine_cp {
+                        if node.boot_count == boot_count
+                            && let Some(m) = opt.as_deref_mut()
+                        {
+                            m.release_checkpoint(cp_id)?;
+                        } else if let Some(parked) = node.parked_machines.get_mut(&boot_count) {
+                            parked.release_parked_checkpoint(cp_id)?;
+                            if !parked.has_checkpoints() {
+                                node.parked_machines.remove(&boot_count);
+                            }
+                        }
                     }
                     if let Some(slot) = disk_cp.and_then(|i| node.disk_checkpoints.get_mut(i)) {
                         *slot = None;
@@ -4165,6 +4372,7 @@ impl Cluster {
                 NodeBackend::Worker(w) => {
                     w.send(WorkerReq::ReleaseCheckpoint {
                         id: machine_cp,
+                        boot_count,
                         disk_cp,
                     })?;
                     match w.recv()? {
@@ -4179,6 +4387,7 @@ impl Cluster {
                 }
             }
         }
+        self.checkpoints[id.0] = None;
         Ok(())
     }
 
@@ -4207,11 +4416,8 @@ impl Cluster {
         branch: Option<&BranchConfig>,
     ) -> Result<RewindStats> {
         let Some(Some(cp)) = self.checkpoints.get(id.0) else {
-            bail!("unknown or invalidated cluster checkpoint {:?}", id);
+            bail!("unknown, invalidated, or released cluster checkpoint {:?}", id);
         };
-        if cp.released {
-            bail!("cluster checkpoint {id:?} was released");
-        }
         let cp_cluster_ns = cp.cluster_ns;
         let cp_cluster_step = cp.cluster_step;
         let cp_switch = cp.switch.clone();
@@ -4239,6 +4445,7 @@ impl Cluster {
                 let ncp = &cp.nodes[idx];
                 w.send(WorkerReq::Rewind {
                     id: ncp.machine_cp,
+                    boot_count: ncp.boot_count,
                     disk_cp: ncp.worker_disk_cp,
                     schedule: node_schedules[idx].clone(),
                     disk_faults: node_disk_faults[idx],
@@ -4271,7 +4478,21 @@ impl Cluster {
                 }
                 match ncp.machine_cp {
                     Some(cp_id) => {
-                        if let Some(parked) = node.parked_machine.take() {
+                        if !(node.boot_count == ncp.boot_count && opt.is_some()) {
+                            let parked =
+                                node.parked_machines.remove(&ncp.boot_count).with_context(
+                                    || {
+                                        format!(
+                                            "cannot rewind local node {}: checkpointed VM for boot {} missing",
+                                            node.cfg.name, ncp.boot_count
+                                        )
+                                    },
+                                )?;
+                            if let Some(prev) = opt.take()
+                                && prev.has_checkpoints()
+                            {
+                                node.parked_machines.insert(node.boot_count, prev);
+                            }
                             *opt = Some(parked);
                         }
                         let m = opt.as_deref_mut().with_context(|| {
@@ -4294,9 +4515,8 @@ impl Cluster {
                     None => {
                         if let Some(m) = opt.take()
                             && m.has_checkpoints()
-                            && node.parked_machine.is_none()
                         {
-                            node.parked_machine = Some(m);
+                            node.parked_machines.insert(node.boot_count, m);
                         }
                         node.meta = None;
                     }
@@ -4619,6 +4839,7 @@ impl Cluster {
                             dirty_log: self.dirty_log,
                             idle: last_nk.idle,
                             net_rx_pending: last_nk.net_rx_pending,
+                            boot_count: last_nk.boot_count,
                         };
                         #[cfg(not(target_os = "macos"))]
                         let req = WorkerReq::StageRestoreFull {
@@ -4629,6 +4850,7 @@ impl Cluster {
                             dirty_log: self.dirty_log,
                             idle: last_nk.idle,
                             net_rx_pending: last_nk.net_rx_pending,
+                            boot_count: last_nk.boot_count,
                         };
                         full_dispatches.push(FullWorkerPlan { idx, was_live, req });
                     }
@@ -5052,7 +5274,7 @@ impl Cluster {
                     }
                     let old_meta = node.meta.clone();
                     *opt = None;
-                    node.parked_machine = None;
+                    node.parked_machines.clear();
                     if let Some(kf) = backup_kf {
                         macos_local_backups.push(MacosLocalBackup {
                             idx,
@@ -5066,7 +5288,7 @@ impl Cluster {
                         });
                     }
                 } else {
-                    node.parked_machine = None;
+                    node.parked_machines.clear();
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = opt;
@@ -5357,7 +5579,7 @@ impl Cluster {
             let NodeBackend::Local(opt) = &mut node.backend else {
                 unreachable!("local full entry is always local");
             };
-            node.parked_machine = None;
+            node.parked_machines.clear();
             *opt = Some(Box::new(m));
             node.meta = Some(meta);
             stats.full_restore_nodes += 1;
@@ -5369,7 +5591,7 @@ impl Cluster {
                 match &mut node.backend {
                     NodeBackend::Local(opt) => {
                         *opt = None;
-                        node.parked_machine = None;
+                        node.parked_machines.clear();
                     }
                     NodeBackend::Worker(w) => {
                         w.send(WorkerReq::DropMachine)?;
@@ -5384,6 +5606,8 @@ impl Cluster {
                 }
                 node.meta = None;
                 stats.crashed_nodes += 1;
+            } else {
+                node.parked_machines.clear();
             }
             node.cluster_ns = last_nk.cluster_ns;
             node.boot_cluster_ns = last_nk.boot_cluster_ns;
@@ -5771,8 +5995,8 @@ impl Cluster {
 
     /// The BUGGIFY sites the nodes drew, by name, with whether each is
     /// active (on any node).
-    pub fn buggify_sites(&self) -> Result<std::collections::BTreeMap<String, bool>> {
-        let mut sites = std::collections::BTreeMap::new();
+    pub fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
+        let mut sites = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
             for (name, active) in cov.buggify_sites() {
                 *sites.entry(name).or_insert(false) |= active;
@@ -5783,8 +6007,8 @@ impl Cluster {
 
     /// The probes the nodes hit, by name, with their hits summed over the
     /// nodes.
-    pub fn probes(&self) -> Result<std::collections::BTreeMap<String, u64>> {
-        let mut probes = std::collections::BTreeMap::new();
+    pub fn probes(&self) -> Result<BTreeMap<String, u64>> {
+        let mut probes = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
             for (name, hits) in cov.probes() {
                 *probes.entry(name).or_insert(0) += hits;
@@ -6396,7 +6620,7 @@ impl Cluster {
             let (_earliest_tx, incoming_bound) = self.compute_lookahead();
             let next_fault = self.switch.next_timed_fault_ns().unwrap_or(u64::MAX);
 
-            let mut batch: Vec<(usize, u64, u64, bool)> = Vec::new();
+            let mut batch: Vec<(usize, u64, u64, u64, bool)> = Vec::new();
             for (idx, &bound) in incoming_bound.iter().enumerate() {
                 if !self.nodes[idx].is_runnable() {
                     continue;
@@ -6424,7 +6648,7 @@ impl Cluster {
                 // creates a zero-progress slice.
                 let horizon_local = target_local.max(before_local.saturating_add(1));
                 let allow_idle_skip = self.nodes[idx].pending_rx.is_empty();
-                batch.push((idx, horizon_local, max_steps, allow_idle_skip));
+                batch.push((idx, horizon_local, horizon_cns, max_steps, allow_idle_skip));
             }
 
             if batch.is_empty() {
@@ -6547,7 +6771,7 @@ impl Cluster {
 
     fn execute_batch(
         &mut self,
-        batch: &[(usize, u64, u64, bool)],
+        batch: &[(usize, u64, u64, u64, bool)],
         deadline: Option<Instant>,
     ) -> Result<Vec<(usize, SliceReply)>> {
         let mut results: HashMap<usize, SliceReply> = HashMap::with_capacity(batch.len());
@@ -6555,11 +6779,12 @@ impl Cluster {
         if self.config.parallel {
             // Dispatch all worker-backed nodes concurrently first.
             let mut dispatched_workers: Vec<usize> = Vec::new();
-            for &(idx, horizon_local, max_steps, allow_idle_skip) in batch {
+            for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
                     w.send(WorkerReq::RunSlice {
                         horizon_local,
+                        horizon_cluster_ns,
                         max_steps,
                         step_base,
                         allow_idle_skip,
@@ -6569,7 +6794,7 @@ impl Cluster {
             }
 
             // Run any local-backed nodes inline.
-            for &(idx, horizon_local, max_steps, allow_idle_skip) in batch {
+            for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
                 if let NodeBackend::Local(opt) = &mut self.nodes[idx].backend {
                     let m = opt.as_mut().expect("runnable node has a live Machine");
@@ -6577,6 +6802,7 @@ impl Cluster {
                         step_base,
                         events: SliceEvents::default(),
                     };
+                    m.set_coverage_now(horizon_cluster_ns)?;
                     let outcome = SliceOutcome::from_outcome(m.run_cluster_slice(
                         horizon_local,
                         max_steps,
@@ -6641,7 +6867,7 @@ impl Cluster {
         } else {
             // Sequential execution: run one node at a time even when nodes are
             // isolated in worker processes (macOS HVF).
-            for &(idx, horizon_local, max_steps, allow_idle_skip) in batch {
+            for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
                 let reply = match &mut self.nodes[idx].backend {
                     NodeBackend::Local(opt) => {
@@ -6650,6 +6876,7 @@ impl Cluster {
                             step_base,
                             events: SliceEvents::default(),
                         };
+                        m.set_coverage_now(horizon_cluster_ns)?;
                         let outcome = SliceOutcome::from_outcome(m.run_cluster_slice(
                             horizon_local,
                             max_steps,
@@ -6668,6 +6895,7 @@ impl Cluster {
                     NodeBackend::Worker(w) => {
                         w.send(WorkerReq::RunSlice {
                             horizon_local,
+                            horizon_cluster_ns,
                             max_steps,
                             step_base,
                             allow_idle_skip,
@@ -6709,7 +6937,7 @@ impl Cluster {
 
         // Return replies in strict `batch` (ascending node index) order.
         let mut ordered = Vec::with_capacity(results.len());
-        for &(idx, _, _, _) in batch {
+        for &(idx, _, _, _, _) in batch {
             if let Some(reply) = results.remove(&idx) {
                 ordered.push((idx, reply));
             }
@@ -7214,5 +7442,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Finding #1290: if `on_power_loss()` fails during `LiveNode::crash`,
+    /// `coverage_carry`, `step_base`, and `paused` must remain untouched.
+    #[test]
+    fn failed_crash_leaves_coverage_carry_and_node_state_untouched() {
+        let disk = Arc::new(Mutex::new(crate::disk::VirtualDisk::new(1)));
+        let disk_poison = Arc::clone(&disk);
+        let _ = std::thread::spawn(move || {
+            let _guard = disk_poison.lock().unwrap();
+            panic!("poison virtual disk mutex for adversarial crash test");
+        })
+        .join();
+        assert!(disk.is_poisoned());
+
+        let mut initial_carry = Coverage::default();
+        initial_carry.edges.insert(0x99, vec![3]);
+        let mut node = LiveNode {
+            cfg: ClusterNodeConfig {
+                name: "n0".into(),
+                role: NodeRole::Service,
+                config: Config {
+                    kernel: PathBuf::new(),
+                    initrd: Vec::new(),
+                    image: None,
+                    mem_bytes: 0,
+                    cmdline: String::new(),
+                    seed: [0u8; 32],
+                    epoch: 0,
+                    quantum: 1,
+                    schedule: rewind_trace::schedule::Schedule::default(),
+                    cpu: crate::CpuModel::Host,
+                    clock: crate::ClockSource::Exits,
+                    preemption: crate::Preemption::AtExits,
+                    extras: crate::Extras::Absent,
+                    net: None,
+                    fb: None,
+                    disk_mib: None,
+                    disk_image: None,
+                    disk_image_hash: None,
+                    disk_dir: None,
+                    nested_kvm: false,
+                    coverage: true,
+                },
+                base_seed: 1,
+                clock_skew_ns: 0,
+                clock_drift_ppm: 0,
+            },
+            backend: NodeBackend::Local(None),
+            parked_machines: BTreeMap::new(),
+            disk: Some(disk),
+            disk_checkpoints: Vec::new(),
+            meta: None,
+            cluster_ns: 500,
+            boot_cluster_ns: 0,
+            local_base_ns: 0,
+            clock_drift_ppm: 0,
+            boot_count: 1,
+            step_base: 42,
+            exited: false,
+            paused: true,
+            reset_switches_next: false,
+            reset_io_next: false,
+            last_stop: None,
+            pending_rx: VecDeque::new(),
+            coverage_carry: Some(Box::new(initial_carry.clone())),
+        };
+
+        assert!(node.crash().is_err(), "poisoned disk must fail crash");
+        assert_eq!(node.step_base, 42);
+        assert!(node.paused);
+        assert_eq!(node.coverage_carry.as_deref(), Some(&initial_carry));
     }
 }

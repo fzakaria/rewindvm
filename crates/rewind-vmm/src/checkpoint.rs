@@ -113,6 +113,8 @@ struct Tree {
     written: Vec<BTreeSet<Page>>,
     /// Which checkpoints were released, their pages freed.
     released: Vec<bool>,
+    /// Number of non-released direct children of each checkpoint, by id.
+    live_children: Vec<u32>,
 }
 
 /// Where a page's contents come from on a rewind.
@@ -127,9 +129,13 @@ enum Source {
 impl Tree {
     /// Adds a checkpoint over `parent`, holding `written`.
     fn add(&mut self, parent: Option<CheckpointId>, written: BTreeSet<Page>) -> CheckpointId {
+        if let Some(p) = parent {
+            self.live_children[p.0] += 1;
+        }
         self.parents.push(parent);
         self.written.push(written);
         self.released.push(false);
+        self.live_children.push(0);
         CheckpointId(self.parents.len() - 1)
     }
 
@@ -138,19 +144,18 @@ impl Tree {
     /// on the line of any checkpoint not released, which is so when every
     /// checkpoint over it is released.
     fn releasable(&self, id: CheckpointId, anchor: Option<CheckpointId>) -> bool {
-        !self.released[id.0]
-            && anchor != Some(id)
-            && self
-                .parents
-                .iter()
-                .enumerate()
-                .all(|(child, parent)| *parent != Some(id) || self.released[child])
+        !self.released[id.0] && anchor != Some(id) && self.live_children[id.0] == 0
     }
 
     /// Marks `id` released; it is on no line a rewind walks any more.
     fn release(&mut self, id: CheckpointId) {
-        self.released[id.0] = true;
-        self.written[id.0].clear();
+        if !self.released[id.0] {
+            self.released[id.0] = true;
+            self.written[id.0].clear();
+            if let Some(p) = self.parents[id.0] {
+                self.live_children[p.0] = self.live_children[p.0].saturating_sub(1);
+            }
+        }
     }
 
     /// `id` and its line of parents, nearest first.
@@ -274,7 +279,7 @@ impl Pages for BootOnlyPages {
 #[derive(Default)]
 pub(crate) struct Checkpoints {
     tree: Tree,
-    taken: Vec<Checkpoint>,
+    taken: Vec<Option<Checkpoint>>,
     /// The checkpoint whose memory the machine's is, with `since` written
     /// over it; None for the origin.
     anchor: Option<CheckpointId>,
@@ -313,9 +318,9 @@ impl Machine {
         Ok(pages)
     }
 
-    /// Whether this machine has any in-memory checkpoints recorded.
+    /// Whether this machine has any in-memory checkpoints still live.
     pub fn has_checkpoints(&self) -> bool {
-        !self.checkpoints.taken.is_empty()
+        self.checkpoints.taken.iter().any(Option::is_some)
     }
 
     /// Replaces the machine's active perturbation & guest-RNG reseed schedule
@@ -374,7 +379,7 @@ impl Machine {
         let (cpu, irqchips, devices) = self.state()?;
         let parent = self.checkpoints.anchor;
         let id = self.checkpoints.tree.add(parent, written);
-        self.checkpoints.taken.push(Checkpoint {
+        self.checkpoints.taken.push(Some(Checkpoint {
             step: self.dev.step,
             cpu,
             irqchips,
@@ -386,7 +391,7 @@ impl Machine {
             net_rx_pending: self.dev.net_rx_pending,
             stop: self.dev.stop,
             pages,
-        });
+        }));
         self.checkpoints.anchor = Some(id);
         Ok(id)
     }
@@ -401,25 +406,69 @@ impl Machine {
         }
     }
 
-    /// Frees checkpoint `id`'s pages, for good: it can no longer be rewound
-    /// to. Only a checkpoint no rewind can need any more can go: not the
-    /// one the machine's memory is anchored to, and none another checkpoint
-    /// still kept was taken over.
-    pub fn release_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
+    /// Read-only check that checkpoint `id` can be released on this active
+    /// machine without mutating any state.
+    pub fn can_release_checkpoint(&self, id: CheckpointId) -> Result<()> {
+        self.can_release_checkpoint_inner(id, false)
+    }
+
+    /// Read-only check that checkpoint `id` can be released on a parked
+    /// (non-active boot) machine. A parked machine's anchor leaf may be
+    /// released by folding its written set into `since` and moving the anchor
+    /// to its parent (or `None` when it is the last live checkpoint).
+    pub(crate) fn can_release_parked_checkpoint(&self, id: CheckpointId) -> Result<()> {
+        self.can_release_checkpoint_inner(id, true)
+    }
+
+    fn can_release_checkpoint_inner(&self, id: CheckpointId, allow_anchor: bool) -> Result<()> {
         if id.0 >= self.checkpoints.taken.len() {
             bail!("no checkpoint {id:?}");
         }
-        if !self.checkpoints.tree.releasable(id, self.checkpoints.anchor) {
+        let anchor = if allow_anchor {
+            None
+        } else {
+            self.checkpoints.anchor
+        };
+        if !self.checkpoints.tree.releasable(id, anchor) {
             bail!("checkpoint {id:?} is released already, the anchor, or under one kept");
         }
+        Ok(())
+    }
+
+    /// Frees checkpoint `id`'s entire payload, for good: it can no longer be
+    /// rewound to. Only a checkpoint no rewind can need any more can go: not
+    /// the one the machine's memory is anchored to, and none another checkpoint
+    /// still kept was taken over.
+    pub fn release_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
+        self.release_checkpoint_inner(id, false)
+    }
+
+    /// Releases checkpoint `id` on a parked (non-active boot) machine.
+    pub(crate) fn release_parked_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
+        self.release_checkpoint_inner(id, true)
+    }
+
+    fn release_checkpoint_inner(&mut self, id: CheckpointId, allow_anchor: bool) -> Result<()> {
+        self.can_release_checkpoint_inner(id, allow_anchor)?;
+        if allow_anchor && self.checkpoints.anchor == Some(id) {
+            self.checkpoints
+                .since
+                .extend(self.checkpoints.tree.written[id.0].iter().copied());
+            self.checkpoints.anchor = self.checkpoints.tree.parents[id.0];
+        }
         self.checkpoints.tree.release(id);
-        self.checkpoints.taken[id.0].pages = KeptPages::default();
+        self.checkpoints.taken[id.0] = None;
         Ok(())
     }
 
     /// The step checkpoint `id` was taken at.
     pub fn checkpoint_step(&self, id: CheckpointId) -> u64 {
-        self.checkpoints.taken[id.0].step
+        self.checkpoints
+            .taken
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .expect("checkpoint id is live")
+            .step
     }
 
     /// Puts a booted machine back as it was at checkpoint `id` purely in RAM
@@ -440,9 +489,10 @@ impl Machine {
     }
 
     fn rewind_count(&mut self, id: CheckpointId, pages: &dyn Pages) -> Result<usize> {
-        if id.0 >= self.checkpoints.taken.len() {
-            bail!("unknown or invalidated checkpoint id {}", id.0);
-        }
+        let Some(target) = self.checkpoints.taken.get(id.0).and_then(Option::as_ref) else {
+            bail!("unknown, invalidated, or released checkpoint id {}", id.0);
+        };
+        let target_shared = target.devices.shared;
         self.complete_pending_exit()?;
         let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
         for physical in int3s {
@@ -458,7 +508,6 @@ impl Machine {
             id,
         );
         back.extend(self.shared_page());
-        let target_shared = self.checkpoints.taken[id.0].devices.shared;
         back.extend(
             target_shared
                 .and_then(|s| s.checked_sub(RAM_BASE))
@@ -478,7 +527,12 @@ impl Machine {
                 self.read_origin_page(page, pages)?;
             }
             let kept = match source {
-                Source::Checkpoint(from) => &self.checkpoints.taken[from.0].pages,
+                Source::Checkpoint(from) => {
+                    &self.checkpoints.taken[from.0]
+                        .as_ref()
+                        .expect("ancestor checkpoint is live")
+                        .pages
+                }
                 Source::Origin => &self.checkpoints.origin_pages,
             };
             let contents = kept
@@ -492,7 +546,9 @@ impl Machine {
         // dirty log was already drained and re-armed above; host userspace
         // writes into `dev.ram` and `apply_state` do not run the vCPU or set
         // guest dirty bits, so a second `dirty_pages()` ioctl is unnecessary.
-        let checkpoint = &self.checkpoints.taken[id.0];
+        let checkpoint = self.checkpoints.taken[id.0]
+            .as_ref()
+            .expect("checkpoint is live");
         let (cpu, irqchips, devices, io, switches, schedule, idle, net_rx_pending, stop) = (
             checkpoint.cpu.clone(),
             checkpoint.irqchips.clone(),
@@ -524,7 +580,7 @@ impl Machine {
     /// active, allowing subsequent [`Machine::restore_in_place`] calls to
     /// rewrite only the pages modified since that keyframe.
     pub(crate) fn set_keyframe_origin(&mut self, pages: Vec<(u32, [u8; 32])>) {
-        if self.checkpoints.taken.is_empty() {
+        if !self.has_checkpoints() {
             self.origin = Origin::Restored(pages);
             self.checkpoints.since.clear();
         }
@@ -1161,5 +1217,35 @@ mod tests {
         assert_eq!(tree.source(b, 1), Source::Checkpoint(a));
         assert_eq!(tree.source(b, 3), Source::Origin);
         assert_eq!(tree.source(other, 3), Source::Checkpoint(other));
+    }
+
+    #[test]
+    fn tree_live_children_and_parked_anchor_folding() {
+        let mut tree = Tree::default();
+        let a = tree.add(None, pages(&[1]));
+        let b = tree.add(Some(a), pages(&[2]));
+        let c = tree.add(Some(a), pages(&[4]));
+        assert_eq!(tree.live_children, vec![2, 0, 0]);
+        assert!(!tree.releasable(a, None), "parent still has live children");
+        assert!(!tree.releasable(b, Some(b)), "active anchor cannot go");
+        assert!(tree.releasable(b, None), "parked anchor leaf can go");
+
+        // Releasing a parked anchor leaf folds its written set into `since`
+        // and moves `anchor` to its parent so a later rewind to `c` still
+        // writes back the exact same pages.
+        let mut since = pages(&[3]);
+        let before = tree.to_write_back(Some(b), &since, c);
+        since.extend(tree.written[b.0].iter().copied());
+        let anchor = tree.parents[b.0];
+        tree.release(b);
+        assert_eq!(tree.live_children, vec![1, 0, 0]);
+        let after = tree.to_write_back(anchor, &since, c);
+        assert_eq!(before, after);
+
+        // Releasing the last child makes `a` releasable once not anchored.
+        tree.release(c);
+        assert_eq!(tree.live_children, vec![0, 0, 0]);
+        assert!(tree.releasable(a, None));
+        assert!(!tree.releasable(a, Some(a)));
     }
 }

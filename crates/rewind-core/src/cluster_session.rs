@@ -521,13 +521,11 @@ struct SessionCheckpoint {
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION_V3: u32 = 3;
 const SAVED_SNAP_VERSION_V4: u32 = 4;
-const SAVED_SNAP_VERSION_FIRST_COVERAGE: u32 = 5;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
-/// coverage. 5: the same, then each keyframe's nodes' coverage carried from
-/// earlier boots in the first coverage layout. 6: the same in its second
-/// layout, as a cluster keyframe file's version 6 has it. 3, 4, and 5 still
-/// decode, with nothing carried.
-const SAVED_SNAP_VERSION: u32 = 6;
+/// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
+/// coverage carried from earlier boots in the v3 coverage layout. Unshipped
+/// dev versions 5 and 6 are rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 7;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -588,7 +586,14 @@ struct LegacySavedClusterSnapshotV3 {
     cluster_step: u64,
 }
 
-fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedClusterSnapshot> {
+enum DecodedSavedSnapshotFile {
+    Current(SavedClusterSnapshot),
+    LegacyV3(LegacySavedClusterSnapshotV3),
+}
+
+/// Single authoritative decoder/validator shared by both snapshot restore and
+/// `rewind gc` live-asset scanning.
+fn parse_saved_snapshot_file(bytes: &[u8]) -> Result<DecodedSavedSnapshotFile> {
     let hdr = SAVED_SNAP_MAGIC.len() + 4;
     if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
         bail!("not a valid rewind cluster snapshot file");
@@ -614,16 +619,24 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedCluster
             for (kf, c) in snap.keyframes.iter_mut().zip(carries) {
                 crate::cluster::restore_carries(kf, c)?;
             }
-            Ok(snap)
+            Ok(DecodedSavedSnapshotFile::Current(snap))
         }
-        SAVED_SNAP_VERSION_FIRST_COVERAGE => {
-            let mut rest = &bytes[hdr..];
-            Ok(bincode::deserialize_from(&mut rest)?)
-        }
-        SAVED_SNAP_VERSION_V4 => crate::cluster::bincode_deserialize_exact(&bytes[hdr..]),
-        SAVED_SNAP_VERSION_V3 => {
-            let legacy: LegacySavedClusterSnapshotV3 =
-                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
+        SAVED_SNAP_VERSION_V4 => Ok(DecodedSavedSnapshotFile::Current(
+            crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?,
+        )),
+        SAVED_SNAP_VERSION_V3 => Ok(DecodedSavedSnapshotFile::LegacyV3(
+            crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?,
+        )),
+        _ => bail!(
+            "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
+        ),
+    }
+}
+
+fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedClusterSnapshot> {
+    match parse_saved_snapshot_file(bytes)? {
+        DecodedSavedSnapshotFile::Current(snap) => Ok(snap),
+        DecodedSavedSnapshotFile::LegacyV3(legacy) => {
             let mut keyframes = Vec::with_capacity(legacy.keyframes.len());
             for lckf in legacy.keyframes {
                 keyframes.push(crate::cluster::convert_v3_keyframe(lckf, Some(store))?);
@@ -646,42 +659,20 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedCluster
                 cluster_step: legacy.cluster_step,
             })
         }
-        _ => bail!(
-            "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
-        ),
     }
 }
 
 /// Extracts all live store page hashes (guest RAM + disk blocks) and referenced
 /// image paths (`spec.image` + `disk_image`) from a saved cluster snapshot file,
-/// supporting v5, v4, and legacy v3 snapshots for `rewind gc`.
+/// sharing [`parse_saved_snapshot_file`] with restore so `rewind gc` validates
+/// identically and fails closed on corrupt or unsupported snapshots.
 pub(crate) fn decode_saved_snapshot_live_assets(
     bytes: &[u8],
 ) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
-    let hdr = SAVED_SNAP_MAGIC.len() + 4;
-    if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
-        bail!("not a valid rewind cluster snapshot file");
-    }
-    let version = u32::from_le_bytes(
-        bytes[SAVED_SNAP_MAGIC.len()..hdr]
-            .try_into()
-            .expect("four bytes"),
-    );
     let mut hashes = Vec::new();
     let mut images = Vec::new();
-    match version {
-        SAVED_SNAP_VERSION => {
-            let mut rest = &bytes[hdr..];
-            let snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
-                crate::cluster::bincode_deserialize_exact(rest)?;
-            if carries.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries coverage for {} keyframes, has {}",
-                    carries.len(),
-                    snap.keyframes.len()
-                );
-            }
+    match parse_saved_snapshot_file(bytes)? {
+        DecodedSavedSnapshotFile::Current(snap) => {
             images.extend(
                 crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
                     .context("decoding embedded manifest_json in saved cluster snapshot")?,
@@ -690,31 +681,7 @@ pub(crate) fn decode_saved_snapshot_live_assets(
                 crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
             }
         }
-        SAVED_SNAP_VERSION_FIRST_COVERAGE => {
-            let mut rest = &bytes[hdr..];
-            let snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            images.extend(
-                crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
-                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
-            );
-            for ckf in &snap.keyframes {
-                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
-            }
-        }
-        SAVED_SNAP_VERSION_V4 => {
-            let snap: SavedClusterSnapshot =
-                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
-            images.extend(
-                crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
-                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
-            );
-            for ckf in &snap.keyframes {
-                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
-            }
-        }
-        SAVED_SNAP_VERSION_V3 => {
-            let legacy: LegacySavedClusterSnapshotV3 =
-                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
+        DecodedSavedSnapshotFile::LegacyV3(legacy) => {
             images.extend(
                 crate::cluster::extract_cluster_manifest_images(legacy.manifest_json.as_bytes())
                     .context("decoding embedded manifest_json in saved cluster snapshot")?,
@@ -722,9 +689,6 @@ pub(crate) fn decode_saved_snapshot_live_assets(
             for ckf in &legacy.keyframes {
                 crate::cluster::collect_v3_keyframe_live_assets(ckf, &mut hashes);
             }
-        }
-        other => {
-            bail!("unsupported cluster snapshot version {other} (expected {SAVED_SNAP_VERSION})");
         }
     }
     Ok((hashes, images))
@@ -2803,5 +2767,140 @@ fn decode_exit_code(raw: i32) -> i32 {
     match rewind_trace::ending::ExitStatus::from_wait(raw) {
         rewind_trace::ending::ExitStatus::Code(c) => c as i32,
         rewind_trace::ending::ExitStatus::Signal { signo, .. } => 128 + signo as i32,
+    }
+}
+
+#[cfg(test)]
+mod saved_snapshot_tests {
+    use super::*;
+    use rewind_vmm::cluster::ClusterNodeKeyframe;
+    use rewind_vmm::coverage::Coverage;
+    use rewind_vmm::net::{NetSwitch, NetSwitchConfig};
+
+    fn sample_node_kf(carry: Option<Box<Coverage>>) -> ClusterNodeKeyframe {
+        ClusterNodeKeyframe {
+            keyframe: None,
+            idle: false,
+            net_rx_pending: false,
+            cluster_ns: 10,
+            boot_cluster_ns: 0,
+            local_base_ns: 0,
+            boot_count: 1,
+            step_base: 0,
+            exited: false,
+            paused: false,
+            clock_drift_ppm: None,
+            reset_switches_next: false,
+            reset_io_next: false,
+            disk: None,
+            pending_rx: Vec::new(),
+            coverage_carry: carry,
+        }
+    }
+
+    fn sample_snapshot(nodes: Vec<ClusterNodeKeyframe>) -> SavedClusterSnapshot {
+        let kf = ClusterKeyframe {
+            cluster_step: 1,
+            cluster_ns: 10,
+            parent: None,
+            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
+            nodes,
+        };
+        let manifest_json = serde_json::json!({
+            "version": 1,
+            "nodes": [],
+            "network": {},
+            "stop_when": "all_exit",
+            "slice_ns": 1_000_000u64,
+        })
+        .to_string();
+        SavedClusterSnapshot {
+            manifest_json,
+            keyframes: vec![kf],
+            node_encoders: Vec::new(),
+            node_kf_parents: Vec::new(),
+            node_kf_boots: Vec::new(),
+            next_kf_ns: 0,
+            recorded_faults_json: "[]".into(),
+            node_records: Vec::new(),
+            net_events_json: "[]".into(),
+            statuses: Vec::new(),
+            buffers: Vec::new(),
+            signals: Vec::new(),
+            consumed_signals: BTreeSet::new(),
+            cluster_ns: 10,
+            cluster_step: 1,
+        }
+    }
+
+    #[test]
+    fn saved_snapshot_restore_and_gc_share_validation_and_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-snap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut store = Store::open(&tmp.join("pages")).unwrap();
+
+        let mut carry = Coverage::default();
+        carry.edges.insert(0x42, vec![1, 2]);
+        let snap = sample_snapshot(vec![
+            sample_node_kf(Some(Box::new(carry.clone()))),
+            sample_node_kf(None),
+        ]);
+
+        // Valid v7 round-trips through both restore and GC.
+        let good = encode_saved_snapshot(&snap).expect("encode v7");
+        let decoded = decode_saved_snapshot(&good, &mut store).expect("decode v7");
+        assert_eq!(
+            decoded.keyframes[0].nodes[0].coverage_carry.as_deref(),
+            Some(&carry)
+        );
+        decode_saved_snapshot_live_assets(&good).expect("gc accepts v7");
+
+        // Valid v4 (pre-coverage) decodes in both restore and GC.
+        let mut v4 = SAVED_SNAP_MAGIC.to_vec();
+        v4.extend_from_slice(&SAVED_SNAP_VERSION_V4.to_le_bytes());
+        v4.extend_from_slice(&bincode::serialize(&snap).expect("serialize v4"));
+        let decoded_v4 = decode_saved_snapshot(&v4, &mut store).expect("decode v4");
+        assert_eq!(decoded_v4.keyframes[0].nodes[0].coverage_carry, None);
+        decode_saved_snapshot_live_assets(&v4).expect("gc accepts v4");
+
+        // Unshipped v5 and v6 fail closed in both restore and GC.
+        for bad_ver in [5u32, 6u32] {
+            let mut raw = SAVED_SNAP_MAGIC.to_vec();
+            raw.extend_from_slice(&bad_ver.to_le_bytes());
+            raw.extend_from_slice(&bincode::serialize(&snap).expect("serialize"));
+            let carries: Vec<Vec<Option<Box<Coverage>>>> = vec![vec![None, None]];
+            raw.extend_from_slice(&bincode::serialize(&carries).expect("carries"));
+            assert!(decode_saved_snapshot(&raw, &mut store).is_err());
+            assert!(decode_saved_snapshot_live_assets(&raw).is_err());
+        }
+
+        // Inner per-keyframe node-count mismatch (2 nodes, 0 carries for kf 0)
+        // must be rejected identically by BOTH restore AND GC (#1288).
+        let mut inner_mismatch = SAVED_SNAP_MAGIC.to_vec();
+        inner_mismatch.extend_from_slice(&SAVED_SNAP_VERSION.to_le_bytes());
+        inner_mismatch.extend_from_slice(&bincode::serialize(&snap).expect("serialize"));
+        let bad_carries: Vec<Vec<Option<Box<Coverage>>>> = vec![Vec::new()];
+        inner_mismatch.extend_from_slice(&bincode::serialize(&bad_carries).expect("carries"));
+        assert!(decode_saved_snapshot(&inner_mismatch, &mut store).is_err());
+        assert!(decode_saved_snapshot_live_assets(&inner_mismatch).is_err());
+
+        // Trailing garbage and truncation fail closed in both.
+        let mut trailing = good.clone();
+        trailing.push(0x99);
+        assert!(decode_saved_snapshot(&trailing, &mut store).is_err());
+        assert!(decode_saved_snapshot_live_assets(&trailing).is_err());
+
+        let truncated = &good[..good.len() - 1];
+        assert!(decode_saved_snapshot(truncated, &mut store).is_err());
+        assert!(decode_saved_snapshot_live_assets(truncated).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
