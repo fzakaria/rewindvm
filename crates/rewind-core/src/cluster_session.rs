@@ -520,7 +520,9 @@ struct SessionCheckpoint {
 
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION_V3: u32 = 3;
-const SAVED_SNAP_VERSION: u32 = 4;
+/// 5: as the cluster keyframe's version 5 (no BUGGIFY draws or probe counts
+/// in the switch's control plane, a node's coverage carried across boots).
+const SAVED_SNAP_VERSION: u32 = 5;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can

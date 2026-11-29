@@ -57,7 +57,10 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 /// Magic header for `.ckf` cluster keyframe files.
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
 const CKF_VERSION_V3: u32 = 3;
-const CKF_VERSION: u32 = 4;
+/// The layout of the bincode after the header. 5: the switch's control plane
+/// keeps no BUGGIFY draws or probe counts, and a node carries its earlier
+/// boots' coverage. (Version 4 was file-backed CoW disk before coverage.)
+const CKF_VERSION: u32 = 5;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -1360,25 +1363,6 @@ pub fn prepare_cluster(
             cmdline: BASE_CMDLINE.to_string(),
             job,
         };
-        let mut cfg = spec.config()?;
-        cfg.net = Some(NetDeviceConfig { mac });
-        cfg.fb = if n.display {
-            Some(FramebufferConfig {
-                width: n.display_width.unwrap_or(rewind_vmm::pv::FB_DEFAULT_WIDTH),
-                height: n.display_height.unwrap_or(rewind_vmm::pv::FB_DEFAULT_HEIGHT),
-            })
-        } else {
-            None
-        };
-        cfg.disk_mib = n.disk_mib;
-        cfg.disk_image = resolved_disk_image.clone();
-        cfg.disk_image_hash = disk_image_hash_bytes;
-        cfg.disk_dir = Some(home.disks());
-        cfg.nested_kvm = n.nested_kvm;
-        // Every cluster node has a coverage region: its probes, BUGGIFY
-        // sites and sanitizer counters are what exploration reads.
-        cfg.coverage = true;
-
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
         node_manifests.push(ClusterNodeManifest {
             name: n.name.clone(),
@@ -1398,8 +1382,16 @@ pub fn prepare_cluster(
             disk_image_hash,
             disk_mount: n.disk_mount.clone(),
             nested_kvm: n.nested_kvm,
+            // Every new cluster node has a coverage region: its probes,
+            // BUGGIFY sites and sanitizer counters are what exploration reads.
+            coverage: true,
             spec,
         });
+        let cfg = node_machine_config(
+            home,
+            node_manifests.last().expect("pushed above"),
+            disk_image_hash_bytes,
+        )?;
         node_configs.push(ClusterNodeConfig {
             name: n.name.clone(),
             config: cfg,
@@ -1544,6 +1536,37 @@ fn verify_and_parse_disk_image_hash(
     Ok(Some(expected_bytes))
 }
 
+/// A node's machine as its manifest describes it. A node recorded before
+/// coverage regions existed has none, so it keeps the memory map it was
+/// recorded with.
+fn node_machine_config(
+    home: &Home,
+    n: &ClusterNodeManifest,
+    preverified_disk_hash: Option<[u8; 32]>,
+) -> Result<rewind_vmm::Config> {
+    let mut cfg = n.spec.config()?;
+    cfg.net = Some(NetDeviceConfig { mac: n.mac });
+    cfg.fb = n.display.then(|| FramebufferConfig {
+        width: n.display_width.unwrap_or(rewind_vmm::pv::FB_DEFAULT_WIDTH),
+        height: n.display_height.unwrap_or(rewind_vmm::pv::FB_DEFAULT_HEIGHT),
+    });
+    let disk_image_hash = match preverified_disk_hash {
+        Some(hash) => Some(hash),
+        None => verify_and_parse_disk_image_hash(
+            &n.name,
+            n.disk_image.as_deref(),
+            n.disk_image_hash.as_deref(),
+        )?,
+    };
+    cfg.disk_mib = n.disk_mib;
+    cfg.disk_image = n.disk_image.clone();
+    cfg.disk_image_hash = disk_image_hash;
+    cfg.disk_dir = Some(home.disks());
+    cfg.nested_kvm = n.nested_kvm;
+    cfg.coverage = n.coverage;
+    Ok(cfg)
+}
+
 /// Rebuilds a [`ClusterConfig`] from a persisted [`ClusterManifest`].
 pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<ClusterConfig> {
     let network: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
@@ -1551,29 +1574,7 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
     let stop_when = parse_stop_when(Some(&manifest.stop_when), false)?;
     let mut nodes = Vec::with_capacity(manifest.nodes.len());
     for n in &manifest.nodes {
-        let mut cfg = n.spec.config()?;
-        cfg.net = Some(NetDeviceConfig { mac: n.mac });
-        cfg.fb = if n.display {
-            Some(FramebufferConfig {
-                width: n.display_width.unwrap_or(rewind_vmm::pv::FB_DEFAULT_WIDTH),
-                height: n.display_height.unwrap_or(rewind_vmm::pv::FB_DEFAULT_HEIGHT),
-            })
-        } else {
-            None
-        };
-        let disk_image_hash = verify_and_parse_disk_image_hash(
-            &n.name,
-            n.disk_image.as_deref(),
-            n.disk_image_hash.as_deref(),
-        )?;
-        cfg.disk_mib = n.disk_mib;
-        cfg.disk_image = n.disk_image.clone();
-        cfg.disk_image_hash = disk_image_hash;
-        cfg.disk_dir = Some(home.disks());
-        cfg.nested_kvm = n.nested_kvm;
-        // Every cluster node has a coverage region: its probes, BUGGIFY
-        // sites and sanitizer counters are what exploration reads.
-        cfg.coverage = true;
+        let cfg = node_machine_config(home, n, None)?;
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
             config: cfg,
@@ -2683,26 +2684,7 @@ impl ClusterRun {
             } else {
                 mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
             };
-            let mut cfg = nm.spec.config()?;
-            cfg.net = Some(NetDeviceConfig { mac: nm.mac });
-            cfg.fb = if nm.display {
-                Some(FramebufferConfig {
-                    width: nm.display_width.unwrap_or(rewind_vmm::pv::FB_DEFAULT_WIDTH),
-                    height: nm.display_height.unwrap_or(rewind_vmm::pv::FB_DEFAULT_HEIGHT),
-                })
-            } else {
-                None
-            };
-            let disk_image_hash = verify_and_parse_disk_image_hash(
-                &nm.name,
-                nm.disk_image.as_deref(),
-                nm.disk_image_hash.as_deref(),
-            )?;
-            cfg.disk_mib = nm.disk_mib;
-            cfg.disk_image = nm.disk_image.clone();
-            cfg.disk_image_hash = disk_image_hash;
-            cfg.disk_dir = Some(home.disks());
-            cfg.nested_kvm = nm.nested_kvm;
+            let cfg = node_machine_config(home, nm, None)?;
             nodes_cfg.push(ClusterNodeConfig {
                 name: nm.name.clone(),
                 config: cfg,

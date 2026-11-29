@@ -383,6 +383,35 @@ fn sanitizer_edge_counters_land_in_the_map() {
         .count();
     assert!(edges > 10, "only {edges} edge slots counted");
 
+    // Bool flags, which never wrap, land the same way.
+    let bools = TempDir::new("root-bools");
+    build_program(
+        &bools.0,
+        "clang",
+        &["-fsanitize-coverage=inline-bool-flag,pc-table", flags[1], &ld_arg],
+    );
+    let mut c = boot(&home, &guest, cpu, &bools.0, &["probe", "10"]);
+    run_to_end(&mut c);
+    let cov = node_coverage(&c);
+    assert_eq!(
+        (cov.stats.sancov_modules, cov.stats.sancov_partial, cov.stats.sancov_lost),
+        (1, 0, 0)
+    );
+    let flags_set = cov
+        .map
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| **c == 1 && !probe_slots.contains(i))
+        .count();
+    assert!(flags_set > 10, "only {flags_set} edge flags set");
+    assert!(
+        cov.map
+            .iter()
+            .enumerate()
+            .all(|(i, c)| *c <= 1 || probe_slots.contains(&i)),
+        "a bool flag counted past 1"
+    );
+
     let unaligned = TempDir::new("root-unaligned");
     build_program(&unaligned.0, "clang", &flags);
     let mut c = boot(&home, &guest, cpu, &unaligned.0, &["probe", "10"]);

@@ -26,6 +26,12 @@
  * last partial pages stay in the binary, and the region's header counts the
  * module as partial and the counters lost, which the host reports.
  *
+ * The compiler's counters wrap from 255 to 0 rather than saturate, so a hot
+ * edge's count, and the bucket the host files it in, is its hits modulo 256.
+ * Built with -fsanitize-coverage=inline-bool-flag instead, each edge is a
+ * flag set to 1, which never wraps but counts no hits; this file maps those
+ * the same way (__sanitizer_cov_bool_flag_init).
+ *
  * The pc-table (__sancov_pcs) stays in the binary: counter i's edge is at the
  * i-th address there, which is how a host names an edge offline.
  *
@@ -44,7 +50,8 @@
 #define REWIND_NO_COVERAGE __attribute__((no_sanitize_coverage))
 #endif
 
-REWIND_NO_COVERAGE void __sanitizer_cov_8bit_counters_init(uint8_t *start, uint8_t *stop)
+/* Maps the counter map over the bytes [start, stop) of a counter section. */
+REWIND_NO_COVERAGE static void rewind_cov_map_section(uint8_t *start, uint8_t *stop)
 {
 	if (start >= stop)
 		return;
@@ -87,6 +94,16 @@ REWIND_NO_COVERAGE void __sanitizer_cov_8bit_counters_init(uint8_t *start, uint8
 		__atomic_fetch_add(rewind_cov_u64(cov, REWIND_COV_SANCOV_LOST), lost,
 				   __ATOMIC_RELAXED);
 	}
+}
+
+REWIND_NO_COVERAGE void __sanitizer_cov_8bit_counters_init(uint8_t *start, uint8_t *stop)
+{
+	rewind_cov_map_section(start, stop);
+}
+
+REWIND_NO_COVERAGE void __sanitizer_cov_bool_flag_init(_Bool *start, _Bool *stop)
+{
+	rewind_cov_map_section((uint8_t *)start, (uint8_t *)stop);
 }
 
 /* The pc-table stays in the binary, for naming edges offline. */

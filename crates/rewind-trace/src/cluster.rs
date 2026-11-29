@@ -299,6 +299,10 @@ pub struct ClusterNodeManifest {
     pub disk_mount: Option<String>,
     #[serde(default)]
     pub nested_kvm: bool,
+    /// Whether the node has a coverage region (`/dev/rewind-cov`). False for
+    /// nodes recorded before it existed.
+    #[serde(default)]
+    pub coverage: bool,
     pub spec: Spec,
 }
 
