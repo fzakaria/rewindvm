@@ -57,7 +57,9 @@ set -euo pipefail
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends ca-certificates iproute2 procps erofs-utils >/dev/null
 mkdir -p /rootfs
+# /lib64 holds the x86-64 ELF interpreter (ld-linux-x86-64.so.2); arm64 has none.
 cp -a /bin /etc /lib /sbin /usr /rootfs/
+if [ -e /lib64 ]; then cp -a /lib64 /rootfs/; fi
 mkdir -p /rootfs/dev /rootfs/proc /rootfs/sys /rootfs/tmp /rootfs/build /rootfs/root /rootfs/run
 cp /dl/nats-server /rootfs/usr/local/bin/nats-server
 chmod +x /rootfs/usr/local/bin/nats-server
@@ -88,6 +90,7 @@ ls -lh /work/target/jepsen-nats.jar
 
 mkdir -p /rootfs
 cp -a /bin /etc /lib /sbin /usr /opt /rootfs/
+if [ -e /lib64 ]; then cp -a /lib64 /rootfs/; fi
 mkdir -p /rootfs/dev /rootfs/proc /rootfs/sys /rootfs/tmp /rootfs/build /rootfs/root /rootfs/run /rootfs/opt/jepsen
 cp /work/target/jepsen-nats.jar /rootfs/opt/jepsen/jepsen-nats.jar
 printf "%s\n%s\n" /opt/java/openjdk/lib /opt/java/openjdk/lib/server > /rootfs/etc/ld.so.conf.d/openjdk.conf
