@@ -63,10 +63,10 @@ A probe or a BUGGIFY call is a few stores into it and makes no exit at all,
 so unlike the calls above it moves no step and can go in a hot loop.
 
 `probe(name)` (FoundationDB's `CODE_PROBE`) counts a hit of the probe named
-`name`, in the region's table and in a saturating byte of its 64 KiB counter
-map, at the slot a hash of the name picks. `rewind cluster explore` reads
-the map to tell a run that reached something new from one that did not, and
-keeps the first kind to explore from (see `docs/design.md`).
+`name` in its own 64-bit count in the region's site table. `rewind cluster
+explore` reads the counts to tell a run that reached something new from one
+that did not, and keeps the first kind to explore from (see
+`docs/design.md`).
 
 `buggify(name)` is true only where the exploring host turned BUGGIFY on.
 Then each site is active in a branch or not, a draw of the branch's seed and
@@ -87,11 +87,11 @@ run reached included, from the binary alone. Outside Rewind there is no
 ### Edge coverage
 
 A program built with clang's or rustc's inline 8-bit sanitizer counters
-counts every edge it takes in the same map, with no change to its source:
+counts every edge it takes in the region, with no change to its source:
 link [`c/rewind-cov.c`](c/rewind-cov.c) (or enable `rewind-sdk`'s `sancov`
-feature), which maps the region's counter map over the binary's counter
-section at start-up, as AFL's shared map. The section needs pages of its
-own, which [`c/rewind-cov.ld`](c/rewind-cov.ld) gives it:
+feature), which at start-up claims the binary's counter section a run of
+the region's counter space and maps it over the section. The section needs
+pages of its own, which [`c/rewind-cov.ld`](c/rewind-cov.ld) gives it:
 
 ```sh
 clang -fsanitize-coverage=inline-8bit-counters,pc-table -fno-sanitize-link-runtime \
@@ -99,18 +99,20 @@ clang -fsanitize-coverage=inline-8bit-counters,pc-table -fno-sanitize-link-runti
 ```
 
 Without the linker script only the section's whole pages are mapped, and
-`rewind cluster explore` warns how many counters it could not see. Edge `i`
-counts in slot `i` modulo 65536, and the binary's pc-table names it.
+`rewind cluster explore` warns how many counters it could not see. Each edge
+has a counter of its own: edge `i` of a module counts at index `i` of the
+module's run, and the binary's pc-table names it. The counter space holds
+about four million edges.
 
 ## The region's layout
 
-A library for another language maps `/dev/rewind-cov` shared, 128 KiB,
-and follows the layout in `crates/rewind-vmm/src/coverage.rs`: a header
-(magic `RCOV`, version 1, BUGGIFY's settings), a table of 1024 sites of 32
-bytes keyed by the name's 64-bit FNV-1a hash, a name heap and the counter
-map. A probe's slot is the top 16 bits of the hash through murmur3's
-finalizer (FNV-1a's own top bits barely depend on a name's last byte); a
-BUGGIFY draw is splitmix64 of the seed, the hash and the call number.
+A library for another language maps the first 64 KiB of `/dev/rewind-cov`
+shared and follows the layout in `crates/rewind-vmm/src/coverage.rs`: a
+header (magic `RCOV`, version 2, BUGGIFY's settings), a table of 64
+instrumented modules, a table of 1024 sites of 32 bytes keyed by the name's
+64-bit FNV-1a hash, and a name heap; the counter space the modules' edges
+count in follows, to the region's end at 4 MiB. A BUGGIFY draw is splitmix64
+of the seed, the hash and the call number.
 
 ## Getting a library
 

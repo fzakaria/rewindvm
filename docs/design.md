@@ -1691,25 +1691,26 @@ perturbation after them. Hashing the machine's memory, the first signal
 clock, a counter or an allocator's address hash differently, so nearly every
 state was new and deduplicating by it pruned nothing.
 
-So every cluster node has a coverage region: 128 KiB at the top of its RAM,
+So every cluster node has a coverage region: 4 MiB at the top of its RAM,
 below the framebuffer when there is one, which the monitor keeps out of the
 kernel's memory map (an e820 reserved range on x86-64, a gap in the device
 tree's `/memory` on arm64) and names in the shared page. The guest kernel
-makes it `/dev/rewind-cov`, which every process maps shared. It holds a
-header, a table of 1024 named sites, a heap of their names, and AFL's 64 KiB
-map of saturating byte counters (`crates/rewind-vmm/src/coverage.rs`). A
-store into it is a store: no exit, no step. The region is RAM like the rest,
+makes it `/dev/rewind-cov`, which every process maps shared. Its first
+64 KiB hold a header, a table of instrumented modules, a table of 1024 named
+sites and a heap of their names; the rest is counter space for the modules'
+edges (`crates/rewind-vmm/src/coverage.rs`). A store into it is a store: no
+exit, no step. Pages no guest writes stay zero and cost a checkpoint
+nothing, and the monitor reads only the counter space modules claimed. The region is RAM like the rest,
 so a keyframe, a checkpoint, a rewind and a fork carry it with no code of
 their own, and two runs of one input leave the same bytes in it; the monitor
 reads it in place, between steps, without asking the guest.
 
-- **Probes.** `probe(name)` adds one to the site's hit count and to the map's
-  counter its slot names: the top 16 bits of the name's FNV-1a hash, mixed
-  through murmur3's finalizer first, since FNV-1a's own top bits barely
-  depend on a name's last byte and `streak-1` to `streak-9` shared three
-  slots before the mix. 100,000 probes in a
-  loop take exactly the steps one probe does. The one exit probing costs a
-  process is the file event of opening `/dev/rewind-cov`, once.
+- **Probes.** `probe(name)` adds one to the 64-bit hit count in the site's
+  table entry, which the site claims by a compare-and-swap of its name's
+  FNV-1a hash the first time. The count is the probe's alone: no two probes,
+  and no probe and edge, share a counter. 100,000 probes in a loop take
+  exactly the steps one probe does. The one exit probing costs a process is
+  the file event of opening `/dev/rewind-cov`, once.
 - **BUGGIFY.** The monitor writes BUGGIFY's switch, seed and chances into the
   header at boot, at every branch and when a fault turns it on or off. A
   call draws the site's activation from the seed and the name's hash the
@@ -1718,20 +1719,26 @@ reads it in place, between steps, without asking the guest.
   control endpoint, dozens of exits. The monitor can also force a drawn
   site on or off by writing its entry, which a search uses as a mutation.
 - **Edges.** A program built with clang's or rustc's inline 8-bit sanitizer
-  counters counts every edge in the same map: `sdk/c/rewind-cov.c` maps the
-  map's pages over the binary's counter section at start-up, shared and
-  fixed, so the compiler's increments land in the region, as AFL's shared
-  map. The section must not share its pages with other data, which
-  `sdk/c/rewind-cov.ld` arranges; without it the shim maps only whole pages
-  and the header says how many counters it could not.
+  counters counts every edge in the region: at start-up `sdk/c/rewind-cov.c`
+  (or the Rust SDK's `sancov` feature) claims the binary's counter section a
+  module entry, under a key of the program's path, the section's length and
+  which of the process's sections it is, takes a run of the counter space
+  as long as the section, and maps that run over the section's pages,
+  shared and fixed, so the compiler's increments land in it. Every edge has
+  a counter of its own, at its index in the section and its pc-table, and
+  another process of the same program counts into the same run. The section
+  must not share its pages with other data, which `sdk/c/rewind-cov.ld`
+  arranges; without it the shim maps only whole pages and the header says
+  how many counters it could not, as it does for a module the counter space
+  has no room for.
 
 A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and
 checkpoints and keyframes carry it.
 
-`rewind cluster explore` buckets each node's counters as AFL does (1, 2, 3,
-4 to 7, 8 to 15, 16 to 31, 32 to 127, 128 or more) into (node, slot, bucket)
-features, and keeps one virgin map of the features every run of every
+`rewind cluster explore` buckets each node's probe hit counts and edge
+counters as AFL does (1, 2, 3, 4 to 7, 8 to 15, 16 to 31, 32 to 127, 128 or
+more) into (node, point, bucket) features, a point being a probe or an edge, and keeps one virgin map of the features every run of every
 worker has set. Each worker process boots the cluster once, takes an
 in-memory checkpoint at the warm root, and runs a lineage at a time: back to
 the root, then for each step run to its virtual time and branch there in
@@ -1783,10 +1790,12 @@ its own, at its process's start, boot included, a few seconds sooner.
 
 The guided search found the bug first on two seeds of three and in the
 fewest runs on two, through lineages of three to five steps that
-forked the runs with the longest streaks. Before probes were mixed into
-their slots (see above), every streak length but a few shared a slot, and
-the guided search did no better than the flat one: the signal is only as
-good as the probes are apart. The multiverse mode ran 4 to 7 runs a second
+forked the runs with the longest streaks. These runs predate the layout
+above: probes still counted in a 64 KiB map at a slot hashed from their
+names, and while that hash was FNV-1a's top 16 bits alone, every streak
+length but a few shared a slot and the guided search did no better than the
+flat one. The signal is only as good as the probes are apart, which is why
+a probe now has a count of its own. The multiverse mode ran 4 to 7 runs a second
 against guided's 3.8 and flat's 3.9, since its leaves rewind to a frontier's
 in-memory checkpoint where a lineage replays from the root, and it read no
 coverage; on seed 3 its tree happened to fork the right run early.
