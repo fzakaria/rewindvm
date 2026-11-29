@@ -445,7 +445,10 @@ impl Node {
         last_term: u64,
         now: Instant,
     ) {
-        if term > self.term && self.leader_alive(now) {
+        // Leader stickiness: while a leader is alive, grant no vote and take
+        // no term from a candidate, whatever term this replica has reached
+        // (a stale reply can carry it to the candidate's).
+        if self.leader_alive(now) {
             probe!("vote-ignored-leader-alive");
             return;
         }
