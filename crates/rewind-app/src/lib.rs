@@ -12,10 +12,12 @@
 
 pub mod address;
 pub mod answers;
+pub mod api_daemon;
 pub mod archive;
 pub mod blame;
 pub mod blame_jobs;
 pub mod bookmarks;
+pub mod cli_install;
 pub mod clock;
 pub mod cluster;
 pub mod compare;

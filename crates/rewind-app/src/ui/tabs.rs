@@ -226,9 +226,12 @@ impl Scrubber {
                 RightTab::AtStep | RightTab::Cluster | RightTab::Screen | RightTab::Compare
             );
             let name = format!("{tab:?}");
+            let label = self.tab_label(tab);
             let mut item = div()
                 .id(SharedString::from(format!("tab-{name}")))
                 .role(Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(chosen)
                 .flex()
                 .items_center()
                 .gap(px(size::CARD_GAP / 2.0))
@@ -240,13 +243,13 @@ impl Scrubber {
                 .text_color(rgb(if chosen { theme::TEXT } else { theme::MUTED }))
                 .hover(|s| s.text_color(rgb(theme::TEXT)))
                 .on_click(cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)))
-                .child(self.tab_label(tab));
+                .child(label.clone());
             if closable {
                 item = item.child(
                     div()
                         .id(SharedString::from(format!("tab-close-{name}")))
                         .role(Role::Button)
-                        .aria_label("Close")
+                        .aria_label(format!("Close {label} tab"))
                         .p(px(CLOSE_PAD))
                         .rounded(px(size::RADIUS_MENU_ITEM))
                         .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))

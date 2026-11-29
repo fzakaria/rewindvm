@@ -172,6 +172,7 @@ impl Scrubber {
                         ButtonStyle::Neutral,
                         Availability::Enabled,
                     )
+                    .aria_label("Start the tour")
                     .child("Start the tour")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_shortcuts(window, cx);

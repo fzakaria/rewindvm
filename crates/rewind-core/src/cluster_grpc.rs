@@ -158,6 +158,11 @@ async fn serve_grpc_async(
             }
             let listener = tokio::net::UnixListener::bind(&path)
                 .with_context(|| format!("binding gRPC Unix socket at {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
             let path_str = path.display().to_string();
             let ready = json!({
                 "transport": "unix",

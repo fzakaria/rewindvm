@@ -428,6 +428,15 @@ pub struct Scrubber {
     /// Whether the shortcut sheet is open, and the focus it takes.
     pub(super) shortcuts_open: bool,
     pub(super) shortcuts_focus: FocusHandle,
+    /// Supervised local gRPC Unix domain socket daemon (desktop builds).
+    pub(super) api_daemon: Option<Arc<crate::api_daemon::ApiDaemon>>,
+    /// Whether the API / CLI / SDK info dialog is open, and its focus handle.
+    pub(super) api_dialog_open: bool,
+    pub(super) api_dialog_focus: FocusHandle,
+    /// Selected destination directory for installing the `rewind` CLI symlink.
+    pub(super) cli_install_dir: PathBuf,
+    /// True while a CLI install/uninstall action is running on a worker thread.
+    pub(super) cli_installing: bool,
     /// The searches for who wrote values the source panel shows, and the
     /// one on screen.
     pub(super) blames: crate::ui::blame::Blames,
@@ -573,6 +582,9 @@ impl Scrubber {
         let on_quit = cx.on_app_quit(|this: &mut Scrubber, _| {
             this.close_run_panels();
             this.engine.stop_all();
+            if let Some(daemon) = &this.api_daemon {
+                daemon.stop();
+            }
             async {}
         });
         let recent_filter = cx.new(|cx| {
@@ -585,6 +597,14 @@ impl Scrubber {
             TextInput::new(style, cx)
         });
         let recent_typed = cx.observe(&recent_filter, |_, _, cx| cx.notify());
+        let cli_install_dir = launch
+            .api_daemon
+            .as_ref()
+            .and_then(|d| {
+                let snap = d.snapshot();
+                crate::cli_install::find_existing_install_dir(Path::new(&snap.bundle.rewind_bin))
+            })
+            .unwrap_or_else(crate::cli_install::default_user_bin_dir);
         let mut this = Scrubber {
             _on_quit: on_quit,
             recent_filter,
@@ -631,6 +651,11 @@ impl Scrubber {
             tour_focus: cx.focus_handle(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
+            api_daemon: launch.api_daemon,
+            api_dialog_open: false,
+            api_dialog_focus: cx.focus_handle(),
+            cli_install_dir,
+            cli_installing: false,
             titlebar_armed: false,
             selecting: SelectionState::default(),
             terminal: None,
@@ -660,6 +685,27 @@ impl Scrubber {
             this.reload_runs(cx);
         }
         this.check_engine(cx);
+        // Poll briefly while the embedded UDS gRPC server boots so the header
+        // API pill updates as soon as it prints its ready line.
+        if let Some(daemon) = this.api_daemon.clone() {
+            cx.spawn(async move |this, cx| {
+                let mut last = daemon.snapshot().status;
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let current = daemon.snapshot().status;
+                    if current != last {
+                        last = current.clone();
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }
+                    if !matches!(current, crate::api_daemon::ApiStatus::Starting) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         this
     }
 

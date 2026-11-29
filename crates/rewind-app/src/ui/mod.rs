@@ -3,6 +3,7 @@
 //! `scrubber` holds the view's state and what it does; `render` draws it.
 
 mod ansi;
+mod api_dialog;
 mod assertions;
 mod band;
 mod blame;
@@ -48,10 +49,11 @@ mod zoom;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, KeyBinding, SharedString, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    prelude::*, px, size,
+    App, Bounds, KeyBinding, Menu, MenuItem, SharedString, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, prelude::*, px, size,
 };
 
+use crate::api_daemon::ApiDaemon;
 use crate::engine::Engine;
 use crate::run::Session;
 use scrubber::Scrubber;
@@ -91,6 +93,7 @@ actions!(
         ToggleThreads,
         ToggleTime,
         OpenRun,
+        OpenApiDialog,
         EnterLicense,
         PasteLicense,
         ConfirmLink,
@@ -130,6 +133,9 @@ const LINK_CONTEXT: &str = "LinkDialog";
 /// The key context of the shortcut sheet.
 const SHORTCUTS_CONTEXT: &str = "Shortcuts";
 
+/// The key context of the API / CLI / SDK dialog.
+const API_CONTEXT: &str = "ApiDialog";
+
 /// The key context of the bookmark dialog's field.
 const BOOKMARK_CONTEXT: &str = "BookmarkField";
 
@@ -162,6 +168,8 @@ pub struct Launch {
     /// What the right column shows first.
     pub right: RightColumn,
     pub engine: Arc<dyn Engine>,
+    /// The supervised local gRPC UDS API daemon, on desktop builds.
+    pub api_daemon: Option<Arc<ApiDaemon>>,
 }
 
 /// What the right column shows: "At this step", or the source panel.
@@ -177,6 +185,7 @@ pub fn run(launch: Launch) {
         .with_assets(icons::Assets)
         .run(move |cx: &mut App| {
             bind_keys(cx);
+            set_app_menus(cx);
             cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -192,7 +201,7 @@ pub fn run(launch: Launch) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Rewind")),
+                    title: Some(SharedString::from("Rewind VM")),
                     ..Default::default()
                 }),
                 app_id: Some(APP_ID.to_string()),
@@ -246,19 +255,21 @@ fn load_bundled_fonts(cx: &App) {
 /// that ship their own fonts, like the portable tarball.
 pub const FONTS_ENV: &str = "REWIND_APP_FONTS";
 
-/// Loads the fonts in the directory REWIND_APP_FONTS names, if any. A font
-/// that does not load only costs itself: the system's fonts stand in.
+/// Loads the fonts in the directory REWIND_APP_FONTS names, or bundled under
+/// `Rewind.app/Contents/Resources/fonts`. A font that does not load only costs
+/// itself: the system's fonts stand in.
 #[cfg(not(target_family = "wasm"))]
 fn load_bundled_fonts(cx: &App) {
     const FONT_EXTENSIONS: [&str; 2] = ["ttf", "otf"];
-    let Some(dir) = std::env::var_os(FONTS_ENV) else {
+    let Some(dir) = std::env::var_os(FONTS_ENV)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::api_daemon::BundleInfo::discover().fonts_dir)
+    else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        log::warn!(
-            "{FONTS_ENV}: cannot read {}",
-            std::path::Path::new(&dir).display()
-        );
+        log::warn!("{FONTS_ENV}: cannot read {}", dir.display());
         return;
     };
     let fonts: Vec<std::borrow::Cow<'static, [u8]>> = entries
@@ -275,6 +286,26 @@ fn load_bundled_fonts(cx: &App) {
     if let Err(e) = cx.text_system().add_fonts(fonts) {
         log::warn!("{FONTS_ENV}: {e:#}");
     }
+}
+
+/// Registers the native application menu bar (including "Install 'rewind'
+/// Command in PATH…" under the Rewind VM menu on macOS).
+fn set_app_menus(cx: &mut App) {
+    cx.set_menus(vec![
+        Menu::new("Rewind VM").items([
+            MenuItem::action("Install 'rewind' Command in PATH\u{2026}", OpenApiDialog),
+            MenuItem::action("Local API, CLI & SDK\u{2026}", OpenApiDialog),
+            MenuItem::separator(),
+            MenuItem::action("Quit Rewind VM", Quit),
+        ]),
+        Menu::new("File").items([MenuItem::action("Open\u{2026}", OpenRun)]),
+        Menu::new("Edit").items([
+            MenuItem::action("Copy", CopySelection),
+            MenuItem::action("Select All", SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find\u{2026}", OpenSearch),
+        ]),
+    ]);
 }
 
 /// The keyboard map. The shortcut sheet lists every key by what it does
@@ -317,6 +348,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseDialog, Some(SHORTCUTS_CONTEXT)),
         KeyBinding::new("?", ShowShortcuts, Some(SHORTCUTS_CONTEXT)),
         KeyBinding::new("shift-/", ShowShortcuts, Some(SHORTCUTS_CONTEXT)),
+        KeyBinding::new("escape", CloseDialog, Some(API_CONTEXT)),
         KeyBinding::new("s", ToggleSource, context),
         KeyBinding::new("t", ToggleThreads, context),
         KeyBinding::new("w", ToggleTime, context),
@@ -345,5 +377,19 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("f1", StartTour, Some(APP_KEYS)),
         KeyBinding::new("ctrl-o", OpenRun, Some(APP_KEYS)),
         KeyBinding::new("ctrl-q", Quit, Some(APP_KEYS)),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-f", OpenSearch, context),
+        KeyBinding::new("cmd-c", CopySelection, context),
+        KeyBinding::new("cmd-a", SelectAll, context),
+        KeyBinding::new("cmd-c", CopySelection, Some(LICENSE_CONTEXT)),
+        KeyBinding::new("cmd-a", SelectAll, Some(LICENSE_CONTEXT)),
+        KeyBinding::new("cmd-v", PasteLicense, Some(LICENSE_CONTEXT)),
+        KeyBinding::new("cmd-c", TerminalCopy, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("cmd-v", TerminalPaste, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("cmd-o", OpenRun, Some(APP_KEYS)),
+        KeyBinding::new("cmd-q", Quit, Some(APP_KEYS)),
     ]);
 }

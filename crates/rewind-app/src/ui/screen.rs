@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, FontWeight, Image, ImageFormat, ObjectFit, ScrollStrategy, SharedString,
+    Context, Div, FontWeight, Image, ImageFormat, ObjectFit, Role, ScrollStrategy, SharedString,
     UniformListScrollHandle, div, img, prelude::*, px, rgb, rgba, uniform_list,
 };
 use serde::Deserialize;
@@ -1122,8 +1122,11 @@ fn screen_button(
     mono: SharedString,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
+    let label = label.into();
     div()
         .id(id.into())
+        .role(Role::Button)
+        .aria_label(label.clone())
         .px(px(8.0))
         .py(px(3.0))
         .rounded(px(size::RADIUS_BUTTON))
@@ -1136,7 +1139,7 @@ fn screen_button(
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
         .on_click(on_click)
-        .child(label.into())
+        .child(label)
 }
 
 fn screen_toggle(
@@ -1146,8 +1149,11 @@ fn screen_toggle(
     mono: SharedString,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
+    let label = label.into();
     div()
         .id(id.into())
+        .role(Role::Button)
+        .aria_label(label.clone())
         .px(px(8.0))
         .py(px(3.0))
         .rounded(px(size::RADIUS_BUTTON))
@@ -1172,5 +1178,5 @@ fn screen_toggle(
         .cursor_pointer()
         .hover(|s| s.bg(rgb(if active { theme::AMBER_CARD } else { theme::RAISED_HOVER })))
         .on_click(on_click)
-        .child(label.into())
+        .child(label)
 }

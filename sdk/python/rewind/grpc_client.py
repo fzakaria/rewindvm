@@ -6,6 +6,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import socket as _socket
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Tuple, TypeVar
 from urllib.parse import urlparse
 
@@ -17,6 +20,93 @@ from ._proto import cluster_grpc, cluster_pb2
 from .types import ClusterError
 
 T = TypeVar("T")
+
+
+def _rewind_home() -> Path:
+    env_home = os.environ.get("REWIND_HOME")
+    if env_home:
+        return Path(env_home)
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / "rewind"
+    return Path.home() / ".local" / "share" / "rewind"
+
+
+def find_rewind_bin(explicit: Optional[str] = None) -> str:
+    """Locates the ``rewind`` CLI binary.
+
+    Search order: explicit argument, ``REWIND_BIN``, sibling binary inside an
+    enclosing ``Rewind.app/Contents/MacOS/rewind`` bundle (when this SDK is
+    imported from ``Contents/Resources/sdk/python``), ``PATH``, standard macOS
+    ``Applications`` locations, and finally bare ``"rewind"``.
+    """
+    if explicit:
+        return explicit
+    env_bin = os.environ.get("REWIND_BIN")
+    if env_bin:
+        return env_bin
+
+    # If imported from Rewind.app/Contents/Resources/sdk/python/rewind/...
+    pkg_dir = Path(__file__).resolve().parent
+    for parent in pkg_dir.parents:
+        if parent.name == "Contents":
+            bundled = parent / "MacOS" / "rewind"
+            if bundled.is_file() and os.access(bundled, os.X_OK):
+                return str(bundled)
+            break
+
+    on_path = shutil.which("rewind")
+    if on_path:
+        return on_path
+
+    for candidate in (
+        Path("/Applications/Rewind VM.app/Contents/MacOS/rewind"),
+        Path.home() / "Applications" / "Rewind VM.app" / "Contents" / "MacOS" / "rewind",
+        Path("/Applications/Rewind.app/Contents/MacOS/rewind"),
+        Path.home() / "Applications" / "Rewind.app" / "Contents" / "MacOS" / "rewind",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
+    return "rewind"
+
+
+def _unix_socket_live(path: Path) -> bool:
+    if not path.exists():
+        return False
+    sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.25)
+        sock.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def default_app_socket() -> Optional[str]:
+    """Returns the live Unix domain socket exposed by a running ``Rewind.app``
+    (or ``REWIND_CLUSTER_SOCK``), or ``None`` if no live socket is found."""
+    env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
+    if env_sock:
+        return env_sock
+
+    home = _rewind_home()
+    api_json = home / "api.json"
+    if api_json.is_file():
+        try:
+            data = json.loads(api_json.read_text(encoding="utf-8"))
+            sock_str = data.get("socket")
+            if sock_str and _unix_socket_live(Path(sock_str)):
+                return str(sock_str)
+        except (OSError, ValueError):
+            pass
+
+    default_sock = home / "rewind.sock"
+    if _unix_socket_live(default_sock):
+        return str(default_sock)
+    return None
 
 
 def _open_channel(endpoint: str) -> grpclib.client.Channel:

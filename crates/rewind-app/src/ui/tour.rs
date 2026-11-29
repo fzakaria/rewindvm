@@ -194,12 +194,14 @@ impl Scrubber {
             )
             .child(
                 button("tour-back", ButtonStyle::Neutral, back)
+                    .aria_label("Back")
                     .h(px(size::NOTICE_BUTTON_HEIGHT))
                     .child("Back")
                     .on_click(cx.listener(|this, _, _, cx| this.tour_back(cx))),
             )
             .child(
                 button("tour-next", ButtonStyle::Primary, Availability::Enabled)
+                    .aria_label(next_label)
                     .h(px(size::NOTICE_BUTTON_HEIGHT))
                     .child(next_label)
                     .on_click(cx.listener(|this, _, window, cx| this.tour_next(window, cx))),
@@ -293,6 +295,7 @@ impl Scrubber {
 /// The empty state's first button.
 pub(super) fn explore_button(cx: &mut Context<Scrubber>) -> gpui::Stateful<Div> {
     button("explore", ButtonStyle::Primary, Availability::Enabled)
+        .aria_label("Explore an example run")
         .child("Explore an example run")
         .on_click(cx.listener(|this, _, window, cx| {
             this.explore_example(TourStart::UnlessDismissed, window, cx)

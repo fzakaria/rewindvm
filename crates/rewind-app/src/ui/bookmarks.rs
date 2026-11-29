@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Context, Div, Entity, Focusable, FontWeight, MouseButton, SharedString, Stateful, Window, div,
-    prelude::*, px, relative, rgb, rgba,
+    Context, Div, Entity, Focusable, FontWeight, MouseButton, Role, SharedString, Stateful, Window,
+    div, prelude::*, px, relative, rgb, rgba,
 };
 use rewind_text_input::{TextInput, TextInputStyle};
 
@@ -395,6 +395,7 @@ impl Scrubber {
             .gap(px(size::CONTROL_GAP))
             .child(
                 button("bookmark-remove", ButtonStyle::Neutral, remove)
+                    .aria_label("Remove bookmark")
                     .child("Remove")
                     .on_click(cx.listener(|this, _, window, cx| this.remove_bookmark(window, cx))),
             )
@@ -404,6 +405,7 @@ impl Scrubber {
                     ButtonStyle::Neutral,
                     Availability::Enabled,
                 )
+                .aria_label("Cancel")
                 .child("Cancel")
                 .on_click(
                     cx.listener(|this, _, window, cx| this.close_bookmark_editor(window, cx)),
@@ -411,6 +413,7 @@ impl Scrubber {
             )
             .child(
                 button("bookmark-save", ButtonStyle::Primary, Availability::Enabled)
+                    .aria_label("Save bookmark")
                     .child("Save")
                     .on_click(cx.listener(|this, _, window, cx| this.save_bookmark(window, cx))),
             );
@@ -454,10 +457,13 @@ impl Scrubber {
 
 /// A text link in the accent color.
 pub(super) fn link(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(text.clone())
         .cursor_pointer()
         .text_color(rgb(theme::AMBER))
         .hover(|s| s.text_color(rgb(theme::AMBER_HI)))
-        .child(text.into())
+        .child(text)
 }

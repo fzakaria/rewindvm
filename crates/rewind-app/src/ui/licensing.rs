@@ -10,8 +10,8 @@
 use std::time::Duration;
 
 use gpui::{
-    Context, CursorStyle, Div, FocusHandle, FontWeight, MouseButton, SharedString, Window, div,
-    prelude::*, px, rgb, rgba,
+    Context, CursorStyle, Div, FocusHandle, FontWeight, MouseButton, Role, SharedString, Window,
+    div, prelude::*, px, rgb, rgba,
 };
 
 use crate::license::{
@@ -268,6 +268,8 @@ impl Scrubber {
         div().child(
             div()
                 .id("license-pill")
+                .role(Role::Button)
+                .aria_label(format!("License: {label}"))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(pill(label, tone, fonts))
@@ -322,22 +324,26 @@ impl Scrubber {
         let covered = self.licensing.is_registered();
         let buy = (!covered).then(|| {
             button("license-buy", ButtonStyle::Neutral, Availability::Enabled)
+                .aria_label("Buy a license")
                 .child("Buy a license")
                 .on_click(|_, _, cx| cx.open_url(BUY_URL))
         });
+        let close_label = match dialog.view {
+            DialogView::Details => "Close",
+            DialogView::Paste => "Cancel",
+        };
         let close = button(
             "license-cancel",
             ButtonStyle::Neutral,
             Availability::Enabled,
         )
-        .child(match dialog.view {
-            DialogView::Details => "Close",
-            DialogView::Paste => "Cancel",
-        })
+        .aria_label(close_label)
+        .child(close_label)
         .on_click(cx.listener(|this, _, window, cx| this.close_license_dialog(window, cx)));
         let act = match dialog.view {
             DialogView::Paste => {
                 button("license-paste", ButtonStyle::Primary, Availability::Enabled)
+                    .aria_label("Paste license")
                     .child("Paste")
                     .on_click(cx.listener(|this, _, window, cx| this.paste_license(window, cx)))
             }
@@ -346,6 +352,7 @@ impl Scrubber {
                 ButtonStyle::Neutral,
                 Availability::Enabled,
             )
+            .aria_label("Enter another license")
             .child("Enter another license")
             .on_click(cx.listener(|this, _, _, cx| this.enter_another_license(cx))),
         };

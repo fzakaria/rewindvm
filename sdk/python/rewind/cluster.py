@@ -21,7 +21,13 @@ from typing import (
 
 from . import hid
 from ._proto import cluster_pb2
-from .grpc_client import AsyncGrpcClient, TunnelReader, TunnelWriter
+from .grpc_client import (
+    AsyncGrpcClient,
+    TunnelReader,
+    TunnelWriter,
+    default_app_socket,
+    find_rewind_bin,
+)
 from .node import NodeHandle
 from .types import (
     BranchConfig,
@@ -223,10 +229,15 @@ class ClusterInspection:
         self._at_ms_req = int(at_ms)
         self._bind = bind
         self._owns_client = grpc_client is None
+        resolved_socket = (
+            default_app_socket()
+            if socket_path == "auto"
+            else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
+        )
         self._grpc = grpc_client or AsyncGrpcClient(
-            rewind_bin=rewind_bin or os.environ.get("REWIND_BIN") or "rewind",
+            rewind_bin=find_rewind_bin(rewind_bin),
             target=target or os.environ.get("REWIND_GRPC_TARGET"),
-            socket_path=socket_path or os.environ.get("REWIND_CLUSTER_SOCK"),
+            socket_path=resolved_socket,
         )
         self.id: Optional[int] = None
         self.cluster: str = cluster or ""
@@ -385,10 +396,15 @@ class Cluster:
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
+        resolved_socket = (
+            default_app_socket()
+            if socket_path == "auto"
+            else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
+        )
         self._grpc = AsyncGrpcClient(
-            rewind_bin=rewind_bin or os.environ.get("REWIND_BIN") or "rewind",
+            rewind_bin=find_rewind_bin(rewind_bin),
             target=target or os.environ.get("REWIND_GRPC_TARGET"),
-            socket_path=socket_path or os.environ.get("REWIND_CLUSTER_SOCK"),
+            socket_path=resolved_socket,
             clock=clock or os.environ.get("REWIND_CLOCK"),
             cpu=cpu,
         )

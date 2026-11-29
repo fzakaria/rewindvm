@@ -262,21 +262,97 @@ pub struct Guest {
     pub kernel_debug: Option<PathBuf>,
 }
 
+/// Directories relative to the `rewind` executable that may hold a bundled
+/// guest kernel and initramfs (macOS `.app` bundle `Contents/Resources/guest`,
+/// and Nix / FHS `share/rewind`).
+const BUNDLED_GUEST_DIRS: [&str; 2] = ["../Resources/guest", "../share/rewind"];
+
+/// Kernel filenames checked inside a bundled guest directory, preferred first.
+#[cfg(target_arch = "aarch64")]
+const BUNDLED_KERNELS: [&str; 2] = ["Image", "vmlinux"];
+#[cfg(not(target_arch = "aarch64"))]
+const BUNDLED_KERNELS: [&str; 2] = ["vmlinux", "Image"];
+
+/// Candidate guest directories derived from an executable path (both as
+/// invoked and canonicalized, so symlinks such as `/usr/local/bin/rewind`
+/// pointing into `Rewind.app/Contents/MacOS/rewind` find the bundle's guest).
+fn bundled_guest_dirs(exe: &Path) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Ok(canon) = fs::canonicalize(exe)
+        && let Some(dir) = canon.parent()
+    {
+        bases.push(dir.to_path_buf());
+    }
+    if let Some(dir) = exe.parent() {
+        let dir = dir.to_path_buf();
+        if !bases.contains(&dir) {
+            bases.push(dir);
+        }
+    }
+    let mut dirs = Vec::new();
+    for base in bases {
+        for rel in BUNDLED_GUEST_DIRS {
+            dirs.push(base.join(rel));
+        }
+    }
+    dirs
+}
+
+/// Finds a bundled guest `(kernel, initrd)` relative to `exe`, if present.
+fn bundled_guest_for_exe(exe: &Path) -> Option<(PathBuf, PathBuf)> {
+    for dir in bundled_guest_dirs(exe) {
+        let initrd = dir.join("initrd");
+        if !initrd.is_file() {
+            continue;
+        }
+        for name in BUNDLED_KERNELS {
+            let kernel = dir.join(name);
+            if kernel.is_file() {
+                return Some((kernel, initrd));
+            }
+        }
+    }
+    None
+}
+
 impl Guest {
     pub fn from_env() -> Result<Guest> {
-        let var = |name: &str| {
-            std::env::var_os(name).map(PathBuf::from).with_context(|| {
-                format!(
-                    "{name} is not set; run rewind from its Nix package or `nix develop`, or \
-                     from the release's bin/rewind, the launcher that sets it (libexec/rewind \
-                     is the bare binary)"
-                )
-            })
+        let exe = std::env::current_exe().ok();
+        Guest::resolve(|name| std::env::var_os(name), exe.as_deref())
+    }
+
+    fn resolve(
+        var: impl Fn(&str) -> Option<std::ffi::OsString>,
+        exe: Option<&Path>,
+    ) -> Result<Guest> {
+        let non_empty = |name: &str| {
+            var(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
         };
+        let env_kernel = non_empty(ENV_KERNEL);
+        let env_initrd = non_empty(ENV_INITRD);
+        let bundled = if env_kernel.is_none() || env_initrd.is_none() {
+            exe.and_then(bundled_guest_for_exe)
+        } else {
+            None
+        };
+        let missing = |name: &str| {
+            format!(
+                "{name} is not set and no bundled guest was found beside rewind; run rewind \
+                 from Rewind VM.app, its Nix package, `nix develop`, or the release's bin/rewind"
+            )
+        };
+        let kernel = env_kernel
+            .or_else(|| bundled.as_ref().map(|(k, _)| k.clone()))
+            .with_context(|| missing(ENV_KERNEL))?;
+        let initrd = env_initrd
+            .or_else(|| bundled.as_ref().map(|(_, i)| i.clone()))
+            .with_context(|| missing(ENV_INITRD))?;
         Ok(Guest {
-            kernel: var(ENV_KERNEL)?,
-            initrd: var(ENV_INITRD)?,
-            kernel_debug: std::env::var_os(ENV_KERNEL_DEBUG).map(PathBuf::from),
+            kernel,
+            initrd,
+            kernel_debug: non_empty(ENV_KERNEL_DEBUG),
         })
     }
 }
@@ -321,5 +397,63 @@ mod tests {
         let data = vars(&[("XDG_DATA_HOME", "/x"), ("HOME", "/h")]);
         assert_eq!(root_from(data).unwrap(), PathBuf::from("/x/rewind"));
         assert!(root_from(vars(&[("HOME", "")])).is_err());
+    }
+
+    #[test]
+    fn guest_discovers_macos_app_bundle_and_env_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "rewind-home-bundle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let macos = root.join("Rewind.app/Contents/MacOS");
+        let guest_dir = root.join("Rewind.app/Contents/Resources/guest");
+        fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(&guest_dir).unwrap();
+        let exe = macos.join("rewind");
+        fs::write(&exe, b"").unwrap();
+        let kernel = guest_dir.join("Image");
+        let initrd = guest_dir.join("initrd");
+        fs::write(&kernel, b"k").unwrap();
+        fs::write(&initrd, b"i").unwrap();
+
+        // Direct invocation from Rewind.app/Contents/MacOS/rewind finds bundled guest.
+        let resolved = Guest::resolve(vars(&[]), Some(&exe)).unwrap();
+        assert_eq!(
+            fs::canonicalize(&resolved.kernel).unwrap(),
+            fs::canonicalize(&kernel).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(&resolved.initrd).unwrap(),
+            fs::canonicalize(&initrd).unwrap()
+        );
+
+        // A symlink in a bin dir resolves back into the bundle.
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let link = bin.join("rewind");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        let via_link = Guest::resolve(vars(&[]), Some(&link)).unwrap();
+        assert_eq!(
+            fs::canonicalize(&via_link.kernel).unwrap(),
+            fs::canonicalize(&kernel).unwrap()
+        );
+
+        // Explicit env vars override the bundled guest.
+        let overridden = Guest::resolve(
+            vars(&[
+                (ENV_KERNEL, "/custom/Image"),
+                (ENV_INITRD, "/custom/initrd"),
+            ]),
+            Some(&exe),
+        )
+        .unwrap();
+        assert_eq!(overridden.kernel, PathBuf::from("/custom/Image"));
+        assert_eq!(overridden.initrd, PathBuf::from("/custom/initrd"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

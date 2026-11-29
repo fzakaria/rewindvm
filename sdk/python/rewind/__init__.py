@@ -21,7 +21,12 @@ Example::
 
 from . import guest
 from .cluster import Cluster, ClusterInspection, LocalTcpProxy
-from .grpc_client import TunnelReader, TunnelWriter
+from .grpc_client import (
+    TunnelReader,
+    TunnelWriter,
+    default_app_socket,
+    find_rewind_bin,
+)
 from .hid import (
     ABS_X,
     ABS_Y,
@@ -60,6 +65,8 @@ __all__ = [
     "SignalEvent",
     "TunnelReader",
     "TunnelWriter",
+    "default_app_socket",
+    "find_rewind_bin",
     "guest",
     "EV_SYN",
     "EV_KEY",

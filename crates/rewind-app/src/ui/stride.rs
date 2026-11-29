@@ -185,6 +185,8 @@ impl Scrubber {
         let label = label.shown;
         // The note would cover the menu while the menu is open.
         button("stride", ButtonStyle::Neutral, Availability::Enabled)
+            .aria_label(format!("Stop at: {label}"))
+            .aria_expanded(self.stride_menu.is_some())
             .when(self.stride_menu.is_none(), |b| b.tooltip(tooltip(note)))
             .when(fit == ToolbarFit::Full, |b| {
                 b.child(div().text_color(rgb(theme::MUTED)).child("Stop at"))
