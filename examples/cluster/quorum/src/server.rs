@@ -395,13 +395,21 @@ impl Node {
     fn broadcast(&mut self, now: Instant) {
         for p in 0..self.peers.len() {
             if p != self.id {
-                let behind = self.last_index().saturating_sub(self.matched[p]);
+                // How far behind a follower is, once it has answered this
+                // leader: before that, its match is the 0 an election
+                // starts from, not a lag.
+                let behind = if self.acked_sent_us[p] > 0 {
+                    self.last_index().saturating_sub(self.matched[p])
+                } else {
+                    0
+                };
                 if behind > BATCH as u64 {
                     probe!("follower-more-than-a-batch-behind");
                 }
                 // It needs a snapshot if this leader compacts again before
                 // it catches up.
-                if behind > (self.last_index() - self.log.base()) / 2 {
+                let held = self.last_index() - self.log.base();
+                if held >= COMPACT_EVERY && behind > held / 2 {
                     probe!("follower-behind-half-the-log");
                 }
                 self.send_append(p, now);
@@ -895,7 +903,9 @@ impl Node {
             self.base = older;
             probe!("log-compacted");
             if self.role == Role::Leader
-                && (0..self.peers.len()).any(|p| p != self.id && self.matched[p] < self.log.base())
+                && (0..self.peers.len()).any(|p| {
+                    p != self.id && self.acked_sent_us[p] > 0 && self.matched[p] < self.log.base()
+                })
             {
                 probe!("compacted-past-a-follower");
             }

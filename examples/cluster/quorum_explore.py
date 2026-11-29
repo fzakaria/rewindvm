@@ -51,12 +51,12 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 BUGS = ["none", "lease", "stale-vote", "truncate", "delta-snapshot"]
 REPLICAS = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
 CLIENT_IP = "10.0.0.10"
-OPS = 200
+OPS = 600
 NETWORK = {"subnet": "10.0.0.0/24", "latency_us": 500, "jitter_us": 300}
 NEMESIS = {
     "tick_ms": 50,
     "partition_prob_ppm": 30_000,
-    "heal_prob_ppm": 600_000,
+    "heal_prob_ppm": 450_000,
     "pause_prob_ppm": 20_000,
     "max_crashed": 1,
     "protect_nodes": ["client"],

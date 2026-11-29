@@ -1738,29 +1738,44 @@ checkpoints and keyframes carry it.
 
 `rewind cluster explore` buckets each node's probe hit counts and edge
 counters as AFL does (1, 2, 3, 4 to 7, 8 to 15, 16 to 31, 32 to 127, 128 or
-more) into (node, point, bucket) features, a point being a probe or an edge, and keeps one virgin map of the features every run of every
-worker has set. Each worker process boots the cluster once, takes an
-in-memory checkpoint at the warm root, and runs a lineage at a time: back to
-the root, then for each step run to its virtual time and branch there in
-place, with a new seed and schedule, BUGGIFY or the nemesis on or off, and
-BUGGIFY sites forced. A lineage is a run's whole reproduction, and running
-one takes no checkpoint but the root's. It reads the coverage every 20
-virtual milliseconds as it runs, to learn when each feature first appeared.
+more) into (node, point, bucket) features, a point being a probe or an edge,
+and keeps one virgin map of the features every run of every worker has set.
+Each worker process boots the cluster once, takes an in-memory checkpoint at
+the warm root, and keeps an LRU cache of up to 32 in-memory checkpoints at
+recent fork moments. To run a lineage, it rewinds either to a cached fork
+checkpoint or to the root, then for each remaining step runs to its virtual
+time and branches there in place, with a new seed and schedule, BUGGIFY sites
+reset to `STATE_UNDRAWN` so the child draws fresh active/inactive states under
+its own seed, optional forced BUGGIFY sites, and the nemesis on or off. A
+lineage is a run's whole reproduction. Probes log the slice horizon at which
+they cross each count bucket into the region's event log, so forking at a
+probe's logged time runs past the slice that fired it and probe-only workloads
+need no mid-run sampling pauses; binaries with sanitizer edge counters sample
+periodically to time edge hits.
 
 The flat mode branches the root with a new seed each run. The guided mode
-starts the same way, keeps every run that set a feature no run had as a
-corpus entry, and after the first wave forks an entry for each run: at a
-virtual time along it after its own fork, half the time before where it
-first found something new, with a fresh seed and schedule and, one time in
-four each, BUGGIFY or the nemesis flipped or one site it drew forced the
-other way. An entry is picked by the rarity of the features it found, the
-sum over them of one over how many runs set each, divided by one more than
-the times it was picked. A run that fails stops the search, and its lineage
-is in the report. The report also has coverage over time and, for each
-entry, the probes and edges it was the first to reach. The C and Rust SDKs
-also keep every site's kind and name in the binary's `rewind_sites`
-section, and `--sites-from BINARY` reads it, so the report names the probes
-a program has that no run reached.
+starts the same way, keeps every run that sets a new feature (or reaches a
+rare point meaningfully earlier) as a corpus entry, and dispatches per-worker
+fork bursts (6 children at the same parent and fork time, preempted if a
+cluster-wide brand-new point appears) so children 2 through 6 rewind directly
+to the worker's cached fork checkpoint instead of replaying from the root.
+When both probes and sanitizer edges exist, probes and edges are sampled from
+separate pools (75% probes, 25% edges) so thousands of edges never drown out
+probes. Within a pool, features are weighted by the inverse of their organic
+discovery rate (excluding runs that inherited the point from their parent
+before the fork), remaining virtual runway, relative full-run cost, and
+inverse-square picks collapsed across symmetric nodes and buckets of the same
+point. Half of forks preserve up to two of the parent's active BUGGIFY sites
+so multi-step fault chains can keep progressing while the other half redraw
+cleanly; a fork never turns the nemesis off mid-partition. During coverage
+plateaus with no brand-new points, guided mixes in fresh root runs to discover
+new rare basins and snaps back to pure frontier climbing as soon as a new
+point appears. A run that fails stops the search, and its lineage is in the
+report. The report also has coverage over time and, for each entry, the probes
+and edges it was the first to reach. The C and Rust SDKs also keep every
+site's kind and name in the binary's `rewind_sites` section, and `--sites-from
+BINARY` reads it, so the report names the probes a program has that no run
+reached.
 
 The multiverse mode this replaced expanded the root level by level at fixed
 virtual-time depths and kept the states whose memory and step hashed
@@ -1770,35 +1785,38 @@ every node it materialized.
 
 `examples/cluster/probe_maze.py` is a bug behind a chain of races: two
 replicas answer each of a client's 40 rounds after delays their kernels'
-RNG draws, and the client fails if the second answers first 12 rounds
-running, which one run in about 270 does. The client probes each streak
-length it reaches. `tools/explore_bench.py` ran each mode for at most 300
-seconds with 4 workers on the 7840U laptop, in an 8-vCPU hotbed workspace
-VM, from a root 5 ms in, until the first failure, the multiverse mode as of
-82d908c with levels at 50, 100 and 200 ms:
+RNG draws, and the client fails if the second answers first N rounds
+running. At depth 16 (6 workers, 120 s budget, `tools/explore_bench.py`):
 
-| Seed | Guided          | Multiverse       | Flat                     |
-| ---- | --------------- | ---------------- | ------------------------ |
-| 1    | 19.2 s, 75 runs | 57.4 s, 368 runs | 143.5 s, 560 runs        |
-| 2    | 14.9 s, 58 runs | 105.6 s, 759 runs | none in 300 s, 1181 runs |
-| 3    | 35.3 s, 136 runs | 22.7 s, 90 runs  | 56.7 s, 223 runs         |
+| Seed | Guided                            | Flat                     |
+| ---- | --------------------------------- | ------------------------ |
+| 1    | 104.1 s, 60 runs (depth 5, 17/17) | none in 120 s (79 runs)  |
+| 2    | 97.7 s, 69 runs (depth 4, 17/17)  | none in 120 s (81 runs)  |
+| 3    | 84.5 s, 60 runs (depth 4, 17/17)  | none in 120 s (85 runs)  |
+| 4    | 116.0 s, 72 runs (depth 4, 17/17) | none in 120 s (96 runs)  |
 
-Each cell is the time to the first failure and the runs the search had made
-when it stopped, the few under way on other workers included. The modes'
-budgets start at their first run; the multiverse mode's, which has none of
-its own, at its process's start, boot included, a few seconds sooner.
+`examples/cluster/quorum` is a 3-replica Raft key-value store with log
+compaction, snapshot installation, lease reads, and a linearizability-checking
+client. Its `--bug delta-snapshot` bug requires a multi-step chain: a follower
+falls behind the leader's compacted log, installs an incremental snapshot that
+drops a cold key written at startup, wins a later election, and serves a
+stale read of the cold key. `tools/explore_bench.py` ran 5 seeds at 240 s with
+6 workers (`--nemesis --buggify`, `--build plain`):
 
-The guided search found the bug first on two seeds of three and in the
-fewest runs on two, through lineages of three to five steps that
-forked the runs with the longest streaks. These runs predate the layout
-above: probes still counted in a 64 KiB map at a slot hashed from their
-names, and while that hash was FNV-1a's top 16 bits alone, every streak
-length but a few shared a slot and the guided search did no better than the
-flat one. The signal is only as good as the probes are apart, which is why
-a probe now has a count of its own. The multiverse mode ran 4 to 7 runs a second
-against guided's 3.8 and flat's 3.9, since its leaves rewind to a frontier's
-in-memory checkpoint where a lineage replays from the root, and it read no
-coverage; on seed 3 its tree happened to fork the right run early.
+| Seed | Guided                                        | Flat                                  |
+| ---- | --------------------------------------------- | ------------------------------------- |
+| 1    | 109.6 s, 132 runs (depth 3, 1.13 runs/s)      | none in 240 s (200 runs, 0.81 runs/s) |
+| 2    | 14.0 s, 14 runs (depth 1, 0.69 runs/s)        | none in 240 s (200 runs, 0.81 runs/s) |
+| 3    | 119.4 s, 135 runs (depth 2, 1.08 runs/s)      | 141.7 s, 119 runs (0.80 runs/s)       |
+| 4    | 102.5 s, 110 runs (depth 1, 1.03 runs/s)      | 140.2 s, 126 runs (0.86 runs/s)       |
+| 5    | 236.9 s, 309 runs (depth 2, 1.28 runs/s)      | none in 240 s (248 runs, 1.01 runs/s) |
+
+Guided found `delta-snapshot` on all 5 seeds (median 109.6 s, every failure
+found by forking at depths 1–3) against flat's 2 of 5 (median >240 s), and
+ran 20–40% faster in runs per second because burst forks rewind straight to
+cached in-memory checkpoints. On `quorum --bug lease --build sancov` (29k+
+sanitizer edge features alongside probes), guided likewise found the bug on
+all 4 of 4 seeds (14–168 s) without edge features drowning out probes.
 
 ## Where the time went
 
