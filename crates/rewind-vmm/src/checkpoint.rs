@@ -33,6 +33,20 @@ pub struct CheckpointId(usize);
 /// A guest page number.
 type Page = u32;
 
+/// Fully staged O(dirty-pages) in-place restore ready to be copied into guest
+/// RAM without any further page-store I/O.
+pub(crate) struct StagedInPlaceRestore {
+    zero_pages: Vec<Page>,
+    read_pages: Vec<Page>,
+    staged_bytes: Vec<u8>,
+    new_origin: Vec<(Page, [u8; 32])>,
+    cpu: CpuState,
+    irqchips: Vec<Vec<u8>>,
+    devices: DeviceState,
+    trace: Vec<(u64, Vec<u8>)>,
+    rewritten: usize,
+}
+
 /// The checkpoints' lines of parents and the pages each wrote, without
 /// the pages' contents: which pages a rewind writes back, and where each
 /// one's contents come from.
@@ -447,14 +461,16 @@ impl Machine {
         Ok(())
     }
 
-    /// Same as [`Machine::restore_in_place`], returning how many guest pages
-    /// were rewritten (read from `pages` or zeroed).
-    pub(crate) fn restore_in_place_count(
+    /// Stages an incremental in-place restore reading strictly the O(dirty)
+    /// pages that differ between the machine's current origin/dirty set and
+    /// `chain`, without mutating guest RAM, CPU state, `origin`, or checkpoints.
+    /// Pair with [`Machine::apply_staged_restore_in_place`] to commit.
+    pub(crate) fn stage_restore_in_place(
         &mut self,
         chain: &[&crate::snapshot::Keyframe],
         pages: &(dyn Pages + Sync),
         trace: &[(u64, Vec<u8>)],
-    ) -> Result<usize> {
+    ) -> Result<StagedInPlaceRestore> {
         let last = chain.last().context("restoring from no keyframes")?;
         if chain[0].parent.is_some() {
             anyhow::bail!("a keyframe chain must start with a full keyframe");
@@ -462,21 +478,15 @@ impl Machine {
         if !matches!(self.origin, Origin::Restored(_)) {
             anyhow::bail!("a machine that booted cannot be restored in place");
         }
-        self.complete_pending_exit()?;
-        let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
-        for physical in int3s {
-            self.remove_int3(physical)?;
-        }
+        // Draining the hypervisor dirty log appends into `self.checkpoints.since`
+        // without altering guest RAM, CPU state, or existing checkpoints.
         self.dirty_pages()?;
 
-        // Every page written since the old origin: by each checkpoint's
-        // stretch, since the anchor, by monitor RX ring writes, and by the
-        // monitor into the shared page, now's and the keyframe's.
         let mut written = self.checkpoints.since.clone();
         for stretch in &self.checkpoints.tree.written {
             written.extend(stretch);
         }
-        written.extend(self.dev.monitor_dirty_pages.drain(..).map(|p| p as Page));
+        written.extend(self.dev.monitor_dirty_pages.iter().map(|&p| p as Page));
         written.extend(self.shared_page());
         written.extend(
             last.devices
@@ -485,8 +495,6 @@ impl Machine {
                 .map(|off| (off as usize / PAGE_SIZE) as Page),
         );
 
-        // Those pages and the ones the keyframes hold differently, with
-        // the new keyframe's contents, read on several threads.
         let ram_pages = self.dev.ram.len() / PAGE_SIZE;
         let new = crate::snapshot::final_pages(chain.iter().copied(), ram_pages)?;
         let Origin::Restored(old) = &self.origin else {
@@ -494,29 +502,85 @@ impl Machine {
         };
         let rewrite = to_rewrite(old, &new, &written);
         let rewritten = rewrite.len();
-        for (page, _) in &rewrite {
-            self.dev.ram.mark_page(*page as usize);
-        }
-        let ram = self.dev.ram.as_mut_slice();
-        let mut read: Vec<(u32, &[u8; 32])> = Vec::new();
+        let mut zero_pages: Vec<Page> = Vec::new();
+        let mut read_pages_list: Vec<Page> = Vec::new();
+        let mut read_work: Vec<(u32, &[u8; 32])> = Vec::new();
         for (page, hash) in &rewrite {
             match hash {
-                Some(hash) => read.push((*page, hash)),
-                None => {
-                    let at = *page as usize * PAGE_SIZE;
-                    ram[at..at + PAGE_SIZE].fill(0);
+                Some(hash) => {
+                    let slot_idx = read_pages_list.len() as u32;
+                    read_pages_list.push(*page);
+                    read_work.push((slot_idx, hash));
                 }
+                None => zero_pages.push(*page),
             }
         }
-        crate::snapshot::read_pages(ram, &read, pages)?;
-        self.origin = Origin::Restored(new.into_iter().map(|(i, h)| (i, *h)).collect());
+        let mut staged_bytes = vec![0u8; read_pages_list.len() * PAGE_SIZE];
+        if !read_work.is_empty() {
+            crate::snapshot::read_pages(&mut staged_bytes, &read_work, pages)?;
+        }
+        let new_origin: Vec<(Page, [u8; 32])> = new.into_iter().map(|(i, h)| (i, *h)).collect();
+        Ok(StagedInPlaceRestore {
+            zero_pages,
+            read_pages: read_pages_list,
+            staged_bytes,
+            new_origin,
+            cpu: last.cpu.clone(),
+            irqchips: last.irqchips.clone(),
+            devices: last.devices.clone(),
+            trace: trace.to_vec(),
+            rewritten,
+        })
+    }
+
+    /// Commits a [`StagedInPlaceRestore`] prepared by
+    /// [`Machine::stage_restore_in_place`] into live guest RAM and vCPU state.
+    pub(crate) fn apply_staged_restore_in_place(
+        &mut self,
+        staged: StagedInPlaceRestore,
+    ) -> Result<usize> {
+        self.complete_pending_exit()?;
+        let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
+        for physical in int3s {
+            self.remove_int3(physical)?;
+        }
+        self.dev.monitor_dirty_pages.clear();
+        for &page in &staged.zero_pages {
+            self.dev.ram.mark_page(page as usize);
+        }
+        for &page in &staged.read_pages {
+            self.dev.ram.mark_page(page as usize);
+        }
+        let ram = self.dev.ram.as_mut_slice();
+        for &page in &staged.zero_pages {
+            let at = page as usize * PAGE_SIZE;
+            ram[at..at + PAGE_SIZE].fill(0);
+        }
+        for (i, &page) in staged.read_pages.iter().enumerate() {
+            let at = page as usize * PAGE_SIZE;
+            let src = i * PAGE_SIZE;
+            ram[at..at + PAGE_SIZE].copy_from_slice(&staged.staged_bytes[src..src + PAGE_SIZE]);
+        }
+        self.origin = Origin::Restored(staged.new_origin);
 
         // The checkpoints were over the old origin; the dirty log was already
         // drained above and no vCPU execution occurred while restoring pages.
         self.checkpoints = Checkpoints::default();
-        self.apply_state(&last.cpu, &last.irqchips, &last.devices)?;
-        self.resume_records(trace, last.devices.step)?;
-        Ok(rewritten)
+        self.apply_state(&staged.cpu, &staged.irqchips, &staged.devices)?;
+        self.resume_records(&staged.trace, staged.devices.step)?;
+        Ok(staged.rewritten)
+    }
+
+    /// Same as [`Machine::restore_in_place`], returning how many guest pages
+    /// were rewritten (read from `pages` or zeroed).
+    pub(crate) fn restore_in_place_count(
+        &mut self,
+        chain: &[&crate::snapshot::Keyframe],
+        pages: &(dyn Pages + Sync),
+        trace: &[(u64, Vec<u8>)],
+    ) -> Result<usize> {
+        let staged = self.stage_restore_in_place(chain, pages, trace)?;
+        self.apply_staged_restore_in_place(staged)
     }
 
     /// Returns true if `page` is known to be all-zeros in the machine's origin

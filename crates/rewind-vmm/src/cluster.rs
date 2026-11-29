@@ -263,6 +263,7 @@ struct NodeMeta {
     net_rx_pending: bool,
     timer_deadline: Option<u64>,
     stopped: Option<Stop>,
+    can_restore_in_place: bool,
 }
 
 impl NodeMeta {
@@ -274,6 +275,7 @@ impl NodeMeta {
             net_rx_pending: m.net_rx_pending(),
             timer_deadline: m.timer_deadline(),
             stopped: m.stopped(),
+            can_restore_in_place: m.can_restore_in_place(),
         }
     }
 }
@@ -668,53 +670,45 @@ fn worker_restore_full(
     Ok(meta)
 }
 
-#[allow(clippy::too_many_arguments, reason = "worker in-place restore helper")]
-fn worker_restore_in_place(
+type StagedWorkerInPlace = (crate::checkpoint::StagedInPlaceRestore, bool, bool);
+
+fn worker_stage_restore_in_place(
     machine: &mut Option<Machine>,
-    parked_machine: &mut Option<Machine>,
-    shared_intr: &Arc<Mutex<Option<Interrupter>>>,
     store_cache: &mut WorkerStoreCache,
-    config: &Config,
     chain: &[Keyframe],
     pages: PageSource,
     trace: &[(u64, Vec<u8>)],
-    dirty_log: DirtyLog,
     idle: bool,
     net_rx_pending: bool,
-) -> Result<(NodeMeta, bool, usize)> {
-    if dirty_log == DirtyLog::On
-        && machine.as_ref().is_some_and(Machine::can_restore_in_place)
-    {
-        let m = machine.as_mut().expect("checked live above");
-        let chain_refs: Vec<&Keyframe> = chain.iter().collect();
-        let rewritten = match pages {
-            PageSource::StorePath(path) => {
-                let store = store_cache.open(&path)?;
-                let rp = StoreRefPages(store);
-                m.restore_in_place_count(&chain_refs, &rp, trace)?
-            }
-            PageSource::Inline(mem_pages) => {
-                m.restore_in_place_count(&chain_refs, &mem_pages, trace)?
-            }
-        };
-        m.set_cluster_mode(true);
-        m.set_idle(idle, net_rx_pending);
-        return Ok((NodeMeta::from_machine(m), true, rewritten));
-    }
-    let meta = worker_restore_full(
-        machine,
-        parked_machine,
-        shared_intr,
-        store_cache,
-        config,
-        chain,
-        pages,
-        trace,
-        dirty_log,
-        idle,
-        net_rx_pending,
-    )?;
-    Ok((meta, false, 0))
+) -> Result<StagedWorkerInPlace> {
+    let m = machine
+        .as_mut()
+        .context("worker has no live machine for in-place restore")?;
+    let chain_refs: Vec<&Keyframe> = chain.iter().collect();
+    let staged = match pages {
+        PageSource::StorePath(path) => {
+            let store = store_cache.open(&path)?;
+            let rp = StoreRefPages(store);
+            m.stage_restore_in_place(&chain_refs, &rp, trace)?
+        }
+        PageSource::Inline(mem_pages) => m.stage_restore_in_place(&chain_refs, &mem_pages, trace)?,
+    };
+    Ok((staged, idle, net_rx_pending))
+}
+
+fn worker_commit_staged_restore_in_place(
+    machine: &mut Option<Machine>,
+    staged: Option<StagedWorkerInPlace>,
+) -> Result<(NodeMeta, usize)> {
+    let m = machine
+        .as_mut()
+        .context("worker has no live machine to commit in-place restore")?;
+    let (staged_restore, idle, net_rx_pending) =
+        staged.context("worker has no staged in-place restore to commit")?;
+    let rewritten = m.apply_staged_restore_in_place(staged_restore)?;
+    m.set_cluster_mode(true);
+    m.set_idle(idle, net_rx_pending);
+    Ok((NodeMeta::from_machine(m), rewritten))
 }
 
 enum WorkerReq {
@@ -734,15 +728,15 @@ enum WorkerReq {
         idle: bool,
         net_rx_pending: bool,
     },
-    RestoreInPlace {
-        config: Box<Config>,
+    StageRestoreInPlace {
         chain: Vec<Keyframe>,
         pages: PageSource,
         trace: Vec<(u64, Vec<u8>)>,
-        dirty_log: DirtyLog,
         idle: bool,
         net_rx_pending: bool,
     },
+    CommitStagedRestoreInPlace,
+    DiscardStagedRestoreInPlace,
     RunSlice {
         horizon_local: u64,
         max_steps: u64,
@@ -810,7 +804,7 @@ type FramebufferFrame = (crate::FramebufferInfo, Vec<u8>);
 
 enum WorkerResp {
     Meta(Result<NodeMeta>),
-    RestoredInPlace(Result<(NodeMeta, bool, usize)>),
+    RestoredInPlace(Result<(NodeMeta, usize)>),
     Slice(Box<Result<SliceReply>>),
     DeliverRx(Result<(bool, NodeMeta)>),
     Keyframe(Box<Result<Option<Keyframe>>>),
@@ -910,6 +904,7 @@ fn worker_loop(
     let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
     let mut disk_checkpoints: Vec<Option<DiskCheckpoint>> = Vec::new();
     let mut staged_disk: Option<StagedWorkerDisk> = None;
+    let mut staged_in_place: Option<StagedWorkerInPlace> = None;
     let mut store_cache = WorkerStoreCache::default();
 
     while let Ok(req) = req_rx.recv() {
@@ -984,29 +979,41 @@ fn worker_loop(
                 );
                 WorkerResp::Meta(res)
             }
-            WorkerReq::RestoreInPlace {
-                config,
+            WorkerReq::StageRestoreInPlace {
                 chain,
                 pages,
                 trace,
-                dirty_log,
                 idle,
                 net_rx_pending,
             } => {
-                let res = worker_restore_in_place(
+                let res = worker_stage_restore_in_place(
                     &mut machine,
-                    &mut parked_machine,
-                    &shared_intr,
                     &mut store_cache,
-                    &config,
                     &chain,
                     pages,
                     &trace,
-                    dirty_log,
                     idle,
                     net_rx_pending,
                 );
+                match res {
+                    Ok(staged) => {
+                        staged_in_place = Some(staged);
+                        WorkerResp::ResultUnit(Ok(()))
+                    }
+                    Err(e) => {
+                        staged_in_place = None;
+                        WorkerResp::ResultUnit(Err(e))
+                    }
+                }
+            }
+            WorkerReq::CommitStagedRestoreInPlace => {
+                let res =
+                    worker_commit_staged_restore_in_place(&mut machine, staged_in_place.take());
                 WorkerResp::RestoredInPlace(res)
+            }
+            WorkerReq::DiscardStagedRestoreInPlace => {
+                staged_in_place = None;
+                WorkerResp::Unit
             }
             WorkerReq::RunSlice {
                 horizon_local,
@@ -1343,15 +1350,15 @@ mod proc_worker {
             idle: bool,
             net_rx_pending: bool,
         },
-        RestoreInPlace {
-            config: Box<Config>,
+        StageRestoreInPlace {
             chain: Vec<Keyframe>,
             pages: PageSource,
             trace: Vec<(u64, Vec<u8>)>,
-            dirty_log: DirtyLog,
             idle: bool,
             net_rx_pending: bool,
         },
+        CommitStagedRestoreInPlace,
+        DiscardStagedRestoreInPlace,
         RunSlice {
             horizon_local: u64,
             max_steps: u64,
@@ -1414,7 +1421,7 @@ mod proc_worker {
     #[derive(Serialize, Deserialize)]
     pub(super) enum WireResp {
         Meta(std::result::Result<NodeMeta, String>),
-        RestoredInPlace(std::result::Result<(NodeMeta, bool, usize), String>),
+        RestoredInPlace(std::result::Result<(NodeMeta, usize), String>),
         Slice(Box<std::result::Result<SliceReply, String>>),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
         Keyframe(Box<std::result::Result<Option<Keyframe>, String>>),
@@ -1618,23 +1625,21 @@ mod proc_worker {
                     idle,
                     net_rx_pending,
                 },
-                WorkerReq::RestoreInPlace {
-                    config,
+                WorkerReq::StageRestoreInPlace {
                     chain,
                     pages,
                     trace,
-                    dirty_log,
                     idle,
                     net_rx_pending,
-                } => WireReq::RestoreInPlace {
-                    config,
+                } => WireReq::StageRestoreInPlace {
                     chain,
                     pages,
                     trace,
-                    dirty_log,
                     idle,
                     net_rx_pending,
                 },
+                WorkerReq::CommitStagedRestoreInPlace => WireReq::CommitStagedRestoreInPlace,
+                WorkerReq::DiscardStagedRestoreInPlace => WireReq::DiscardStagedRestoreInPlace,
                 WorkerReq::RunSlice {
                     horizon_local,
                     max_steps,
@@ -1780,6 +1785,7 @@ mod proc_worker {
         let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
         let mut disk_checkpoints: Vec<Option<DiskCheckpoint>> = Vec::new();
         let mut staged_disk: Option<StagedWorkerDisk> = None;
+        let mut staged_in_place: Option<StagedWorkerInPlace> = None;
         let mut store_cache = WorkerStoreCache::default();
 
         while let Ok(req) = req_rx.recv() {
@@ -1849,29 +1855,41 @@ mod proc_worker {
                     );
                     WireResp::Meta(res.map_err(|e| format!("{e:#}")))
                 }
-                WireReq::RestoreInPlace {
-                    config,
+                WireReq::StageRestoreInPlace {
                     chain,
                     pages,
                     trace,
-                    dirty_log,
                     idle,
                     net_rx_pending,
                 } => {
-                    let res = worker_restore_in_place(
+                    let res = worker_stage_restore_in_place(
                         &mut machine,
-                        &mut parked_machine,
-                        &shared_intr,
                         &mut store_cache,
-                        &config,
                         &chain,
                         pages,
                         &trace,
-                        dirty_log,
                         idle,
                         net_rx_pending,
                     );
+                    match res {
+                        Ok(staged) => {
+                            staged_in_place = Some(staged);
+                            WireResp::ResultUnit(Ok(()))
+                        }
+                        Err(e) => {
+                            staged_in_place = None;
+                            WireResp::ResultUnit(Err(format!("{e:#}")))
+                        }
+                    }
+                }
+                WireReq::CommitStagedRestoreInPlace => {
+                    let res =
+                        worker_commit_staged_restore_in_place(&mut machine, staged_in_place.take());
                     WireResp::RestoredInPlace(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::DiscardStagedRestoreInPlace => {
+                    staged_in_place = None;
+                    WireResp::Unit
                 }
                 WireReq::RunSlice {
                     horizon_local,
@@ -3860,17 +3878,10 @@ impl Cluster {
             );
         }
 
-        enum PendingRestore {
-            InPlace,
-            Full,
-        }
-
         let mut stats = RestoreStats::default();
 
-        // Phase 1: Stage every fallible disk restore BEFORE mutating any node's
-        // guest RAM, CPU state, cluster clock, or virtual switch. If any node
-        // fails disk staging (missing page, changed base image, unavailable
-        // spill dir), discard all staged disks and return untouched.
+        // Phase 1a: Stage every fallible disk restore BEFORE mutating any node's
+        // guest RAM, CPU state, cluster clock, or virtual switch.
         let mut staged_disks: Vec<Option<(bool, Option<StagedWorkerDisk>)>> =
             (0..self.nodes.len()).map(|_| None).collect();
         for (idx, node) in self.nodes.iter_mut().enumerate() {
@@ -3896,78 +3907,76 @@ impl Cluster {
             }
         }
 
-        let mut pending: Vec<(usize, PendingRestore)> = Vec::new();
-        let discard_all_staged =
-            |nodes: &mut [LiveNode], staged: &mut [Option<(bool, Option<StagedWorkerDisk>)>]| {
-                for (i, entry) in staged.iter_mut().enumerate() {
-                    if entry.take().is_some() {
-                        nodes[i].discard_staged_disk();
-                    }
+        let mut worker_staged_in_place: Vec<bool> = vec![false; self.nodes.len()];
+        let mut local_staged_in_place: Vec<Option<(crate::checkpoint::StagedInPlaceRestore, bool, bool)>> =
+            (0..self.nodes.len()).map(|_| None).collect();
+        let discard_all_staged = |nodes: &mut [LiveNode],
+                                  disks: &mut [Option<(bool, Option<StagedWorkerDisk>)>],
+                                  w_in_place: &mut [bool],
+                                  l_in_place: &mut [Option<(
+            crate::checkpoint::StagedInPlaceRestore,
+            bool,
+            bool,
+        )>]| {
+            for (i, entry) in disks.iter_mut().enumerate() {
+                if entry.take().is_some() {
+                    nodes[i].discard_staged_disk();
                 }
-            };
-
-        // Verify EVERY unique non-zero RAM page across every live target node's
-        // keyframe chain BEFORE sending any worker restore request so a single
-        // missing, truncated, or corrupted page on one node fails cleanly
-        // without rewinding or mutating any healthy sibling (#1011, #1065).
-        {
-            let mut probe_buf = vec![0u8; crate::layout::PAGE_SIZE];
-            let mut verified_hashes = std::collections::HashSet::new();
-            for (idx, last_nk) in last.nodes.iter().enumerate() {
-                if last_nk.keyframe.is_none() {
-                    continue;
-                }
-                let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-                if node_chain.is_empty() {
-                    discard_all_staged(&mut self.nodes, &mut staged_disks);
-                    bail!(
-                        "missing keyframe chain for cluster node {}",
-                        self.nodes[idx].cfg.name
-                    );
-                }
-                for kf in &node_chain {
-                    for &(_, hash) in &kf.pages {
-                        if hash != crate::snapshot::ZERO_PAGE && verified_hashes.insert(hash)
-                            && let Err(e) = pages.get(&hash, &mut probe_buf)
-                        {
-                            discard_all_staged(&mut self.nodes, &mut staged_disks);
-                            return Err(e).with_context(|| {
-                                format!(
-                                    "verifying RAM page store integrity for node {}",
-                                    self.nodes[idx].cfg.name
-                                )
-                            });
-                        }
+            }
+            for (i, staged) in w_in_place.iter_mut().enumerate() {
+                if *staged {
+                    *staged = false;
+                    if let NodeBackend::Worker(w) = &nodes[i].backend
+                        && w.send(WorkerReq::DiscardStagedRestoreInPlace).is_ok()
+                    {
+                        let _ = w.recv();
                     }
                 }
             }
-        }
+            for entry in l_in_place.iter_mut() {
+                *entry = None;
+            }
+        };
 
-        // Pre-build every live worker restore request BEFORE sending any message
-        // so a page-source error never leaves another worker with an unread reply.
-        // Separate Full restores (which recreate VMs) from InPlace restores so
-        // Full restores are validated and completed before healthy live siblings
-        // are mutated (#1065). Nodes whose target keyframe is crashed are NOT
-        // torn down until Phase 3 (#1011).
-        let mut full_dispatches: Vec<(usize, PendingRestore, WorkerReq)> = Vec::new();
-        let mut inplace_dispatches: Vec<(usize, PendingRestore, WorkerReq)> = Vec::new();
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if matches!(node.backend, NodeBackend::Worker(_)) {
+        // Pre-build worker restore requests BEFORE sending any message so a
+        // page-source error never leaves another worker with an unread reply.
+        // Live reusable nodes take the O(dirty-pages) StageRestoreInPlace path
+        // (zero full-RAM scan on the coordinator); crashed, Origin::Boot, or
+        // boot-changed nodes take Full Restore in Phase 2 (#1065).
+        let mut inplace_stage_dispatches: Vec<(usize, WorkerReq)> = Vec::new();
+        let mut full_dispatches: Vec<(usize, bool, WorkerReq)> = Vec::new();
+        for idx in 0..self.nodes.len() {
+            if matches!(self.nodes[idx].backend, NodeBackend::Worker(_)) {
                 let last_nk = &last.nodes[idx];
                 if last_nk.keyframe.is_some() {
                     let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
+                    if node_chain.is_empty() {
+                        let name = self.nodes[idx].cfg.name.clone();
+                        discard_all_staged(
+                            &mut self.nodes,
+                            &mut staged_disks,
+                            &mut worker_staged_in_place,
+                            &mut local_staged_in_place,
+                        );
+                        bail!("missing keyframe chain for cluster node {name}");
+                    }
                     let mut m_cfg = if staged_disks[idx].is_some() {
-                        strip_disk_config(&node.cfg.config)
+                        strip_disk_config(&self.nodes[idx].cfg.config)
                     } else {
-                        node.cfg.config.clone()
+                        self.nodes[idx].cfg.config.clone()
                     };
                     if last_nk.boot_count > 1 {
-                        m_cfg.seed = reboot_seed(node.cfg.base_seed, last_nk.boot_count);
+                        m_cfg.seed = reboot_seed(self.nodes[idx].cfg.base_seed, last_nk.boot_count);
                     }
                     let page_source = match build_page_source(&node_chain, pages) {
                         Ok(ps) => ps,
                         Err(e) => {
-                            discard_all_staged(&mut self.nodes, &mut staged_disks);
+                            discard_all_staged(
+                                &mut self.nodes,
+                                &mut staged_disks,
+                                &mut worker_staged_in_place,
+                                &mut local_staged_in_place,
+                            );
                             return Err(e);
                         }
                     };
@@ -3975,26 +3984,27 @@ impl Cluster {
                         .get(idx)
                         .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
                     let can_reuse = self.dirty_log == DirtyLog::On
-                        && node.meta.is_some()
-                        && node.boot_count == last_nk.boot_count;
+                        && self.nodes[idx].boot_count == last_nk.boot_count
+                        && self.nodes[idx]
+                            .meta
+                            .as_ref()
+                            .is_some_and(|m| m.can_restore_in_place);
                     if can_reuse {
-                        inplace_dispatches.push((
+                        inplace_stage_dispatches.push((
                             idx,
-                            PendingRestore::InPlace,
-                            WorkerReq::RestoreInPlace {
-                                config: Box::new(m_cfg),
+                            WorkerReq::StageRestoreInPlace {
                                 chain: node_chain,
                                 pages: page_source,
                                 trace,
-                                dirty_log: self.dirty_log,
                                 idle: last_nk.idle,
                                 net_rx_pending: last_nk.net_rx_pending,
                             },
                         ));
                     } else {
+                        let was_crashed = self.nodes[idx].meta.is_none();
                         full_dispatches.push((
                             idx,
-                            PendingRestore::Full,
+                            was_crashed,
                             WorkerReq::Restore {
                                 config: Box::new(m_cfg),
                                 chain: node_chain,
@@ -4010,66 +4020,16 @@ impl Cluster {
             }
         }
 
-        // Phase 2a: Dispatch and drain Full worker restores first so a failure
-        // creating a VM on one node never rewinds a healthy live sibling (#1065).
+        // Phase 1b: Stage all O(dirty-pages) InPlace restores concurrently on
+        // workers and inline on local nodes WITHOUT mutating any guest RAM/CPU.
         let mut first_err: Option<anyhow::Error> = None;
-        if !full_dispatches.is_empty() {
-            let mut full_pending: Vec<(usize, PendingRestore)> = Vec::new();
-            for (idx, kind, req) in full_dispatches {
-                let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
-                    unreachable!("dispatched entry is always a worker");
-                };
-                match w.send(req) {
-                    Ok(()) => full_pending.push((idx, kind)),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                        break;
-                    }
-                }
-            }
-            for (idx, _kind) in full_pending {
-                let node = &mut self.nodes[idx];
-                let NodeBackend::Worker(w) = &node.backend else {
-                    unreachable!("pending entry is always a worker");
-                };
-                let reply_res: Result<()> = match w.recv() {
-                    Err(e) => Err(e),
-                    Ok(WorkerResp::Meta(res)) => match res
-                        .with_context(|| format!("restoring cluster node {}", node.cfg.name))
-                    {
-                        Ok(meta) => {
-                            node.meta = Some(meta);
-                            stats.full_restore_nodes += 1;
-                            Ok(())
-                        }
-                        Err(e) => Err(e),
-                    },
-                    Ok(_) => Err(anyhow!(
-                        "unexpected response to Restore from node {}",
-                        node.cfg.name
-                    )),
-                };
-                if let Err(e) = reply_res
-                    && first_err.is_none()
-                {
-                    first_err = Some(e);
-                }
-            }
-            if let Some(err) = first_err {
-                discard_all_staged(&mut self.nodes, &mut staged_disks);
-                return Err(err);
-            }
-        }
-
-        // Phase 2b: Dispatch all live InPlace worker restores concurrently.
-        for (idx, kind, req) in inplace_dispatches {
+        let mut stage_pending: Vec<usize> = Vec::with_capacity(inplace_stage_dispatches.len());
+        for (idx, req) in inplace_stage_dispatches {
             let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
                 unreachable!("dispatched entry is always a worker");
             };
             match w.send(req) {
-                Ok(()) => pending.push((idx, kind)),
+                Ok(()) => stage_pending.push(idx),
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
@@ -4078,9 +4038,6 @@ impl Cluster {
                 }
             }
         }
-
-        // Handle inline (Local) live nodes while workers run concurrently, without
-        // returning early so all dispatched worker replies are always drained.
         if first_err.is_none() {
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 let NodeBackend::Local(opt) = &mut node.backend else {
@@ -4090,106 +4047,52 @@ impl Cluster {
                 if last_nk.keyframe.is_none() {
                     continue;
                 }
-                let local_res: Result<()> = (|| {
-                    let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-                    let mut m_cfg = if staged_disks[idx].is_some() {
-                        strip_disk_config(&node.cfg.config)
-                    } else {
-                        node.cfg.config.clone()
-                    };
-                    if last_nk.boot_count > 1 {
-                        m_cfg.seed = reboot_seed(node.cfg.base_seed, last_nk.boot_count);
+                let can_reuse = self.dirty_log == DirtyLog::On
+                    && node.boot_count == last_nk.boot_count
+                    && opt.as_ref().is_some_and(|m| m.can_restore_in_place());
+                if !can_reuse {
+                    continue;
+                }
+                let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
+                let trace = node_traces
+                    .get(idx)
+                    .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
+                let m = opt.as_mut().expect("checked live above");
+                let chain_refs: Vec<&Keyframe> = node_chain.iter().collect();
+                match m.stage_restore_in_place(&chain_refs, pages, &trace).with_context(|| {
+                    format!("staging in-place restore for cluster node {}", node.cfg.name)
+                }) {
+                    Ok(staged) => {
+                        local_staged_in_place[idx] = Some((staged, last_nk.idle, last_nk.net_rx_pending));
                     }
-                    let trace = node_traces
-                        .get(idx)
-                        .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
-                    let can_reuse = self.dirty_log == DirtyLog::On
-                        && node.boot_count == last_nk.boot_count
-                        && opt.as_ref().is_some_and(|m| m.can_restore_in_place());
-                    if can_reuse {
-                        let m = opt.as_mut().expect("checked live above");
-                        let chain_refs: Vec<&Keyframe> = node_chain.iter().collect();
-                        let rewritten = m
-                            .restore_in_place_count(&chain_refs, pages, &trace)
-                            .with_context(|| {
-                                format!("restoring cluster node {} in place", node.cfg.name)
-                            })?;
-                        m.set_cluster_mode(true);
-                        m.set_idle(last_nk.idle, last_nk.net_rx_pending);
-                        node.meta = Some(NodeMeta::from_machine(m));
-                        stats.in_place_nodes += 1;
-                        stats.pages_rewritten += rewritten;
-                    } else {
-                        *opt = None;
-                        node.parked_machine = None;
-                        let mut m =
-                            Machine::restore(&m_cfg, &node_chain, pages, &trace, self.dirty_log)
-                                .with_context(|| {
-                                    format!("restoring cluster node {}", node.cfg.name)
-                                })?;
-                        m.set_cluster_mode(true);
-                        m.set_idle(last_nk.idle, last_nk.net_rx_pending);
-                        node.meta = Some(NodeMeta::from_machine(&m));
-                        *opt = Some(Box::new(m));
-                        stats.full_restore_nodes += 1;
+                    Err(e) => {
+                        first_err = Some(e);
+                        break;
                     }
-                    Ok(())
-                })();
-                if let Err(e) = local_res {
-                    first_err = Some(e);
-                    break;
                 }
             }
         }
-
-        // Drain EVERY dispatched worker reply unconditionally so worker IPC
-        // channels never go out of sequence even when one node fails (#858).
-        for (idx, kind) in pending {
-            let node = &mut self.nodes[idx];
+        // Drain every dispatched StageRestoreInPlace reply unconditionally (#858).
+        for idx in stage_pending {
+            let node = &self.nodes[idx];
             let NodeBackend::Worker(w) = &node.backend else {
                 unreachable!("pending entry is always a worker");
             };
-            let reply_res: Result<()> = match w.recv() {
+            let reply_res = match w.recv() {
                 Err(e) => Err(e),
-                Ok(resp) => match (kind, resp) {
-                    (PendingRestore::InPlace, WorkerResp::RestoredInPlace(res)) => {
-                        match res.with_context(|| {
-                            format!("restoring cluster node {} in place", node.cfg.name)
-                        }) {
-                            Ok((meta, used_in_place, rewritten)) => {
-                                node.meta = Some(meta);
-                                if used_in_place {
-                                    stats.in_place_nodes += 1;
-                                    stats.pages_rewritten += rewritten;
-                                } else {
-                                    stats.full_restore_nodes += 1;
-                                }
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        }
+                Ok(WorkerResp::ResultUnit(res)) => match res.with_context(|| {
+                    format!("staging in-place restore for cluster node {}", node.cfg.name)
+                }) {
+                    Ok(()) => {
+                        worker_staged_in_place[idx] = true;
+                        Ok(())
                     }
-                    (PendingRestore::InPlace, _) => Err(anyhow!(
-                        "unexpected response to RestoreInPlace from node {}",
-                        node.cfg.name
-                    )),
-                    (PendingRestore::Full, WorkerResp::Meta(res)) => {
-                        match res
-                            .with_context(|| format!("restoring cluster node {}", node.cfg.name))
-                        {
-                            Ok(meta) => {
-                                node.meta = Some(meta);
-                                stats.full_restore_nodes += 1;
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    (PendingRestore::Full, _) => Err(anyhow!(
-                        "unexpected response to Restore from node {}",
-                        node.cfg.name
-                    )),
+                    Err(e) => Err(e),
                 },
+                Ok(_) => Err(anyhow!(
+                    "unexpected response to StageRestoreInPlace from node {}",
+                    node.cfg.name
+                )),
             };
             if let Err(e) = reply_res
                 && first_err.is_none()
@@ -4197,15 +4100,190 @@ impl Cluster {
                 first_err = Some(e);
             }
         }
-
         if let Some(err) = first_err {
-            discard_all_staged(&mut self.nodes, &mut staged_disks);
+            discard_all_staged(
+                &mut self.nodes,
+                &mut staged_disks,
+                &mut worker_staged_in_place,
+                &mut local_staged_in_place,
+            );
             return Err(err);
         }
 
-        // Phase 3: All live nodes restored cleanly. Drop any nodes whose target
-        // keyframe is crashed (without calling `disk.on_power_loss()`), commit
-        // all staged disk restores, and update cluster metadata/switch/clock.
+        // Phase 2: Execute Full restores (crashed, Origin::Boot, or boot-changed
+        // nodes) while all live InPlace siblings are still untouched (#1065).
+        let mut full_worker_metas: Vec<(usize, bool, NodeMeta)> = Vec::new();
+        let mut full_local_machines: Vec<(usize, Machine, NodeMeta)> = Vec::new();
+        let mut full_pending: Vec<(usize, bool)> = Vec::with_capacity(full_dispatches.len());
+        for (idx, was_crashed, req) in full_dispatches {
+            let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
+                unreachable!("dispatched entry is always a worker");
+            };
+            match w.send(req) {
+                Ok(()) => full_pending.push((idx, was_crashed)),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    break;
+                }
+            }
+        }
+        if first_err.is_none() {
+            for (idx, node) in self.nodes.iter_mut().enumerate() {
+                let NodeBackend::Local(opt) = &mut node.backend else {
+                    continue;
+                };
+                let last_nk = &last.nodes[idx];
+                if last_nk.keyframe.is_none() || local_staged_in_place[idx].is_some() {
+                    continue;
+                }
+                let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
+                let mut m_cfg = if staged_disks[idx].is_some() {
+                    strip_disk_config(&node.cfg.config)
+                } else {
+                    node.cfg.config.clone()
+                };
+                if last_nk.boot_count > 1 {
+                    m_cfg.seed = reboot_seed(node.cfg.base_seed, last_nk.boot_count);
+                }
+                let trace = node_traces
+                    .get(idx)
+                    .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
+                #[cfg(target_os = "macos")]
+                {
+                    *opt = None;
+                    node.parked_machine = None;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = opt;
+                match Machine::restore(&m_cfg, &node_chain, pages, &trace, self.dirty_log)
+                    .with_context(|| format!("restoring cluster node {}", node.cfg.name))
+                {
+                    Ok(mut m) => {
+                        m.set_cluster_mode(true);
+                        m.set_idle(last_nk.idle, last_nk.net_rx_pending);
+                        let meta = NodeMeta::from_machine(&m);
+                        full_local_machines.push((idx, m, meta));
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        for (idx, was_crashed) in full_pending {
+            let node = &self.nodes[idx];
+            let NodeBackend::Worker(w) = &node.backend else {
+                unreachable!("pending entry is always a worker");
+            };
+            let reply_res = match w.recv() {
+                Err(e) => Err(e),
+                Ok(WorkerResp::Meta(res)) => match res
+                    .with_context(|| format!("restoring cluster node {}", node.cfg.name))
+                {
+                    Ok(meta) => {
+                        full_worker_metas.push((idx, was_crashed, meta));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+                Ok(_) => Err(anyhow!(
+                    "unexpected response to Restore from node {}",
+                    node.cfg.name
+                )),
+            };
+            if let Err(e) = reply_res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        if let Some(err) = first_err {
+            // Roll back any newly created worker VMs on previously crashed nodes.
+            for (idx, was_crashed, _) in full_worker_metas {
+                if was_crashed
+                    && let NodeBackend::Worker(w) = &self.nodes[idx].backend
+                    && w.send(WorkerReq::DropMachine).is_ok()
+                {
+                    let _ = w.recv();
+                }
+            }
+            drop(full_local_machines);
+            discard_all_staged(
+                &mut self.nodes,
+                &mut staged_disks,
+                &mut worker_staged_in_place,
+                &mut local_staged_in_place,
+            );
+            return Err(err);
+        }
+
+        // Phase 3: Every disk, O(dirty-pages) InPlace stage, and Full restore
+        // succeeded. Commit all staged InPlace restores, install Full machines,
+        // drop crashed targets (without `disk.on_power_loss()`), commit staged
+        // disks, and publish cluster metadata/switch/clock.
+        let mut commit_pending: Vec<usize> = Vec::new();
+        for (idx, staged) in worker_staged_in_place.iter_mut().enumerate() {
+            if *staged {
+                *staged = false;
+                let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
+                    unreachable!("worker staged entry is always a worker");
+                };
+                w.send(WorkerReq::CommitStagedRestoreInPlace)?;
+                commit_pending.push(idx);
+            }
+        }
+        for (idx, entry) in local_staged_in_place.iter_mut().enumerate() {
+            if let Some((staged, idle, net_rx_pending)) = entry.take() {
+                let node = &mut self.nodes[idx];
+                let NodeBackend::Local(Some(m)) = &mut node.backend else {
+                    unreachable!("local staged entry always has live machine");
+                };
+                let rewritten = m.apply_staged_restore_in_place(staged)?;
+                m.set_cluster_mode(true);
+                m.set_idle(idle, net_rx_pending);
+                node.meta = Some(NodeMeta::from_machine(m));
+                stats.in_place_nodes += 1;
+                stats.pages_rewritten += rewritten;
+            }
+        }
+        for idx in commit_pending {
+            let node = &mut self.nodes[idx];
+            let NodeBackend::Worker(w) = &node.backend else {
+                unreachable!("commit pending entry is always a worker");
+            };
+            match w.recv()? {
+                WorkerResp::RestoredInPlace(res) => {
+                    let (meta, rewritten) = res.with_context(|| {
+                        format!("committing in-place restore for node {}", node.cfg.name)
+                    })?;
+                    node.meta = Some(meta);
+                    stats.in_place_nodes += 1;
+                    stats.pages_rewritten += rewritten;
+                }
+                _ => bail!(
+                    "unexpected response to CommitStagedRestoreInPlace from node {}",
+                    node.cfg.name
+                ),
+            }
+        }
+        for (idx, _, meta) in full_worker_metas {
+            self.nodes[idx].meta = Some(meta);
+            stats.full_restore_nodes += 1;
+        }
+        for (idx, m, meta) in full_local_machines {
+            let node = &mut self.nodes[idx];
+            let NodeBackend::Local(opt) = &mut node.backend else {
+                unreachable!("local full entry is always local");
+            };
+            node.parked_machine = None;
+            *opt = Some(Box::new(m));
+            node.meta = Some(meta);
+            stats.full_restore_nodes += 1;
+        }
+
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             let last_nk = &last.nodes[idx];
             if last_nk.keyframe.is_none() {
