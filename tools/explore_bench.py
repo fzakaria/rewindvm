@@ -136,6 +136,7 @@ def main() -> None:
     p.add_argument("--buggify", action="store_true", help="BUGGIFY in this build's modes")
     p.add_argument("--baseline-rev", default=None)
     p.add_argument("--modes", default="guided,flat,multiverse")
+    p.add_argument("--sample-ms", type=int, default=20, help="guided mode's coverage sample interval")
     p.add_argument("--work", type=Path, default=REPO / "target" / "explore-bench")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
@@ -159,6 +160,8 @@ def main() -> None:
                          "--seed", str(seed)]
                 if args.buggify:
                     extra.append("--buggify")
+                if mode == "guided":
+                    extra += ["--sample-ms", str(args.sample_ms)]
                 # The budget stops new runs; the ones under way finish.
                 report, wall = explore(binary, spec, common + extra, env, args.budget_s + 300, home)
             elif baseline is not None:
@@ -181,6 +184,7 @@ def main() -> None:
         "nemesis": args.nemesis,
         "buggify": args.buggify,
         "baseline_rev": args.baseline_rev,
+        "sample_ms": args.sample_ms,
         "results": results,
     }, indent=2), encoding="utf-8")
     print(f"wrote {args.out}")
