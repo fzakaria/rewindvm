@@ -3202,6 +3202,10 @@ pub struct BranchConfig {
     /// pause, clog, crash, clock step) after the switch is reconfigured.
     #[serde(default)]
     pub faults: Vec<FaultKind>,
+    /// Delayed cluster faults scheduled relative to the branch moment as
+    /// `(delay_ns, kind)` and fired at `cluster_ns + delay_ns`.
+    #[serde(default)]
+    pub delayed_faults: Vec<(u64, FaultKind)>,
 }
 
 impl Default for BranchConfig {
@@ -3217,6 +3221,7 @@ impl Default for BranchConfig {
             disk_faults: None,
             force_buggify: Vec::new(),
             faults: Vec::new(),
+            delayed_faults: Vec::new(),
         }
     }
 }
@@ -3300,6 +3305,7 @@ struct NodeCheckpointState {
 struct ClusterCheckpoint {
     switch_config: NetSwitchConfig,
     switch: NetSwitchState,
+    dynamic_faults: Vec<(u64, FaultKind)>,
     cluster_ns: u64,
     cluster_step: u64,
     nodes: Vec<NodeCheckpointState>,
@@ -5156,6 +5162,7 @@ impl Cluster {
             ClusterCheckpoint {
                 switch_config: self.switch.config().clone(),
                 switch: self.switch.snapshot(),
+                dynamic_faults: self.switch.dynamic_faults().to_vec(),
                 cluster_ns: self.cluster_ns,
                 cluster_step: self.cluster_step,
                 nodes: node_states,
@@ -5574,6 +5581,7 @@ impl Cluster {
         let cp_cluster_step = cp.cluster_step;
         let cp_switch_config = cp.switch_config.clone();
         let cp_switch = cp.switch.clone();
+        let cp_dynamic_faults = cp.dynamic_faults.clone();
         let node_count = self.nodes.len();
 
         // Per-node branch schedules, seeds and disk faults, from the steps
@@ -6035,6 +6043,7 @@ impl Cluster {
         }
 
         self.switch = NetSwitch::restore(cp_switch_config, cp_switch);
+        self.switch.set_dynamic_faults(cp_dynamic_faults);
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
         if let Some(b) = branch
@@ -6091,24 +6100,65 @@ impl Cluster {
         for &(hash, active) in &b.force_buggify {
             self.force_buggify_site(hash, active)?;
         }
-        if !b.faults.is_empty() {
+        if !b.faults.is_empty() || !b.delayed_faults.is_empty() {
             let mut net_events = Vec::new();
             let at_ns = self.cluster_ns;
             let max_crashed = b.nemesis.as_ref().map(|n| n.max_crashed);
+            let mut applied_immediate = false;
             for kind in &b.faults {
                 if matches!(kind, FaultKind::Crash { .. })
                     && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
                 {
                     continue;
                 }
-                let actions = self
-                    .switch
-                    .apply_immediate_fault(at_ns, kind, &mut net_events);
+                let mut hooks = ClusterFaultHooks {
+                    nodes: &mut self.nodes,
+                    cluster_ns: self.cluster_ns,
+                    min_skew_ns: self.min_skew_ns,
+                    dirty_log: self.dirty_log,
+                };
+                let actions = self.switch.apply_immediate_fault_with(
+                    at_ns,
+                    kind,
+                    &mut net_events,
+                    &mut hooks,
+                )?;
                 for action in actions {
                     self.apply_fault_action(action, at_ns, &mut net_events)?;
                 }
+                applied_immediate = true;
             }
-            self.cluster_step += 1;
+            for &(delay_ns, ref kind) in &b.delayed_faults {
+                if delay_ns == 0 {
+                    if matches!(kind, FaultKind::Crash { .. })
+                        && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                    {
+                        continue;
+                    }
+                    let mut hooks = ClusterFaultHooks {
+                        nodes: &mut self.nodes,
+                        cluster_ns: self.cluster_ns,
+                        min_skew_ns: self.min_skew_ns,
+                        dirty_log: self.dirty_log,
+                    };
+                    let actions = self.switch.apply_immediate_fault_with(
+                        at_ns,
+                        kind,
+                        &mut net_events,
+                        &mut hooks,
+                    )?;
+                    for action in actions {
+                        self.apply_fault_action(action, at_ns, &mut net_events)?;
+                    }
+                    applied_immediate = true;
+                } else {
+                    self.switch
+                        .schedule_dynamic_fault(at_ns.saturating_add(delay_ns), kind.clone());
+                }
+            }
+            if applied_immediate {
+                self.cluster_step += 1;
+            }
         }
         Ok(())
     }

@@ -1192,10 +1192,11 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                             s.seed,
                             s.schedule
                         );
-                        if s.faults.is_empty() {
+                        let fault_count = s.faults.len() + s.delayed_faults.len();
+                        if fault_count == 0 {
                             base
                         } else {
-                            format!("{base}[{}f]", s.faults.len())
+                            format!("{base}[{fault_count}f]")
                         }
                     })
                     .collect();

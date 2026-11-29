@@ -62,6 +62,7 @@ const WORKER_ACTIVE_ENV: &str = "REWIND_EXPLORE_WORKER_ACTIVE";
 #[serde(rename_all = "snake_case")]
 pub enum BranchFault {
     Partition { groups: Vec<Vec<usize>> },
+    AsymmetricPartition { blocked: Vec<(usize, usize)> },
     Heal,
     Pause { node: usize },
     Resume { node: usize },
@@ -75,6 +76,9 @@ impl BranchFault {
         match self {
             BranchFault::Partition { groups } => FaultKind::Partition {
                 groups: groups.clone(),
+            },
+            BranchFault::AsymmetricPartition { blocked } => FaultKind::AsymmetricPartition {
+                blocked: blocked.clone(),
             },
             BranchFault::Heal => FaultKind::Heal,
             BranchFault::Pause { node } => FaultKind::Pause { node: *node },
@@ -92,8 +96,8 @@ impl BranchFault {
 
 /// One step of a run's lineage: from cluster virtual time `from_ns` on, the
 /// cluster runs under this seed and schedule, with BUGGIFY and the nemesis
-/// on or off, these BUGGIFY sites forced, and these immediate faults applied.
-/// The first step is at the root.
+/// on or off, these BUGGIFY sites forced, and these immediate or delayed faults
+/// applied. The first step is at the root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineageStep {
     pub from_ns: u64,
@@ -111,6 +115,9 @@ pub struct LineageStep {
     /// Structured fault actions applied immediately at `from_ns`.
     #[serde(default)]
     pub faults: Vec<BranchFault>,
+    /// Follow-up fault actions scheduled relative to `from_ns` as `(delay_ns, fault)`.
+    #[serde(default)]
+    pub delayed_faults: Vec<(u64, BranchFault)>,
 }
 
 /// How one run ended.
@@ -1391,6 +1398,8 @@ impl MaxFrontier {
 enum MutOp {
     Reseed,
     Isolate,
+    AsymmetricPartition,
+    TimedSequence,
     Heal,
     Pause,
     Clog,
@@ -1652,6 +1661,7 @@ impl<'a> Search<'a> {
             nemesis: self.cfg.template.nemesis.is_some(),
             force_buggify: Vec::new(),
             faults: Vec::new(),
+            delayed_faults: Vec::new(),
         }
     }
 
@@ -1996,8 +2006,13 @@ impl<'a> Search<'a> {
             && let Some(nem) = &self.cfg.template.nemesis
             && !nem.eligible_nodes.is_empty()
         {
-            if nem.partition_prob_ppm > 0 && nem.eligible_nodes.len() >= 2 {
+            let can_partition = nem.partition_prob_ppm > 0 && nem.eligible_nodes.len() >= 2;
+            if can_partition {
                 ops.push(MutOp::Isolate);
+                ops.push(MutOp::AsymmetricPartition);
+            }
+            if can_partition || nem.pause_prob_ppm > 0 {
+                ops.push(MutOp::TimedSequence);
             }
             if nem.heal_prob_ppm > 0 || nem.pause_prob_ppm > 0 || nem.clog_prob_ppm > 0 {
                 ops.push(MutOp::Heal);
@@ -2069,6 +2084,30 @@ impl<'a> Search<'a> {
                 .unwrap_or(eligible[0]);
         }
         eligible[(self.next_u64() % eligible.len() as u64) as usize]
+    }
+
+    /// Builds a 2-group symmetric partition isolating `victim` from its
+    /// eligible peers, half the time keeping non-eligible nodes (e.g. clients)
+    /// on `victim`'s side so clients can exercise a stale leader.
+    fn isolate_groups(
+        &mut self,
+        eligible: &[usize],
+        total_nodes: usize,
+        victim: usize,
+    ) -> Vec<Vec<usize>> {
+        let non_eligible: Vec<usize> = (0..total_nodes)
+            .filter(|n| !eligible.contains(n))
+            .collect();
+        let (g1, g2) = if !non_eligible.is_empty() && self.chance(2) {
+            let mut with_clients = vec![victim];
+            with_clients.extend(non_eligible);
+            let peers: Vec<usize> = eligible.iter().copied().filter(|&n| n != victim).collect();
+            (with_clients, peers)
+        } else {
+            let others: Vec<usize> = (0..total_nodes).filter(|&n| n != victim).collect();
+            (vec![victim], others)
+        };
+        vec![g1, g2]
     }
 
     /// A child of entry `parent` forked at virtual time `at`, with a fresh
@@ -2144,25 +2183,87 @@ impl<'a> Search<'a> {
             match op {
                 MutOp::Isolate if eligible.len() >= 2 => {
                     let victim = self.pick_fault_victim(eligible, focus_node);
-                    let non_eligible: Vec<usize> = (0..total_nodes)
-                        .filter(|n| !eligible.contains(n))
-                        .collect();
-                    // Half the time isolate `victim` from everyone; half the
-                    // time keep non-eligible nodes (e.g. clients) on `victim`'s
-                    // side of the partition so clients can hit a stale leader.
-                    let (g1, g2) = if !non_eligible.is_empty() && self.chance(2) {
-                        let mut with_clients = vec![victim];
-                        with_clients.extend(non_eligible);
-                        let peers: Vec<usize> =
-                            eligible.iter().copied().filter(|&n| n != victim).collect();
-                        (with_clients, peers)
+                    let groups = self.isolate_groups(eligible, total_nodes, victim);
+                    step.faults.push(BranchFault::Partition { groups });
+                }
+                MutOp::AsymmetricPartition if eligible.len() >= 2 => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    let peers: Vec<usize> =
+                        eligible.iter().copied().filter(|&n| n != victim).collect();
+                    let blocked = if eligible.len() >= 3 && self.chance(2) {
+                        // Bridge partition: cut `victim <-> peer` while a third
+                        // eligible node can still reach both.
+                        let peer = peers[(self.next_u64() % peers.len() as u64) as usize];
+                        vec![(victim, peer), (peer, victim)]
+                    } else if self.chance(2) {
+                        // One-way outbound drop from `victim` to its peers.
+                        peers.into_iter().map(|p| (victim, p)).collect()
                     } else {
-                        let others: Vec<usize> =
-                            (0..total_nodes).filter(|&n| n != victim).collect();
-                        (vec![victim], others)
+                        // One-way inbound drop from peers to `victim`.
+                        peers.into_iter().map(|p| (p, victim)).collect()
                     };
                     step.faults
-                        .push(BranchFault::Partition { groups: vec![g1, g2] });
+                        .push(BranchFault::AsymmetricPartition { blocked });
+                }
+                MutOp::TimedSequence => {
+                    const DELAY_TICKS: [u64; 4] = [2, 4, 8, 16];
+                    let ticks = DELAY_TICKS[(self.next_u64() % DELAY_TICKS.len() as u64) as usize];
+                    let delay_ns = nem.tick_ns.max(1).saturating_mul(ticks);
+                    let can_part = nem.partition_prob_ppm > 0 && eligible.len() >= 2;
+                    let mut recipes = Vec::new();
+                    if can_part && nem.heal_prob_ppm > 0 {
+                        recipes.push(0u8); // Isolate -> Heal
+                    }
+                    if can_part {
+                        recipes.push(1u8); // Isolate -> Swap victim
+                    }
+                    if nem.pause_prob_ppm > 0 && !eligible.is_empty() {
+                        recipes.push(2u8); // Pause -> Resume (GC stall)
+                    }
+                    if !recipes.is_empty() {
+                        let choice = recipes[(self.next_u64() % recipes.len() as u64) as usize];
+                        let victim = self.pick_fault_victim(eligible, focus_node);
+                        match choice {
+                            0 => {
+                                let groups = self.isolate_groups(eligible, total_nodes, victim);
+                                step.faults.push(BranchFault::Partition { groups });
+                                step.delayed_faults.push((delay_ns, BranchFault::Heal));
+                                if nem.pause_prob_ppm > 0 {
+                                    for &n in eligible {
+                                        step.delayed_faults
+                                            .push((delay_ns, BranchFault::Resume { node: n }));
+                                    }
+                                }
+                            }
+                            1 => {
+                                let groups = self.isolate_groups(eligible, total_nodes, victim);
+                                step.faults.push(BranchFault::Partition { groups });
+                                let peers: Vec<usize> =
+                                    eligible.iter().copied().filter(|&n| n != victim).collect();
+                                let next_victim =
+                                    peers[(self.next_u64() % peers.len() as u64) as usize];
+                                let next_groups =
+                                    self.isolate_groups(eligible, total_nodes, next_victim);
+                                step.delayed_faults.push((delay_ns, BranchFault::Heal));
+                                step.delayed_faults.push((
+                                    delay_ns,
+                                    BranchFault::Partition {
+                                        groups: next_groups,
+                                    },
+                                ));
+                            }
+                            _ => {
+                                for &n in eligible {
+                                    if n != victim {
+                                        step.faults.push(BranchFault::Resume { node: n });
+                                    }
+                                }
+                                step.faults.push(BranchFault::Pause { node: victim });
+                                step.delayed_faults
+                                    .push((delay_ns, BranchFault::Resume { node: victim }));
+                            }
+                        }
+                    }
                 }
                 MutOp::Heal => {
                     step.faults.push(BranchFault::Heal);
@@ -2606,6 +2707,7 @@ impl ExplorePool {
                             nemesis: b.nemesis.is_some(),
                             force_buggify: b.force_buggify.clone(),
                             faults: Vec::new(),
+                            delayed_faults: Vec::new(),
                         }];
                         let res = worker
                             .run(&[(root_ns, b.clone())], None, false, timeout_ms)
@@ -2806,6 +2908,11 @@ fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchCon
     }
     b.force_buggify = step.force_buggify.clone();
     b.faults = step.faults.iter().map(BranchFault::to_fault_kind).collect();
+    b.delayed_faults = step
+        .delayed_faults
+        .iter()
+        .map(|(delay_ns, f)| (*delay_ns, f.to_fault_kind()))
+        .collect();
     b
 }
 
@@ -2962,6 +3069,7 @@ pub fn explore_cluster_spec(
         disk_faults: opts.disk_faults,
         force_buggify: Vec::new(),
         faults: Vec::new(),
+        delayed_faults: Vec::new(),
     };
 
     let mut known_probes = BTreeSet::new();
@@ -3122,6 +3230,7 @@ mod tests {
                 nemesis: false,
                 force_buggify: Vec::new(),
                 faults: Vec::new(),
+                delayed_faults: Vec::new(),
             }],
             "cluster scheduler made no progress".into(),
         );
@@ -3139,8 +3248,15 @@ mod tests {
                 BranchFault::Partition {
                     groups: vec![vec![0], vec![1, 2]],
                 },
+                BranchFault::AsymmetricPartition {
+                    blocked: vec![(0, 1)],
+                },
                 BranchFault::Heal,
                 BranchFault::Pause { node: 1 },
+            ],
+            delayed_faults: vec![
+                (100_000_000, BranchFault::Heal),
+                (100_000_000, BranchFault::Resume { node: 1 }),
             ],
         }];
         for run in [
@@ -3237,6 +3353,7 @@ mod tests {
                 nemesis: false,
                 force_buggify: Vec::new(),
                 faults: Vec::new(),
+                delayed_faults: Vec::new(),
             }]
         );
         let out = s.take(first, result(&[(feature(1), 60), (feature(2), 900)], 1_000));
@@ -3302,17 +3419,39 @@ mod tests {
         s.take(first, result(&[(feature(1), 100)], 1_000));
 
         let mut saw_partition = false;
+        let mut saw_asymmetric = false;
+        let mut saw_timed = false;
         let mut saw_heal = false;
         let mut saw_pause = false;
-        for _ in 0..200 {
+        for _ in 0..300 {
             let job = s.next_job().expect("fork");
             let step = job.lineage.last().expect("step");
-            for f in &step.faults {
+            if !step.delayed_faults.is_empty() {
+                saw_timed = true;
+            }
+            for f in step
+                .faults
+                .iter()
+                .chain(step.delayed_faults.iter().map(|(delay_ns, f)| {
+                    assert!(*delay_ns > 0, "delayed fault must have positive delay");
+                    f
+                }))
+            {
                 match f {
                     BranchFault::Partition { groups } => {
                         saw_partition = true;
                         assert_eq!(groups.len(), 2);
                         assert_eq!(groups[0].len() + groups[1].len(), 4);
+                    }
+                    BranchFault::AsymmetricPartition { blocked } => {
+                        saw_asymmetric = true;
+                        assert!(!blocked.is_empty());
+                        for &(a, b) in blocked {
+                            assert!(
+                                [0, 1, 2].contains(&a) && [0, 1, 2].contains(&b) && a != b,
+                                "asymmetric pair ({a}, {b}) touched protected node"
+                            );
+                        }
                     }
                     BranchFault::Heal => saw_heal = true,
                     BranchFault::Pause { node } | BranchFault::Resume { node } => {
@@ -3336,7 +3475,10 @@ mod tests {
             };
             s.take(job, r);
         }
-        assert!(saw_partition && saw_heal && saw_pause);
+        assert!(
+            saw_partition && saw_asymmetric && saw_timed && saw_heal && saw_pause,
+            "missing op: part={saw_partition} asym={saw_asymmetric} timed={saw_timed} heal={saw_heal} pause={saw_pause}"
+        );
         // After Isolate consistently wins, MOpt picks Isolate more often than
         // Heal or Pause.
         let mut counts: HashMap<MutOp, usize> = HashMap::new();

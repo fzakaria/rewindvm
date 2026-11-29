@@ -387,6 +387,9 @@ pub struct NetSwitch {
     src_tx_seq: Vec<u64>,
     timed_faults: Vec<ScheduledFault>,
     pinned_faults: Vec<ScheduledFault>,
+    /// Branch-scheduled dynamic faults `(at_ns, kind)` sorted ascending by
+    /// `at_ns` (preserved across in-RAM checkpoints, never persisted in `.ckf`).
+    dynamic_faults: Vec<(u64, FaultKind)>,
     next_timed_fault_idx: usize,
     next_pinned_fault_idx: usize,
     next_nemesis_ns: u64,
@@ -492,6 +495,7 @@ impl NetSwitch {
             src_tx_seq: vec![0; node_count],
             timed_faults,
             pinned_faults,
+            dynamic_faults: Vec::new(),
             next_timed_fault_idx: 0,
             next_pinned_fault_idx: 0,
             next_nemesis_ns,
@@ -547,6 +551,7 @@ impl NetSwitch {
             src_tx_seq,
             timed_faults,
             pinned_faults,
+            dynamic_faults: Vec::new(),
             next_timed_fault_idx: state.next_timed_fault_idx,
             next_pinned_fault_idx: state.next_pinned_fault_idx,
             next_nemesis_ns: state.next_nemesis_ns,
@@ -663,11 +668,30 @@ impl NetSwitch {
         std::mem::take(&mut self.host_rx)
     }
 
+    /// Pending branch-scheduled dynamic faults `(at_ns, kind)` sorted by `at_ns`.
+    pub fn dynamic_faults(&self) -> &[(u64, FaultKind)] {
+        &self.dynamic_faults
+    }
+
+    /// Replaces pending dynamic faults (used when rewinding an in-RAM checkpoint).
+    pub fn set_dynamic_faults(&mut self, mut faults: Vec<(u64, FaultKind)>) {
+        faults.sort_by_key(|(at, _)| *at);
+        self.dynamic_faults = faults;
+    }
+
+    /// Schedules a dynamic fault at virtual time `at_ns`, preserving FIFO order
+    /// among faults sharing the same timestamp.
+    pub fn schedule_dynamic_fault(&mut self, at_ns: u64, kind: FaultKind) {
+        let pos = self.dynamic_faults.partition_point(|(t, _)| *t <= at_ns);
+        self.dynamic_faults.insert(pos, (at_ns, kind));
+    }
+
     /// Disarms all remaining future scheduled faults and nemesis ticks (used
     /// when turning a restored cluster into an interactive read-only fork).
     pub fn disarm_future_faults(&mut self) {
         self.next_timed_fault_idx = self.timed_faults.len();
         self.next_pinned_fault_idx = self.pinned_faults.len();
+        self.dynamic_faults.clear();
         self.nemesis_enabled = false;
         self.next_nemesis_ns = u64::MAX;
     }
@@ -1120,17 +1144,14 @@ impl NetSwitch {
             .timed_faults
             .get(self.next_timed_fault_idx)
             .map(|f| f.at_ns);
+        let dynamic = self.dynamic_faults.first().map(|(at, _)| *at);
         let nemesis = self
             .config
             .nemesis
             .as_ref()
             .filter(|_| self.nemesis_enabled && self.next_nemesis_ns < self.config.fault_window.end)
             .map(|_| self.next_nemesis_ns);
-        match (scripted, nemesis) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        [scripted, dynamic, nemesis].into_iter().flatten().min()
     }
 
     /// Timestamp of the next step-pinned interactive fault whose step
@@ -1211,6 +1232,26 @@ impl NetSwitch {
             self.next_timed_fault_idx += 1;
             for a in fault_actions {
                 actions.push((fault.at_ns, a));
+            }
+        }
+
+        // 1b. Branch-scheduled dynamic faults
+        let max_crashed = self.config.nemesis.as_ref().map(|n| n.max_crashed);
+        while let Some((at_ns, kind)) = self.dynamic_faults.first().cloned() {
+            if at_ns > up_to_ns {
+                break;
+            }
+            if matches!(kind, FaultKind::Crash { .. })
+                && max_crashed.is_some_and(|cap| self.crashed.len() >= cap)
+            {
+                self.dynamic_faults.remove(0);
+                continue;
+            }
+            let mut fault_actions = Vec::new();
+            self.apply_fault(at_ns, &kind, events, &mut fault_actions, hooks)?;
+            self.dynamic_faults.remove(0);
+            for a in fault_actions {
+                actions.push((at_ns, a));
             }
         }
 
@@ -2364,5 +2405,63 @@ mod tests {
                 boot_count: 2,
             }]
         );
+    }
+
+    #[test]
+    fn dynamic_faults_fire_in_order_and_respect_max_crashed() {
+        let cfg = NetSwitchConfig {
+            node_count: 3,
+            latency_ns: 1_000_000,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 100_000_000,
+                partition_prob_ppm: 0,
+                heal_prob_ppm: 0,
+                crash_prob_ppm: 0,
+                restart_prob_ppm: 0,
+                max_crashed: 1,
+                eligible_nodes: vec![0, 1, 2],
+                clog_prob_ppm: 0,
+                pause_prob_ppm: 0,
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut ev = Vec::new();
+        // Schedule a Heal + Partition swap at 20ms, an earlier AsymmetricPartition at 10ms,
+        // and two crashes at 30ms (only the first may fire under max_crashed = 1).
+        sw.schedule_dynamic_fault(20_000_000, FaultKind::Heal);
+        sw.schedule_dynamic_fault(
+            20_000_000,
+            FaultKind::Partition {
+                groups: vec![vec![1], vec![0, 2]],
+            },
+        );
+        sw.schedule_dynamic_fault(
+            10_000_000,
+            FaultKind::AsymmetricPartition {
+                blocked: vec![(0, 1)],
+            },
+        );
+        sw.schedule_dynamic_fault(30_000_000, FaultKind::Crash { node: 0 });
+        sw.schedule_dynamic_fault(30_000_000, FaultKind::Crash { node: 1 });
+
+        assert_eq!(sw.next_timed_fault_ns(), Some(10_000_000));
+        sw.fire_due_timed_faults(10_000_000, &mut ev);
+        assert!(sw.is_blocked(0, 1));
+        assert!(!sw.is_blocked(1, 0));
+
+        assert_eq!(sw.next_timed_fault_ns(), Some(20_000_000));
+        sw.fire_due_timed_faults(20_000_000, &mut ev);
+        assert!(!sw.is_blocked(0, 2));
+        assert!(sw.is_blocked(1, 0));
+        assert!(sw.is_blocked(1, 2));
+
+        assert_eq!(sw.next_timed_fault_ns(), Some(30_000_000));
+        sw.fire_due_timed_faults(30_000_000, &mut ev);
+        assert_eq!(sw.crashed_count(), 1);
+        assert!(sw.is_crashed(0));
+        assert!(!sw.is_crashed(1));
+        assert_eq!(sw.stats().crashes, 1);
+        assert!(sw.dynamic_faults().is_empty());
     }
 }
