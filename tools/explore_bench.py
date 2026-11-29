@@ -7,11 +7,16 @@ same wall-clock budget and worker count.
     python3 tools/explore_bench.py --workload quorum --bug lease --build sancov \\
         --nemesis --buggify --modes guided,flat --budget-s 300 --seeds 1,2,3 \\
         --out target/explore-bench/quorum-lease.json
+    python3 tools/explore_bench.py --workload quorum --bug truncate --build sancov \\
+        --nemesis --buggify --modes guided,guided@fac718d --budget-s 300 \\
+        --seeds 1,2,3 --out target/explore-bench/quorum-truncate-layout.json
 
 Each (workload, seed) runs:
 
 - `guided`: this build's coverage-guided search;
 - `flat`: this build's seed sweep of the warm root;
+- `guided@REV`, `flat@REV`: the same, by the build at REV, on the workload
+  as REV's tree has it (for quorum, REV's quorum, linked with REV's SDK);
 - `multiverse`: the multiverse tree mode of the build at `--baseline-rev`
   (the RAM-hash-deduplicated, level-by-level search this branch replaced),
   when given, with `--depth-ms` levels. It has no time budget of its own, so
@@ -83,7 +88,9 @@ def baseline_build(rev: str, work: Path) -> Path:
     return target / "release" / "rewind"
 
 
-def write_spec(args, out: Path) -> Path:
+def write_spec(args, out: Path, repo: Path = REPO) -> Path:
+    """The workload's spec, as `repo`'s tree writes it, under `out`."""
+    out.mkdir(parents=True, exist_ok=True)
     if args.workload == "maze":
         path = out / "maze.json"
         cmd = ["examples/cluster/probe_maze.py"]
@@ -96,7 +103,7 @@ def write_spec(args, out: Path) -> Path:
             "--build",
             args.build,
         ]
-    run([sys.executable, str(REPO / cmd[0]), *cmd[1:], "--write-spec", str(path)])
+    run([sys.executable, str(repo / cmd[0]), *cmd[1:], "--write-spec", str(path)])
     return path
 
 
@@ -203,7 +210,11 @@ def main() -> None:
         "--buggify", action="store_true", help="BUGGIFY in this build's modes"
     )
     p.add_argument("--baseline-rev", default=None)
-    p.add_argument("--modes", default="guided,flat,multiverse")
+    p.add_argument(
+        "--modes",
+        default="guided,flat,multiverse",
+        help="comma-separated: guided, flat, multiverse, guided@REV, flat@REV",
+    )
     p.add_argument(
         "--sample-ms",
         type=int,
@@ -224,6 +235,15 @@ def main() -> None:
         else None
     )
     spec = write_spec(args, args.work)
+    # The build and spec of each other revision a mode names.
+    at_rev = {}
+    for mode in modes:
+        _, _, rev = mode.partition("@")
+        if rev and rev not in at_rev:
+            at_rev[rev] = (
+                baseline_build(rev, args.work),
+                write_spec(args, args.work / f"spec-{rev}", args.work / f"src-{rev}"),
+            )
 
     common = ["-j", str(args.jobs), "--warm-ms", str(args.warm_ms)]
     if args.nemesis:
@@ -234,10 +254,12 @@ def main() -> None:
     for seed in [int(s) for s in args.seeds.split(",")]:
         for mode in modes:
             home = args.work / "home" / f"{mode}-{seed}"
-            if mode in ("guided", "flat"):
+            name, _, rev = mode.partition("@")
+            mode_binary, mode_spec = at_rev[rev] if rev else (binary, spec)
+            if name in ("guided", "flat"):
                 extra = [
                     "--mode",
-                    mode,
+                    name,
                     "--branches",
                     "1000000",
                     "--time-budget",
@@ -247,12 +269,12 @@ def main() -> None:
                 ]
                 if args.buggify:
                     extra.append("--buggify")
-                if mode == "guided":
+                if name == "guided":
                     extra += ["--sample-ms", str(args.sample_ms)]
                 # The budget stops new runs; the ones under way finish.
                 report, wall = explore(
-                    binary,
-                    spec,
+                    mode_binary,
+                    mode_spec,
                     common + extra,
                     env,
                     args.budget_s + 300,
