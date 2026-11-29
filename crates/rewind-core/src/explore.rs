@@ -1,27 +1,44 @@
-//! Multi-process warm cluster exploration pool.
+//! Coverage-guided warm cluster exploration over a pool of worker processes.
 //!
 //! Each worker runs in its own OS process (`rewind cluster _explore-worker`),
-//! eliminating cross-worker Linux `mmap_lock` and KVM MMU notifier contention.
-//! Each worker boots the cluster once up to `root_until_ns`, takes an in-RAM
-//! [`Cluster::checkpoint`], and then services a stream of [`BranchConfig`] jobs
-//! via fast in-place [`Cluster::rewind_with_branch`] + zero-I/O in-memory
-//! judging.
+//! away from the others' Linux `mmap_lock` and KVM MMU notifier traffic. It
+//! boots the cluster once up to `root_until_ns`, takes one in-RAM
+//! [`Cluster::checkpoint`] there, and then runs lineages: rewind to the root,
+//! and for each [`LineageStep`] run to its virtual time and branch there in
+//! place ([`Cluster::branch_in_place`]). A lineage is the whole of a run's
+//! reproduction, and running one takes no checkpoint beyond the root's.
+//!
+//! As a lineage runs, the worker reads the nodes' coverage regions straight
+//! from guest memory at every sample, so the host learns which (node, slot,
+//! bucket) features the run set and when each first appeared, at no cost to
+//! the guest. The pool keeps a virgin map of the features all its workers'
+//! runs have set, and a corpus of the runs that set new ones:
+//!
+//! - **Flat**: every run is a branch of the root with a new seed and
+//!   schedule, a seed sweep.
+//! - **Guided**: after a first wave like flat's, every run forks a corpus
+//!   entry at a virtual time along it, chosen near where the entry found its
+//!   new features or anywhere after its own fork, with a new seed and
+//!   schedule and sometimes BUGGIFY, nemesis or one BUGGIFY site flipped.
+//!   Entries holding features few runs reach, and entries picked less, are
+//!   picked more. A child joins the corpus only if it reaches something new.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rewind_trace::cluster::ClusterSpecFile;
 use rewind_trace::verdict::Verdict;
 use rewind_vmm::cluster::{
-    BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterObserver,
+    BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
 };
+use rewind_vmm::coverage::{KIND_BUGGIFY, RegionStats, STATE_ACTIVE, STATE_UNDRAWN};
 use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{LinkOverride, NemesisConfig, NetSwitchConfig};
 use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
@@ -31,24 +48,34 @@ use crate::cluster::{
     ClusterRun, ClusterRunOptions, InMemoryJudgeObserver, PreparedClusterTemplate,
     append_cluster_stop_failure, format_reason, judge_cluster_node_with_assertions,
 };
+use crate::coverage::{Feature, Virgin, cluster_features, slot_names};
 use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 
-const FRAME_MAGIC: [u8; 4] = *b"RWE1";
+const FRAME_MAGIC: [u8; 4] = *b"RWE2";
 const WORKER_ACTIVE_ENV: &str = "REWIND_EXPLORE_WORKER_ACTIVE";
 
-/// One reproducible branch step in a multiverse exploration lineage.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// One step of a run's lineage: from cluster virtual time `from_ns` on, the
+/// cluster runs under this seed and schedule, with BUGGIFY and the nemesis
+/// on or off and these BUGGIFY sites forced. The first step is at the root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineageStep {
     pub from_ns: u64,
-    pub until_ns: Option<u64>,
     pub seed: u64,
     pub schedule: u64,
+    #[serde(default)]
+    pub buggify: bool,
+    #[serde(default)]
+    pub nemesis: bool,
+    /// BUGGIFY sites, by name hash, forced on or off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_buggify: Vec<(u64, bool)>,
 }
 
-/// Result of running one warm-rewound branch inside an exploration worker.
+/// How one run ended.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BranchOutcome {
+    /// The last step's seed and schedule.
     pub seed: u64,
     pub schedule: u64,
     pub passed: bool,
@@ -59,26 +86,47 @@ pub struct BranchOutcome {
     pub rewind_us: u64,
     pub pages_rewritten: usize,
     pub failure_reasons: Vec<String>,
-    /// Depth in the multiverse tree (`0` = direct child of root checkpoint).
-    #[serde(default)]
+    /// Steps after the first: 0 for a branch of the root.
     pub depth: usize,
-    /// Full reproducible sequence of branch steps from the root checkpoint.
-    #[serde(default)]
+    /// The run's whole reproduction, from the root checkpoint.
     pub lineage: Vec<LineageStep>,
+    /// (node, slot, bucket) features the run set.
+    #[serde(default)]
+    pub features: usize,
+    /// Of those, the ones no earlier run had set.
+    #[serde(default)]
+    pub new_features: usize,
+    /// The corpus entry the run became, if it reached something new.
+    #[serde(default)]
+    pub corpus_entry: Option<usize>,
+    /// Milliseconds into the exploration the run ended.
+    #[serde(default)]
+    pub at_ms: u64,
 }
 
-/// Result of advancing a worker along a lineage to an intermediate virtual
-/// timestamp and taking an in-RAM checkpoint for multiverse tree branching.
+/// A BUGGIFY site a run drew, as its last step left it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct FrontierStepResult {
-    cp_index: Option<usize>,
-    cluster_ns: u64,
-    cluster_step: u64,
-    state_hash: [u8; 32],
-    rewind_us: u64,
-    pages_rewritten: usize,
-    /// Present when the cluster finished/stopped before reaching `until_ns`.
-    completed: Option<BranchOutcome>,
+struct DrawnSite {
+    hash: u64,
+    active: bool,
+}
+
+/// What a worker reports of one run besides how it ended.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RunCoverage {
+    /// Each feature the run set, with the virtual time it was first seen.
+    features: Vec<(Feature, u64)>,
+    /// Site names by hash.
+    names: Vec<(u64, String)>,
+    buggify_sites: Vec<DrawnSite>,
+    /// The region stats, summed over nodes.
+    stats: RegionStats,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RunResult {
+    outcome: BranchOutcome,
+    coverage: RunCoverage,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,17 +140,11 @@ enum ExploreReq {
         slice_ns: u64,
         root_until_ns: u64,
     },
-    RunBranch {
-        checkpoint_idx: usize,
-        branch_json: String,
-        wall_timeout_ms: Option<u64>,
-    },
-    /// Rewinds to `checkpoints[0]` (root), replays `prefix_branches` through
-    /// `prefix_until_ns`, and takes a new in-RAM checkpoint (or finishes if the
-    /// cluster stops early).
-    MaterializeFrontier {
-        prefix_branches_json: Vec<String>,
-        prefix_until_ns: Vec<u64>,
+    /// Rewinds to the root and runs `steps`, each a branch (JSON) applied at
+    /// its virtual time, reading coverage every `sample_ns`.
+    Run {
+        steps: Vec<(u64, String)>,
+        sample_ns: Option<u64>,
         wall_timeout_ms: Option<u64>,
     },
     Shutdown,
@@ -115,8 +157,7 @@ enum ExploreResp {
         root_step: u64,
         boot_ms: u64,
     },
-    Branch(std::result::Result<BranchOutcome, String>),
-    Frontier(std::result::Result<FrontierStepResult, String>),
+    Run(Box<std::result::Result<RunResult, String>>),
     Error(String),
 }
 
@@ -152,11 +193,200 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<Option
 }
 
 struct NoopObserver;
-impl ClusterObserver for NoopObserver {}
+impl rewind_vmm::cluster::ClusterObserver for NoopObserver {}
+
+/// The features a run has set so far, each with when it was first seen.
+#[derive(Default)]
+struct Sampler {
+    first_seen: HashMap<Feature, u64>,
+}
+
+impl Sampler {
+    fn sample(&mut self, cluster: &Cluster) -> Result<()> {
+        let now = cluster.cluster_ns();
+        for f in cluster_features(&cluster.coverage()?) {
+            self.first_seen.entry(f).or_insert(now);
+        }
+        Ok(())
+    }
+
+    /// The run's features, its final buckets, each with the first time
+    /// its bucket was seen.
+    fn finish(self, cluster: &Cluster) -> Result<RunCoverage> {
+        let now = cluster.cluster_ns();
+        let coverage = cluster.coverage()?;
+        let mut features: Vec<(Feature, u64)> = cluster_features(&coverage)
+            .into_iter()
+            .map(|f| (f, self.first_seen.get(&f).copied().unwrap_or(now)))
+            .collect();
+        features.sort_unstable();
+        let mut names = BTreeMap::new();
+        let mut drawn = BTreeMap::new();
+        let mut stats = RegionStats::default();
+        for cov in coverage.iter().flatten() {
+            for site in cov.sites.values() {
+                if let Some(name) = &site.name {
+                    names.entry(site.hash).or_insert_with(|| name.clone());
+                }
+                if site.kind & KIND_BUGGIFY != 0 && site.state != STATE_UNDRAWN {
+                    *drawn.entry(site.hash).or_insert(false) |= site.state == STATE_ACTIVE;
+                }
+            }
+            stats.sites_full += cov.stats.sites_full;
+            stats.names_full += cov.stats.names_full;
+            stats.sancov_modules += cov.stats.sancov_modules;
+            stats.sancov_partial += cov.stats.sancov_partial;
+            stats.sancov_lost += cov.stats.sancov_lost;
+        }
+        Ok(RunCoverage {
+            features,
+            names: names.into_iter().collect(),
+            buggify_sites: drawn
+                .into_iter()
+                .map(|(hash, active)| DrawnSite { hash, active })
+                .collect(),
+            stats,
+        })
+    }
+}
+
+/// Runs `cluster` until `until_ns` (or its end), pausing at every multiple
+/// of `sample_ns` to sample its coverage. Pausing changes nothing about the
+/// run: a cluster run in pieces is the same run.
+fn run_sampled(
+    cluster: &mut Cluster,
+    observer: &mut InMemoryJudgeObserver,
+    sampler: &mut Sampler,
+    sample_ns: Option<u64>,
+    until_ns: Option<u64>,
+    deadline: Option<Instant>,
+) -> Result<ClusterOutcome> {
+    loop {
+        let next_sample = sample_ns.map(|s| (cluster.cluster_ns() / s + 1).saturating_mul(s));
+        let target = match (next_sample, until_ns) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let out = cluster.run(observer, target, deadline)?;
+        if out.stop != ClusterStop::Paused {
+            return Ok(out);
+        }
+        if sample_ns.is_some() {
+            sampler.sample(cluster)?;
+        }
+        if until_ns.is_some_and(|u| cluster.cluster_ns() >= u) {
+            return Ok(out);
+        }
+    }
+}
+
+/// A worker's cluster, warm at its root checkpoint.
+struct WarmCluster {
+    cluster: Cluster,
+    root: ClusterCheckpointId,
+    root_ns: u64,
+    node_meta: Vec<(String, NodeRole)>,
+    stop_when: StopWhen,
+}
+
+impl WarmCluster {
+    fn run(
+        &mut self,
+        steps: &[(u64, String)],
+        sample_ns: Option<u64>,
+        wall_timeout_ms: Option<u64>,
+    ) -> Result<RunResult> {
+        let steps: Vec<(u64, BranchConfig)> = steps
+            .iter()
+            .map(|(at, json)| Ok((*at, serde_json::from_str(json)?)))
+            .collect::<Result<_>>()
+            .context("decoding explore branch config")?;
+        let t_rewind = Instant::now();
+        let stats = self.cluster.rewind(self.root)?;
+        let rewind_us = t_rewind.elapsed().as_micros() as u64;
+
+        let started = Instant::now();
+        let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
+        let mut observer = InMemoryJudgeObserver::new(self.node_meta.len());
+        let mut sampler = Sampler::default();
+        let mut outcome = None;
+        for (at_ns, branch) in &steps {
+            if *at_ns > self.cluster.cluster_ns() {
+                let out = run_sampled(
+                    &mut self.cluster,
+                    &mut observer,
+                    &mut sampler,
+                    sample_ns,
+                    Some(*at_ns),
+                    deadline,
+                )?;
+                if out.stop != ClusterStop::Paused {
+                    outcome = Some(out);
+                    break;
+                }
+            }
+            self.cluster.branch_in_place(branch)?;
+        }
+        let outcome = match outcome {
+            Some(o) => o,
+            None => run_sampled(
+                &mut self.cluster,
+                &mut observer,
+                &mut sampler,
+                sample_ns,
+                None,
+                deadline,
+            )?,
+        };
+        let wall_ms = started.elapsed().as_millis() as u64;
+
+        let mut failure_reasons = Vec::new();
+        for (idx, (name, role)) in self.node_meta.iter().enumerate() {
+            let assertions = std::mem::take(&mut observer.failed_assertions[idx]);
+            let verdict = judge_cluster_node_with_assertions(
+                *role,
+                self.stop_when,
+                outcome.stop,
+                observer.statuses[idx],
+                outcome.nodes[idx].crashed,
+                assertions,
+            );
+            if let Verdict::Failed { reasons } = &verdict {
+                for r in reasons {
+                    failure_reasons.push(format!("node {name}: {}", format_reason(r)));
+                }
+            }
+        }
+        append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
+        let coverage = sampler.finish(&self.cluster)?;
+        let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
+        Ok(RunResult {
+            outcome: BranchOutcome {
+                seed,
+                schedule,
+                passed: failure_reasons.is_empty(),
+                stop: outcome.stop,
+                cluster_ns: outcome.cluster_ns,
+                cluster_step: outcome.cluster_step,
+                wall_ms,
+                rewind_us,
+                pages_rewritten: stats.pages_rewritten,
+                failure_reasons,
+                depth: steps.len().saturating_sub(1),
+                lineage: Vec::new(),
+                features: coverage.features.len(),
+                new_features: 0,
+                corpus_entry: None,
+                at_ms: 0,
+            },
+            coverage,
+        })
+    }
+}
 
 /// Entrypoint for `rewind cluster _explore-worker`: boots one warm sequential
 /// cluster, takes an in-RAM root checkpoint at `root_until_ns`, and serves
-/// branch evaluation requests over stdin/stdout until `Shutdown` or EOF.
+/// lineage runs over stdin/stdout until `Shutdown` or EOF.
 pub fn run_explore_worker_stdio() -> Result<()> {
     let mut stdin = BufReader::new(std::io::stdin().lock());
     let mut stdout = BufWriter::new(std::io::stdout().lock());
@@ -174,246 +404,66 @@ pub fn run_explore_worker_stdio() -> Result<()> {
         return Ok(());
     };
 
-    let network: NetSwitchConfig =
-        serde_json::from_str(&network_json).context("decoding explore worker network config")?;
-    let base_config = ClusterConfig {
-        nodes,
-        network,
-        stop_when,
-        max_virtual_ns,
-        stop_at_step,
-        slice_ns,
-        // Always run sequential inside each dedicated worker process so workers
-        // never oversubscribe cores.
-        parallel: false,
-    };
-    let node_meta: Vec<(String, NodeRole)> = base_config
-        .nodes
-        .iter()
-        .map(|n| (n.name.clone(), n.role))
-        .collect();
-
-    let boot_started = Instant::now();
-    let mut cluster = match Cluster::boot(base_config, DirtyLog::On) {
-        Ok(c) => c,
+    let warm = (|| -> Result<(WarmCluster, u64)> {
+        let network: NetSwitchConfig = serde_json::from_str(&network_json)
+            .context("decoding explore worker network config")?;
+        let config = ClusterConfig {
+            nodes,
+            network,
+            stop_when,
+            max_virtual_ns,
+            stop_at_step,
+            slice_ns,
+            // Always sequential inside a worker process, so workers never
+            // oversubscribe cores.
+            parallel: false,
+        };
+        let node_meta = config.nodes.iter().map(|n| (n.name.clone(), n.role)).collect();
+        let boot_started = Instant::now();
+        let mut cluster = Cluster::boot(config, DirtyLog::On)?;
+        if root_until_ns > 0 {
+            cluster.run(&mut NoopObserver, Some(root_until_ns), None)?;
+        }
+        let root = cluster.checkpoint()?;
+        let root_ns = cluster.cluster_ns();
+        Ok((
+            WarmCluster {
+                cluster,
+                root,
+                root_ns,
+                node_meta,
+                stop_when,
+            },
+            boot_started.elapsed().as_millis() as u64,
+        ))
+    })();
+    let (mut warm, boot_ms) = match warm {
+        Ok(w) => w,
         Err(e) => {
-            let _ = write_frame(&mut stdout, &ExploreResp::Error(format!("{e:#}")));
+            write_frame(&mut stdout, &ExploreResp::Error(format!("{e:#}")))?;
             return Ok(());
         }
     };
-    if root_until_ns > 0 {
-        let mut noop = NoopObserver;
-        if let Err(e) = cluster.run(&mut noop, Some(root_until_ns), None) {
-            let _ = write_frame(&mut stdout, &ExploreResp::Error(format!("{e:#}")));
-            return Ok(());
-        }
-    }
-    let root_cp = match cluster.checkpoint() {
-        Ok(cp) => cp,
-        Err(e) => {
-            let _ = write_frame(&mut stdout, &ExploreResp::Error(format!("{e:#}")));
-            return Ok(());
-        }
-    };
-    let mut checkpoints: Vec<ClusterCheckpointId> = vec![root_cp];
-    let boot_ms = boot_started.elapsed().as_millis() as u64;
     write_frame(
         &mut stdout,
         &ExploreResp::Ready {
-            root_ns: cluster.cluster_ns(),
-            root_step: cluster.cluster_step(),
+            root_ns: warm.root_ns,
+            root_step: warm.cluster.cluster_step(),
             boot_ms,
         },
     )?;
 
     while let Some(req) = read_frame::<_, ExploreReq>(&mut stdin)? {
         match req {
-            ExploreReq::RunBranch {
-                checkpoint_idx,
-                branch_json,
+            ExploreReq::Run {
+                steps,
+                sample_ns,
                 wall_timeout_ms,
             } => {
-                let res = (|| -> Result<BranchOutcome> {
-                    let cp_id = *checkpoints
-                        .get(checkpoint_idx)
-                        .with_context(|| format!("unknown worker checkpoint index {checkpoint_idx}"))?;
-                    let branch: BranchConfig = serde_json::from_str(&branch_json)
-                        .context("decoding explore branch config")?;
-                    let t_rewind = Instant::now();
-                    let rstats = cluster.rewind_with_branch(cp_id, &branch)?;
-                    let rewind_us = t_rewind.elapsed().as_micros() as u64;
-                    let from_ns = cluster.cluster_ns();
-
-                    let started = Instant::now();
-                    let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
-                    let mut observer = InMemoryJudgeObserver::new(node_meta.len());
-                    let outcome = cluster.run(&mut observer, None, deadline)?;
-                    let wall_ms = started.elapsed().as_millis() as u64;
-
-                    let mut failure_reasons = Vec::new();
-                    for (idx, (name, role)) in node_meta.iter().enumerate() {
-                        let no = &outcome.nodes[idx];
-                        let assertions = std::mem::take(&mut observer.failed_assertions[idx]);
-                        let node_verdict = judge_cluster_node_with_assertions(
-                            *role,
-                            stop_when,
-                            outcome.stop,
-                            observer.statuses[idx],
-                            no.crashed,
-                            assertions,
-                        );
-                        if let Verdict::Failed { reasons } = &node_verdict {
-                            for r in reasons {
-                                failure_reasons.push(format!("node {name}: {}", format_reason(r)));
-                            }
-                        }
-                    }
-                    append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
-
-                    Ok(BranchOutcome {
-                        seed: branch.seed,
-                        schedule: branch.schedule,
-                        passed: failure_reasons.is_empty(),
-                        stop: outcome.stop,
-                        cluster_ns: outcome.cluster_ns,
-                        cluster_step: outcome.cluster_step,
-                        wall_ms,
-                        rewind_us,
-                        pages_rewritten: rstats.pages_rewritten,
-                        failure_reasons,
-                        depth: 0,
-                        lineage: vec![LineageStep {
-                            from_ns,
-                            until_ns: None,
-                            seed: branch.seed,
-                            schedule: branch.schedule,
-                        }],
-                    })
-                })()
-                .map_err(|e| format!("{e:#}"));
-                write_frame(&mut stdout, &ExploreResp::Branch(res))?;
-            }
-            ExploreReq::MaterializeFrontier {
-                prefix_branches_json,
-                prefix_until_ns,
-                wall_timeout_ms,
-            } => {
-                let res = (|| -> Result<FrontierStepResult> {
-                    if prefix_branches_json.len() != prefix_until_ns.len() {
-                        bail!("prefix_branches_json and prefix_until_ns length mismatch");
-                    }
-                    let started = Instant::now();
-                    let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
-                    let mut total_rewind_us = 0u64;
-                    let mut total_pages = 0usize;
-                    let mut lineage = Vec::with_capacity(prefix_branches_json.len());
-
-                    let t_rw = Instant::now();
-                    let first_branch: Option<BranchConfig> = prefix_branches_json
-                        .first()
-                        .map(|s| serde_json::from_str(s))
-                        .transpose()
-                        .context("decoding first prefix branch")?;
-                    let rstats = match &first_branch {
-                        Some(b) => cluster.rewind_with_branch(checkpoints[0], b)?,
-                        None => cluster.rewind(checkpoints[0])?,
-                    };
-                    total_rewind_us += t_rw.elapsed().as_micros() as u64;
-                    total_pages += rstats.pages_rewritten;
-
-                    let mut observer = InMemoryJudgeObserver::new(node_meta.len());
-                    for (i, (b_json, &until_ns)) in prefix_branches_json
-                        .iter()
-                        .zip(prefix_until_ns.iter())
-                        .enumerate()
-                    {
-                        let branch: BranchConfig = serde_json::from_str(b_json)
-                            .context("decoding prefix branch config")?;
-                        let last_seed = branch.seed;
-                        let last_sched = branch.schedule;
-                        let from_ns = cluster.cluster_ns();
-                        if i > 0 {
-                            let step_cp = cluster.checkpoint()?;
-                            let t_s = Instant::now();
-                            let rs = cluster.rewind_with_branch(step_cp, &branch)?;
-                            total_rewind_us += t_s.elapsed().as_micros() as u64;
-                            total_pages += rs.pages_rewritten;
-                        }
-                        lineage.push(LineageStep {
-                            from_ns,
-                            until_ns: Some(until_ns),
-                            seed: branch.seed,
-                            schedule: branch.schedule,
-                        });
-                        let outcome = cluster.run(&mut observer, Some(until_ns), deadline)?;
-                        if outcome.stop != ClusterStop::Paused {
-                            let mut failure_reasons = Vec::new();
-                            for (idx, (name, role)) in node_meta.iter().enumerate() {
-                                let no = &outcome.nodes[idx];
-                                let assertions =
-                                    std::mem::take(&mut observer.failed_assertions[idx]);
-                                let node_verdict = judge_cluster_node_with_assertions(
-                                    *role,
-                                    stop_when,
-                                    outcome.stop,
-                                    observer.statuses[idx],
-                                    no.crashed,
-                                    assertions,
-                                );
-                                if let Verdict::Failed { reasons } = &node_verdict {
-                                    for r in reasons {
-                                        failure_reasons
-                                            .push(format!("node {name}: {}", format_reason(r)));
-                                    }
-                                }
-                            }
-                            append_cluster_stop_failure(
-                                outcome.stop,
-                                stop_when,
-                                &mut failure_reasons,
-                            );
-                            let state_hash = hash_cluster_state(&cluster)?;
-                            return Ok(FrontierStepResult {
-                                cp_index: None,
-                                cluster_ns: outcome.cluster_ns,
-                                cluster_step: outcome.cluster_step,
-                                state_hash,
-                                rewind_us: total_rewind_us,
-                                pages_rewritten: total_pages,
-                                completed: Some(BranchOutcome {
-                                    seed: last_seed,
-                                    schedule: last_sched,
-                                    passed: failure_reasons.is_empty(),
-                                    stop: outcome.stop,
-                                    cluster_ns: outcome.cluster_ns,
-                                    cluster_step: outcome.cluster_step,
-                                    wall_ms: started.elapsed().as_millis() as u64,
-                                    rewind_us: total_rewind_us,
-                                    pages_rewritten: total_pages,
-                                    failure_reasons,
-                                    depth: i,
-                                    lineage,
-                                }),
-                            });
-                        }
-                    }
-
-                    let cp_id = cluster.checkpoint()?;
-                    let cp_index = checkpoints.len();
-                    checkpoints.push(cp_id);
-                    let state_hash = hash_cluster_state(&cluster)?;
-                    Ok(FrontierStepResult {
-                        cp_index: Some(cp_index),
-                        cluster_ns: cluster.cluster_ns(),
-                        cluster_step: cluster.cluster_step(),
-                        state_hash,
-                        rewind_us: total_rewind_us,
-                        pages_rewritten: total_pages,
-                        completed: None,
-                    })
-                })()
-                .map_err(|e| format!("{e:#}"));
-                write_frame(&mut stdout, &ExploreResp::Frontier(res))?;
+                let res = warm
+                    .run(&steps, sample_ns, wall_timeout_ms)
+                    .map_err(|e| format!("{e:#}"));
+                write_frame(&mut stdout, &ExploreResp::Run(Box::new(res)))?;
             }
             ExploreReq::Shutdown => break,
             ExploreReq::Init { .. } => {
@@ -427,29 +477,12 @@ pub fn run_explore_worker_stdio() -> Result<()> {
     Ok(())
 }
 
-fn hash_cluster_state(cluster: &Cluster) -> Result<[u8; 32]> {
-    let mut h = blake3::Hasher::new();
-    h.update(&cluster.cluster_ns().to_le_bytes());
-    h.update(&cluster.cluster_step().to_le_bytes());
-    for opt in cluster.ram_hashes()? {
-        match opt {
-            Some(bytes) => {
-                h.update(&[1]);
-                h.update(&bytes);
-            }
-            None => {
-                h.update(&[0]);
-            }
-        }
-    }
-    Ok(*h.finalize().as_bytes())
-}
-
 struct WorkerHandle {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     boot_ms: u64,
+    root_ns: u64,
 }
 
 impl WorkerHandle {
@@ -504,11 +537,14 @@ impl WorkerHandle {
             },
         )?;
         match read_frame::<_, ExploreResp>(&mut stdout)? {
-            Some(ExploreResp::Ready { boot_ms, .. }) => Ok(Self {
+            Some(ExploreResp::Ready {
+                boot_ms, root_ns, ..
+            }) => Ok(Self {
                 child,
                 stdin,
                 stdout,
                 boot_ms,
+                root_ns,
             }),
             Some(ExploreResp::Error(e)) => bail!("explore worker init failed: {e}"),
             Some(_) => bail!("unexpected response from explore worker during init"),
@@ -516,134 +552,32 @@ impl WorkerHandle {
         }
     }
 
-    fn run_branch_from(
+    fn run(
         &mut self,
-        checkpoint_idx: usize,
-        branch: BranchConfig,
+        steps: &[(u64, BranchConfig)],
+        sample_ns: Option<u64>,
         wall_timeout_ms: Option<u64>,
-    ) -> Result<BranchOutcome> {
-        let branch_json =
-            serde_json::to_string(&branch).context("encoding explore branch config")?;
-        write_frame(
-            &mut self.stdin,
-            &ExploreReq::RunBranch {
-                checkpoint_idx,
-                branch_json,
-                wall_timeout_ms,
-            },
-        )?;
-        match read_frame::<_, ExploreResp>(&mut self.stdout)? {
-            Some(ExploreResp::Branch(Ok(out))) => Ok(out),
-            Some(ExploreResp::Branch(Err(e))) => bail!("explore branch failed: {e}"),
-            Some(ExploreResp::Error(e)) => bail!("explore worker error: {e}"),
-            Some(_) => bail!("unexpected response from explore worker"),
-            None => bail!("explore worker exited unexpectedly"),
-        }
-    }
-
-    fn materialize_frontier(
-        &mut self,
-        prefix_branches: &[BranchConfig],
-        prefix_until_ns: &[u64],
-        wall_timeout_ms: Option<u64>,
-    ) -> Result<FrontierStepResult> {
-        let prefix_branches_json: Result<Vec<String>> = prefix_branches
+    ) -> Result<RunResult> {
+        let steps = steps
             .iter()
-            .map(|b| serde_json::to_string(b).context("encoding prefix branch config"))
-            .collect();
+            .map(|(at, b)| Ok((*at, serde_json::to_string(b)?)))
+            .collect::<Result<Vec<_>>>()
+            .context("encoding explore branch config")?;
         write_frame(
             &mut self.stdin,
-            &ExploreReq::MaterializeFrontier {
-                prefix_branches_json: prefix_branches_json?,
-                prefix_until_ns: prefix_until_ns.to_vec(),
+            &ExploreReq::Run {
+                steps,
+                sample_ns,
                 wall_timeout_ms,
             },
         )?;
         match read_frame::<_, ExploreResp>(&mut self.stdout)? {
-            Some(ExploreResp::Frontier(Ok(out))) => Ok(out),
-            Some(ExploreResp::Frontier(Err(e))) => bail!("explore frontier failed: {e}"),
+            Some(ExploreResp::Run(res)) => (*res).map_err(|e| anyhow!("explore run failed: {e}")),
             Some(ExploreResp::Error(e)) => bail!("explore worker error: {e}"),
             Some(_) => bail!("unexpected response from explore worker"),
             None => bail!("explore worker exited unexpectedly"),
         }
     }
-}
-
-/// Configuration for multiverse tree-guided exploration across intermediate
-/// virtual-time checkpoint depths.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MultiverseConfig {
-    /// Sorted virtual-time checkpoint depths (ns) after `root_until_ns` at which
-    /// frontier checkpoints are captured and branched.
-    pub depth_ns: Vec<u64>,
-    /// Number of child branches spawned from each frontier checkpoint.
-    pub branch_factor: usize,
-    /// Maximum number of state-hash-distinct frontier nodes retained per depth.
-    pub frontier_width: usize,
-    /// Maximum total completed leaf branches to execute.
-    pub max_branches: usize,
-    /// Starting deterministic seed for branch generation.
-    pub base_seed: u64,
-    /// Template perturbation settings applied to every generated branch.
-    pub template: BranchConfig,
-}
-
-/// Summary of a multiverse tree-guided exploration run.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MultiverseResult {
-    pub outcomes: Vec<BranchOutcome>,
-    pub unique_states: usize,
-    pub tree_depth: usize,
-    pub frontier_checkpoints: usize,
-}
-
-/// High-level options for [`explore_cluster_spec`] (shared by CLI
-/// `rewind cluster explore` and gRPC `ClusterService.Explore`).
-#[derive(Clone, Debug)]
-pub struct ExploreSpecOptions {
-    pub warm_ms: u64,
-    pub branches: usize,
-    pub depth_ms: Vec<u64>,
-    pub branch_factor: usize,
-    pub frontier: usize,
-    pub seed: u64,
-    pub jobs: usize,
-    pub epoch: Option<u64>,
-    pub cpu: CpuModel,
-    pub clock: ClockSource,
-    pub mem_mib_override: Option<u64>,
-    pub cores_override: Option<u32>,
-    pub max_virtual_ms_override: Option<u64>,
-    pub nemesis_enabled: bool,
-    pub buggify_enabled: bool,
-    pub jitter_ns: Option<u64>,
-    pub link_overrides: Vec<LinkOverride>,
-    pub disk_faults: Option<DiskFaultConfig>,
-    pub run_all: bool,
-    pub record_failure: bool,
-    pub wall_timeout: Option<Duration>,
-}
-
-/// Structured result returned by [`explore_cluster_spec`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExploreReport {
-    pub name: String,
-    pub mode: String,
-    pub workers: usize,
-    pub warm_ms: u64,
-    pub boot_ms: f64,
-    pub elapsed_ms: u64,
-    pub branches_per_sec: f64,
-    pub total_branches: usize,
-    pub passed: usize,
-    pub failed: usize,
-    pub unique_states: usize,
-    pub tree_depth: usize,
-    pub frontier_checkpoints: usize,
-    pub avg_rewind_ms: f64,
-    pub first_failure: Option<BranchOutcome>,
-    pub recorded_run_id: Option<String>,
-    pub outcomes: Vec<BranchOutcome>,
 }
 
 impl Drop for WorkerHandle {
@@ -653,8 +587,396 @@ impl Drop for WorkerHandle {
     }
 }
 
+/// How a search picks its next run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExploreMode {
+    /// Every run a branch of the root with a fresh seed and schedule.
+    Flat,
+    /// Every run after the first wave a fork of a corpus entry.
+    Guided,
+}
+
+impl ExploreMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExploreMode::Flat => "flat",
+            ExploreMode::Guided => "guided",
+        }
+    }
+}
+
+impl std::str::FromStr for ExploreMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "flat" => Ok(ExploreMode::Flat),
+            "guided" => Ok(ExploreMode::Guided),
+            other => bail!("unknown explore mode {other:?} (expected `guided` or `flat`)"),
+        }
+    }
+}
+
+/// Settings of one search.
+#[derive(Clone, Debug)]
+pub struct SearchConfig {
+    pub mode: ExploreMode,
+    /// The most runs to make.
+    pub max_branches: usize,
+    /// Stop dispatching runs after this much wall time.
+    pub time_budget: Option<Duration>,
+    pub base_seed: u64,
+    /// The branch every step's settings start from; its `buggify_enabled`
+    /// and `nemesis` say whether a step may turn either on.
+    pub template: BranchConfig,
+    /// How often, in cluster virtual time, a run's coverage is sampled to
+    /// learn when it found what it found (guided mode).
+    pub sample_ns: Option<u64>,
+    pub stop_on_failure: bool,
+    /// Per-run wall-clock limit.
+    pub wall_timeout: Option<Duration>,
+}
+
+/// One point of a search's coverage over time.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GrowthPoint {
+    pub at_ms: u64,
+    pub branches: usize,
+    pub features: usize,
+    pub slots: usize,
+    pub corpus: usize,
+}
+
+/// A corpus entry as the report shows it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CorpusEntry {
+    pub id: usize,
+    pub parent: Option<usize>,
+    pub lineage: Vec<LineageStep>,
+    /// The run it was, by its place among the search's runs.
+    pub branch: usize,
+    pub found_ms: u64,
+    pub new_features: usize,
+    /// Probes it reached first: the names of the probes in the slots it was
+    /// the first run to reach.
+    pub new_probes: Vec<String>,
+    /// Other slots it reached first, as (node, slot): sanitizer edges, or
+    /// probes whose names no run reported.
+    pub new_edges: Vec<(u16, u16)>,
+    pub picks: u32,
+}
+
+/// What a search found.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub outcomes: Vec<BranchOutcome>,
+    pub corpus: Vec<CorpusEntry>,
+    pub growth: Vec<GrowthPoint>,
+    pub features: usize,
+    pub slots: usize,
+    /// Every probe name a run reported.
+    pub probes: Vec<String>,
+    /// The guests' sanitizer stats, from the run with the most modules.
+    pub sancov: RegionStats,
+}
+
+struct Entry {
+    report: CorpusEntry,
+    /// The virtual time of its last step, and of its run's end.
+    start_ns: u64,
+    end_ns: u64,
+    /// When its run first saw the earliest of its new features.
+    novel_ns: u64,
+    new: Vec<Feature>,
+    buggify_sites: Vec<DrawnSite>,
+}
+
+/// A run to make: its lineage and the entry it forks.
+struct Job {
+    lineage: Vec<LineageStep>,
+    parent: Option<usize>,
+}
+
+/// The state every worker thread shares: the virgin map, the corpus, and
+/// what to run next.
+struct Search<'a> {
+    cfg: &'a SearchConfig,
+    root_ns: u64,
+    rng: u64,
+    salt: u64,
+    started: Instant,
+    dispatched: usize,
+    /// Runs of the first wave, which branch the root.
+    first_wave: usize,
+    virgin: Virgin,
+    /// How many runs set each feature.
+    hits: HashMap<Feature, u32>,
+    corpus: Vec<Entry>,
+    names: BTreeMap<u64, String>,
+    outcomes: Vec<BranchOutcome>,
+    growth: Vec<GrowthPoint>,
+    sancov: RegionStats,
+    failed: bool,
+}
+
+impl<'a> Search<'a> {
+    fn new(cfg: &'a SearchConfig, root_ns: u64, first_wave: usize) -> Search<'a> {
+        Search {
+            cfg,
+            root_ns,
+            rng: cfg.base_seed ^ 0x5257_4755_4944_4544,
+            salt: 0,
+            started: Instant::now(),
+            dispatched: 0,
+            first_wave,
+            virgin: Virgin::default(),
+            hits: HashMap::new(),
+            corpus: Vec::new(),
+            names: BTreeMap::new(),
+            outcomes: Vec::new(),
+            growth: Vec::new(),
+            sancov: RegionStats::default(),
+            failed: false,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `lo..=hi`.
+    fn uniform(&mut self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        lo + self.next_u64() % (hi - lo + 1)
+    }
+
+    fn chance(&mut self, one_in: u64) -> bool {
+        self.next_u64().is_multiple_of(one_in)
+    }
+
+    /// A step at `from_ns` with the next seed and schedule, as the flat
+    /// sweep numbers them.
+    fn fresh_step(&mut self, from_ns: u64) -> LineageStep {
+        self.salt += 1;
+        LineageStep {
+            from_ns,
+            seed: self.cfg.base_seed.wrapping_add(self.salt),
+            schedule: self.salt,
+            buggify: self.cfg.template.buggify_enabled,
+            nemesis: self.cfg.template.nemesis.is_some(),
+            force_buggify: Vec::new(),
+        }
+    }
+
+    fn out_of_budget(&self) -> bool {
+        self.dispatched >= self.cfg.max_branches
+            || (self.failed && self.cfg.stop_on_failure)
+            || self
+                .cfg
+                .time_budget
+                .is_some_and(|b| self.started.elapsed() >= b)
+    }
+
+    fn next_job(&mut self) -> Option<Job> {
+        if self.out_of_budget() {
+            return None;
+        }
+        self.dispatched += 1;
+        if self.cfg.mode == ExploreMode::Flat
+            || self.dispatched <= self.first_wave
+            || self.corpus.is_empty()
+        {
+            let step = self.fresh_step(self.root_ns);
+            return Some(Job {
+                lineage: vec![step],
+                parent: None,
+            });
+        }
+        let parent = self.pick();
+        Some(self.fork(parent))
+    }
+
+    /// An entry, by weight: the rarer the features it found, the more; the
+    /// more often picked already, the less.
+    fn pick(&mut self) -> usize {
+        let weights: Vec<f64> = self
+            .corpus
+            .iter()
+            .map(|e| {
+                let rarity: f64 = e
+                    .new
+                    .iter()
+                    .map(|f| 1.0 / f64::from(self.hits.get(f).copied().unwrap_or(1).max(1)))
+                    .sum();
+                (1.0 + rarity) / (1.0 + f64::from(e.report.picks))
+            })
+            .collect();
+        let total: f64 = weights.iter().sum();
+        let mut at = (self.next_u64() as f64 / u64::MAX as f64) * total;
+        for (i, w) in weights.iter().enumerate() {
+            if at < *w {
+                return i;
+            }
+            at -= w;
+        }
+        weights.len() - 1
+    }
+
+    /// A child of entry `parent`: forked at a virtual time along its run,
+    /// near where it found something new half the time, with a fresh seed
+    /// and schedule and, now and then, BUGGIFY, the nemesis or one drawn
+    /// BUGGIFY site flipped.
+    fn fork(&mut self, parent: usize) -> Job {
+        self.corpus[parent].report.picks += 1;
+        let (start, end, novel) = {
+            let e = &self.corpus[parent];
+            (e.start_ns, e.end_ns.max(e.start_ns), e.novel_ns.clamp(e.start_ns, e.end_ns.max(e.start_ns)))
+        };
+        let at = if self.chance(2) {
+            self.uniform(start, novel)
+        } else {
+            self.uniform(start, end)
+        };
+        let mut lineage = self.corpus[parent].report.lineage.clone();
+        let last = lineage.last().cloned().expect("a corpus entry has a lineage");
+        if at <= last.from_ns {
+            // A sibling: the parent's last step again, reseeded.
+            lineage.pop();
+        }
+        let mut step = self.fresh_step(at.max(last.from_ns));
+        step.buggify = last.buggify;
+        step.nemesis = last.nemesis;
+        if self.cfg.template.buggify_enabled && self.chance(4) {
+            step.buggify = !step.buggify;
+        }
+        if self.cfg.template.nemesis.is_some() && self.chance(4) {
+            step.nemesis = !step.nemesis;
+        }
+        let sites = self.corpus[parent].buggify_sites.clone();
+        if step.buggify && !sites.is_empty() && self.chance(4) {
+            let site = &sites[(self.next_u64() % sites.len() as u64) as usize];
+            step.force_buggify.push((site.hash, !site.active));
+        }
+        lineage.push(step);
+        Job {
+            lineage,
+            parent: Some(parent),
+        }
+    }
+
+    /// The branch a step runs under.
+    fn branch(&self, step: &LineageStep) -> BranchConfig {
+        let mut b = self.cfg.template.clone();
+        b.seed = step.seed;
+        b.schedule = step.schedule;
+        b.buggify_enabled = step.buggify;
+        if !step.nemesis {
+            b.nemesis = None;
+        }
+        b.force_buggify = step.force_buggify.clone();
+        b
+    }
+
+    fn steps(&self, lineage: &[LineageStep]) -> Vec<(u64, BranchConfig)> {
+        lineage.iter().map(|s| (s.from_ns, self.branch(s))).collect()
+    }
+
+    /// Takes a finished run in: its features into the virgin map, and the
+    /// run into the corpus if it set any new one.
+    fn take(&mut self, job: Job, result: RunResult) -> BranchOutcome {
+        let RunResult {
+            mut outcome,
+            coverage,
+        } = result;
+        let at_ms = self.started.elapsed().as_millis() as u64;
+        let branch = self.outcomes.len();
+        let features: Vec<Feature> = coverage.features.iter().map(|(f, _)| *f).collect();
+        for f in &features {
+            *self.hits.entry(*f).or_insert(0) += 1;
+        }
+        for (hash, name) in coverage.names {
+            self.names.entry(hash).or_insert(name);
+        }
+        if coverage.stats.sancov_modules >= self.sancov.sancov_modules {
+            self.sancov = coverage.stats;
+        }
+        let novelty = self.virgin.add(&features);
+        outcome.lineage = job.lineage.clone();
+        outcome.new_features = novelty.features.len();
+        outcome.at_ms = at_ms;
+        if !novelty.is_empty() {
+            let by_slot = slot_names(&self.names);
+            let mut new_probes = BTreeSet::new();
+            let mut new_edges = Vec::new();
+            for &(node, slot) in &novelty.slots {
+                match by_slot.get(&slot) {
+                    Some(names) => new_probes.extend(names.iter().cloned()),
+                    None => new_edges.push((node, slot)),
+                }
+            }
+            let first_seen: HashMap<Feature, u64> = coverage.features.iter().copied().collect();
+            let novel_ns = novelty
+                .features
+                .iter()
+                .filter_map(|f| first_seen.get(f).copied())
+                .min()
+                .unwrap_or(outcome.cluster_ns);
+            let id = self.corpus.len();
+            outcome.corpus_entry = Some(id);
+            self.corpus.push(Entry {
+                report: CorpusEntry {
+                    id,
+                    parent: job.parent,
+                    lineage: job.lineage.clone(),
+                    branch,
+                    found_ms: at_ms,
+                    new_features: novelty.features.len(),
+                    new_probes: new_probes.into_iter().collect(),
+                    new_edges,
+                    picks: 0,
+                },
+                start_ns: job.lineage.last().map_or(self.root_ns, |s| s.from_ns),
+                end_ns: outcome.cluster_ns,
+                novel_ns,
+                new: novelty.features,
+                buggify_sites: coverage.buggify_sites,
+            });
+            self.growth.push(GrowthPoint {
+                at_ms,
+                branches: branch + 1,
+                features: self.virgin.features(),
+                slots: self.virgin.slots(),
+                corpus: self.corpus.len(),
+            });
+        }
+        if !outcome.passed {
+            self.failed = true;
+        }
+        self.outcomes.push(outcome.clone());
+        outcome
+    }
+
+    fn finish(self) -> SearchResult {
+        SearchResult {
+            outcomes: self.outcomes,
+            corpus: self.corpus.into_iter().map(|e| e.report).collect(),
+            growth: self.growth,
+            features: self.virgin.features(),
+            slots: self.virgin.slots(),
+            probes: self.names.into_values().collect::<BTreeSet<_>>().into_iter().collect(),
+            sancov: self.sancov,
+        }
+    }
+}
+
 /// Pool of warm, isolated OS worker processes that each boot a cluster root
-/// once and execute branches via fast in-RAM checkpoint rewind.
+/// once and run lineages from it.
 pub struct ExplorePool {
     workers: Vec<WorkerHandle>,
 }
@@ -720,10 +1042,13 @@ impl ExplorePool {
         self.workers.iter().map(|w| w.boot_ms).sum::<u64>() as f64 / self.workers.len() as f64
     }
 
-    /// Runs `branches` across all warm worker processes via a lock-free work
-    /// queue (zero batch barriers). If `stop_on_passed` is `Some(target)`,
-    /// stops dispatching new branches as soon as a branch returns
-    /// `passed == target`.
+    /// The root checkpoint's cluster virtual time.
+    pub fn root_ns(&self) -> u64 {
+        self.workers.first().map_or(0, |w| w.root_ns)
+    }
+
+    /// Runs `branches`, each a branch of the root, across every worker, and
+    /// stops dispatching once one ends with `passed == stop_on_passed`.
     pub fn run_branches(
         &mut self,
         branches: &[BranchConfig],
@@ -731,39 +1056,31 @@ impl ExplorePool {
         stop_on_passed: Option<bool>,
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<Vec<BranchOutcome>> {
-        if branches.is_empty() {
-            return Ok(Vec::new());
-        }
+        let root_ns = self.root_ns();
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
         let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
-
         let mut outcomes = Vec::with_capacity(branches.len());
         let mut first_err: Option<anyhow::Error> = None;
-
         std::thread::scope(|s| {
-            let next_ref = &next_idx;
-            let stop_ref = &stop_flag;
             for worker in &mut self.workers {
                 let tx = tx.clone();
+                let (next_ref, stop_ref) = (&next_idx, &stop_flag);
                 s.spawn(move || {
-                    loop {
-                        if stop_ref.load(Ordering::Acquire) {
-                            break;
-                        }
+                    while !stop_ref.load(Ordering::Acquire) {
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= branches.len() {
+                        let Some(b) = branches.get(idx) else {
                             break;
-                        }
-                        let res = worker.run_branch_from(0, branches[idx].clone(), timeout_ms);
+                        };
+                        let res = worker
+                            .run(&[(root_ns, b.clone())], None, timeout_ms)
+                            .map(|r| r.outcome);
                         match &res {
                             Ok(o) if stop_on_passed == Some(o.passed) => {
-                                stop_ref.store(true, Ordering::Release);
+                                stop_ref.store(true, Ordering::Release)
                             }
-                            Err(_) => {
-                                stop_ref.store(true, Ordering::Release);
-                            }
+                            Err(_) => stop_ref.store(true, Ordering::Release),
                             _ => {}
                         }
                         if tx.send(res).is_err() {
@@ -773,7 +1090,6 @@ impl ExplorePool {
                 });
             }
             drop(tx);
-
             for msg in rx {
                 match msg {
                     Ok(o) => {
@@ -781,314 +1097,142 @@ impl ExplorePool {
                         outcomes.push(o);
                     }
                     Err(e) => {
-                        first_err.get_or_insert(anyhow!(e));
+                        first_err.get_or_insert(e);
                         stop_flag.store(true, Ordering::Release);
                     }
                 }
             }
         });
-
-        if let Some(err) = first_err {
-            return Err(err);
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(outcomes),
         }
-        Ok(outcomes)
     }
 
-    /// Runs multiverse tree-guided exploration across intermediate virtual-time
-    /// depths `cfg.depth_ns`.
-    ///
-    /// At each depth level:
-    /// 1. Workers materialize candidate frontier checkpoints in parallel from
-    ///    the previous frontier, deduplicating by cluster RAM+step state hash
-    ///    so redundant states are pruned and up to `cfg.frontier_width` novel
-    ///    states advance to the next depth.
-    /// 2. At the deepest frontier, workers materialize each frontier node once
-    ///    in-RAM and fan out `cfg.branch_factor` child branches via sub-ms
-    ///    in-place rewind, preserving full reproducible [`LineageStep`] paths.
-    pub fn run_multiverse(
+    /// Runs a flat or coverage-guided search (see the module's docs) over
+    /// every worker, sharing one virgin map and corpus.
+    pub fn search(
         &mut self,
-        cfg: &MultiverseConfig,
-        wall_timeout: Option<Duration>,
-        stop_on_failure: bool,
+        cfg: &SearchConfig,
         mut on_outcome: impl FnMut(&BranchOutcome),
-    ) -> Result<MultiverseResult> {
-        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
-        let branch_factor = cfg.branch_factor.max(1);
-        let frontier_width = cfg.frontier_width.max(1);
-        let mut depths = cfg.depth_ns.clone();
-        depths.sort_unstable();
-        depths.dedup();
-
-        let make_branch = |base: &BranchConfig, salt: u64| -> BranchConfig {
-            let mut b = base.clone();
-            b.seed = cfg.base_seed.wrapping_add(salt);
-            b.schedule = salt.max(1);
-            b
+    ) -> Result<SearchResult> {
+        let first_wave = self.workers.len();
+        let search = Mutex::new(Search::new(cfg, self.root_ns(), first_wave));
+        let timeout_ms = cfg.wall_timeout.map(|d| d.as_millis() as u64);
+        let sample_ns = match cfg.mode {
+            ExploreMode::Guided => cfg.sample_ns,
+            ExploreMode::Flat => None,
         };
-
-        #[derive(Clone)]
-        struct FrontierNode {
-            prefix_branches: Vec<BranchConfig>,
-            prefix_until_ns: Vec<u64>,
-            lineage: Vec<LineageStep>,
-        }
-
-        let mut frontier: Vec<FrontierNode> = vec![FrontierNode {
-            prefix_branches: Vec::new(),
-            prefix_until_ns: Vec::new(),
-            lineage: Vec::new(),
-        }];
-        let mut seen_states: HashSet<[u8; 32]> = HashSet::new();
-        let mut outcomes: Vec<BranchOutcome> = Vec::new();
-        let mut salt_counter: u64 = 1;
-        let mut total_frontier_cps: usize = 0;
-        let mut hit_failure = false;
-
-        // Expand intermediate depths level-by-level across workers in parallel.
-        for (level_idx, &depth_ns) in depths.iter().enumerate() {
-            if hit_failure && stop_on_failure {
-                break;
-            }
-            if outcomes.len() >= cfg.max_branches {
-                break;
-            }
-            let mut candidates: Vec<(FrontierNode, BranchConfig)> = Vec::new();
-            for node in &frontier {
-                for _ in 0..branch_factor {
-                    let b = make_branch(&cfg.template, salt_counter);
-                    salt_counter += 1;
-                    let mut next_node = node.clone();
-                    next_node.prefix_branches.push(b.clone());
-                    next_node.prefix_until_ns.push(depth_ns);
-                    candidates.push((next_node, b));
-                }
-            }
-
-            let next_idx = AtomicUsize::new(0);
-            let stop_flag = AtomicBool::new(false);
-            let (tx, rx) = mpsc::channel::<Result<(usize, FrontierStepResult)>>();
-            let cand_ref = &candidates;
-            let next_ref = &next_idx;
-            let stop_ref = &stop_flag;
-            let mut first_err: Option<anyhow::Error> = None;
-            let mut next_frontier: Vec<FrontierNode> = Vec::new();
-
-            std::thread::scope(|s| {
-                for worker in &mut self.workers {
-                    let tx = tx.clone();
-                    s.spawn(move || {
-                        loop {
-                            if stop_ref.load(Ordering::Acquire) {
+        let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            for worker in &mut self.workers {
+                let tx = tx.clone();
+                let search = &search;
+                s.spawn(move || {
+                    loop {
+                        let (job, steps) = {
+                            let mut st = search.lock().expect("explore search lock");
+                            let Some(job) = st.next_job() else {
                                 break;
-                            }
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= cand_ref.len() {
-                                break;
-                            }
-                            let (ref node, _) = cand_ref[idx];
-                            let res = worker
-                                .materialize_frontier(
-                                    &node.prefix_branches,
-                                    &node.prefix_until_ns,
-                                    timeout_ms,
-                                )
-                                .map(|r| (idx, r));
-                            if res.is_err() {
-                                stop_ref.store(true, Ordering::Release);
-                            }
-                            if tx.send(res).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-                drop(tx);
-
-                for msg in rx {
-                    match msg {
-                        Ok((idx, step_res)) => {
-                            if let Some(out) = step_res.completed {
-                                if !out.passed {
-                                    hit_failure = true;
-                                    if stop_on_failure {
-                                        stop_flag.store(true, Ordering::Release);
-                                    }
-                                }
-                                on_outcome(&out);
-                                outcomes.push(out);
-                            } else if seen_states.insert(step_res.state_hash)
-                                && next_frontier.len() < frontier_width
-                            {
-                                let (mut node, branch) = candidates[idx].clone();
-                                let from_ns = node
-                                    .lineage
-                                    .last()
-                                    .and_then(|l| l.until_ns)
-                                    .unwrap_or(0);
-                                node.lineage.push(LineageStep {
-                                    from_ns,
-                                    until_ns: Some(depth_ns),
-                                    seed: branch.seed,
-                                    schedule: branch.schedule,
-                                });
-                                next_frontier.push(node);
-                                total_frontier_cps += 1;
-                            }
-                        }
-                        Err(e) => {
-                            first_err.get_or_insert(anyhow!(e));
-                            stop_flag.store(true, Ordering::Release);
-                        }
-                    }
-                }
-            });
-
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-            if next_frontier.is_empty() {
-                frontier.clear();
-                break;
-            }
-            frontier = next_frontier;
-            let _ = level_idx;
-        }
-
-        // Leaf fan-out: assign frontier nodes across workers so each worker
-        // materializes its frontier checkpoint ONCE in-RAM and runs all child
-        // branches from that checkpoint at full sub-ms rewind speed.
-        let remaining = cfg.max_branches.saturating_sub(outcomes.len());
-        if !(hit_failure && stop_on_failure) && !frontier.is_empty() && remaining > 0 {
-            let per_node = remaining.div_ceil(frontier.len()).max(1);
-            let mut leaf_groups: Vec<(FrontierNode, Vec<BranchConfig>)> = Vec::new();
-            let mut budgeted = 0usize;
-            for node in frontier {
-                let take = per_node.min(remaining.saturating_sub(budgeted));
-                if take == 0 {
-                    break;
-                }
-                let mut children = Vec::with_capacity(take);
-                for _ in 0..take {
-                    children.push(make_branch(&cfg.template, salt_counter));
-                    salt_counter += 1;
-                }
-                budgeted += take;
-                leaf_groups.push((node, children));
-            }
-
-            let next_group = AtomicUsize::new(0);
-            let stop_flag = AtomicBool::new(false);
-            let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
-            let groups_ref = &leaf_groups;
-            let next_ref = &next_group;
-            let stop_ref = &stop_flag;
-            let depth_level = depths.len();
-            let mut first_err: Option<anyhow::Error> = None;
-
-            std::thread::scope(|s| {
-                for worker in &mut self.workers {
-                    let tx = tx.clone();
-                    s.spawn(move || {
-                        loop {
-                            if stop_ref.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let gidx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if gidx >= groups_ref.len() {
-                                break;
-                            }
-                            let (ref node, ref children) = groups_ref[gidx];
-                            let cp_idx = if node.prefix_branches.is_empty() {
-                                0usize
-                            } else {
-                                match worker.materialize_frontier(
-                                    &node.prefix_branches,
-                                    &node.prefix_until_ns,
-                                    timeout_ms,
-                                ) {
-                                    Ok(FrontierStepResult {
-                                        cp_index: Some(ci),
-                                        ..
-                                    }) => ci,
-                                    Ok(FrontierStepResult {
-                                        completed: Some(out),
-                                        ..
-                                    }) => {
-                                        if !out.passed && stop_on_failure {
-                                            stop_ref.store(true, Ordering::Release);
-                                        }
-                                        let _ = tx.send(Ok(out));
-                                        continue;
-                                    }
-                                    Ok(_) => continue,
-                                    Err(e) => {
-                                        stop_ref.store(true, Ordering::Release);
-                                        let _ = tx.send(Err(e));
-                                        break;
-                                    }
-                                }
                             };
-                            for child in children {
-                                if stop_ref.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let res = worker
-                                    .run_branch_from(cp_idx, child.clone(), timeout_ms)
-                                    .map(|mut o| {
-                                        o.depth = depth_level;
-                                        let mut full = node.lineage.clone();
-                                        full.extend(o.lineage);
-                                        o.lineage = full;
-                                        o
-                                    });
-                                match &res {
-                                    Ok(o) if !o.passed && stop_on_failure => {
-                                        stop_ref.store(true, Ordering::Release);
-                                    }
-                                    Err(_) => {
-                                        stop_ref.store(true, Ordering::Release);
-                                    }
-                                    _ => {}
-                                }
-                                if tx.send(res).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                }
-                drop(tx);
-
-                for msg in rx {
-                    match msg {
-                        Ok(o) => {
-                            on_outcome(&o);
-                            outcomes.push(o);
-                        }
-                        Err(e) => {
-                            first_err.get_or_insert(anyhow!(e));
-                            stop_flag.store(true, Ordering::Release);
+                            let steps = st.steps(&job.lineage);
+                            (job, steps)
+                        };
+                        let res = worker.run(&steps, sample_ns, timeout_ms).map(|r| {
+                            search.lock().expect("explore search lock").take(job, r)
+                        });
+                        let failed = res.is_err();
+                        if tx.send(res).is_err() || failed {
+                            break;
                         }
                     }
-                }
-            });
-
-            if let Some(err) = first_err {
-                return Err(err);
+                });
             }
+            drop(tx);
+            for msg in rx {
+                match msg {
+                    Ok(o) => on_outcome(&o),
+                    Err(e) => {
+                        let mut st = search.lock().expect("explore search lock");
+                        st.failed = true;
+                        st.dispatched = usize::MAX;
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err {
+            return Err(e);
         }
-
-        Ok(MultiverseResult {
-            outcomes,
-            unique_states: seen_states.len().max(1),
-            tree_depth: depths.len(),
-            frontier_checkpoints: total_frontier_cps,
-        })
+        Ok(search
+            .into_inner()
+            .map_err(|_| anyhow!("explore search lock poisoned"))?
+            .finish())
     }
 }
 
-/// High-level warm multi-process cluster exploration over a [`ClusterSpecFile`],
-/// supporting both flat root branching and multiverse tree-guided exploration.
+/// High-level options for [`explore_cluster_spec`] (shared by CLI
+/// `rewind cluster explore` and gRPC `ClusterService.Explore`).
+#[derive(Clone, Debug)]
+pub struct ExploreSpecOptions {
+    pub mode: ExploreMode,
+    pub warm_ms: u64,
+    pub branches: usize,
+    /// Stop starting runs after this much wall time.
+    pub time_budget: Option<Duration>,
+    /// Coverage sample interval in cluster virtual time (guided mode).
+    pub sample_ms: u64,
+    pub seed: u64,
+    pub jobs: usize,
+    pub epoch: Option<u64>,
+    pub cpu: CpuModel,
+    pub clock: ClockSource,
+    pub mem_mib_override: Option<u64>,
+    pub cores_override: Option<u32>,
+    pub max_virtual_ms_override: Option<u64>,
+    pub nemesis_enabled: bool,
+    pub buggify_enabled: bool,
+    pub jitter_ns: Option<u64>,
+    pub link_overrides: Vec<LinkOverride>,
+    pub disk_faults: Option<DiskFaultConfig>,
+    pub run_all: bool,
+    pub record_failure: bool,
+    pub wall_timeout: Option<Duration>,
+}
+
+/// Structured result returned by [`explore_cluster_spec`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExploreReport {
+    pub name: String,
+    pub mode: String,
+    pub workers: usize,
+    pub warm_ms: u64,
+    pub boot_ms: f64,
+    pub elapsed_ms: u64,
+    pub branches_per_sec: f64,
+    pub total_branches: usize,
+    pub passed: usize,
+    pub failed: usize,
+    /// (node, slot, bucket) features reached, and (node, slot) pairs.
+    pub features: usize,
+    pub slots: usize,
+    pub corpus_size: usize,
+    /// Every probe name a run reported reaching.
+    pub probes: Vec<String>,
+    pub sancov: RegionStats,
+    pub avg_rewind_ms: f64,
+    pub first_failure: Option<BranchOutcome>,
+    /// Milliseconds into the search the first failure ended.
+    pub first_failure_ms: Option<u64>,
+    pub recorded_run_id: Option<String>,
+    pub growth: Vec<GrowthPoint>,
+    pub corpus: Vec<CorpusEntry>,
+    pub outcomes: Vec<BranchOutcome>,
+}
+
+/// Warm multi-process exploration of a [`ClusterSpecFile`], flat or
+/// coverage-guided.
 pub fn explore_cluster_spec(
     home: &Home,
     guest: &Guest,
@@ -1096,7 +1240,7 @@ pub fn explore_cluster_spec(
     spec_dir: &Path,
     spec_source: &str,
     opts: &ExploreSpecOptions,
-    mut on_outcome: impl FnMut(&BranchOutcome),
+    on_outcome: impl FnMut(&BranchOutcome),
 ) -> Result<ExploreReport> {
     let run_opts = ClusterRunOptions {
         seed: opts.seed,
@@ -1123,14 +1267,7 @@ pub fn explore_cluster_spec(
         &run_opts,
     )?;
     let root_until_ns = opts.warm_ms.saturating_mul(1_000_000);
-    let base_cfg = template.materialize_config(
-        opts.seed,
-        0,
-        0..u64::MAX,
-        false,
-        false,
-        false,
-    );
+    let base_cfg = template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
     let branch_nemesis: Option<NemesisConfig> = if opts.nemesis_enabled {
         let mut nem_cfg = template.materialize_config(
             opts.seed,
@@ -1173,63 +1310,32 @@ pub fn explore_cluster_spec(
         buggify_enabled: opts.buggify_enabled,
         link_overrides: opts.link_overrides.clone(),
         disk_faults: opts.disk_faults,
+        force_buggify: Vec::new(),
     };
 
     let workers = opts.jobs.max(1).min(opts.branches.max(1));
     let mut pool = ExplorePool::spawn(&base_cfg, root_until_ns, workers)?;
     let boot_ms = pool.avg_boot_ms();
 
+    let cfg = SearchConfig {
+        mode: opts.mode,
+        max_branches: opts.branches.max(1),
+        time_budget: opts.time_budget,
+        base_seed: opts.seed,
+        template: branch_template,
+        sample_ns: (opts.sample_ms > 0).then(|| opts.sample_ms.saturating_mul(1_000_000)),
+        stop_on_failure: !opts.run_all,
+        wall_timeout: opts.wall_timeout,
+    };
     let started = Instant::now();
-    let (mode, outcomes, unique_states, tree_depth, frontier_checkpoints) =
-        if opts.depth_ms.is_empty() {
-            let branches: Vec<BranchConfig> = (0..opts.branches as u64)
-                .map(|i| {
-                    let mut b = branch_template.clone();
-                    b.seed = opts.seed.wrapping_add(i + 1);
-                    b.schedule = i + 1;
-                    b
-                })
-                .collect();
-            let stop_on = if opts.run_all { None } else { Some(false) };
-            let out = pool.run_branches(&branches, opts.wall_timeout, stop_on, &mut on_outcome)?;
-            let count = out.len();
-            ("warm".to_string(), out, count, 0usize, 0usize)
-        } else {
-            let depth_ns: Vec<u64> = opts
-                .depth_ms
-                .iter()
-                .map(|&ms| ms.saturating_mul(1_000_000))
-                .filter(|&ns| ns > root_until_ns)
-                .collect();
-            let mv_cfg = MultiverseConfig {
-                depth_ns,
-                branch_factor: opts.branch_factor.max(1),
-                frontier_width: opts.frontier.max(1),
-                max_branches: opts.branches.max(1),
-                base_seed: opts.seed,
-                template: branch_template,
-            };
-            let mv = pool.run_multiverse(
-                &mv_cfg,
-                opts.wall_timeout,
-                !opts.run_all,
-                &mut on_outcome,
-            )?;
-            (
-                "multiverse".to_string(),
-                mv.outcomes,
-                mv.unique_states,
-                mv.tree_depth,
-                mv.frontier_checkpoints,
-            )
-        };
+    let found = pool.search(&cfg, on_outcome)?;
     let elapsed = started.elapsed();
+    drop(pool);
 
-    let total_branches = outcomes.len();
-    let passed = outcomes.iter().filter(|o| o.passed).count();
-    let failed = total_branches - passed;
+    let total_branches = found.outcomes.len();
+    let passed = found.outcomes.iter().filter(|o| o.passed).count();
     let avg_rewind_ms = if total_branches > 0 {
-        outcomes.iter().map(|o| o.rewind_us).sum::<u64>() as f64
+        found.outcomes.iter().map(|o| o.rewind_us).sum::<u64>() as f64
             / total_branches as f64
             / 1000.0
     } else {
@@ -1240,35 +1346,37 @@ pub fn explore_cluster_spec(
     } else {
         0.0
     };
-    let first_failure = outcomes.iter().find(|o| !o.passed).cloned();
+    let first_failure = found.outcomes.iter().find(|o| !o.passed).cloned();
 
-    let recorded_run_id = if opts.record_failure
-        && let Some(ref fail) = first_failure
-    {
-        let mut rec_opts = run_opts.clone();
-        rec_opts.seed = fail.seed;
-        rec_opts.schedule = fail.schedule;
-        rec_opts.nemesis_enabled = opts.nemesis_enabled;
-        rec_opts.buggify_enabled = opts.buggify_enabled;
-        rec_opts.fault_window_from_ns = root_until_ns;
-        rec_opts.keyframes = Keyframes::Take;
-        let prep = crate::cluster::prepare_cluster(
-            home,
-            guest,
-            spec,
-            spec_dir,
-            spec_source,
-            &rec_opts,
-        )?;
-        let run = ClusterRun::record(home, &prep, Keyframes::Take, false, opts.wall_timeout)?;
-        Some(run.manifest.id.as_str().to_string())
-    } else {
-        None
+    // Recording replays from boot under one seed and schedule, which is the
+    // failing run itself only when it branched once, at the root; a deeper
+    // lineage is reported, and reproduces under explore's workers.
+    let recorded_run_id = match &first_failure {
+        Some(fail) if opts.record_failure && fail.lineage.len() == 1 => {
+            let mut rec_opts = run_opts.clone();
+            rec_opts.seed = fail.seed;
+            rec_opts.schedule = fail.schedule;
+            rec_opts.nemesis_enabled = opts.nemesis_enabled;
+            rec_opts.buggify_enabled = opts.buggify_enabled;
+            rec_opts.fault_window_from_ns = root_until_ns;
+            rec_opts.keyframes = Keyframes::Take;
+            let prep = crate::cluster::prepare_cluster(
+                home,
+                guest,
+                spec,
+                spec_dir,
+                spec_source,
+                &rec_opts,
+            )?;
+            let run = ClusterRun::record(home, &prep, Keyframes::Take, false, opts.wall_timeout)?;
+            Some(run.manifest.id.as_str().to_string())
+        }
+        _ => None,
     };
 
     Ok(ExploreReport {
         name: spec.name.clone(),
-        mode,
+        mode: opts.mode.as_str().to_string(),
         workers,
         warm_ms: opts.warm_ms,
         boot_ms,
@@ -1276,14 +1384,19 @@ pub fn explore_cluster_spec(
         branches_per_sec,
         total_branches,
         passed,
-        failed,
-        unique_states,
-        tree_depth,
-        frontier_checkpoints,
+        failed: total_branches - passed,
+        features: found.features,
+        slots: found.slots,
+        corpus_size: found.corpus.len(),
+        probes: found.probes,
+        sancov: found.sancov,
         avg_rewind_ms,
+        first_failure_ms: first_failure.as_ref().map(|f| f.at_ms),
         first_failure,
         recorded_run_id,
-        outcomes,
+        growth: found.growth,
+        corpus: found.corpus,
+        outcomes: found.outcomes,
     })
 }
 
@@ -1299,7 +1412,7 @@ mod tests {
             .expect("must reject non-protocol stdout");
         assert!(
             err.to_string().contains("invalid explore worker IPC magic"),
-            "unexpected error: {err}"
+            "{err}"
         );
     }
 
@@ -1314,15 +1427,138 @@ mod tests {
                 boot_ms: 120,
             },
         )
-        .unwrap();
+        .expect("writing a frame");
         let mut slice = buf.as_slice();
-        match read_frame::<_, ExploreResp>(&mut slice).unwrap() {
+        assert!(matches!(
+            read_frame::<_, ExploreResp>(&mut slice).expect("reading a frame"),
             Some(ExploreResp::Ready {
                 root_ns: 50_000_000,
                 root_step: 42,
                 boot_ms: 120,
-            }) => {}
-            _ => panic!("unexpected explore frame"),
+            })
+        ));
+    }
+
+    fn config(mode: ExploreMode) -> SearchConfig {
+        SearchConfig {
+            mode,
+            max_branches: 100,
+            time_budget: None,
+            base_seed: 9,
+            template: BranchConfig {
+                buggify_enabled: true,
+                ..BranchConfig::default()
+            },
+            sample_ns: Some(1_000_000),
+            stop_on_failure: true,
+            wall_timeout: None,
         }
+    }
+
+    fn result(features: &[(Feature, u64)], end_ns: u64) -> RunResult {
+        RunResult {
+            outcome: BranchOutcome {
+                seed: 0,
+                schedule: 0,
+                passed: true,
+                stop: ClusterStop::Completed,
+                cluster_ns: end_ns,
+                cluster_step: 0,
+                wall_ms: 0,
+                rewind_us: 0,
+                pages_rewritten: 0,
+                failure_reasons: Vec::new(),
+                depth: 0,
+                lineage: Vec::new(),
+                features: features.len(),
+                new_features: 0,
+                corpus_entry: None,
+                at_ms: 0,
+            },
+            coverage: RunCoverage {
+                features: features.to_vec(),
+                ..RunCoverage::default()
+            },
+        }
+    }
+
+    fn feature(slot: u16) -> Feature {
+        Feature {
+            node: 0,
+            slot,
+            bucket: 1,
+        }
+    }
+
+    /// The first wave branches the root as a flat sweep does; a run joins
+    /// the corpus only with a feature no run set, and the next runs fork it
+    /// at times along it, after its own fork.
+    #[test]
+    fn guided_search_keeps_novel_runs_and_forks_them() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 50, 1);
+        let first = s.next_job().expect("a first job");
+        assert_eq!(first.parent, None);
+        assert_eq!(
+            first.lineage,
+            [LineageStep {
+                from_ns: 50,
+                seed: 10,
+                schedule: 1,
+                buggify: true,
+                nemesis: false,
+                force_buggify: Vec::new(),
+            }]
+        );
+        let out = s.take(first, result(&[(feature(1), 60), (feature(2), 900)], 1_000));
+        assert_eq!((out.new_features, out.corpus_entry), (2, Some(0)));
+
+        for _ in 0..20 {
+            let job = s.next_job().expect("a job");
+            assert_eq!(job.parent, Some(0));
+            let last = job.lineage.last().expect("a step");
+            assert!((50..=1_000).contains(&last.from_ns), "{last:?}");
+            assert_ne!(last.seed, 10);
+            let again = s.take(job, result(&[(feature(1), 60)], 1_000));
+            assert_eq!(again.corpus_entry, None);
+        }
+        assert_eq!(s.corpus.len(), 1);
+        assert_eq!(s.corpus[0].report.picks, 20);
+        assert_eq!(s.corpus[0].novel_ns, 60);
+    }
+
+    /// A flat sweep numbers seeds and schedules as before, from the root.
+    #[test]
+    fn flat_search_branches_only_the_root() {
+        let cfg = config(ExploreMode::Flat);
+        let mut s = Search::new(&cfg, 50, 1);
+        for i in 1..=5u64 {
+            let job = s.next_job().expect("a job");
+            assert_eq!(job.parent, None);
+            assert_eq!(
+                (job.lineage.len(), job.lineage[0].seed, job.lineage[0].schedule),
+                (1, 9 + i, i)
+            );
+            s.take(job, result(&[(feature(i as u16), 60)], 1_000));
+        }
+        assert_eq!(s.corpus.len(), 5);
+    }
+
+    /// The search stops at its run budget and at its first failure.
+    #[test]
+    fn search_stops_at_budget_and_failure() {
+        let mut cfg = config(ExploreMode::Flat);
+        cfg.max_branches = 3;
+        let mut s = Search::new(&cfg, 0, 1);
+        let jobs: Vec<Job> = std::iter::from_fn(|| s.next_job()).collect();
+        assert_eq!(jobs.len(), 3);
+
+        let cfg = config(ExploreMode::Flat);
+        let mut s = Search::new(&cfg, 0, 1);
+        let job = s.next_job().expect("a job");
+        let mut failing = result(&[], 10);
+        failing.outcome.passed = false;
+        s.take(job, failing);
+        assert!(s.next_job().is_none());
     }
 }

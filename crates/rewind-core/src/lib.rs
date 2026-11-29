@@ -11,6 +11,7 @@ pub mod cluster;
 pub mod cluster_grpc;
 pub mod cluster_session;
 pub mod compare;
+pub mod coverage;
 pub mod cpio;
 pub mod debug;
 pub mod debuginfod_cache;

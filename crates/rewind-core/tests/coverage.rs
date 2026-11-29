@@ -392,3 +392,58 @@ fn sanitizer_edge_counters_land_in_the_map() {
     assert_eq!(cov.stats.sancov_partial, 1);
     assert!(cov.stats.sancov_lost > 0);
 }
+
+/// A branch applied in place where a checkpoint was taken is the branch a
+/// rewind to that checkpoint makes, and a lineage of branches applied in
+/// place along a run goes the same way every time it is run from the root.
+#[test]
+fn a_lineage_branched_in_place_repeats_exactly() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root");
+    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    let home_dir = TempDir::new("home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root.0, &["phases"]);
+    assert_eq!(
+        c.run(&mut Noop, Some(20_000_000), None).expect("run to the root").stop,
+        ClusterStop::Paused
+    );
+    let cp = c.checkpoint().expect("root checkpoint");
+    let b1 = BranchConfig {
+        seed: 11,
+        schedule: 5,
+        ..BranchConfig::default()
+    };
+    let b2 = BranchConfig {
+        seed: 12,
+        schedule: 6,
+        ..BranchConfig::default()
+    };
+
+    c.rewind_with_branch(cp, &b1).expect("branch by rewind");
+    let by_rewind = run_to_end(&mut c);
+    let cov_by_rewind = node_coverage(&c);
+    c.rewind(cp).expect("rewind");
+    c.branch_in_place(&b1).expect("branch in place");
+    let in_place = run_to_end(&mut c);
+    assert_eq!(in_place.nodes, by_rewind.nodes);
+    assert_eq!(in_place.cluster_step, by_rewind.cluster_step);
+    assert_eq!(node_coverage(&c), cov_by_rewind);
+
+    let mut lineage = || {
+        c.rewind(cp).expect("rewind");
+        c.branch_in_place(&b1).expect("first step");
+        assert_eq!(
+            c.run(&mut Noop, Some(150_000_000), None).expect("run to the second step").stop,
+            ClusterStop::Paused
+        );
+        c.branch_in_place(&b2).expect("second step");
+        let out = run_to_end(&mut c);
+        (out.nodes, out.cluster_ns, node_coverage(&c))
+    };
+    let first = lineage();
+    let second = lineage();
+    assert_eq!(first, second);
+}
