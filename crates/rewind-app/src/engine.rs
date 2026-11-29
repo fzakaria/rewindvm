@@ -39,9 +39,6 @@ pub const HOME_ENV: &str = "REWIND_HOME";
 /// Where runs live inside a Rewind home.
 const RUNS_DIR: &str = "runs";
 
-/// Where multi-node clusters live inside a Rewind home.
-const CLUSTERS_DIR: &str = "clusters";
-
 /// The home the engine uses when REWIND_HOME is not set, under the XDG
 /// data directory.
 const DEFAULT_HOME_DIR: &str = "rewind";
@@ -420,57 +417,6 @@ pub trait Engine: Send + Sync {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&str),
     ) -> EngineResult<crate::sweep::Checked>;
-
-    /// Renders a single framebuffer frame (`.bmp` bytes) from `node` in
-    /// `cluster_dir` at virtual timestamp `at_ms` (via `rewind cluster video`).
-    fn cluster_frame(
-        &self,
-        _cluster_dir: &Path,
-        _node: &str,
-        _at_ms: u64,
-        _show_input: bool,
-        _show_timestamp: bool,
-        _cancel: &Cancel,
-    ) -> EngineResult<Vec<u8>> {
-        Err(EngineError::Unanswered {
-            message: "Screen frame rendering requires the desktop rewind engine.".into(),
-        })
-    }
-
-    /// Exports a full screencast (`.mp4`/`.webm`/`.gif`) or single screenshot
-    /// (`.png`/`.bmp`) of `node` in `cluster_dir` to `out_path`.
-    #[allow(clippy::too_many_arguments)]
-    fn cluster_video(
-        &self,
-        _cluster_dir: &Path,
-        _node: &str,
-        _out_path: &Path,
-        _from_ms: Option<u64>,
-        _fps: u32,
-        _show_input: bool,
-        _show_timestamp: bool,
-        _cancel: &Cancel,
-    ) -> EngineResult<()> {
-        Err(EngineError::Unanswered {
-            message: "Video export requires the desktop rewind engine.".into(),
-        })
-    }
-
-    /// Runs a single linear replay pass (`rewind cluster frames`) to build a
-    /// low-res, deduplicated WebP scrub strip under `clusters/<id>/frames/<node>/`.
-    fn cluster_frame_strip(
-        &self,
-        _cluster_dir: &Path,
-        _node: &str,
-        _fps: u32,
-        _max_width: u32,
-        _show_input: bool,
-        _cancel: &Cancel,
-    ) -> EngineResult<()> {
-        Err(EngineError::Unanswered {
-            message: "Frame strip indexing requires the desktop rewind engine.".into(),
-        })
-    }
 }
 
 /// gdb's setting that lets its output scroll the terminal pane rather than
@@ -648,11 +594,9 @@ pub struct CliEngine {
 }
 
 impl CliEngine {
-    /// The `rewind` named by `REWIND_BIN`, or a sibling `rewind` bundled
-    /// beside `rewind-app` (e.g. inside `Rewind.app/Contents/MacOS`), else
-    /// `rewind` on `PATH`.
+    /// The `rewind` on PATH, or the command `REWIND_BIN` names.
     pub fn from_env() -> CliEngine {
-        let program = crate::api_daemon::BundleInfo::discover().rewind_bin;
+        let program = std::env::var_os(PROGRAM_ENV).unwrap_or_else(|| DEFAULT_PROGRAM.into());
         CliEngine::new(program)
     }
 
@@ -1166,154 +1110,6 @@ impl Engine for CliEngine {
             .find_map(|line| serde_json::from_str(line).ok())
             .ok_or_else(|| out.refusal())
     }
-
-    fn cluster_frame(
-        &self,
-        cluster_dir: &Path,
-        node: &str,
-        at_ms: u64,
-        show_input: bool,
-        show_timestamp: bool,
-        cancel: &Cancel,
-    ) -> EngineResult<Vec<u8>> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = cluster_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| EngineError::Failed {
-                command: "rewind cluster video".into(),
-                message: format!("invalid cluster path {}", cluster_dir.display()),
-            })?;
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!(
-            "rewind-app-frame-{}-{seq}-{at_ms}.bmp",
-            std::process::id()
-        ));
-        let mut args: Vec<OsString> = vec![
-            "cluster".into(),
-            "video".into(),
-            id.into(),
-            "--node".into(),
-            node.into(),
-            "--from-ms".into(),
-            at_ms.to_string().into(),
-            "--output".into(),
-            tmp.clone().into(),
-        ];
-        if show_input {
-            args.push("--show-input".into());
-        }
-        if show_timestamp {
-            args.push("--timestamp".into());
-        }
-        let mut noop = |_: &str| {};
-        let res = self.streamed(&args, cancel, &mut noop);
-        let out = match res {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        if !out.status.success() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(out.refusal());
-        }
-        let bytes = std::fs::read(&tmp).map_err(|e| EngineError::Failed {
-            command: self.command_line(&args),
-            message: format!("reading rendered frame {}: {e}", tmp.display()),
-        });
-        let _ = std::fs::remove_file(&tmp);
-        bytes
-    }
-
-    fn cluster_video(
-        &self,
-        cluster_dir: &Path,
-        node: &str,
-        out_path: &Path,
-        from_ms: Option<u64>,
-        fps: u32,
-        show_input: bool,
-        show_timestamp: bool,
-        cancel: &Cancel,
-    ) -> EngineResult<()> {
-        let id = cluster_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| EngineError::Failed {
-                command: "rewind cluster video".into(),
-                message: format!("invalid cluster path {}", cluster_dir.display()),
-            })?;
-        let mut args: Vec<OsString> = vec![
-            "cluster".into(),
-            "video".into(),
-            id.into(),
-            "--node".into(),
-            node.into(),
-            "--fps".into(),
-            fps.to_string().into(),
-            "--output".into(),
-            out_path.into(),
-        ];
-        if let Some(ms) = from_ms {
-            args.push("--from-ms".into());
-            args.push(ms.to_string().into());
-        }
-        if show_input {
-            args.push("--show-input".into());
-        }
-        if show_timestamp {
-            args.push("--timestamp".into());
-        }
-        let mut noop = |_: &str| {};
-        let out = self.streamed(&args, cancel, &mut noop)?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(out.refusal())
-        }
-    }
-
-    fn cluster_frame_strip(
-        &self,
-        cluster_dir: &Path,
-        node: &str,
-        fps: u32,
-        max_width: u32,
-        show_input: bool,
-        cancel: &Cancel,
-    ) -> EngineResult<()> {
-        let id = cluster_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| EngineError::Failed {
-                command: "rewind cluster frames".into(),
-                message: format!("invalid cluster path {}", cluster_dir.display()),
-            })?;
-        let mut args: Vec<OsString> = vec![
-            "cluster".into(),
-            "frames".into(),
-            id.into(),
-            "--node".into(),
-            node.into(),
-            "--fps".into(),
-            fps.to_string().into(),
-            "--max-width".into(),
-            max_width.to_string().into(),
-        ];
-        if !show_input {
-            args.push("--no-input".into());
-        }
-        let mut noop = |_: &str| {};
-        let out = self.streamed(&args, cancel, &mut noop)?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(out.refusal())
-        }
-    }
 }
 
 /// What an engine command printed, and how it exited.
@@ -1469,17 +1265,6 @@ fn locate_run(id: &str, parent: &Path) -> Option<PathBuf> {
 /// is set, else under the default home.
 pub fn runs_dir() -> Option<PathBuf> {
     Some(home_from(|n| std::env::var_os(n))?.join(RUNS_DIR))
-}
-
-/// The directory the engine keeps its multi-node clusters in: under
-/// REWIND_HOME when it is set, else under the default home.
-pub fn clusters_dir() -> Option<PathBuf> {
-    Some(home_from(|n| std::env::var_os(n))?.join(CLUSTERS_DIR))
-}
-
-/// The engine's home directory (`REWIND_HOME`, or `$XDG_DATA_HOME/rewind`).
-pub fn home_dir() -> Option<PathBuf> {
-    home_from(|n| std::env::var_os(n))
 }
 
 /// The variable `name` through `var`, when it names something: one set to

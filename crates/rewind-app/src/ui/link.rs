@@ -167,7 +167,6 @@ impl Scrubber {
         // so there Ctrl+V in the field pastes and the button is left out.
         let paste = (!cfg!(target_family = "wasm")).then(|| {
             button("link-paste", ButtonStyle::Neutral, Availability::Enabled)
-                .aria_label("Paste link")
                 .child("Paste")
                 .on_click(cx.listener(|this, _, window, cx| this.paste_link(window, cx)))
         });
@@ -178,7 +177,6 @@ impl Scrubber {
             .children(paste)
             .child(
                 button("link-cancel", ButtonStyle::Neutral, Availability::Enabled)
-                    .aria_label("Cancel")
                     .child("Cancel")
                     .on_click(
                         cx.listener(|this, _, window, cx| this.close_link_dialog(window, cx)),
@@ -186,7 +184,6 @@ impl Scrubber {
             )
             .child(
                 button("link-open", ButtonStyle::Primary, can_open)
-                    .aria_label("Open link")
                     .child("Open")
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_link(window, cx))),
             );

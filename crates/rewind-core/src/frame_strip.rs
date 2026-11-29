@@ -1,5 +1,5 @@
 //! Pure-Rust low-resolution, content-deduplicated WebP frame strips for
-//! instant 60 fps scrubbing of display-enabled cluster nodes in `rewind-app`.
+//! instant 60 fps scrubbing of display-enabled cluster nodes.
 //!
 //! Layout on disk under `<cluster_dir>/frames/<node>/`:
 //! - `<blake3_hex16>.webp`: unique downscaled frames (typically 480×270,

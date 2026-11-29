@@ -1782,9 +1782,7 @@ impl Scrubber {
         // The ways into the recording at the piece; the playhead is there
         // already.
         let action = |id: &'static str, label: &'static str, style: ButtonStyle| {
-            button(id, style, Availability::Enabled)
-                .aria_label(label)
-                .child(label)
+            button(id, style, Availability::Enabled).child(label)
         };
         card.child(
             div()

@@ -2,8 +2,7 @@
 //! multi-node clusters.
 //!
 //! Kept in `rewind-trace` (with `#![forbid(unsafe_code)]`) so both the VMM
-//! switch (`rewind-vmm`) and the desktop/web viewer (`rewind-app`) share one
-//! exact wire format.
+//! switch (`rewind-vmm`) and trace readers share one exact wire format.
 
 use std::io::{self, BufWriter, Read, Write};
 

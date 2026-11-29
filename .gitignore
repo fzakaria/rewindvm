@@ -7,7 +7,6 @@ recordings/
 *.log
 
 # Build outputs and caches.
-dist/
 result
 result-*
 target/

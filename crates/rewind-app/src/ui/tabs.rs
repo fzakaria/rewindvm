@@ -32,10 +32,6 @@ const CLOSE_PAD: f32 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RightTab {
     AtStep,
-    /// Multi-node cluster overview: synced swimlanes + L2 network/fault stream.
-    Cluster,
-    /// Guest framebuffer (`/dev/fb0`) & paravirtual HID timeline for display nodes.
-    Screen,
     /// The two runs' events side by side, while a run is compared.
     Compare,
     Runs,
@@ -61,8 +57,6 @@ impl RightTab {
             RightTab::Threads => Some(Tab::Threads),
             RightTab::Time => Some(Tab::Time),
             RightTab::AtStep
-            | RightTab::Cluster
-            | RightTab::Screen
             | RightTab::Runs
             | RightTab::File
             | RightTab::FileDiff
@@ -97,12 +91,7 @@ impl Scrubber {
             RightTab::Source => self.source_playhead_moved(cx),
             RightTab::Threads => self.lanes_playhead_moved(cx),
             RightTab::Time => self.ensure_time(cx),
-            RightTab::Screen => self.screen_playhead_moved(cx),
-            RightTab::AtStep
-            | RightTab::Cluster
-            | RightTab::Compare
-            | RightTab::Runs
-            | RightTab::Bookmarks => {}
+            RightTab::AtStep | RightTab::Compare | RightTab::Runs | RightTab::Bookmarks => {}
         }
         cx.notify();
     }
@@ -130,20 +119,14 @@ impl Scrubber {
                 }
                 cx.notify();
             }
-            RightTab::AtStep | RightTab::Cluster | RightTab::Screen | RightTab::Compare => {}
+            RightTab::AtStep | RightTab::Compare => {}
         }
     }
 
-    /// The tabs there are: "At this step" always, and the cluster, screen,
-    /// compare, runs, file and source while they are open.
+    /// The tabs there are: "At this step" always, and the runs, the file
+    /// and the source while they are open.
     fn tabs(&self) -> Vec<RightTab> {
         let mut tabs = vec![RightTab::AtStep];
-        if let Some(cluster) = self.session.as_ref().and_then(|s| s.cluster.as_ref()) {
-            tabs.push(RightTab::Cluster);
-            if cluster.has_display() {
-                tabs.push(RightTab::Screen);
-            }
-        }
         if self.session.as_ref().is_some_and(|s| s.other.is_some()) {
             tabs.push(RightTab::Compare);
         }
@@ -174,11 +157,6 @@ impl Scrubber {
     fn tab_label(&self, tab: RightTab) -> String {
         match tab {
             RightTab::AtStep => "At this step".to_string(),
-            RightTab::Cluster => match self.session.as_ref().and_then(|s| s.cluster.as_ref()) {
-                Some(c) => format!("Cluster \u{b7} {}", c.nodes.len()),
-                None => "Cluster".to_string(),
-            },
-            RightTab::Screen => "Screen".to_string(),
             RightTab::Compare => "Compare".to_string(),
             RightTab::Runs => match &self.runs.family {
                 Some(family) => format!("Runs \u{b7} {}", family.runs.len()),
@@ -221,17 +199,11 @@ impl Scrubber {
             .text_size(px(size::TEXT_SMALL));
         for tab in self.tabs() {
             let chosen = tab == self.right_tab;
-            let closable = !matches!(
-                tab,
-                RightTab::AtStep | RightTab::Cluster | RightTab::Screen | RightTab::Compare
-            );
+            let closable = !matches!(tab, RightTab::AtStep | RightTab::Compare);
             let name = format!("{tab:?}");
-            let label = self.tab_label(tab);
             let mut item = div()
                 .id(SharedString::from(format!("tab-{name}")))
                 .role(Role::Tab)
-                .aria_label(label.clone())
-                .aria_selected(chosen)
                 .flex()
                 .items_center()
                 .gap(px(size::CARD_GAP / 2.0))
@@ -243,13 +215,13 @@ impl Scrubber {
                 .text_color(rgb(if chosen { theme::TEXT } else { theme::MUTED }))
                 .hover(|s| s.text_color(rgb(theme::TEXT)))
                 .on_click(cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)))
-                .child(label.clone());
+                .child(self.tab_label(tab));
             if closable {
                 item = item.child(
                     div()
                         .id(SharedString::from(format!("tab-close-{name}")))
                         .role(Role::Button)
-                        .aria_label(format!("Close {label} tab"))
+                        .aria_label("Close")
                         .p(px(CLOSE_PAD))
                         .rounded(px(size::RADIUS_MENU_ITEM))
                         .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))

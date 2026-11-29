@@ -54,7 +54,6 @@ pub(super) fn waiting_block(
         .child(
             div().flex().child(
                 button(id, ButtonStyle::Neutral, Availability::Enabled)
-                    .aria_label(CANCEL)
                     .child(CANCEL)
                     .on_click(cancel),
             ),

@@ -117,9 +117,6 @@ impl Render for Scrubber {
             .on_action(cx.listener(|this, _: &ToggleThreads, _, cx| this.toggle_lanes(cx)))
             .on_action(cx.listener(|this, _: &ToggleTime, _, cx| this.toggle_time(cx)))
             .on_action(cx.listener(|this, _: &OpenRun, _, cx| this.prompt_open(cx)))
-            .on_action(cx.listener(|this, _: &crate::ui::OpenApiDialog, window, cx| {
-                this.open_api_dialog(window, cx)
-            }))
             .on_action(cx.listener(|this, _: &EnterLicense, window, cx| {
                 this.open_license_dialog(window, cx)
             }))
@@ -136,13 +133,7 @@ impl Render for Scrubber {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
                 this.copy_selection(cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
-            .on_action(cx.listener(|this, _: &rewind_text_input::Copy, _, cx| {
-                this.copy_selection(cx);
-            }))
-            .on_action(cx.listener(|this, _: &rewind_text_input::SelectAll, _, cx| {
-                this.select_all(cx);
-            }));
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)));
 
         // A run on screen, or the empty state asking for one.
         let body: AnyElement = if self.session.is_some() {
@@ -191,9 +182,6 @@ impl Render for Scrubber {
         if let Some(sheet) = self.render_shortcuts(cx) {
             window_root = window_root.child(sheet);
         }
-        if let Some(dialog) = self.render_api_dialog(cx) {
-            window_root = window_root.child(dialog);
-        }
         window_root = window_root.child(self.selection_listener(cx));
 
         // Drawing its own chrome, the window needs a visible edge and
@@ -228,8 +216,6 @@ impl Scrubber {
         let splits = self.splits;
         let wide = splits.right * layout::LOG_FLEX / layout::SIDE_FLEX;
         let chosen = match self.right_tab {
-            RightTab::Cluster => self.render_cluster_tab(cx),
-            RightTab::Screen => self.render_screen_tab(cx),
             RightTab::File => self.render_viewer(cx),
             RightTab::FileDiff => self.render_file_diff(cx),
             RightTab::Source => self.render_source(cx),
@@ -284,7 +270,6 @@ impl Scrubber {
             .child(at_step_column)
             .child(measure(|m| &m.panels, &self.measured));
 
-        let cluster_bar = self.render_cluster_bar(cx);
         // The terminal pane, while a shell or gdb runs, under the panels.
         let terminal = self.render_terminal(window, cx);
         div()
@@ -293,7 +278,6 @@ impl Scrubber {
             .flex_col()
             .size_full()
             .child(header)
-            .children(cluster_bar)
             .child(timeline)
             .child(panels)
             .children(terminal)
@@ -409,8 +393,6 @@ impl Scrubber {
             let open = self.right_tab == RightTab::Runs;
             let toggle = div()
                     .id("runs-toggle")
-                    .role(Role::Button)
-                    .aria_label(format!("Runs ({})", family.runs.len()))
                     .flex_none()
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -478,11 +460,8 @@ impl Scrubber {
         if let Some(stats) = stats {
             right = right.child(stats);
         }
-        // The browser viewer is free to use and has no license or local API.
+        // The browser viewer is free to use and has no license to show.
         if !cfg!(target_family = "wasm") {
-            if let Some(api_pill) = self.render_api_pill(cx) {
-                right = right.child(api_pill);
-            }
             right = right.child(self.render_license_pill(cx));
         }
         right = right.child(self.help_button(cx));
@@ -1151,15 +1130,12 @@ impl Scrubber {
             (forking, _) => Some(forking_note(forking)),
         };
         let fork = button("fork", ButtonStyle::Primary, Availability::Enabled)
-            .aria_label(label.clone())
             .rounded_r(px(0.0))
             .child(fork_icon)
             .child(label)
             .when_some(note, |b, note| b.tooltip(tooltip(note)))
             .on_click(cx.listener(|this, _, _, cx| this.act_here(cx)));
         let chooser = button("fork-menu", ButtonStyle::Primary, Availability::Enabled)
-            .aria_label("Choose action at playhead")
-            .aria_expanded(self.here_menu.is_some())
             .rounded_l(px(0.0))
             .px(px(size::CONTROL_GAP))
             .border_l_1()
@@ -1252,15 +1228,8 @@ impl Scrubber {
         }
 
         let console_on = filter == LogFilter::WithConsole;
-        let console_label = if console_on {
-            "kernel console: on"
-        } else {
-            "kernel console: off"
-        };
         let toggle = div()
             .id("console-toggle")
-            .role(Role::Button)
-            .aria_label(console_label)
             .cursor_pointer()
             .text_color(rgb(if console_on {
                 theme::AMBER
@@ -1268,7 +1237,11 @@ impl Scrubber {
                 theme::MUTED
             }))
             .hover(|s| s.text_color(rgb(theme::TEXT)))
-            .child(console_label)
+            .child(if console_on {
+                "kernel console: on"
+            } else {
+                "kernel console: off"
+            })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_console(cx)));
 
         let step_width = self.step_column_width();
@@ -1700,7 +1673,6 @@ impl Scrubber {
                             div()
                                 .id("show-event-file")
                                 .role(Role::Button)
-                                .aria_label(label.clone())
                                 .cursor_pointer()
                                 .text_color(rgb(theme::AMBER))
                                 .hover(|s| s.text_color(rgb(theme::AMBER_HI)))
@@ -1794,7 +1766,6 @@ impl Scrubber {
         // Inspect: engine actions at the playhead.
         let inspect = |id: &'static str, label: String, availability: Availability| {
             button(id, ButtonStyle::Neutral, availability)
-                .aria_label(label.clone())
                 .flex_1()
                 .min_w_0()
                 .h(px(size::INSPECT_BUTTON_HEIGHT))
@@ -2019,7 +1990,6 @@ impl Scrubber {
                     style,
                     Availability::Enabled,
                 )
-                .aria_label(action.label())
                 .h(px(size::NOTICE_BUTTON_HEIGHT))
                 .child(action.label())
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2039,11 +2009,9 @@ impl Scrubber {
                 .to_string(),
         };
         let open_file = button("open-file", ButtonStyle::Neutral, Availability::Enabled)
-            .aria_label("Open recording")
             .child("Open\u{2026}")
             .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx)));
         let open_link = button("open-link", ButtonStyle::Neutral, Availability::Enabled)
-            .aria_label("Open link")
             .child("Open link")
             .on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx)));
 
@@ -2085,9 +2053,6 @@ impl Scrubber {
                     .child(open_file)
                     .child(open_link),
             )
-            .when(!self.recent_clusters.is_empty(), |d| {
-                d.child(self.render_recent_clusters(cx))
-            })
             .when(!self.recent.is_empty(), |d| d.child(self.render_recent(cx)));
 
         // The browser viewer lists the examples beside it; the desktop app
@@ -2206,142 +2171,6 @@ impl Scrubber {
 }
 
 impl Scrubber {
-    /// Recorded multi-node clusters under `$REWIND_HOME/clusters/`, newest
-    /// first. When clusters are present, this card holds the shared filter
-    /// input (so `recent_filter` is never mounted twice in one frame).
-    fn render_recent_clusters(&self, cx: &mut Context<Self>) -> Div {
-        let now = crate::clock::now();
-        let query = self.recent_filter.read(cx).text().to_string();
-        let shown: Vec<(usize, &crate::cluster::ClusterEntry)> = self
-            .recent_clusters
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.matches(&query))
-            .collect();
-        let filter = div()
-            .p(px(size::NOTICE_PAD / 2.0))
-            .rounded(px(size::RADIUS_BUTTON))
-            .bg(rgb(theme::BG))
-            .border_1()
-            .border_color(rgb(theme::LINE_2))
-            .text_color(rgb(theme::TEXT))
-            .child(self.recent_filter.clone());
-        let count = match (shown.len(), self.recent_clusters.len()) {
-            (n, all) if n == all => format!("{all} clusters"),
-            (n, all) => format!("{n} of {all} clusters"),
-        };
-        let mut rows = div()
-            .id("recent-cluster-rows")
-            .flex()
-            .flex_col()
-            .max_h(px(size::RECENT_MAX_HEIGHT))
-            .overflow_y_scroll();
-        for (i, entry) in shown {
-            let (headline, failed) = entry.headline();
-            let tone = if failed {
-                PillTone::Failed
-            } else {
-                PillTone::Passed
-            };
-            let when = now
-                .duration_since(entry.modified)
-                .map(crate::describe::ago)
-                .unwrap_or_default();
-            let detail = format!(
-                "{} nodes \u{b7} {} \u{b7} {} faults \u{b7} {} tx",
-                entry.node_count,
-                crate::cluster::format_virtual_ns(entry.virtual_ns),
-                entry.fault_count,
-                thousands(entry.tx_frames),
-            );
-            let aria_cluster = format!("Open cluster {} ({headline})", entry.name);
-            rows = rows.child(
-                div()
-                    .id(SharedString::from(format!("recent-cluster-{i}")))
-                    .role(Role::Button)
-                    .aria_label(aria_cluster)
-                    .flex()
-                    .items_center()
-                    .gap(px(size::CONTROL_GAP))
-                    .px(px(size::RECENT_ROW_PAD_X))
-                    .py(px(size::RECENT_ROW_PAD_Y))
-                    .rounded(px(size::RADIUS_CARD))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::RAISED_HOVER)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(size::RECENT_ENDING_WIDTH))
-                            .child(pill(headline, tone, &self.fonts)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_family(self.fonts.mono.clone())
-                            .text_size(px(size::TEXT_SMALL))
-                            .text_color(rgb(theme::MUTED))
-                            .child(short_id(&entry.id)),
-                    )
-                    .when(entry.has_display, |d| {
-                        d.child(pill("GUI", PillTone::Compared, &self.fonts))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_grow(layout::FILL)
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(theme::SOFT))
-                                    .child(entry.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(px(size::TEXT_SMALL))
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(detail),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(size::TEXT_SMALL))
-                            .text_color(rgb(theme::MUTED))
-                            .child(when),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(entry) = this.recent_clusters.get(i) else {
-                            return;
-                        };
-                        this.open(entry.dir.clone(), None, cx);
-                    })),
-            );
-        }
-        card(theme::PANEL, theme::LINE)
-            .w(px(size::RECENT_WIDTH))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(card_title(theme::AMBER_PALE).child("Recent clusters"))
-                    .child(
-                        div()
-                            .text_size(px(size::TEXT_SMALL))
-                            .text_color(rgb(theme::MUTED))
-                            .child(count),
-                    ),
-            )
-            .child(filter)
-            .child(rows)
-    }
-
     /// The families of runs, the one changed last first, one row each
     /// however many forks they hold: how many failed, or else the base
     /// run's ending, its id and title, how many runs and how they ended,
@@ -2359,16 +2188,14 @@ impl Scrubber {
             .enumerate()
             .filter(|(_, f)| f.matches(&query))
             .collect();
-        let filter = self.recent_clusters.is_empty().then(|| {
-            div()
-                .p(px(size::NOTICE_PAD / 2.0))
-                .rounded(px(size::RADIUS_BUTTON))
-                .bg(rgb(theme::BG))
-                .border_1()
-                .border_color(rgb(theme::LINE_2))
-                .text_color(rgb(theme::TEXT))
-                .child(self.recent_filter.clone())
-        });
+        let filter = div()
+            .p(px(size::NOTICE_PAD / 2.0))
+            .rounded(px(size::RADIUS_BUTTON))
+            .bg(rgb(theme::BG))
+            .border_1()
+            .border_color(rgb(theme::LINE_2))
+            .text_color(rgb(theme::TEXT))
+            .child(self.recent_filter.clone());
         let count = match (shown.len(), self.recent.len()) {
             (n, all) if n == all => format!("{all} builds"),
             (n, all) => format!("{n} of {all} builds"),
@@ -2392,12 +2219,9 @@ impl Scrubber {
                 .map(crate::describe::ago)
                 .unwrap_or_default();
             let summary = (family.runs.len() > 1).then(|| family.summary());
-            let aria_run = format!("Open run {} ({headline})", base.title);
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("recent-{i}")))
-                    .role(Role::Button)
-                    .aria_label(aria_run)
                     .flex()
                     .items_center()
                     .gap(px(size::CONTROL_GAP))
@@ -2477,7 +2301,7 @@ impl Scrubber {
                             .child(count),
                     ),
             )
-            .children(filter)
+            .child(filter)
             .child(rows)
     }
 

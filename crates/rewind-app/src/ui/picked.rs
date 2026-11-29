@@ -222,7 +222,6 @@ impl Scrubber {
         };
         let action = |id: &'static str, label: &'static str, note: &'static str| {
             button(id, ButtonStyle::Neutral, availability)
-                .aria_label(label)
                 .flex_1()
                 .min_w_0()
                 .child(div().truncate().child(label))
