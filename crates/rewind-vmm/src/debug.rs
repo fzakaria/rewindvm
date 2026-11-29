@@ -1466,6 +1466,14 @@ impl Machine {
             let mut chunk = data[done..done + n].to_vec();
             self.int3s.write_through(physical, &mut chunk);
             self.dev.ram.write(physical, &chunk)?;
+            if !chunk.is_empty() && self.dirty_log == crate::DirtyLog::On {
+                let first_page = (physical as usize) / crate::layout::PAGE_SIZE;
+                let last_page = ((physical as usize) + chunk.len() - 1) / crate::layout::PAGE_SIZE;
+                for p in first_page..=last_page {
+                    self.dev.monitor_dirty_pages.push(p);
+                    self.checkpoints.since.insert(p as u32);
+                }
+            }
             done += n;
         }
         Ok(())

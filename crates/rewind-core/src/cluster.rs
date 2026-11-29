@@ -56,7 +56,8 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 
 /// Magic header for `.ckf` cluster keyframe files.
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
-const CKF_VERSION: u32 = 3;
+const CKF_VERSION_V3: u32 = 3;
+const CKF_VERSION: u32 = 4;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -131,8 +132,39 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes.
+/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes (supports v4 and diskless v3).
 pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
+    decode_keyframe_inner(bytes, None)
+}
+
+/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes, migrating any legacy v3
+/// inline disk blocks into `store` when present.
+pub(crate) fn decode_keyframe_with_store(
+    bytes: &[u8],
+    store: &mut Store,
+) -> Result<ClusterKeyframe> {
+    decode_keyframe_inner(bytes, Some(store))
+}
+
+/// Deserializes a bincode payload and requires complete consumption of `slice`
+/// so a damaged length prefix (such as a zeroed node count) never silently
+/// drops trailing nodes or references (#1135).
+pub(crate) fn bincode_deserialize_exact<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T> {
+    let mut cur = slice;
+    let val: T = bincode::deserialize_from(&mut cur)?;
+    if !cur.is_empty() {
+        bail!(
+            "corrupt bincode payload: {} unexpected trailing byte(s)",
+            cur.len()
+        );
+    }
+    Ok(val)
+}
+
+fn decode_keyframe_inner(
+    bytes: &[u8],
+    store: Option<&mut Store>,
+) -> Result<ClusterKeyframe> {
     let header_len = CKF_MAGIC.len() + 4;
     if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
         bail!("not a valid cluster keyframe file");
@@ -142,10 +174,377 @@ pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
             .try_into()
             .expect("four bytes"),
     );
-    if version != CKF_VERSION {
-        bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})");
+    match version {
+        CKF_VERSION => bincode_deserialize_exact(&bytes[header_len..]),
+        CKF_VERSION_V3 => {
+            let legacy: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
+            convert_v3_keyframe(legacy, store)
+        }
+        _ => bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})"),
     }
-    Ok(bincode::deserialize(&bytes[header_len..])?)
+}
+
+/// Legacy v3 `DiskStats` layout (without `backing_file_bytes`) for decoding
+/// pre-v4 `.ckf` and saved snapshot files.
+#[derive(serde::Deserialize)]
+struct LegacyDiskStatsV3 {
+    capacity_bytes: u64,
+    reads: u64,
+    writes: u64,
+    fua_writes: u64,
+    flushes: u64,
+    bytes_read: u64,
+    bytes_written: u64,
+    committed_blocks: u64,
+    dirty_sectors: u64,
+    dirty_dropped_on_crash: u64,
+    power_losses: u64,
+    partial_flushed_on_crash: u64,
+    torn_sectors_on_crash: u64,
+    io_errors_injected: u64,
+    total_delay_ns: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyDiskSnapshotV3 {
+    capacity_bytes: u64,
+    committed: Vec<(u64, Vec<u8>)>,
+    dirty: Vec<(u64, Vec<u8>)>,
+    stats: LegacyDiskStatsV3,
+    faults: rewind_vmm::disk::DiskFaultConfig,
+    rng_state: u64,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LegacyClusterNodeKeyframeV3 {
+    pub(crate) keyframe: Option<rewind_vmm::snapshot::Keyframe>,
+    idle: bool,
+    net_rx_pending: bool,
+    cluster_ns: u64,
+    boot_cluster_ns: u64,
+    local_base_ns: u64,
+    boot_count: u32,
+    step_base: u64,
+    exited: bool,
+    paused: bool,
+    clock_drift_ppm: Option<i32>,
+    reset_switches_next: bool,
+    reset_io_next: bool,
+    disk: Option<LegacyDiskSnapshotV3>,
+    pending_rx: Vec<rewind_vmm::net::InFlightFrame>,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LegacyClusterKeyframeV3 {
+    cluster_step: u64,
+    cluster_ns: u64,
+    parent: Option<u64>,
+    switch: rewind_vmm::net::NetSwitchState,
+    pub(crate) nodes: Vec<LegacyClusterNodeKeyframeV3>,
+}
+
+pub(crate) fn convert_v3_keyframe(
+    legacy: LegacyClusterKeyframeV3,
+    mut store: Option<&mut Store>,
+) -> Result<ClusterKeyframe> {
+    let mut nodes = Vec::with_capacity(legacy.nodes.len());
+    let mut wrote_pages = false;
+    for ln in legacy.nodes {
+        let disk = match ln.disk {
+            None => None,
+            Some(ld) => {
+                let cap_blocks = ld
+                    .capacity_bytes
+                    .div_ceil(rewind_vmm::disk::BLOCK_SIZE as u64);
+                let cap_sectors = ld
+                    .capacity_bytes
+                    .div_ceil(rewind_vmm::disk::SECTOR_SIZE as u64);
+                let mut committed_hashes = Vec::with_capacity(ld.committed.len());
+                for (blk_idx, bytes) in ld.committed {
+                    if bytes.len() != rewind_vmm::disk::BLOCK_SIZE {
+                        bail!(
+                            "v3 disk snapshot committed block {blk_idx} has invalid length {} (expected {})",
+                            bytes.len(),
+                            rewind_vmm::disk::BLOCK_SIZE
+                        );
+                    }
+                    if blk_idx >= cap_blocks {
+                        bail!(
+                            "v3 disk snapshot committed block {blk_idx} exceeds capacity ({cap_blocks} blocks)"
+                        );
+                    }
+                    if bytes.iter().all(|&b| b == 0) {
+                        committed_hashes.push((blk_idx, rewind_vmm::snapshot::ZERO_PAGE));
+                    } else {
+                        let s = store.as_deref_mut().context(
+                            "migrating v3 inline disk blocks requires an open page store",
+                        )?;
+                        let h = s.put(&bytes)?;
+                        wrote_pages = true;
+                        committed_hashes.push((blk_idx, h));
+                    }
+                }
+                committed_hashes.sort_unstable_by_key(|&(blk, _)| blk);
+
+                // In v3, `dirty` stored `(sector_idx, 512B)` entries; coalesce by 4 KiB block.
+                let mut dirty_blocks: BTreeMap<u64, (u8, [u8; rewind_vmm::disk::BLOCK_SIZE])> =
+                    BTreeMap::new();
+                for (sec_idx, sec_bytes) in ld.dirty {
+                    if sec_bytes.len() != rewind_vmm::disk::SECTOR_SIZE {
+                        bail!(
+                            "v3 disk snapshot dirty sector {sec_idx} has invalid length {} (expected {})",
+                            sec_bytes.len(),
+                            rewind_vmm::disk::SECTOR_SIZE
+                        );
+                    }
+                    if sec_idx >= cap_sectors {
+                        bail!(
+                            "v3 disk snapshot dirty sector {sec_idx} exceeds capacity ({cap_sectors} sectors)"
+                        );
+                    }
+                    let blk_idx = sec_idx / 8;
+                    let sub = (sec_idx % 8) as usize;
+                    let entry = dirty_blocks
+                        .entry(blk_idx)
+                        .or_insert_with(|| (0, [0u8; rewind_vmm::disk::BLOCK_SIZE]));
+                    entry.0 |= 1u8 << sub;
+                    let off = sub * rewind_vmm::disk::SECTOR_SIZE;
+                    entry.1[off..off + rewind_vmm::disk::SECTOR_SIZE].copy_from_slice(&sec_bytes);
+                }
+                let mut dirty_hashes = Vec::with_capacity(dirty_blocks.len());
+                for (blk_idx, (mask, block)) in dirty_blocks {
+                    if mask == 0xFF && block.iter().all(|&b| b == 0) {
+                        dirty_hashes.push((blk_idx, 0xFF, rewind_vmm::snapshot::ZERO_PAGE));
+                    } else {
+                        let s = store.as_deref_mut().context(
+                            "migrating v3 inline dirty disk blocks requires an open page store",
+                        )?;
+                        let h = s.put(&block)?;
+                        wrote_pages = true;
+                        dirty_hashes.push((blk_idx, mask, h));
+                    }
+                }
+                Some(rewind_vmm::disk::DiskSnapshot {
+                    capacity_bytes: ld.capacity_bytes,
+                    base_image: None,
+                    base_image_hash: None,
+                    committed_hashes,
+                    dirty_hashes,
+                    stats: rewind_vmm::disk::DiskStats {
+                        capacity_bytes: ld.stats.capacity_bytes,
+                        reads: ld.stats.reads,
+                        writes: ld.stats.writes,
+                        fua_writes: ld.stats.fua_writes,
+                        flushes: ld.stats.flushes,
+                        bytes_read: ld.stats.bytes_read,
+                        bytes_written: ld.stats.bytes_written,
+                        committed_blocks: ld.stats.committed_blocks,
+                        dirty_sectors: ld.stats.dirty_sectors,
+                        dirty_dropped_on_crash: ld.stats.dirty_dropped_on_crash,
+                        power_losses: ld.stats.power_losses,
+                        partial_flushed_on_crash: ld.stats.partial_flushed_on_crash,
+                        torn_sectors_on_crash: ld.stats.torn_sectors_on_crash,
+                        io_errors_injected: ld.stats.io_errors_injected,
+                        total_delay_ns: ld.stats.total_delay_ns,
+                        backing_file_bytes: 0,
+                    },
+                    faults: ld.faults,
+                    rng_state: ld.rng_state,
+                })
+            }
+        };
+        nodes.push(rewind_vmm::cluster::ClusterNodeKeyframe {
+            keyframe: ln.keyframe,
+            idle: ln.idle,
+            net_rx_pending: ln.net_rx_pending,
+            cluster_ns: ln.cluster_ns,
+            boot_cluster_ns: ln.boot_cluster_ns,
+            local_base_ns: ln.local_base_ns,
+            boot_count: ln.boot_count,
+            step_base: ln.step_base,
+            exited: ln.exited,
+            paused: ln.paused,
+            clock_drift_ppm: ln.clock_drift_ppm,
+            reset_switches_next: ln.reset_switches_next,
+            reset_io_next: ln.reset_io_next,
+            disk,
+            pending_rx: ln.pending_rx,
+        });
+    }
+    if wrote_pages
+        && let Some(s) = store
+    {
+        s.sync()?;
+    }
+    Ok(ClusterKeyframe {
+        cluster_step: legacy.cluster_step,
+        cluster_ns: legacy.cluster_ns,
+        parent: legacy.parent,
+        switch: legacy.switch,
+        nodes,
+    })
+}
+
+/// Single authoritative validator for the `(disk_image, disk_image_hash)` pair
+/// in a cluster node manifest, shared by GC and restore (#1134, #1161).
+///
+/// Older manifests that omit both fields are valid (`Ok(None)`). Any partial
+/// pair (only `disk_image` or only `disk_image_hash`) or malformed hex digest
+/// fails closed.
+pub(crate) fn validate_manifest_disk_image_pair<'a>(
+    node_label: &str,
+    disk_image: Option<&'a Path>,
+    disk_image_hash: Option<&'a str>,
+) -> Result<Option<(&'a Path, [u8; 32])>> {
+    match (disk_image, disk_image_hash) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => bail!(
+            "cluster node {node_label} manifest has `disk_image_hash` without `disk_image`"
+        ),
+        (Some(_), None) => bail!(
+            "cluster node {node_label} manifest has `disk_image` without `disk_image_hash`"
+        ),
+        (Some(img), Some(hex)) => {
+            let parsed = blake3::Hash::from_hex(hex).with_context(|| {
+                format!("invalid recorded disk_image_hash {hex:?} for node {node_label}")
+            })?;
+            Ok(Some((img, *parsed.as_bytes())))
+        }
+    }
+}
+
+/// Single authoritative extractor for image paths (`spec.image` and
+/// `disk_image`) named by a cluster manifest JSON blob (recorded `cluster.json`
+/// or embedded inside an exported snapshot). Fails closed if `nodes` is missing
+/// or the JSON is malformed.
+pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct MinNode {
+        #[serde(default)]
+        name: Option<String>,
+        spec: serde_json::Map<String, serde_json::Value>,
+        #[serde(default)]
+        disk_image: Option<PathBuf>,
+        #[serde(default)]
+        disk_image_hash: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct MinManifest {
+        nodes: Vec<MinNode>,
+    }
+    let manifest: MinManifest = serde_json::from_slice(bytes)?;
+    let mut images = Vec::new();
+    for (idx, node) in manifest.nodes.into_iter().enumerate() {
+        let label = node
+            .name
+            .as_deref()
+            .map(|n| format!("{n:?}"))
+            .unwrap_or_else(|| format!("#{idx}"));
+        let image_val = node
+            .spec
+            .get("image")
+            .context("cluster node spec is missing required `image` field")?;
+        if let Some(img) = serde_json::from_value::<Option<PathBuf>>(image_val.clone())
+            .context("decoding cluster node `spec.image`")?
+        {
+            images.push(img);
+        }
+        if let Some((disk_img, _)) = validate_manifest_disk_image_pair(
+            &label,
+            node.disk_image.as_deref(),
+            node.disk_image_hash.as_deref(),
+        )? {
+            images.push(disk_img.to_path_buf());
+        }
+    }
+    Ok(images)
+}
+
+/// Collects every non-zero content-addressed page hash (guest RAM and disk
+/// blocks) and `disk.base_image` path referenced by a v4 [`ClusterKeyframe`],
+/// enforcing the same `(base_image, base_image_hash)` pair invariant as
+/// [`rewind_vmm::disk::VirtualDisk::from_snapshot`] (#1207).
+pub(crate) fn collect_keyframe_live_assets(
+    ckf: &ClusterKeyframe,
+    hashes: &mut Vec<[u8; 32]>,
+    images: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for node in &ckf.nodes {
+        if let Some(kf) = &node.keyframe {
+            hashes.extend(
+                kf.pages
+                    .iter()
+                    .map(|&(_, h)| h)
+                    .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
+            );
+        }
+        if let Some(disk) = &node.disk {
+            match (&disk.base_image, disk.base_image_hash) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    bail!("cluster keyframe disk snapshot has `base_image` without `base_image_hash`");
+                }
+                (None, Some(_)) => {
+                    bail!("cluster keyframe disk snapshot has `base_image_hash` without `base_image`");
+                }
+                (Some(base), Some(_)) => {
+                    images.push(base.clone());
+                }
+            }
+            hashes.extend(disk.referenced_hashes());
+        }
+    }
+    Ok(())
+}
+
+/// Collects every non-zero guest RAM page hash referenced by a legacy v3
+/// [`LegacyClusterKeyframeV3`] (v3 disk blocks were stored inline).
+pub(crate) fn collect_v3_keyframe_live_assets(
+    ckf: &LegacyClusterKeyframeV3,
+    hashes: &mut Vec<[u8; 32]>,
+) {
+    for node in &ckf.nodes {
+        if let Some(kf) = &node.keyframe {
+            hashes.extend(
+                kf.pages
+                    .iter()
+                    .map(|&(_, h)| h)
+                    .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
+            );
+        }
+    }
+}
+
+/// Extracts every non-zero content-addressed page hash (guest RAM and disk
+/// blocks) and every `disk.base_image` path referenced by a `.ckf` file,
+/// supporting both v4 and legacy v3 keyframes so `rewind gc` never sweeps pages
+/// or base images belonging to recorded clusters.
+pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+    let header_len = CKF_MAGIC.len() + 4;
+    if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
+        bail!("not a valid cluster keyframe file");
+    }
+    let version = u32::from_le_bytes(
+        bytes[CKF_MAGIC.len()..header_len]
+            .try_into()
+            .expect("four bytes"),
+    );
+    let mut hashes = Vec::new();
+    let mut images = Vec::new();
+    match version {
+        CKF_VERSION => {
+            let ckf: ClusterKeyframe = bincode_deserialize_exact(&bytes[header_len..])?;
+            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
+        }
+        CKF_VERSION_V3 => {
+            let ckf: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
+            collect_v3_keyframe_live_assets(&ckf, &mut hashes);
+        }
+        other => {
+            bail!("cluster keyframe version {other} is not supported (expected {CKF_VERSION})");
+        }
+    }
+    Ok((hashes, images))
 }
 
 /// Prepared, deterministic cluster ready to boot and execute.
@@ -892,9 +1291,43 @@ pub fn prepare_cluster(
                 gateway: None,
                 hosts: hosts.clone(),
             }),
-            disk_mount: n
-                .disk_mib
-                .map(|_| n.disk_mount.clone().unwrap_or_else(|| "/data".into())),
+            disk_mount: if n.disk_mib.is_some() || n.disk_image.is_some() {
+                match n.disk_mount.as_deref() {
+                    Some("") => None,
+                    Some(m) => Some(m.to_string()),
+                    None => Some("/data".into()),
+                }
+            } else {
+                None
+            },
+        };
+
+        let (resolved_disk_image, disk_image_hash_bytes, disk_image_hash) = match &n.disk_image {
+            Some(raw) => {
+                let path = if raw.is_absolute() {
+                    raw.clone()
+                } else {
+                    spec_dir.join(raw)
+                };
+                if !path.is_file() {
+                    bail!(
+                        "node {:?} disk_image {} does not exist or is not a regular file",
+                        n.name,
+                        path.display()
+                    );
+                }
+                let canonical = fs::canonicalize(&path).with_context(|| {
+                    format!(
+                        "canonicalizing node {:?} disk_image {}",
+                        n.name,
+                        path.display()
+                    )
+                })?;
+                let hash = rewind_vmm::disk::hash_file(&canonical)?;
+                let hex = blake3::Hash::from(hash).to_hex().to_string();
+                (Some(canonical), Some(hash), Some(hex))
+            }
+            None => (None, None, None),
         };
 
         let node_seed = mix64(opts.seed ^ (idx as u64).wrapping_add(1));
@@ -938,6 +1371,9 @@ pub fn prepare_cluster(
             None
         };
         cfg.disk_mib = n.disk_mib;
+        cfg.disk_image = resolved_disk_image.clone();
+        cfg.disk_image_hash = disk_image_hash_bytes;
+        cfg.disk_dir = Some(home.disks());
         cfg.nested_kvm = n.nested_kvm;
 
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
@@ -955,6 +1391,8 @@ pub fn prepare_cluster(
             display_width: n.display_width,
             display_height: n.display_height,
             disk_mib: n.disk_mib,
+            disk_image: resolved_disk_image,
+            disk_image_hash,
             disk_mount: n.disk_mount.clone(),
             nested_kvm: n.nested_kvm,
             spec,
@@ -1049,9 +1487,17 @@ pub(crate) fn compute_cluster_id(
                     .to_le_bytes(),
             );
         }
-        if let Some(mib) = n.disk_mib {
+        if n.disk_mib.is_some() || n.disk_image.is_some() {
             hasher.update(b"disk");
-            hasher.update(&mib.to_le_bytes());
+            if let Some(mib) = n.disk_mib {
+                hasher.update(&mib.to_le_bytes());
+            }
+            if let Some(img) = &n.disk_image {
+                hasher.update(img.to_string_lossy().as_bytes());
+            }
+            if let Some(h) = &n.disk_image_hash {
+                hasher.update(h.as_bytes());
+            }
             if let Some(m) = &n.disk_mount {
                 hasher.update(m.as_bytes());
             }
@@ -1068,8 +1514,35 @@ pub(crate) fn compute_cluster_id(
     RunId::of_hash(&hex).expect("BLAKE3 hex is longer than RunId")
 }
 
+/// Verifies that a node's base `disk_image` still matches its recorded BLAKE3
+/// digest and returns the parsed 32-byte digest so `VirtualDisk::open` also
+/// validates the exact open file descriptor attached to the guest.
+fn verify_and_parse_disk_image_hash(
+    node_name: &str,
+    disk_image: Option<&Path>,
+    expected_hex: Option<&str>,
+) -> Result<Option<[u8; 32]>> {
+    let label = format!("{node_name:?}");
+    let Some((img, expected_bytes)) =
+        validate_manifest_disk_image_pair(&label, disk_image, expected_hex)?
+    else {
+        return Ok(None);
+    };
+    let actual = rewind_vmm::disk::hash_file(img)?;
+    if actual != expected_bytes {
+        bail!(
+            "node {:?} base disk image {} changed on disk (expected {}, got {})",
+            node_name,
+            img.display(),
+            blake3::Hash::from(expected_bytes).to_hex(),
+            blake3::Hash::from(actual).to_hex()
+        );
+    }
+    Ok(Some(expected_bytes))
+}
+
 /// Rebuilds a [`ClusterConfig`] from a persisted [`ClusterManifest`].
-pub fn config_from_manifest(manifest: &ClusterManifest) -> Result<ClusterConfig> {
+pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<ClusterConfig> {
     let network: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
         .context("decoding cluster network configuration from manifest")?;
     let stop_when = parse_stop_when(Some(&manifest.stop_when), false)?;
@@ -1085,7 +1558,15 @@ pub fn config_from_manifest(manifest: &ClusterManifest) -> Result<ClusterConfig>
         } else {
             None
         };
+        let disk_image_hash = verify_and_parse_disk_image_hash(
+            &n.name,
+            n.disk_image.as_deref(),
+            n.disk_image_hash.as_deref(),
+        )?;
         cfg.disk_mib = n.disk_mib;
+        cfg.disk_image = n.disk_image.clone();
+        cfg.disk_image_hash = disk_image_hash;
+        cfg.disk_dir = Some(home.disks());
         cfg.nested_kvm = n.nested_kvm;
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
@@ -1308,13 +1789,13 @@ impl ClusterRun {
         from_ns: u64,
         max_fault_ns: Option<u64>,
     ) -> Result<Cluster> {
-        let mut cfg = config_from_manifest(&self.manifest)?;
+        let mut cfg = config_from_manifest(home, &self.manifest)?;
         if let Some(cutoff) = max_fault_ns {
             cfg.network.faults.retain(|f| f.at_ns <= cutoff);
             cfg.network.nemesis = None;
         }
         if from_ns > 0
-            && let Ok(keyframes) = load_cluster_keyframes(&self.dir)
+            && let Ok(keyframes) = load_cluster_keyframes(home, &self.dir)
             && let Some(idx) = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns)
             && let Ok(store) = Store::open(&home.store())
         {
@@ -2009,7 +2490,7 @@ impl ClusterRun {
     /// Replays this cluster run from boot and verifies every node's trace
     /// records and every network/fault event match byte-for-byte.
     pub fn replay(&self, home: &Home, compare: CompareMachine) -> Result<ClusterReplayed> {
-        let cfg = config_from_manifest(&self.manifest)?;
+        let cfg = config_from_manifest(home, &self.manifest)?;
         let node_count = self.manifest.nodes.len();
 
         let mut expected_traces: Vec<Vec<(u64, Vec<u8>)>> = Vec::with_capacity(node_count);
@@ -2085,7 +2566,7 @@ impl ClusterRun {
         let mut keyframes_compared = 0;
         let mut machine_diff = None;
         if compare != CompareMachine::Never
-            && let Some(last_ckf) = load_cluster_keyframes(&self.dir)?.pop()
+            && let Some(last_ckf) = load_cluster_keyframes(home, &self.dir)?.pop()
         {
             let _store = Store::open(&home.store())?;
             if last_ckf.cluster_step == cluster.cluster_step()
@@ -2122,10 +2603,10 @@ impl ClusterRun {
             .iter()
             .position(|n| n.name == node_name)
             .with_context(|| format!("cluster {} has no node {node_name:?}", self.manifest.id))?;
-        let cfg = config_from_manifest(&self.manifest)?;
+        let cfg = config_from_manifest(home, &self.manifest)?;
 
         // Try restoring from the latest cluster keyframe where node_idx <= target_step.
-        let keyframes = load_cluster_keyframes(&self.dir)?;
+        let keyframes = load_cluster_keyframes(home, &self.dir)?;
         let best_idx = keyframes.iter().rposition(|ckf| {
             let nk = &ckf.nodes[node_idx];
             let steps = nk.step_base + nk.keyframe.as_ref().map_or(0, |k| k.step);
@@ -2206,7 +2687,15 @@ impl ClusterRun {
             } else {
                 None
             };
+            let disk_image_hash = verify_and_parse_disk_image_hash(
+                &nm.name,
+                nm.disk_image.as_deref(),
+                nm.disk_image_hash.as_deref(),
+            )?;
             cfg.disk_mib = nm.disk_mib;
+            cfg.disk_image = nm.disk_image.clone();
+            cfg.disk_image_hash = disk_image_hash;
+            cfg.disk_dir = Some(home.disks());
             cfg.nested_kvm = nm.nested_kvm;
             nodes_cfg.push(ClusterNodeConfig {
                 name: nm.name.clone(),
@@ -2354,7 +2843,7 @@ pub(crate) fn save_cluster_keyframe(dir: &Path, ckf: &ClusterKeyframe) -> Result
     crate::image::write_atomic(&path, &encode_keyframe(ckf)?)
 }
 
-fn load_cluster_keyframes(dir: &Path) -> Result<Vec<ClusterKeyframe>> {
+fn load_cluster_keyframes(home: &Home, dir: &Path) -> Result<Vec<ClusterKeyframe>> {
     let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
     let entries = match fs::read_dir(&kf_dir) {
         Ok(e) => e,
@@ -2367,8 +2856,21 @@ fn load_cluster_keyframes(dir: &Path) -> Result<Vec<ClusterKeyframe>> {
         .collect();
     files.sort();
     let mut out = Vec::with_capacity(files.len());
+    let mut lazy_store: Option<Store> = None;
     for path in files {
-        out.push(decode_keyframe(&fs::read(&path)?)?);
+        let raw = fs::read(&path)?;
+        match decode_keyframe(&raw) {
+            Ok(ckf) => out.push(ckf),
+            Err(_) => {
+                // Retry with an open Store in case this is a legacy v3 keyframe
+                // carrying inline disk blocks that need content-addressed migration.
+                let store = match &mut lazy_store {
+                    Some(s) => s,
+                    None => lazy_store.insert(Store::open(&home.store())?),
+                };
+                out.push(decode_keyframe_with_store(&raw, store)?);
+            }
+        }
     }
     Ok(out)
 }
@@ -3597,6 +4099,86 @@ mod pcap_tests {
                 assert_eq!(a.config.initrd, e.config.initrd);
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_disk_image_pair_validation_is_symmetric_across_gc_and_restore() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-manifest-pair-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::at(dir.join("home")).unwrap();
+        let kernel = dir.join("Image");
+        let initrd = dir.join("initrd");
+        let disk_img = dir.join("base.img");
+        fs::write(&kernel, b"fake-kernel").unwrap();
+        fs::write(&initrd, b"fake-initrd").unwrap();
+        fs::write(&disk_img, vec![0x5Au8; 4096]).unwrap();
+        let good_hash =
+            blake3::Hash::from(rewind_vmm::disk::hash_file(&disk_img).unwrap())
+                .to_hex()
+                .to_string();
+
+        let guest = Guest {
+            kernel,
+            initrd,
+            kernel_debug: None,
+        };
+        let spec_file: ClusterSpecFile = serde_json::from_str(
+            r#"{
+                "name": "pair-check",
+                "nodes": [
+                    { "name": "n1", "command": ["/bin/true"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let opts = ClusterRunOptions {
+            epoch: Some(1_700_000_000),
+            ..ClusterRunOptions::default()
+        };
+        let mut prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
+
+        // 1. Older manifests with neither `disk_image` nor `disk_image_hash` are valid.
+        prepared.manifest.nodes[0].disk_image = None;
+        prepared.manifest.nodes[0].disk_image_hash = None;
+        let json_none = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert!(extract_cluster_manifest_images(&json_none).is_ok());
+        assert!(config_from_manifest(&home, &prepared.manifest).is_ok());
+
+        // 2. Complete matching pair succeeds in both GC and restore.
+        prepared.manifest.nodes[0].disk_image = Some(disk_img.clone());
+        prepared.manifest.nodes[0].disk_image_hash = Some(good_hash.clone());
+        let json_both = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert_eq!(
+            extract_cluster_manifest_images(&json_both).unwrap(),
+            vec![disk_img.clone()]
+        );
+        assert!(config_from_manifest(&home, &prepared.manifest).is_ok());
+
+        // 3. `disk_image` without `disk_image_hash` fails in BOTH GC and restore (#1161).
+        prepared.manifest.nodes[0].disk_image = Some(disk_img.clone());
+        prepared.manifest.nodes[0].disk_image_hash = None;
+        let json_img_only = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert!(extract_cluster_manifest_images(&json_img_only).is_err());
+        assert!(config_from_manifest(&home, &prepared.manifest).is_err());
+
+        // 4. `disk_image_hash` without `disk_image` fails in BOTH GC and restore (#1161).
+        prepared.manifest.nodes[0].disk_image = None;
+        prepared.manifest.nodes[0].disk_image_hash = Some(good_hash.clone());
+        let json_hash_only = serde_json::to_vec(&prepared.manifest).unwrap();
+        assert!(extract_cluster_manifest_images(&json_hash_only).is_err());
+        assert!(config_from_manifest(&home, &prepared.manifest).is_err());
+
+        // 5. Mutating the base image on disk causes restore to reject the manifest.
+        prepared.manifest.nodes[0].disk_image = Some(disk_img.clone());
+        prepared.manifest.nodes[0].disk_image_hash = Some(good_hash);
+        fs::write(&disk_img, vec![0xA5u8; 4096]).unwrap();
+        assert!(config_from_manifest(&home, &prepared.manifest).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

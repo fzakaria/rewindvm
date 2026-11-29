@@ -154,6 +154,23 @@ impl Home {
         self.root.join("store")
     }
 
+    /// Real-disk spill directory for unlinked CoW virtual disk backing files
+    /// (honors `REWIND_DISK_DIR` when set, otherwise `<home>/tmp/disks` to keep
+    /// multi-GiB virtual disks off RAM-backed Linux `/tmp` `tmpfs`).
+    pub fn disks(&self) -> PathBuf {
+        if let Some(dir) = std::env::var_os("REWIND_DISK_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
+        self.root.join("tmp").join("disks")
+    }
+
+    /// Registry of live exported `save_snapshot` files whose RAM and disk pages
+    /// live in `home.store()`, scanned by `rewind gc` so exported snapshots stay
+    /// protected until the user deletes them.
+    pub fn snapshot_roots(&self) -> PathBuf {
+        self.root.join("snapshot-roots")
+    }
+
     /// The source files read out of each run's VM, by run id (see
     /// [`crate::source_cache`]).
     pub fn source_cache(&self) -> PathBuf {

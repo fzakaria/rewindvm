@@ -1247,6 +1247,7 @@ version = "0.18.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "blake3",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",

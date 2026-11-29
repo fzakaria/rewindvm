@@ -171,9 +171,10 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     // then the images, the source caches and the leftovers, then the
     // debuginfod caches, each of which a session may be holding until the
     // moment it is locked.
-    let images = unused_images(home)?;
+    let used_images = used_image_inodes(home)?;
+    let images = unused_images_with_used(home, &used_images)?;
     let source_caches = orphan_source_caches(home)?;
-    let leftovers = leftovers(home)?;
+    let leftovers = leftovers(home, &used_images)?;
     let (live, unreadable_keyframes) = live_pages(home)?;
     let store_act = match act {
         Act::DryRun => rewind_store::Act::DryRun,
@@ -238,6 +239,11 @@ fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
 /// only manifests, so it is cheap enough to say after each removal what
 /// collecting would free; it takes no lock, so the answer is as of now.
 pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
+    let used = used_image_inodes(home)?;
+    unused_images_with_used(home, &used)
+}
+
+fn used_image_inodes(home: &Home) -> Result<HashSet<(u64, u64)>> {
     // Runs name images by path. Two paths are the same image when they are
     // the same file, which also matches a home reached through a symlink.
     let mut named: HashSet<PathBuf> = HashSet::new();
@@ -251,12 +257,52 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
             named.insert(image);
         }
     }
-    let used: HashSet<(u64, u64)> = named
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|meta| (meta.dev(), meta.ino()))
-        .collect();
+    for snap_path in live_snapshot_root_paths(home)? {
+        let bytes = match fs::read(&snap_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                        snap_path.display()
+                    )
+                });
+            }
+        };
+        let (_, images) = crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
+            .with_context(|| {
+                format!(
+                    "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
+                    snap_path.display()
+                )
+            })?;
+        named.extend(images);
+    }
+    // Fail closed on permission or I/O errors while resolving referenced image
+    // paths so inaccessible references never cause GC to delete a live cached
+    // target (#1205).
+    let mut used = HashSet::new();
+    for path in &named {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                used.insert((meta.dev(), meta.ino()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "checking referenced image {} (fix permissions before running gc)",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(used)
+}
 
+fn unused_images_with_used(home: &Home, used: &HashSet<(u64, u64)>) -> Result<Vec<Image>> {
     let mut unused = Vec::new();
     for path in cached_images(home)? {
         let meta = fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -331,7 +377,35 @@ pub(crate) fn alive(pid: u32) -> bool {
 /// holds the home alone, so no process is packing or importing here now;
 /// a leftover whose process id is alive, as another program's by now,
 /// waits for a later collection.
-fn leftovers(home: &Home) -> Result<Vec<Leftover>> {
+/// Parses the writer PID from an exact generated spill entry of the form
+/// `rewind-{xfer,disk,base}-<pid>-<seq>.bin` (regular file) or
+/// `rewind-xfer-<pid>-<seq>.d` (private transfer dir) where `<pid>` and `<seq>`
+/// are strictly ASCII decimal integers. Rejects any unrelated user entry (#1069).
+fn parse_spill_temp_pid(name: &str, is_dir: bool) -> Option<u32> {
+    let (rest, suffix) = if is_dir {
+        (name.strip_prefix("rewind-xfer-")?, ".d")
+    } else {
+        (
+            name.strip_prefix("rewind-xfer-")
+                .or_else(|| name.strip_prefix("rewind-disk-"))
+                .or_else(|| name.strip_prefix("rewind-base-"))?,
+            ".bin",
+        )
+    };
+    let stem = rest.strip_suffix(suffix)?;
+    let (pid_str, seq_str) = stem.split_once('-')?;
+    if pid_str.is_empty()
+        || seq_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    seq_str.parse::<u64>().ok()?;
+    pid_str.parse::<u32>().ok()
+}
+
+fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Leftover>> {
     let mut found = Vec::new();
 
     // Temporary images and their scratch files.
@@ -363,8 +437,128 @@ fn leftovers(home: &Home) -> Result<Vec<Leftover>> {
         let bytes = crate::home::bytes_under(&path);
         found.push(Leftover { path, bytes });
     }
+
+    // Stale exported snapshot root markers whose target file was deleted, plus
+    // interrupted `.tmp-<pid>-*` marker writes left by dead processes (#1013).
+    // Any non-NotFound error (such as EACCES on a live snapshot's parent dir)
+    // fails closed so GC never deletes an active root marker.
+    match fs::read_dir(home.snapshot_roots()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                if let Some(pid) = crate::image::temp_writer(&path) {
+                    if !alive(pid) {
+                        let bytes = entry.metadata()?.len();
+                        found.push(Leftover { path, bytes });
+                    }
+                    continue;
+                }
+                let target = read_snapshot_root_target(&path)?;
+                match fs::metadata(&target) {
+                    Ok(meta) if meta.is_file() => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let bytes = entry.metadata()?.len();
+                        found.push(Leftover { path, bytes });
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "checking registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                                target.display()
+                            )
+                        });
+                    }
+                    Ok(_) => {
+                        anyhow::bail!(
+                            "registered cluster snapshot path {} is not a regular file",
+                            target.display()
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("reading exported snapshot roots"),
+    }
+
+    // Interrupted cross-process disk transfer files (`rewind-xfer-<pid>-<seq>.bin`)
+    // and pre-unlink spill/clone files (`rewind-disk-`/`rewind-base-`) left
+    // behind in the spill directory by dead processes (#1020, #1069). Validate
+    // the exact filename grammar and preserve any referenced live image inode.
+    match fs::read_dir(home.disks()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let ft = entry.file_type()?;
+                let is_dir = ft.is_dir();
+                if !ft.is_file() && !is_dir {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(pid) = parse_spill_temp_pid(name, is_dir)
+                    && !alive(pid)
+                {
+                    if is_dir {
+                        if dir_contains_used_image(&path, used_images)? {
+                            continue;
+                        }
+                        let bytes = crate::home::bytes_under(&path);
+                        found.push(Leftover { path, bytes });
+                    } else {
+                        let meta = entry.metadata()?;
+                        if used_images.contains(&(meta.dev(), meta.ino())) {
+                            continue;
+                        }
+                        found.push(Leftover {
+                            path,
+                            bytes: meta.len(),
+                        });
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("reading virtual disk spill directory"),
+    }
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// Returns true if `dir` (or any nested subdirectory) contains a file whose
+/// `(dev, ino)` is referenced by `used_images`. Fails closed on any unreadable
+/// directory or entry (#1156).
+fn dir_contains_used_image(dir: &Path, used_images: &HashSet<(u64, u64)>) -> Result<bool> {
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("inspecting spill transfer directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let sym_meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("stat entry {} inside spill directory", path.display()))?;
+        let ft = sym_meta.file_type();
+        if ft.is_dir() {
+            if dir_contains_used_image(&path, used_images)? {
+                return Ok(true);
+            }
+        } else if ft.is_file() {
+            if used_images.contains(&(sym_meta.dev(), sym_meta.ino())) {
+                return Ok(true);
+            }
+        } else if ft.is_symlink()
+            && let Ok(target_meta) = fs::metadata(&path)
+            && used_images.contains(&(target_meta.dev(), target_meta.ino()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The directories images are cached in: the cache's top, where the
@@ -454,23 +648,97 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
                 continue;
             }
             let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let Ok(ckf) = crate::cluster::decode_keyframe(&bytes) else {
-                unreadable += 1;
-                continue;
-            };
-            for node in ckf.nodes {
-                if let Some(kf) = node.keyframe {
-                    live.extend(
-                        kf.pages
-                            .into_iter()
-                            .map(|(_, hash)| hash)
-                            .filter(|hash| *hash != ZERO_PAGE),
-                    );
-                }
+            let (hashes, _) =
+                crate::cluster::decode_keyframe_live_assets(&bytes).with_context(|| {
+                    format!(
+                        "decoding recorded cluster keyframe {} (repair or remove the cluster before running gc)",
+                        path.display()
+                    )
+                })?;
+            live.extend(hashes);
+        }
+    }
+    for snap_path in live_snapshot_root_paths(home)? {
+        let bytes = match fs::read(&snap_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                        snap_path.display()
+                    )
+                });
+            }
+        };
+        let (hashes, _) = crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
+            .with_context(|| {
+                format!(
+                    "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
+                    snap_path.display()
+                )
+            })?;
+        live.extend(hashes);
+    }
+    Ok((live, unreadable))
+}
+
+fn read_snapshot_root_target(marker: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(marker)
+        .with_context(|| format!("reading snapshot root marker {}", marker.display()))?;
+    if bytes.is_empty() {
+        anyhow::bail!("snapshot root marker {} is empty", marker.display());
+    }
+    let expected_name = format!("{}.root", blake3::hash(&bytes).to_hex());
+    let actual_name = marker.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if actual_name != expected_name {
+        anyhow::bail!(
+            "snapshot root marker {} is damaged (content digest mismatch; expected {expected_name}); repair or remove the marker before running gc",
+            marker.display()
+        );
+    }
+    Ok(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+fn live_snapshot_root_paths(home: &Home) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let entries = match fs::read_dir(home.snapshot_roots()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(e) => return Err(e).context("reading exported snapshot roots"),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if crate::image::temp_writer(&path).is_some() {
+            continue;
+        }
+        let target = read_snapshot_root_target(&path)?;
+        match fs::metadata(&target) {
+            Ok(meta) if meta.is_file() => paths.push(target),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "checking registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                        target.display()
+                    )
+                });
+            }
+            Ok(_) => {
+                anyhow::bail!(
+                    "registered cluster snapshot path {} is not a regular file",
+                    target.display()
+                );
             }
         }
     }
-    Ok((live, unreadable))
+    Ok(paths)
 }
 
 fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
@@ -492,18 +760,64 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
 fn cluster_named_images(dir: &Path) -> Result<Vec<PathBuf>> {
     let nodes_dir = dir.join(rewind_trace::cluster::CLUSTER_NODES_DIR);
     let mut images = Vec::new();
-    let entries = match fs::read_dir(&nodes_dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(images),
-        Err(e) => return Err(e.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && let Some(image) = named_image(&entry.path())?
-        {
-            images.push(image);
+    match fs::read_dir(&nodes_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_dir()
+                    && let Some(image) = named_image(&entry.path())?
+                {
+                    images.push(image);
+                }
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let manifest_path = dir.join(rewind_trace::cluster::CLUSTER_MANIFEST);
+    match fs::read(&manifest_path) {
+        Ok(bytes) => {
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(&bytes).with_context(|| {
+                    format!(
+                        "{} does not say which images the cluster uses; remove the cluster or the file",
+                        manifest_path.display()
+                    )
+                })?,
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", manifest_path.display()));
+        }
+    }
+    // Also mark any `disk.base_image` referenced directly inside recorded `.ckf`
+    // keyframes so base images stay protected even if manifest JSON omitted them (#1012).
+    let kf_dir = dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+    match fs::read_dir(&kf_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                let is_ckf = path
+                    .extension()
+                    .is_some_and(|e| e == rewind_trace::cluster::CLUSTER_KEYFRAME_EXT);
+                if !is_ckf {
+                    continue;
+                }
+                let bytes =
+                    fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                let (_, ckf_images) = crate::cluster::decode_keyframe_live_assets(&bytes)
+                    .with_context(|| {
+                        format!(
+                            "decoding recorded cluster keyframe {} (repair or remove the cluster before running gc)",
+                            path.display()
+                        )
+                    })?;
+                images.extend(ckf_images);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", kf_dir.display())),
     }
     Ok(images)
 }
@@ -829,6 +1143,385 @@ mod tests {
         refused_with(&home, Act::Remove, Refusal::StoreOpen);
         assert!(unused.exists());
         drop(store);
+        fs::remove_dir_all(home.root()).unwrap();
+    }
+
+    #[test]
+    fn cluster_v3_keyframes_disk_images_and_exported_snapshots_are_protected() {
+        use rewind_vmm::cluster::{ClusterKeyframe, ClusterNodeKeyframe};
+        use rewind_vmm::disk::{DiskFaultConfig, DiskSnapshot, DiskStats};
+        use rewind_vmm::net::{NetSwitch, NetSwitchConfig, NetSwitchState};
+
+        let empty_switch = || NetSwitch::new(NetSwitchConfig::default()).snapshot();
+
+        let home = home("cluster-gc-roots");
+        // Pages:
+        // 0: RAM page referenced only by a legacy v3 cluster keyframe (.ckf)
+        // 1: disk page referenced only by an exported v4 cluster snapshot
+        // 2: unreferenced garbage page (should be swept)
+        let hashes = pages(&home, &[11, 22, 33]);
+
+        // Images in home.images():
+        // - disk_base.erofs: referenced only as a cluster node's `disk_image`
+        // - kf_only_base.erofs: referenced ONLY by `DiskSnapshot.base_image` in an
+        //   exported snapshot whose manifest_json has `nodes: []` (#1012)
+        // - unused.erofs: unreferenced (should be swept)
+        let disk_base = image(&home.images().join("disk-base.erofs"), 64);
+        let kf_only_base = image(&home.images().join("kf-only-base.erofs"), 64);
+        let unused_img = image(&home.images().join("unused.erofs"), 64);
+
+        // Create a recorded cluster with a manifest naming `disk_image` and a legacy v3 .ckf.
+        let cdir = home.clusters().join("c1");
+        let ckf_dir = cdir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+        fs::create_dir_all(&ckf_dir).unwrap();
+        let disk_base_hash =
+            blake3::Hash::from(rewind_vmm::disk::hash_file(&disk_base).unwrap()).to_hex().to_string();
+        let manifest_json = serde_json::json!({
+            "version": 1,
+            "id": "c1",
+            "name": "test-cluster",
+            "created": 0,
+            "nodes": [
+                {
+                    "name": "db",
+                    "disk_image": disk_base,
+                    "disk_image_hash": disk_base_hash,
+                    "spec": { "image": null }
+                }
+            ]
+        });
+        fs::write(
+            cdir.join(rewind_trace::cluster::CLUSTER_MANIFEST),
+            manifest_json.to_string(),
+        )
+        .unwrap();
+
+        // Hand-serialize a v3 ClusterKeyframe whose node 0 holds RAM page `hashes[0]`
+        // and a v3 inline DiskSnapshot (no `backing_file_bytes` field).
+        #[derive(serde::Serialize)]
+        struct V3DiskStats {
+            capacity_bytes: u64,
+            reads: u64,
+            writes: u64,
+            fua_writes: u64,
+            flushes: u64,
+            bytes_read: u64,
+            bytes_written: u64,
+            committed_blocks: u64,
+            dirty_sectors: u64,
+            dirty_dropped_on_crash: u64,
+            power_losses: u64,
+            partial_flushed_on_crash: u64,
+            torn_sectors_on_crash: u64,
+            io_errors_injected: u64,
+            total_delay_ns: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct V3DiskSnap {
+            capacity_bytes: u64,
+            committed: Vec<(u64, Vec<u8>)>,
+            dirty: Vec<(u64, Vec<u8>)>,
+            stats: V3DiskStats,
+            faults: DiskFaultConfig,
+            rng_state: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct V3NodeKf {
+            keyframe: Option<Keyframe>,
+            idle: bool,
+            net_rx_pending: bool,
+            cluster_ns: u64,
+            boot_cluster_ns: u64,
+            local_base_ns: u64,
+            boot_count: u32,
+            step_base: u64,
+            exited: bool,
+            paused: bool,
+            clock_drift_ppm: Option<i32>,
+            reset_switches_next: bool,
+            reset_io_next: bool,
+            disk: Option<V3DiskSnap>,
+            pending_rx: Vec<rewind_vmm::net::InFlightFrame>,
+        }
+        #[derive(serde::Serialize)]
+        struct V3Ckf {
+            cluster_step: u64,
+            cluster_ns: u64,
+            parent: Option<u64>,
+            switch: NetSwitchState,
+            nodes: Vec<V3NodeKf>,
+        }
+
+        let mut v3_kf = Keyframe::default();
+        v3_kf.pages = vec![(0, hashes[0])];
+        let v3_ckf = V3Ckf {
+            cluster_step: 10,
+            cluster_ns: 1000,
+            parent: None,
+            switch: empty_switch(),
+            nodes: vec![V3NodeKf {
+                keyframe: Some(v3_kf),
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 1000,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count: 1,
+                step_base: 0,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: None,
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: Some(V3DiskSnap {
+                    capacity_bytes: 4096,
+                    committed: Vec::new(),
+                    dirty: Vec::new(),
+                    stats: V3DiskStats {
+                        capacity_bytes: 4096,
+                        reads: 0,
+                        writes: 0,
+                        fua_writes: 0,
+                        flushes: 0,
+                        bytes_read: 0,
+                        bytes_written: 0,
+                        committed_blocks: 0,
+                        dirty_sectors: 0,
+                        dirty_dropped_on_crash: 0,
+                        power_losses: 0,
+                        partial_flushed_on_crash: 0,
+                        torn_sectors_on_crash: 0,
+                        io_errors_injected: 0,
+                        total_delay_ns: 0,
+                    },
+                    faults: DiskFaultConfig::default(),
+                    rng_state: 0,
+                }),
+                pending_rx: Vec::new(),
+            }],
+        };
+        let mut v3_bytes = b"rwckeyf\0".to_vec();
+        v3_bytes.extend_from_slice(&3u32.to_le_bytes());
+        v3_bytes.extend_from_slice(&bincode::serialize(&v3_ckf).unwrap());
+        fs::write(ckf_dir.join("0000000000000010.ckf"), v3_bytes).unwrap();
+
+        // Create an exported v4 cluster snapshot with a trailing space in its
+        // filename (verifying #854 exact path bytes without trimming) referencing
+        // disk page `hashes[1]`, and register it under `home.snapshot_roots()`.
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let exported_snap = home.root().join("exported snapshot ");
+        #[derive(Clone, serde::Serialize)]
+        struct TestSavedSnap {
+            manifest_json: String,
+            keyframes: Vec<ClusterKeyframe>,
+            node_encoders: Vec<rewind_vmm::cluster::NodeEncoders>,
+            node_kf_parents: Vec<Option<u64>>,
+            node_kf_boots: Vec<u32>,
+            next_kf_ns: u64,
+            recorded_faults_json: String,
+            node_records: Vec<Vec<(u64, Vec<u8>)>>,
+            net_events_json: String,
+            statuses: Vec<Option<i32>>,
+            buffers: Vec<u8>,
+            signals: Vec<u8>,
+            consumed_signals: Vec<u64>,
+            cluster_ns: u64,
+            cluster_step: u64,
+        }
+        let exported_ckf = ClusterKeyframe {
+            cluster_step: 20,
+            cluster_ns: 2000,
+            parent: None,
+            switch: empty_switch(),
+            nodes: vec![ClusterNodeKeyframe {
+                keyframe: None,
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 2000,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count: 1,
+                step_base: 0,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: None,
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: Some(DiskSnapshot {
+                    capacity_bytes: 4096,
+                    base_image: Some(kf_only_base.clone()),
+                    base_image_hash: Some(rewind_vmm::disk::hash_file(&kf_only_base).unwrap()),
+                    committed_hashes: vec![(0, hashes[1])],
+                    dirty_hashes: Vec::new(),
+                    stats: DiskStats::default(),
+                    faults: DiskFaultConfig::default(),
+                    rng_state: 0,
+                }),
+                pending_rx: Vec::new(),
+            }],
+        };
+        let exported = TestSavedSnap {
+            manifest_json: r#"{"nodes":[]}"#.into(),
+            keyframes: vec![exported_ckf],
+            node_encoders: Vec::new(),
+            node_kf_parents: Vec::new(),
+            node_kf_boots: Vec::new(),
+            next_kf_ns: 0,
+            recorded_faults_json: "[]".into(),
+            node_records: Vec::new(),
+            net_events_json: "[]".into(),
+            statuses: Vec::new(),
+            buffers: Vec::new(),
+            signals: Vec::new(),
+            consumed_signals: Vec::new(),
+            cluster_ns: 2000,
+            cluster_step: 20,
+        };
+        let mut snap_bytes = b"rwcsnap\0".to_vec();
+        snap_bytes.extend_from_slice(&4u32.to_le_bytes());
+        snap_bytes.extend_from_slice(&bincode::serialize(&exported).unwrap());
+        fs::write(&exported_snap, &snap_bytes).unwrap();
+        let path_bytes = exported_snap.as_os_str().as_bytes();
+        let root_file = home
+            .snapshot_roots()
+            .join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
+        fs::create_dir_all(home.snapshot_roots()).unwrap();
+        fs::write(&root_file, path_bytes).unwrap();
+
+        // Removing read permission on a live exported snapshot must make GC
+        // fail closed instead of sweeping its pages (#853).
+        fs::set_permissions(&exported_snap, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when a live exported snapshot is unreadable"
+        );
+        fs::set_permissions(&exported_snap, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Damaging 1 byte of the snapshot root marker must make GC fail closed
+        // instead of treating ENOENT on the truncated path as deletion (#860).
+        fs::write(&root_file, &path_bytes[..path_bytes.len() - 1]).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when a snapshot root marker is damaged"
+        );
+        fs::write(&root_file, path_bytes).unwrap();
+
+        // Damaging 1 byte of a recorded .ckf header must make GC fail closed (#861).
+        let ckf_path = ckf_dir.join("0000000000000010.ckf");
+        let orig_ckf = fs::read(&ckf_path).unwrap();
+        let mut damaged_ckf = orig_ckf.clone();
+        damaged_ckf[0] ^= 0xFF;
+        fs::write(&ckf_path, &damaged_ckf).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when a recorded .ckf keyframe is unreadable"
+        );
+        fs::write(&ckf_path, &orig_ckf).unwrap();
+
+        // Damaging embedded manifest_json inside an exported snapshot (invalid
+        // JSON, missing `nodes`, typo in required `spec` / `image` key, or
+        // `disk_image_hash` without `disk_image`) must fail closed (#859, #1012, #1068, #1134).
+        for bad_json in [
+            "{not-json",
+            "{}",
+            r#"{"nodes":[{"spex":{"image":null}}]}"#,
+            r#"{"nodes":[{"spec":{"imagx":null}}]}"#,
+            r#"{"nodes":[{"spec":{"image":null},"disk_imagx":"/tmp/x","disk_image_hash":"abc"}]}"#,
+            r#"{"nodes":[{"spec":{"image":null},"disk_image":"/tmp/x"}]}"#,
+        ] {
+            let mut bad_manifest_snap = exported.clone();
+            bad_manifest_snap.manifest_json = bad_json.into();
+            let mut bad_snap_bytes = b"rwcsnap\0".to_vec();
+            bad_snap_bytes.extend_from_slice(&4u32.to_le_bytes());
+            bad_snap_bytes.extend_from_slice(&bincode::serialize(&bad_manifest_snap).unwrap());
+            fs::write(&exported_snap, &bad_snap_bytes).unwrap();
+            assert!(
+                collect(&home, Act::DryRun).is_err(),
+                "GC must fail closed when an exported snapshot has manifest_json={bad_json}"
+            );
+        }
+        // Trailing bytes on a keyframe/snapshot (e.g. damaged node count) must fail closed (#1135).
+        let mut trailing_snap = snap_bytes.clone();
+        trailing_snap.push(0x42);
+        fs::write(&exported_snap, &trailing_snap).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when an exported snapshot has trailing bytes"
+        );
+        fs::write(&exported_snap, &snap_bytes).unwrap();
+
+        // Interrupted dead-PID disk transfer/spill files and root-marker temp file
+        // must be swept by GC (#1013, #1020), while unrelated user files in the
+        // spill directory must NEVER be deleted (#1069).
+        fs::create_dir_all(home.disks()).unwrap();
+        let stale_xfer = home.disks().join(format!("rewind-xfer-{NO_PROCESS}-0.bin"));
+        let stale_disk = home.disks().join(format!("rewind-disk-{NO_PROCESS}-0.bin"));
+        let stale_base = home.disks().join(format!("rewind-base-{NO_PROCESS}-0.bin"));
+        let user_backup = home
+            .disks()
+            .join(format!("rewind-xfer-{NO_PROCESS}-my-backup.img"));
+        fs::write(&stale_xfer, vec![0xAAu8; 128]).unwrap();
+        fs::write(&stale_disk, vec![0xBBu8; 128]).unwrap();
+        fs::write(&stale_base, vec![0xCCu8; 128]).unwrap();
+        fs::write(&user_backup, vec![0xDDu8; 128]).unwrap();
+        let stale_xfer_dir = home.disks().join(format!("rewind-xfer-{NO_PROCESS}-10.d"));
+        fs::create_dir_all(&stale_xfer_dir).unwrap();
+        fs::write(stale_xfer_dir.join("garbage.bin"), b"junk").unwrap();
+        // A dead-PID transfer dir containing a referenced live disk base must
+        // NEVER be deleted (#1156).
+        let protected_xfer_dir = home.disks().join(format!("rewind-xfer-{NO_PROCESS}-9.d"));
+        fs::create_dir_all(&protected_xfer_dir).unwrap();
+        let protected_link = protected_xfer_dir.join("live-base-link.img");
+        fs::hard_link(&disk_base, &protected_link).unwrap();
+        let stale_root_tmp = home
+            .snapshot_roots()
+            .join(format!(".tmp-{NO_PROCESS}-0"));
+        fs::write(&stale_root_tmp, b"partial").unwrap();
+
+        // First GC pass:
+        // - hashes[0] (v3 ckf) and hashes[1] (exported snap disk block) STAY
+        // - hashes[2] (unreferenced) GOES
+        // - disk_base.erofs and kf_only_base.erofs STAY, unused.erofs GOES
+        // - root_file STAYS (even though filename ends in a space!)
+        // - stale_xfer, stale_disk, stale_base, stale_xfer_dir, and stale_root_tmp GO
+        // - user_backup (#1069) and protected_xfer_dir (#1156) STAY
+        let collected = settled(&home, Act::Remove);
+        assert_eq!(collected.unreadable_keyframes, 0);
+        assert_eq!(collected.pages.pages, 1);
+        assert!(disk_base.exists());
+        assert!(kf_only_base.exists());
+        assert!(!unused_img.exists());
+        assert!(root_file.exists());
+        assert!(!stale_xfer.exists());
+        assert!(!stale_disk.exists());
+        assert!(!stale_base.exists());
+        assert!(!stale_xfer_dir.exists());
+        assert!(!stale_root_tmp.exists());
+        assert!(user_backup.exists());
+        assert!(protected_xfer_dir.exists());
+        assert!(protected_link.exists());
+        {
+            let store = Store::open(&home.store()).unwrap();
+            assert!(store.contains(&hashes[0]));
+            assert!(store.contains(&hashes[1]));
+            assert!(!store.contains(&hashes[2]));
+        }
+
+        // Delete the exported snapshot file; next GC pass should clean up the stale
+        // `.root` registration and reclaim `hashes[1]` and `kf_only_base`, while keeping `hashes[0]`.
+        fs::remove_file(&exported_snap).unwrap();
+        let collected2 = settled(&home, Act::Remove);
+        assert_eq!(collected2.pages.pages, 1);
+        assert!(!root_file.exists());
+        assert!(!kf_only_base.exists());
+        assert!(disk_base.exists());
+        {
+            let store = Store::open(&home.store()).unwrap();
+            assert!(store.contains(&hashes[0]));
+            assert!(!store.contains(&hashes[1]));
+        }
+
         fs::remove_dir_all(home.root()).unwrap();
     }
 }

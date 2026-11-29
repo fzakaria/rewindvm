@@ -298,7 +298,7 @@ class ClusterInspection:
         self, node: str, guest_port: int
     ) -> Tuple[TunnelReader, TunnelWriter]:
         """Opens a direct full-duplex Python async stream to ``node:guest_port``
-        over gRPC ``Tunnel`` — zero local TCP ports required."""
+        over gRPC ``Tunnel`` with zero local TCP ports required."""
         if self.id is None:
             raise ClusterError("inspection session is not open")
         return await self._grpc.open_tunnel(self.id, node, guest_port)
@@ -490,6 +490,7 @@ class Cluster:
         display_width: Optional[int] = None,
         display_height: Optional[int] = None,
         disk_mib: Optional[int] = None,
+        disk_image: Optional[Union[str, os.PathLike[str]]] = None,
         disk_mount: Optional[str] = None,
         nested_kvm: bool = False,
         files: Optional[Dict[str, str]] = None,
@@ -545,6 +546,8 @@ class Cluster:
             node["display_height"] = display_height
         if disk_mib is not None:
             node["disk_mib"] = disk_mib
+        if disk_image is not None:
+            node["disk_image"] = os.fspath(disk_image)
         if disk_mount is not None:
             node["disk_mount"] = disk_mount
         if nested_kvm:

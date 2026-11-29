@@ -207,7 +207,10 @@ pub struct NodeSpecFile {
     /// Persists across `crash()` + `restart()` while dropping unflushed volatile writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mib: Option<u64>,
-    /// Mount point inside the guest for the virtual disk (default `"/data"` when `disk_mib` is set).
+    /// Optional read-only raw base image file backing `/dev/rwd0` (CoW overlay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_image: Option<PathBuf>,
+    /// Mount point inside the guest for the virtual disk (default `"/data"` when `disk_mib` or `disk_image` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
     /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF)
@@ -288,6 +291,10 @@ pub struct ClusterNodeManifest {
     pub display_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_image: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_image_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
     #[serde(default)]

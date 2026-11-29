@@ -295,6 +295,18 @@ pub struct Config {
     /// Optional crash-consistent paravirtual disk (`/dev/rwd0`) size in MiB.
     #[serde(default)]
     pub disk_mib: Option<u64>,
+    /// Optional read-only raw base image file backing `/dev/rwd0` (CoW overlay
+    /// writes land in an unlinked spill file without modifying the base image).
+    #[serde(default)]
+    pub disk_image: Option<PathBuf>,
+    /// Optional expected BLAKE3 content hash of `disk_image`, verified against
+    /// the exact open file descriptor attached to the guest.
+    #[serde(default)]
+    pub disk_image_hash: Option<[u8; 32]>,
+    /// Optional host directory for unlinked virtual disk CoW backing files
+    /// (avoids Linux RAM-backed `/tmp` `tmpfs` for multi-GiB disks).
+    #[serde(default)]
+    pub disk_dir: Option<PathBuf>,
     /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF /
     /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
     #[serde(default)]
@@ -764,9 +776,13 @@ impl Machine {
                 event_buffer: Vec::new(),
                 net_config: config.net,
                 fb_region,
-                disk: config
-                    .disk_mib
-                    .map(|mib| std::sync::Arc::new(std::sync::Mutex::new(disk::VirtualDisk::new(mib)))),
+                disk: disk::VirtualDisk::from_config(
+                    config.disk_mib,
+                    config.disk_image.as_deref(),
+                    config.disk_image_hash,
+                    config.disk_dir.as_deref(),
+                )?
+                .map(|d| std::sync::Arc::new(std::sync::Mutex::new(d))),
                 net_rx_ring: None,
                 net_rx_slots: 0,
                 tx_queue: std::collections::VecDeque::new(),
@@ -954,6 +970,14 @@ impl Machine {
 
     pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>) {
         self.dev.disk = Some(disk);
+    }
+
+    pub fn clear_disk(&mut self) {
+        self.dev.disk = None;
+    }
+
+    pub fn disk(&self) -> Option<std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>> {
+        self.dev.disk.clone()
     }
 
     pub fn disk_stats(&self) -> Option<disk::DiskStats> {
@@ -1891,8 +1915,11 @@ impl Devices {
                     } else {
                         let st = match op {
                             pv::BLK_OP_FLUSH => {
-                                disk.flush();
-                                pv::BLK_STATUS_OK
+                                if disk.flush().is_ok() {
+                                    pv::BLK_STATUS_OK
+                                } else {
+                                    pv::BLK_STATUS_IOERR
+                                }
                             }
                             pv::BLK_OP_READ => {
                                 if len == 0 || len > pv::BLK_IO_MAX {
@@ -2838,6 +2865,9 @@ mod machine_tests {
             net: None,
             fb: None,
             disk_mib: None,
+            disk_image: None,
+            disk_image_hash: None,
+            disk_dir: None,
             nested_kvm: false,
         }
     }

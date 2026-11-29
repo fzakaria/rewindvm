@@ -22,3 +22,17 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 
 - **NEVER** embed multi-line source code (Python, shell, JS, SQL, HTML, etc.) as string literals or heredocs inside another source file (e.g., no `GUEST_SCRIPT = r"""..."""` in Python or `python3 - <<'PY'` in shell scripts).
 - Put guest scripts and helper programs in standalone files with proper extensions and read them from disk (`Path(...).read_text()` / `files={...}`).
+
+## Transactional State & Single Authority
+
+- **Stage-then-commit**: For every fallible stateful operation (disk writes, flush, snapshot restore/save, multi-node cluster restore, worker handoff), finish all fallible I/O, validation, and remote probes into a staged value before mutating live state, then commit via an infallible swap or atomic rename.
+- **One authority per schema and dependency graph**: Share a single decoder/enumerator between restore paths and `rewind gc` (see `extract_cluster_manifest_images` and `collect_keyframe_live_assets` in `crates/rewind-core/src/cluster.rs`), and keep `gc` fail-closed on unreadable, truncated, or malformed artifacts. Reuse an existing persistence format before introducing a second one.
+- **Seal external inputs at open time**: Isolate mutable host files (such as read-only base disk images) into a private CoW clone or content-addressed copy when opened rather than relying on the external path staying unchanged.
+- **Thin platform seams**: Keep cluster orchestration, restore phases, and validation in platform-neutral code; confine `#[cfg(target_os = ...)]` branches to the lowest transport or hypervisor seam.
+- **Simplify before layering**: Whenever a bug fix would add a new file format, marker file, or IPC message, first check whether unifying or deleting an existing layer removes the bug class.
+
+## Verification Before Review or Merge
+
+- **Both platforms**: Run `cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings` and the affected unit tests on both macOS and Linux (via Hotbed when working on macOS).
+- **Prose check**: Run `python3 tools/check-prose.py` on all modified files (enforced on docs, scripts, and Rust comments).
+- **Adversarial tests**: Cover every new stateful path with fault-injection or invariant tests (failed/short I/O, 1-byte corruption, `0o000` permissions, sibling failures) alongside happy-path tests.

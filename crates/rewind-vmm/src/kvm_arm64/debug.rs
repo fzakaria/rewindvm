@@ -366,6 +366,17 @@ impl Machine {
             let mut staged = data[done..done + take].to_vec();
             self.int3s.write_through(gpa, &mut staged);
             self.dev.ram_write(gpa, &staged)?;
+            if !staged.is_empty()
+                && self.dirty_log == crate::DirtyLog::On
+                && let Some(off) = gpa.checked_sub(RAM_BASE)
+            {
+                let first_page = (off as usize) / PAGE_SIZE;
+                let last_page = ((off as usize) + staged.len() - 1) / PAGE_SIZE;
+                for p in first_page..=last_page {
+                    self.dev.monitor_dirty_pages.push(p);
+                    self.checkpoints.since.insert(p as u32);
+                }
+            }
             done += take;
         }
         Ok(())

@@ -1,6 +1,6 @@
 //! Interactive, reactive multi-node cluster controller (`ClusterSession`).
 //!
-//! Drives a live deterministic multi-VM [`Cluster`] imperatively — advancing
+//! Drives a live deterministic multi-VM [`Cluster`] imperatively: advancing
 //! virtual time, waiting for guest output/console/marks, mutating partitions
 //! and links, crashing/restarting nodes, inspecting live guest files without
 //! perturbing determinism, and branching timelines via named snapshots.
@@ -519,7 +519,8 @@ struct SessionCheckpoint {
 }
 
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
-const SAVED_SNAP_VERSION: u32 = 3;
+const SAVED_SNAP_VERSION_V3: u32 = 3;
+const SAVED_SNAP_VERSION: u32 = 4;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -555,7 +556,26 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_saved_snapshot(bytes: &[u8]) -> Result<SavedClusterSnapshot> {
+#[derive(serde::Deserialize)]
+struct LegacySavedClusterSnapshotV3 {
+    manifest_json: String,
+    keyframes: Vec<crate::cluster::LegacyClusterKeyframeV3>,
+    node_encoders: Vec<NodeEncoders>,
+    node_kf_parents: Vec<Option<u64>>,
+    node_kf_boots: Vec<u32>,
+    next_kf_ns: u64,
+    recorded_faults_json: String,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events_json: String,
+    statuses: Vec<Option<i32>>,
+    buffers: Vec<NodeBuffers>,
+    signals: Vec<ControlSignal>,
+    consumed_signals: BTreeSet<u64>,
+    cluster_ns: u64,
+    cluster_step: u64,
+}
+
+fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedClusterSnapshot> {
     let hdr = SAVED_SNAP_MAGIC.len() + 4;
     if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
         bail!("not a valid rewind cluster snapshot file");
@@ -565,10 +585,84 @@ fn decode_saved_snapshot(bytes: &[u8]) -> Result<SavedClusterSnapshot> {
             .try_into()
             .expect("four bytes"),
     );
-    if version != SAVED_SNAP_VERSION {
-        bail!("unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})");
+    match version {
+        SAVED_SNAP_VERSION => crate::cluster::bincode_deserialize_exact(&bytes[hdr..]),
+        SAVED_SNAP_VERSION_V3 => {
+            let legacy: LegacySavedClusterSnapshotV3 =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
+            let mut keyframes = Vec::with_capacity(legacy.keyframes.len());
+            for lckf in legacy.keyframes {
+                keyframes.push(crate::cluster::convert_v3_keyframe(lckf, Some(store))?);
+            }
+            Ok(SavedClusterSnapshot {
+                manifest_json: legacy.manifest_json,
+                keyframes,
+                node_encoders: legacy.node_encoders,
+                node_kf_parents: legacy.node_kf_parents,
+                node_kf_boots: legacy.node_kf_boots,
+                next_kf_ns: legacy.next_kf_ns,
+                recorded_faults_json: legacy.recorded_faults_json,
+                node_records: legacy.node_records,
+                net_events_json: legacy.net_events_json,
+                statuses: legacy.statuses,
+                buffers: legacy.buffers,
+                signals: legacy.signals,
+                consumed_signals: legacy.consumed_signals,
+                cluster_ns: legacy.cluster_ns,
+                cluster_step: legacy.cluster_step,
+            })
+        }
+        _ => bail!(
+            "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
+        ),
     }
-    Ok(bincode::deserialize(&bytes[hdr..])?)
+}
+
+/// Extracts all live store page hashes (guest RAM + disk blocks) and referenced
+/// image paths (`spec.image` + `disk_image`) from a saved cluster snapshot file,
+/// supporting both v4 and legacy v3 snapshots for `rewind gc`.
+pub(crate) fn decode_saved_snapshot_live_assets(
+    bytes: &[u8],
+) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+    let hdr = SAVED_SNAP_MAGIC.len() + 4;
+    if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
+        bail!("not a valid rewind cluster snapshot file");
+    }
+    let version = u32::from_le_bytes(
+        bytes[SAVED_SNAP_MAGIC.len()..hdr]
+            .try_into()
+            .expect("four bytes"),
+    );
+    let mut hashes = Vec::new();
+    let mut images = Vec::new();
+    match version {
+        SAVED_SNAP_VERSION => {
+            let snap: SavedClusterSnapshot =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
+                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
+            );
+            for ckf in &snap.keyframes {
+                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
+            }
+        }
+        SAVED_SNAP_VERSION_V3 => {
+            let legacy: LegacySavedClusterSnapshotV3 =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(legacy.manifest_json.as_bytes())
+                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
+            );
+            for ckf in &legacy.keyframes {
+                crate::cluster::collect_v3_keyframe_live_assets(ckf, &mut hashes);
+            }
+        }
+        other => {
+            bail!("unsupported cluster snapshot version {other} (expected {SAVED_SNAP_VERSION})");
+        }
+    }
+    Ok((hashes, images))
 }
 
 /// Per-node live snapshot returned by `status` / `advance`.
@@ -833,7 +927,8 @@ impl ClusterSession {
     ) -> Result<ClusterSession> {
         let bytes = fs::read(path)
             .with_context(|| format!("reading cluster snapshot {}", path.display()))?;
-        let saved = decode_saved_snapshot(&bytes)?;
+        let mut store = Store::open(&home.store())?;
+        let saved = decode_saved_snapshot(&bytes, &mut store)?;
         let mut manifest: rewind_trace::cluster::ClusterManifest =
             serde_json::from_str(&saved.manifest_json)
                 .context("decoding cluster manifest from saved snapshot")?;
@@ -845,8 +940,7 @@ impl ClusterSession {
         if let Some(name) = name_override {
             manifest.name = name;
         }
-        let cluster_config = config_from_manifest(&manifest)?;
-        let store = Store::open(&home.store())?;
+        let cluster_config = config_from_manifest(&home, &manifest)?;
         let pages = ReadPages(&store);
         let mut cluster = Cluster::restore(
             cluster_config.clone(),
@@ -856,6 +950,11 @@ impl ClusterSession {
             DirtyLog::On,
         )?;
         cluster.set_node_encoders(&saved.node_encoders);
+        // Register the opened snapshot path as a GC root only after manifest
+        // decoding and Cluster::restore succeed (while `store` still holds the
+        // page-store lock) so rejected snapshots never leave a stale root
+        // marker blocking future GC runs (#1014, #1070).
+        let _ = register_snapshot_root(&home, path, true)?;
 
         let node_names: Vec<String> = manifest.nodes.iter().map(|n| n.name.clone()).collect();
         let name_to_idx: HashMap<String, usize> = node_names
@@ -1971,6 +2070,14 @@ impl ClusterSession {
     /// Captures a named whole-cluster snapshot (VMs + switch + recorded faults
     /// + log buffers) that can be restored later to branch timelines.
     pub fn snapshot(&mut self, name: Option<String>) -> Result<(String, u64, u64)> {
+        let (label, snap) = self.capture_session_snapshot(name)?;
+        let ns = snap.cluster_ns;
+        let step = snap.cluster_step;
+        self.snapshots.insert(label.clone(), snap);
+        Ok((label, ns, step))
+    }
+
+    fn capture_session_snapshot(&mut self, name: Option<String>) -> Result<(String, SessionSnapshot)> {
         self.capture_keyframe_now()?;
         let label = name.unwrap_or_else(|| {
             let id = self.next_snap_id;
@@ -1993,10 +2100,7 @@ impl ClusterSession {
             cluster_ns: self.cluster.cluster_ns(),
             cluster_step: self.cluster.cluster_step(),
         };
-        let ns = snap.cluster_ns;
-        let step = snap.cluster_step;
-        self.snapshots.insert(label.clone(), snap);
-        Ok((label, ns, step))
+        Ok((label, snap))
     }
 
     /// Exports a named (or newly captured) whole-cluster snapshot to `path` so
@@ -2009,17 +2113,39 @@ impl ClusterSession {
         name: Option<String>,
         path: &Path,
     ) -> Result<(String, u64, u64)> {
-        let label = match name {
-            Some(ref existing) if self.snapshots.contains_key(existing) => existing.clone(),
-            other => self.snapshot(other)?.0,
+        // Reject non-file targets (such as existing directories) BEFORE
+        // capturing a new snapshot, creating directories, or writing any GC
+        // root marker (#1157, #1210).
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let ft = meta.file_type();
+            if !ft.is_file() && !ft.is_symlink() {
+                bail!(
+                    "snapshot destination {} is not a regular file",
+                    path.display()
+                );
+            }
+        }
+        // Stage any newly captured snapshot locally and only publish its label
+        // into `self.snapshots` after export succeeds (#1210).
+        let (label, staged_new) = match name {
+            Some(ref existing) if self.snapshots.contains_key(existing) => (existing.clone(), None),
+            other => {
+                let (lbl, snap) = self.capture_session_snapshot(other)?;
+                (lbl, Some(snap))
+            }
         };
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
         }
-        let snap = self
-            .snapshots
-            .get(&label)
-            .with_context(|| format!("unknown cluster snapshot {label:?}"))?;
+        let snap = match staged_new.as_ref() {
+            Some(s) => s,
+            None => self
+                .snapshots
+                .get(&label)
+                .with_context(|| format!("unknown cluster snapshot {label:?}"))?,
+        };
+        let cluster_ns = snap.cluster_ns;
+        let cluster_step = snap.cluster_step;
         let node_records: Vec<Vec<(u64, Vec<u8>)>> = self
             .recorder
             .node_records
@@ -2044,17 +2170,25 @@ impl ClusterSession {
             buffers: snap.buffers.clone(),
             signals: snap.signals.clone(),
             consumed_signals: snap.consumed_signals.clone(),
-            cluster_ns: snap.cluster_ns,
-            cluster_step: snap.cluster_step,
+            cluster_ns,
+            cluster_step,
         };
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            create_dir_all_and_sync(parent)?;
         }
         let encoded = encode_saved_snapshot(&saved)?;
+        // Register and durably fsync the GC root marker BEFORE publishing the
+        // final snapshot file so neither a crash nor a concurrent writer can
+        // leave an unregistered snapshot on disk (#1013, #1066, #1136, #1137).
+        let _ = register_snapshot_root(&self.home, path, false)?;
         crate::image::write_atomic(path, &encoded)?;
-        Ok((label, snap.cluster_ns, snap.cluster_step))
+        sync_parent_dir(path)?;
+        if let Some(new_snap) = staged_new {
+            self.snapshots.insert(label.clone(), new_snap);
+        }
+        Ok((label, cluster_ns, cluster_step))
     }
 
     /// Rewinds the entire live cluster back to a previously captured named
@@ -2102,6 +2236,10 @@ impl ClusterSession {
         self.node_kf_parents = snap.node_kf_parents;
         self.node_kf_boots = snap.node_kf_boots;
         self.next_kf_ns = snap.next_kf_ns;
+        // Restoring a snapshot resets every machine's checkpoint tree; drop
+        // pre-restore named checkpoint handles so rewind returns a recoverable
+        // error instead of targeting an invalidated tree (#1163).
+        self.checkpoints.clear();
         self.last_stop = ClusterStop::Paused;
         Ok((snap.cluster_ns, snap.cluster_step))
     }
@@ -2489,6 +2627,96 @@ pub(crate) fn files_result_from_inspection(path: &str, insp: Inspection) -> Resu
             entries: Vec::new(),
             error: Some(msg),
         }),
+    }
+}
+
+/// Resolves the absolute path for `path` and writes an atomic BLAKE3-named GC
+/// root marker under `home.snapshot_roots()` storing exact raw `OsStr` bytes.
+///
+/// When `follow_leaf_symlink` is `false` (for `save_snapshot`, where
+/// `write_atomic` replaces `path` itself via rename), only the parent directory
+/// is canonicalized so saving over a symlink registers the symlink path rather
+/// than its old target (#1066). Returns `(root_file_path, created_new)`.
+fn register_snapshot_root(
+    home: &Home,
+    path: &Path,
+    follow_leaf_symlink: bool,
+) -> Result<(PathBuf, bool)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let canonical = if follow_leaf_symlink {
+        fs::canonicalize(path).unwrap_or_else(|_| resolve_parent_only(path))
+    } else {
+        resolve_parent_only(path)
+    };
+    let roots_dir = home.snapshot_roots();
+    create_dir_all_and_sync(&roots_dir)?;
+    let path_bytes = canonical.as_os_str().as_bytes();
+    let root_file = roots_dir.join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
+    let existed = root_file.exists();
+    crate::image::write_atomic(&root_file, path_bytes)?;
+    sync_parent_dir(&root_file)?;
+    Ok((root_file, !existed))
+}
+
+/// Creates `dir` and any missing parent directories, then fsyncs every newly
+/// created directory entry in its parent so newly created directory chains are
+/// durable across sudden host power loss (#1166).
+fn create_dir_all_and_sync(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    let mut missing = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&abs)?;
+    for created in missing.iter().rev() {
+        sync_parent_dir(created)?;
+    }
+    let f = File::open(&abs)
+        .with_context(|| format!("opening directory {} for sync", abs.display()))?;
+    f.sync_all()
+        .with_context(|| format!("syncing directory {}", abs.display()))?;
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let f = File::open(dir).with_context(|| format!("opening directory {} for sync", dir.display()))?;
+    f.sync_all()
+        .with_context(|| format!("syncing directory {}", dir.display()))
+}
+
+fn resolve_parent_only(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+        }
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    match path.file_name() {
+        Some(name) => parent.join(name),
+        None => path.to_path_buf(),
     }
 }
 
