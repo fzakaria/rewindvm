@@ -77,7 +77,10 @@ fn build_program(root: &Path, cc: &str, extra: &[&str]) {
         cmd.arg(sdk.join("rewind-cov.c"));
     }
     let status = cmd.status().unwrap_or_else(|e| panic!("running {cc}: {e}"));
-    assert!(status.success(), "{cc} failed to build cov_probes: {status}");
+    assert!(
+        status.success(),
+        "{cc} failed to build cov_probes: {status}"
+    );
 }
 
 fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
@@ -147,7 +150,8 @@ fn boot(home: &Home, guest: &Guest, cpu: CpuModel, root: &Path, args: &[&str]) -
         keyframes: Keyframes::Skip,
         ..ClusterRunOptions::default()
     };
-    let mut prep = prepare_cluster(home, guest, &spec, Path::new("."), &src, &opts).expect("prepare");
+    let mut prep =
+        prepare_cluster(home, guest, &spec, Path::new("."), &src, &opts).expect("prepare");
     prep.cluster_config.parallel = false;
     Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot")
 }
@@ -175,7 +179,11 @@ fn probes_make_no_exits_and_are_all_counted() {
         return;
     };
     let root = TempDir::new("root");
-    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
     let home_dir = TempDir::new("home");
     let home = Home::at(home_dir.0.join("home")).expect("making a home");
 
@@ -195,7 +203,10 @@ fn probes_make_no_exits_and_are_all_counted() {
         cov.probes(),
         BTreeMap::from([("loop".to_string(), 100_000), ("seven".to_string(), 14_286)])
     );
-    assert_eq!(cov.map[coverage::probe_slot(coverage::name_hash(b"loop"))], 255);
+    assert_eq!(
+        cov.map[coverage::probe_slot(coverage::name_hash(b"loop"))],
+        255
+    );
     assert_eq!(node_coverage(&plain).probes(), BTreeMap::new());
 }
 
@@ -207,7 +218,11 @@ fn coverage_survives_checkpoint_rewind_and_branch() {
         return;
     };
     let root = TempDir::new("root");
-    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
     let home_dir = TempDir::new("home");
     let home = Home::at(home_dir.0.join("home")).expect("making a home");
     let mut c = boot(&home, &guest, cpu, &root.0, &["phases"]);
@@ -217,7 +232,9 @@ fn coverage_survives_checkpoint_rewind_and_branch() {
     let mut at_a = None;
     for ms in (10..2_000).step_by(10) {
         assert_eq!(
-            c.run(&mut Noop, Some(ms * 1_000_000), None).expect("run").stop,
+            c.run(&mut Noop, Some(ms * 1_000_000), None)
+                .expect("run")
+                .stop,
             ClusterStop::Paused
         );
         let probes = node_coverage(&c).probes();
@@ -269,7 +286,11 @@ fn coverage_is_identical_across_replays() {
         return;
     };
     let root = TempDir::new("root");
-    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
     let home_dir = TempDir::new("home");
     let home = Home::at(home_dir.0.join("home")).expect("making a home");
     let spec = spec(&root.0, &["phases"]);
@@ -306,7 +327,11 @@ fn buggify_draws_in_the_guest_without_the_host() {
         return;
     };
     let root = TempDir::new("root");
-    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
     let home_dir = TempDir::new("home");
     let home = Home::at(home_dir.0.join("home")).expect("making a home");
     let mut c = boot(&home, &guest, cpu, &root.0, &["buggify", "16000"]);
@@ -337,8 +362,10 @@ fn buggify_draws_in_the_guest_without_the_host() {
     assert!(drawn[0].buggify.enabled);
     for (name, is_active) in &sites {
         let h = coverage::name_hash(name.as_bytes());
-        let expect =
-            coverage::draw_hits(coverage::buggify_draw(seed, h, 0), coverage::DEFAULT_ACTIVATE_PPM);
+        let expect = coverage::draw_hits(
+            coverage::buggify_draw(seed, h, 0),
+            coverage::DEFAULT_ACTIVATE_PPM,
+        );
         assert_eq!(*is_active, expect, "site {name}");
     }
     assert!(!active.is_empty(), "seed 5 activates no site of 16");
@@ -388,13 +415,21 @@ fn sanitizer_edge_counters_land_in_the_map() {
     build_program(
         &bools.0,
         "clang",
-        &["-fsanitize-coverage=inline-bool-flag,pc-table", flags[1], &ld_arg],
+        &[
+            "-fsanitize-coverage=inline-bool-flag,pc-table",
+            flags[1],
+            &ld_arg,
+        ],
     );
     let mut c = boot(&home, &guest, cpu, &bools.0, &["probe", "10"]);
     run_to_end(&mut c);
     let cov = node_coverage(&c);
     assert_eq!(
-        (cov.stats.sancov_modules, cov.stats.sancov_partial, cov.stats.sancov_lost),
+        (
+            cov.stats.sancov_modules,
+            cov.stats.sancov_partial,
+            cov.stats.sancov_lost
+        ),
         (1, 0, 0)
     );
     let flags_set = cov
@@ -431,12 +466,18 @@ fn a_lineage_branched_in_place_repeats_exactly() {
         return;
     };
     let root = TempDir::new("root");
-    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
     let home_dir = TempDir::new("home");
     let home = Home::at(home_dir.0.join("home")).expect("making a home");
     let mut c = boot(&home, &guest, cpu, &root.0, &["phases"]);
     assert_eq!(
-        c.run(&mut Noop, Some(20_000_000), None).expect("run to the root").stop,
+        c.run(&mut Noop, Some(20_000_000), None)
+            .expect("run to the root")
+            .stop,
         ClusterStop::Paused
     );
     let cp = c.checkpoint().expect("root checkpoint");
@@ -465,7 +506,9 @@ fn a_lineage_branched_in_place_repeats_exactly() {
         c.rewind(cp).expect("rewind");
         c.branch_in_place(&b1).expect("first step");
         assert_eq!(
-            c.run(&mut Noop, Some(150_000_000), None).expect("run to the second step").stop,
+            c.run(&mut Noop, Some(150_000_000), None)
+                .expect("run to the second step")
+                .stop,
             ClusterStop::Paused
         );
         c.branch_in_place(&b2).expect("second step");
@@ -484,7 +527,11 @@ fn a_lineage_branched_in_place_repeats_exactly() {
 #[test]
 fn the_binary_names_its_sites() {
     let root = TempDir::new("root");
-    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
     let elf = fs::read(root.0.join("cov_probes")).expect("reading the program");
     let sites = rewind_core::coverage::sites_in_elf(&elf).expect("an ELF");
     let mut expect: Vec<(u8, String)> = ["loop", "phase-a", "phase-b", "phase-c", "seven"]

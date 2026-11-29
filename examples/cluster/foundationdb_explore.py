@@ -28,8 +28,14 @@ GUEST_MODULES = ["__init__.py", "cov.py", "guest.py", "hid.py", "types.py"]
 
 
 def fdb_image() -> str:
-    arch = "arm64-erofs" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64-erofs"
-    path = Path(os.environ.get("REWIND_FDB_EROFS", REPO_ROOT / "target" / arch / "fdb.erofs"))
+    arch = (
+        "arm64-erofs"
+        if platform.machine().lower() in ("arm64", "aarch64")
+        else "x86_64-erofs"
+    )
+    path = Path(
+        os.environ.get("REWIND_FDB_EROFS", REPO_ROOT / "target" / arch / "fdb.erofs")
+    )
     if not path.is_file():
         raise SystemExit(
             f"FoundationDB image not found at {path}; build it with "
@@ -41,10 +47,14 @@ def fdb_image() -> str:
 def files() -> list:
     out = {
         "/build/run_fdb.sh": (GUEST_DIR / "run_fdb.sh").read_text(encoding="utf-8"),
-        "/build/explore_client.py": (GUEST_DIR / "explore_client.py").read_text(encoding="utf-8"),
+        "/build/explore_client.py": (GUEST_DIR / "explore_client.py").read_text(
+            encoding="utf-8"
+        ),
     }
     for name in GUEST_MODULES:
-        out[f"/build/rewind__{name}"] = (SDK_DIR / "rewind" / name).read_text(encoding="utf-8")
+        out[f"/build/rewind__{name}"] = (SDK_DIR / "rewind" / name).read_text(
+            encoding="utf-8"
+        )
     return [{"path": p, "contents": c} for p, c in out.items()]
 
 
@@ -57,7 +67,14 @@ def spec(image: str) -> dict:
             "zone": f"az-{i}",
             "root": image,
             "mem_mib": 512,
-            "command": ["/bin/sh", "/build/run_fdb.sh", f"10.0.0.{i}", f"az-{i}", f"fdb{i}", "unset"],
+            "command": [
+                "/bin/sh",
+                "/build/run_fdb.sh",
+                f"10.0.0.{i}",
+                f"az-{i}",
+                f"fdb{i}",
+                "unset",
+            ],
             "files": files(),
         }
         for i in range(1, 4)
@@ -91,10 +108,19 @@ def spec(image: str) -> dict:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--write-spec", type=Path, required=True, help="write the cluster spec JSON here")
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "--write-spec",
+        type=Path,
+        required=True,
+        help="write the cluster spec JSON here",
+    )
     args = p.parse_args()
-    args.write_spec.write_text(json.dumps(spec(fdb_image()), indent=2), encoding="utf-8")
+    args.write_spec.write_text(
+        json.dumps(spec(fdb_image()), indent=2), encoding="utf-8"
+    )
     print(f"wrote {args.write_spec}")
 
 

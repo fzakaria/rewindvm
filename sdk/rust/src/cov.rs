@@ -71,7 +71,10 @@ pub fn chance_ppm(p: f64) -> Option<u32> {
 /// binary alone.
 pub const fn site_record<const N: usize>(kind: u8, name: &str) -> [u8; N] {
     let b = name.as_bytes();
-    assert!(N == b.len() + 2, "a site record is its kind, its name and a NUL");
+    assert!(
+        N == b.len() + 2,
+        "a site record is its kind, its name and a NUL"
+    );
     let mut out = [0u8; N];
     out[0] = kind;
     let mut i = 0;
@@ -269,7 +272,12 @@ impl Site {
             } else {
                 STATE_INACTIVE
             };
-            s = match state.compare_exchange(STATE_UNDRAWN, drawn, Ordering::AcqRel, Ordering::Acquire) {
+            s = match state.compare_exchange(
+                STATE_UNDRAWN,
+                drawn,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => drawn,
                 Err(now) => now,
             };
@@ -319,8 +327,10 @@ fn store_name(r: Region, e: usize, name: &str) {
         NO_NAME
     };
     let len16 = len as u16;
-    r.u8(e + SITE_NAME_LEN).store(len16 as u8, Ordering::Relaxed);
-    r.u8(e + SITE_NAME_LEN + 1).store((len16 >> 8) as u8, Ordering::Relaxed);
+    r.u8(e + SITE_NAME_LEN)
+        .store(len16 as u8, Ordering::Relaxed);
+    r.u8(e + SITE_NAME_LEN + 1)
+        .store((len16 >> 8) as u8, Ordering::Relaxed);
     r.u32(e + SITE_NAME_OFF).store(off, Ordering::Release);
 }
 
@@ -349,7 +359,8 @@ macro_rules! buggify {
         #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
         #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
         #[used]
-        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
+        static RECORD: [u8; $id.len() + 2] =
+            $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
         static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
         // Referenced, so a linker that drops unreferenced sections keeps it.
         ::core::hint::black_box(&RECORD);
@@ -359,7 +370,8 @@ macro_rules! buggify {
         #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
         #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
         #[used]
-        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
+        static RECORD: [u8; $id.len() + 2] =
+            $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
         static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
         // Referenced, so a linker that drops unreferenced sections keeps it.
         ::core::hint::black_box(&RECORD);
@@ -404,7 +416,11 @@ mod sancov {
         let Some(r) = region() else {
             return;
         };
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(DEVICE) else {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(DEVICE)
+        else {
             return;
         };
         // SAFETY: sysconf has no preconditions.
