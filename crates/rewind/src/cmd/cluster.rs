@@ -1205,10 +1205,17 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         }
     }
 
-    if report.failed > 0 {
-        return Ok(ExitCode::from(exit::DIFFERS));
+    Ok(explore_exit_code(report.failed, report.errors))
+}
+
+fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
+    if failed > 0 {
+        ExitCode::from(exit::DIFFERS)
+    } else if errors > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
@@ -1675,5 +1682,27 @@ pub(crate) fn resolve_run_or_node(
         cluster.node_run(name)
     } else {
         rewind_core::Run::find(home, query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explore_exit_code_fails_on_engine_errors() {
+        assert_eq!(format!("{:?}", explore_exit_code(0, 0)), format!("{:?}", ExitCode::SUCCESS));
+        assert_eq!(
+            format!("{:?}", explore_exit_code(0, 1)),
+            format!("{:?}", ExitCode::FAILURE)
+        );
+        assert_eq!(
+            format!("{:?}", explore_exit_code(1, 0)),
+            format!("{:?}", ExitCode::from(exit::DIFFERS))
+        );
+        assert_eq!(
+            format!("{:?}", explore_exit_code(1, 2)),
+            format!("{:?}", ExitCode::from(exit::DIFFERS))
+        );
     }
 }

@@ -2106,7 +2106,11 @@ fn handle_worker_op(
                 run_all: params.all,
                 record_failure: params.record_failure,
                 wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
-                sites_from: params.sites_from,
+                sites_from: params
+                    .sites_from
+                    .into_iter()
+                    .map(|p| resolve_path(p, defaults))
+                    .collect(),
             };
             let report = explore_cluster_spec(
                 &defaults.home,

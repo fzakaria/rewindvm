@@ -1966,7 +1966,7 @@ class Cluster:
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:
-            params["sites_from"] = [os.fspath(p) for p in sites_from]
+            params["sites_from"] = [self._host_path(p) for p in sites_from]
         resp = await self._grpc.invoke(
             lambda s: s.Explore(
                 cluster_pb2.ExploreRequest(params_json=json.dumps(params))

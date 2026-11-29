@@ -85,7 +85,26 @@ pub fn check(history: &[Record]) -> Result<(), Box<Violation>> {
         .filter(|r| matches!(r.kind, Kind::Get { .. }))
         .collect();
     gets.sort_by_key(|r| (r.sent_us, r.client));
-    for get in gets {
+
+    // A write took effect no later than its own acknowledgement OR the
+    // completion of any read that returned its value.
+    let effective_by = |put: &Record| -> Option<u64> {
+        let Kind::Put { value } = put.kind else {
+            return None;
+        };
+        let mut bound = put.answered_us;
+        for g in &gets {
+            if g.key == put.key
+                && g.kind == (Kind::Get { read: Some(value) })
+                && let Some(ans) = g.answered_us
+            {
+                bound = Some(bound.map_or(ans, |b| b.min(ans)));
+            }
+        }
+        bound
+    };
+
+    for &get in &gets {
         let Kind::Get { read } = get.kind else {
             unreachable!("filtered to gets")
         };
@@ -111,15 +130,15 @@ pub fn check(history: &[Record]) -> Result<(), Box<Violation>> {
             }
         };
         let overwritten_by = |newer: &Record| {
-            let Some(acked) = newer.answered_us else {
+            let Some(eff) = effective_by(newer) else {
                 return false;
             };
-            if acked >= get.sent_us {
+            if eff >= get.sent_us {
                 return false;
             }
             match seen {
                 None => true,
-                Some(s) => s != newer && s.answered_us.is_some_and(|a| a < newer.sent_us),
+                Some(s) => s != newer && effective_by(s).is_some_and(|a| a < newer.sent_us),
             }
         };
         if let Some(newer) = puts().find(|p| overwritten_by(p)) {
@@ -255,5 +274,40 @@ mod tests {
         other.key = 1;
         let h = [put(1, 0, Some(10)), other, get(Some(1), 40, 50)];
         assert_eq!(check(&h), Ok(()));
+    }
+
+    /// Finding #1299: an unacknowledged write observed by one completed read
+    /// took effect by that read's completion, so a later non-overlapping read
+    /// returning None (lost value) must be flagged as stale.
+    #[test]
+    fn unacked_write_seen_then_lost_in_later_read_is_stale() {
+        let h = [put(1, 0, None), get(Some(1), 10, 20), get(None, 30, 40)];
+        assert_eq!(
+            check(&h),
+            Err(Box::new(Violation::Stale {
+                get: h[2],
+                seen: None,
+                newer: h[0],
+            }))
+        );
+    }
+
+    #[test]
+    fn unacked_writes_ordered_by_completed_reads_catch_rollback() {
+        let h = [
+            put(1, 0, None),
+            get(Some(1), 10, 15),
+            put(2, 20, None),
+            get(Some(2), 25, 30),
+            get(Some(1), 40, 50),
+        ];
+        assert_eq!(
+            check(&h),
+            Err(Box::new(Violation::Stale {
+                get: h[4],
+                seen: Some(h[0]),
+                newer: h[2],
+            }))
+        );
     }
 }

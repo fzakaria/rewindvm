@@ -154,8 +154,12 @@ struct DrawnSite {
 /// What a worker reports of one run besides how it ended.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunCoverage {
-    /// Each feature the run set, with the virtual time it was first seen.
+    /// Each feature the run set, with the virtual time its final bucket was reached.
     features: Vec<(Feature, u64)>,
+    /// Earliest virtual time each reached point was first hit (bucket-0 /
+    /// earliest crossing for probes; earliest sampled time across all buckets
+    /// for edges).
+    point_first_ns: Vec<(Point, u64)>,
     /// Site names by hash.
     names: Vec<(u64, String)>,
     buggify_sites: Vec<DrawnSite>,
@@ -185,6 +189,7 @@ enum ExploreReq {
     Run {
         steps: Vec<(u64, String)>,
         sample_ns: Option<u64>,
+        sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     },
     Shutdown,
@@ -261,6 +266,9 @@ impl Sampler {
     /// The run's features, its final buckets, each with the first time
     /// its bucket was reached: for a probe, when the event log says its
     /// count entered the bucket; for an edge, the first sample that saw it.
+    /// Also returns each reached point's earliest hit time (bucket 0 / earliest
+    /// logged crossing or earliest sampled bucket) so organic rarity tracks
+    /// first-hit inheritance rather than final-bucket time.
     fn finish(self, cluster: &Cluster) -> Result<RunCoverage> {
         let now = cluster.cluster_ns();
         let coverage = cluster.coverage()?;
@@ -268,6 +276,19 @@ impl Sampler {
             .iter()
             .map(|c| c.as_ref().map(|c| c.first_crossings()).unwrap_or_default())
             .collect();
+        let mut earliest_sampled_by_point: HashMap<Point, u64> = HashMap::new();
+        for (&f, &t) in &self.first_seen {
+            let e = earliest_sampled_by_point.entry(f.point).or_insert(t);
+            *e = (*e).min(t);
+        }
+        let mut earliest_logged_probe: HashMap<u64, u64> = HashMap::new();
+        for node_crossings in &crossings {
+            for (&(hash, _bucket), &t) in node_crossings {
+                let e = earliest_logged_probe.entry(hash).or_insert(t);
+                *e = (*e).min(t);
+            }
+        }
+        let mut point_first: BTreeMap<Point, u64> = BTreeMap::new();
         let mut features: Vec<(Feature, u64)> = cluster_features(&coverage)
             .into_iter()
             .map(|f| {
@@ -278,7 +299,19 @@ impl Sampler {
                         .and_then(|c| c.get(&(hash, f.bucket)).copied()),
                     Point::Edge { .. } => None,
                 };
-                (f, logged.map_or(sampled, |t| t.min(sampled)))
+                let ft = logged.map_or(sampled, |t| t.min(sampled));
+                let mut pt_t = ft;
+                if let Some(&st) = earliest_sampled_by_point.get(&f.point) {
+                    pt_t = pt_t.min(st);
+                }
+                if let Point::Probe(hash) = f.point
+                    && let Some(&lt) = earliest_logged_probe.get(&hash)
+                {
+                    pt_t = pt_t.min(lt);
+                }
+                let e = point_first.entry(f.point).or_insert(pt_t);
+                *e = (*e).min(pt_t);
+                (f, ft)
             })
             .collect();
         features.sort_unstable();
@@ -300,6 +333,7 @@ impl Sampler {
         }
         Ok(RunCoverage {
             features,
+            point_first_ns: point_first.into_iter().collect(),
             names: names.into_iter().collect(),
             buggify_sites: drawn
                 .into_iter()
@@ -311,6 +345,46 @@ impl Sampler {
                 .collect(),
             stats,
         })
+    }
+}
+
+/// Decides whether a worker should perform periodic mid-run coverage sampling.
+/// Probes log their own crossing times in the coverage region, so when no run
+/// has observed sancov modules yet we sample periodically (run 0 and every
+/// `RECHECK_INTERVAL` runs) and immediately latch sampling ON permanently for
+/// the whole search once any run reports `sancov_modules > 0`. Never latches
+/// sampling permanently off after a probe-only branch.
+#[derive(Clone, Debug, Default)]
+struct SancovSampling {
+    observed: bool,
+    runs_since_check: u32,
+}
+
+impl SancovSampling {
+    const RECHECK_INTERVAL: u32 = 8;
+
+    fn effective_sample_ns(
+        &mut self,
+        sample_ns: Option<u64>,
+        cluster_observed: bool,
+    ) -> Option<u64> {
+        if cluster_observed {
+            self.observed = true;
+        }
+        if self.observed || self.runs_since_check == 0 {
+            sample_ns
+        } else {
+            None
+        }
+    }
+
+    fn record_run(&mut self, stats: &RegionStats) {
+        if stats.sancov_modules > 0 {
+            self.observed = true;
+            self.runs_since_check = 0;
+        } else if !self.observed {
+            self.runs_since_check = (self.runs_since_check + 1) % Self::RECHECK_INTERVAL;
+        }
     }
 }
 
@@ -356,10 +430,8 @@ struct WarmCluster {
     /// this worker forked it starts from there instead of replaying the
     /// parent from the root.
     forks: Vec<Fork>,
-    /// Whether any guest registered sancov edge counters. Probes log their
-    /// own exact crossing times in the coverage region, so when no guest uses
-    /// sancov we skip periodic mid-run sampling pauses altogether.
-    has_sancov: Option<bool>,
+    /// Tracks whether any guest has registered sancov edge counters.
+    sancov_sampling: SancovSampling,
 }
 
 /// How many fork moments a worker keeps checkpoints of. Each holds the
@@ -392,6 +464,7 @@ impl WarmCluster {
         &mut self,
         raw_steps: &[(u64, String)],
         sample_ns: Option<u64>,
+        sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     ) -> Result<RunResult> {
         let steps: Vec<(u64, BranchConfig)> = raw_steps
@@ -422,11 +495,9 @@ impl WarmCluster {
                 &steps[..],
             ),
         };
-        let effective_sample_ns = if self.has_sancov == Some(false) {
-            None
-        } else {
-            sample_ns
-        };
+        let effective_sample_ns = self
+            .sancov_sampling
+            .effective_sample_ns(sample_ns, sancov_seen);
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut outcome = None;
         for (i, (at_ns, branch)) in todo.iter().enumerate() {
@@ -484,11 +555,7 @@ impl WarmCluster {
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
         let coverage = sampler.finish(&self.cluster)?;
-        if self.has_sancov.is_none()
-            && (coverage.stats.sancov_modules > 0 || !coverage.features.is_empty())
-        {
-            self.has_sancov = Some(coverage.stats.sancov_modules > 0);
-        }
+        self.sancov_sampling.record_run(&coverage.stats);
         let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
         Ok(RunResult {
             outcome: BranchOutcome {
@@ -603,7 +670,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 node_meta,
                 stop_when,
                 forks: Vec::new(),
-                has_sancov: None,
+                sancov_sampling: SancovSampling::default(),
             },
             boot_started.elapsed().as_millis() as u64,
         ))
@@ -629,10 +696,11 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             ExploreReq::Run {
                 steps,
                 sample_ns,
+                sancov_seen,
                 wall_timeout_ms,
             } => {
                 let res = warm
-                    .run(&steps, sample_ns, wall_timeout_ms)
+                    .run(&steps, sample_ns, sancov_seen, wall_timeout_ms)
                     .map_err(|e| format!("{e:#}"));
                 write_frame(&mut stdout, &ExploreResp::Run(Box::new(res)))?;
             }
@@ -730,6 +798,7 @@ impl WorkerHandle {
         &mut self,
         steps: &[(u64, BranchConfig)],
         sample_ns: Option<u64>,
+        sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
         let steps = steps
@@ -742,6 +811,7 @@ impl WorkerHandle {
             &ExploreReq::Run {
                 steps,
                 sample_ns,
+                sancov_seen,
                 wall_timeout_ms,
             },
         )?;
@@ -861,10 +931,10 @@ struct Entry {
     /// Earliest virtual time this entry reached each point (across any node),
     /// so children can tell inherited points from organically discovered ones.
     points: HashMap<Point, u64>,
-    /// BUGGIFY site hashes that were active in this entry, so half of its
-    /// children can preserve the fault conditions that reached it while the
-    /// other half redraw cleanly.
-    active_buggify: Vec<u64>,
+    /// BUGGIFY sites drawn in this entry with their active state and first-seen
+    /// timestamp, so children only force or preserve sites already present in
+    /// the parent's coverage region table at `fork_at`.
+    drawn_buggify: Vec<DrawnSite>,
     /// The host time its run took, about what a child of it costs: a child
     /// replays the entry's run to its fork and runs on from there.
     wall_ms: u64,
@@ -929,8 +999,6 @@ struct Search<'a> {
     /// forked from it reached a probe or edge no run had reached before.
     feature_picks: HashMap<Feature, u32>,
     feature_wins: HashMap<Feature, f64>,
-    /// Every BUGGIFY site hash seen on any node across the search.
-    known_buggify: BTreeSet<u64>,
     names: BTreeMap<u64, String>,
     outcomes: Vec<BranchOutcome>,
     growth: Vec<GrowthPoint>,
@@ -959,7 +1027,6 @@ impl<'a> Search<'a> {
             runs_since_new_point: 0,
             feature_picks: HashMap::new(),
             feature_wins: HashMap::new(),
-            known_buggify: BTreeSet::new(),
             names: BTreeMap::new(),
             outcomes: Vec::new(),
             growth: Vec::new(),
@@ -1213,22 +1280,32 @@ impl<'a> Search<'a> {
             step.nemesis = true;
         }
         if step.buggify {
-            let active = self.corpus[parent].active_buggify.clone();
+            let fork_at = step.from_ns;
+            let present: Vec<DrawnSite> = self.corpus[parent]
+                .drawn_buggify
+                .iter()
+                .filter(|s| s.first_ns <= fork_at)
+                .cloned()
+                .collect();
+            let active: Vec<u64> = present
+                .iter()
+                .filter(|s| s.active)
+                .map(|s| s.hash)
+                .collect();
             if !active.is_empty() && self.chance(2) {
-                // Keep at most two active sites from the parent so a fault
-                // chain can continue without ratcheting every site permanently
-                // on across deeper lineages.
+                // Keep at most two active sites already drawn by the parent at
+                // or before `fork_at` so a fault chain can continue without
+                // ratcheting every site permanently on across deeper lineages.
                 let keep = active.len().min(2);
                 let start = (self.next_u64() % active.len() as u64) as usize;
                 for i in 0..keep {
                     step.force_buggify
                         .push((active[(start + i) % active.len()], true));
                 }
-            } else if !self.known_buggify.is_empty() && self.chance(4) {
-                let idx = (self.next_u64() % self.known_buggify.len() as u64) as usize;
-                if let Some(&hash) = self.known_buggify.iter().nth(idx) {
-                    step.force_buggify.push((hash, true));
-                }
+            } else if !present.is_empty() && self.chance(4) {
+                let idx = (self.next_u64() % present.len() as u64) as usize;
+                let site = &present[idx];
+                step.force_buggify.push((site.hash, !site.active));
             }
         }
         lineage.push(step);
@@ -1280,18 +1357,24 @@ impl<'a> Search<'a> {
         }
         let mut organic_points = BTreeSet::new();
         let mut run_points: HashMap<Point, u64> = HashMap::new();
+        for &(pt, t) in &coverage.point_first_ns {
+            let entry_t = run_points.entry(pt).or_insert(t);
+            *entry_t = (*entry_t).min(t);
+        }
         for &(f, t) in &coverage.features {
             *self.feature_runs.entry(f).or_insert(0) += 1;
             let entry_t = run_points.entry(f.point).or_insert(t);
             *entry_t = (*entry_t).min(t);
+        }
+        for &pt in run_points.keys() {
             let inherited = job.parent.is_some_and(|p| {
                 self.corpus[p]
                     .points
-                    .get(&f.point)
-                    .is_some_and(|&pt| pt <= fork_at)
+                    .get(&pt)
+                    .is_some_and(|&pt_ns| pt_ns <= fork_at)
             });
             if !inherited {
-                organic_points.insert(f.point);
+                organic_points.insert(pt);
             }
         }
         let mut brand_new_point = false;
@@ -1301,9 +1384,6 @@ impl<'a> Search<'a> {
                 brand_new_point = true;
             }
             *count += 1;
-        }
-        for site in &coverage.buggify_sites {
-            self.known_buggify.insert(site.hash);
         }
         let features: Vec<Feature> = coverage.features.iter().map(|(f, _)| *f).collect();
         for (hash, name) in coverage.names {
@@ -1365,12 +1445,6 @@ impl<'a> Search<'a> {
             for &(f, t) in &earlier {
                 self.earliest.insert(f, (id, t));
             }
-            let active_buggify: Vec<u64> = coverage
-                .buggify_sites
-                .iter()
-                .filter(|s| s.active)
-                .map(|s| s.hash)
-                .collect();
             self.corpus.push(Entry {
                 report: CorpusEntry {
                     id,
@@ -1385,7 +1459,7 @@ impl<'a> Search<'a> {
                 },
                 end_ns: outcome.cluster_ns,
                 points: run_points,
-                active_buggify,
+                drawn_buggify: coverage.buggify_sites,
                 wall_ms: outcome.wall_ms,
             });
             self.growth.push(GrowthPoint {
@@ -1537,7 +1611,7 @@ impl ExplorePool {
                             force_buggify: b.force_buggify.clone(),
                         }];
                         let res = worker
-                            .run(&[(root_ns, b.clone())], None, timeout_ms)
+                            .run(&[(root_ns, b.clone())], None, false, timeout_ms)
                             .map(|r| match r {
                                 Ok(r) => r.outcome,
                                 Err(e) => BranchOutcome::errored(lineage, e),
@@ -1598,15 +1672,18 @@ impl ExplorePool {
                 s.spawn(move || {
                     let mut burst: Option<Burst> = None;
                     loop {
-                        let (job, steps) = {
+                        let (job, steps, sancov_seen) = {
                             let mut st = search.lock().expect("explore search lock");
                             let Some(job) = st.next_job_in_burst(&mut burst, FORK_BURST) else {
                                 break;
                             };
                             let steps = st.steps(&job.lineage);
-                            (job, steps)
+                            let sancov_seen = st.sancov.sancov_modules > 0;
+                            (job, steps, sancov_seen)
                         };
-                        let res = worker.run(&steps, sample_ns, timeout_ms).map(|r| {
+                        let res = worker
+                            .run(&steps, sample_ns, sancov_seen, timeout_ms)
+                            .map(|r| {
                             let mut st = search.lock().expect("explore search lock");
                             match r {
                                 Ok(r) => st.take(job, r),
@@ -2148,6 +2225,126 @@ mod tests {
         assert!(s.next_job().is_none());
     }
 
+    /// Finding #1293: a probe-only first branch must never permanently disable
+    /// edge sampling; once any branch (or sibling worker) observes a sancov
+    /// module, periodic edge sampling stays enabled.
+    #[test]
+    fn sancov_sampling_recovers_after_probe_only_branch() {
+        let mut worker1 = SancovSampling::default();
+        let mut worker2 = SancovSampling::default();
+        let sample_ns = Some(10_000_000);
+        let probe_only = RegionStats::default();
+        let with_sancov = RegionStats {
+            sancov_modules: 1,
+            ..RegionStats::default()
+        };
+
+        // Run 0 samples to check for sancov, then sees probe-only.
+        assert_eq!(worker1.effective_sample_ns(sample_ns, false), sample_ns);
+        worker1.record_run(&probe_only);
+        assert_eq!(worker1.effective_sample_ns(sample_ns, false), None);
+
+        // Even if run 1 skips mid-run sampling, observing a dynamically loaded
+        // sancov module at run completion immediately turns sampling ON.
+        worker1.record_run(&with_sancov);
+        assert_eq!(worker1.effective_sample_ns(sample_ns, false), sample_ns);
+
+        // Propagating `cluster_observed = true` enables sampling on worker 2
+        // even after worker 2 previously saw a probe-only branch.
+        assert_eq!(worker2.effective_sample_ns(sample_ns, false), sample_ns);
+        worker2.record_run(&probe_only);
+        assert_eq!(worker2.effective_sample_ns(sample_ns, true), sample_ns);
+        assert_eq!(worker2.effective_sample_ns(sample_ns, false), sample_ns);
+    }
+
+    /// Finding #1294: organic rarity checks a point's earliest hit time
+    /// (`point_first_ns`), not its final bucket's crossing time, so a probe
+    /// first hit at 10ms that later reaches bucket 7 at 90ms is treated as
+    /// inherited for a child forked at 50ms.
+    #[test]
+    fn organic_rarity_uses_point_first_hit_not_final_bucket_time() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 0, 1);
+        let parent_job = s.next_job().expect("root job");
+
+        let p = Point::Probe(1);
+        let final_bucket = Feature {
+            node: 0,
+            point: p,
+            bucket: 1 << 7,
+        };
+        let mut parent_res = result(&[(final_bucket, 90_000_000)], 100_000_000);
+        parent_res.coverage.point_first_ns = vec![(p, 10_000_000)];
+        let out = s.take(parent_job, parent_res);
+        assert_eq!(out.corpus_entry, Some(0));
+        assert_eq!(s.organic_point_runs.get(&p), Some(&1));
+
+        // Child forks parent at 50ms and also finishes with probe `p` in bucket 7.
+        let child_job = s.fork_from(0, 50_000_000);
+        assert_eq!(child_job.lineage.last().unwrap().from_ns, 50_000_000);
+        let mut child_res = result(&[(final_bucket, 90_000_000)], 100_000_000);
+        child_res.coverage.point_first_ns = vec![(p, 10_000_000)];
+        s.take(child_job, child_res);
+
+        // `p` was already hit at 10ms <= 50ms, so the child inherited it and
+        // must NOT increment `organic_point_runs[p]`.
+        assert_eq!(s.inherited_point_runs.get(&p), Some(&1));
+        assert_eq!(s.organic_point_runs.get(&p), Some(&1));
+    }
+
+    /// Finding #1295: forced BUGGIFY sites on a child forked at `fork_at` must
+    /// only come from sites already drawn in the parent at or before `fork_at`,
+    /// never sites drawn later or only seen in unrelated runs.
+    #[test]
+    fn fork_only_forces_buggify_sites_present_at_fork_time() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 0, 2);
+
+        // Entry 0: early site at 10ms (active), late site at 80ms (active).
+        let j0 = s.next_job().expect("j0");
+        let mut r0 = result(&[(feature(1), 20)], 100);
+        r0.coverage.buggify_sites = vec![
+            DrawnSite {
+                hash: 0x1111,
+                active: true,
+                first_ns: 10,
+            },
+            DrawnSite {
+                hash: 0x2222,
+                active: true,
+                first_ns: 80,
+            },
+        ];
+        s.take(j0, r0);
+
+        // Entry 1: unrelated site 0x3333 drawn in another run at 5ms.
+        let j1 = s.next_job().expect("j1");
+        let mut r1 = result(&[(feature(2), 20)], 100);
+        r1.coverage.buggify_sites = vec![DrawnSite {
+            hash: 0x3333,
+            active: true,
+            first_ns: 5,
+        }];
+        s.take(j1, r1);
+
+        // Fork entry 0 at 30ms many times: only 0x1111 may ever be forced;
+        // 0x2222 (drawn at 80ms > 30ms) and 0x3333 (never drawn in entry 0)
+        // must NEVER appear in `force_buggify`.
+        let mut saw_early = false;
+        for _ in 0..200 {
+            let child = s.fork_from(0, 30);
+            let step = child.lineage.last().unwrap();
+            for &(hash, _active) in &step.force_buggify {
+                assert_eq!(
+                    hash, 0x1111,
+                    "forced absent BUGGIFY site {hash:#x} at fork_at=30"
+                );
+                saw_early = true;
+            }
+        }
+        assert!(saw_early, "expected early present site 0x1111 to be forced");
+    }
+
     /// The probe maze (examples/cluster/probe_maze) as the search sees it,
     /// without VMs, so a search's design can be measured in milliseconds.
     ///
@@ -2256,7 +2453,13 @@ mod tests {
                     .into_iter()
                     .map(|f| (f, first_seen.get(&f).copied().unwrap_or(t)))
                     .collect();
+                let mut point_first: BTreeMap<Point, u64> = BTreeMap::new();
+                for (f, ft) in &first_seen {
+                    let e = point_first.entry(f.point).or_insert(*ft);
+                    *e = (*e).min(*ft);
+                }
                 let mut r = result(&features, t);
+                r.coverage.point_first_ns = point_first.into_iter().collect();
                 r.outcome.wall_ms = (t - ROOT_NS) / MS;
                 if failed {
                     r.outcome.passed = false;

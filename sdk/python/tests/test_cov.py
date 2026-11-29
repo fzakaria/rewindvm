@@ -6,8 +6,11 @@ Run with ``python3 -m unittest discover -s sdk/python/tests``.
 """
 
 import mmap
+import os
 import struct
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -116,6 +119,47 @@ class CovTest(unittest.TestCase):
         self.assertFalse(cov.buggify("slow-commit", p=1.0))
         m[e + cov.SITE_STATE] = cov.STATE_ACTIVE
         self.assertTrue(cov.buggify("slow-commit", p=1.0))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_fork_while_other_thread_probes_does_not_deadlock_child(self) -> None:
+        m = booted_region(enabled=True, seed=7)
+        self.use(m)
+        stop = threading.Event()
+        started = threading.Event()
+
+        def hammer() -> None:
+            started.set()
+            while not stop.is_set():
+                cov.probe("bg-probe")
+
+        t = threading.Thread(target=hammer, daemon=True)
+        t.start()
+        started.wait(timeout=2.0)
+        try:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    cov.probe("child-probe")
+                    cov.buggify("child-buggify", p=1.0)
+                    os._exit(0)
+                except BaseException:
+                    os._exit(2)
+            deadline = time.monotonic() + 5.0
+            status = None
+            while time.monotonic() < deadline:
+                wpid, st = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    status = st
+                    break
+                time.sleep(0.01)
+            if status is None:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+                self.fail("child deadlocked on inherited coverage lock after fork")
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        finally:
+            stop.set()
+            t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

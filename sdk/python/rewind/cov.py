@@ -203,6 +203,42 @@ class _Region:
 _region: Optional[_Region] = None
 _tried = False
 _init_lock = threading.Lock()
+_at_fork_region: Optional[_Region] = None
+
+
+def _before_fork() -> None:
+    global _at_fork_region
+    _init_lock.acquire()
+    r = _region
+    _at_fork_region = r
+    if r is not None:
+        r.lock.acquire()
+
+
+def _after_fork_parent() -> None:
+    global _at_fork_region
+    r = _at_fork_region
+    _at_fork_region = None
+    if r is not None:
+        r.lock.release()
+    _init_lock.release()
+
+
+def _after_fork_child() -> None:
+    global _init_lock, _at_fork_region
+    _init_lock = threading.Lock()
+    r = _at_fork_region if _at_fork_region is not None else _region
+    _at_fork_region = None
+    if r is not None:
+        r.lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_parent,
+        after_in_child=_after_fork_child,
+    )
 
 
 def _get() -> Optional[_Region]:
