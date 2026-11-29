@@ -556,6 +556,29 @@ pub fn site_offset(region: &[u8], hash: u64) -> Option<usize> {
     None
 }
 
+/// Offsets of the `SITE_STATE` bytes in `region` for every BUGGIFY site that
+/// has already drawn its active/inactive state, so branching in place can
+/// reset them to [`STATE_UNDRAWN`] for the new branch's seed.
+pub fn drawn_buggify_state_offsets(region: &[u8]) -> Vec<usize> {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..SITES {
+        let off = SITES_OFFSET + i * SITE_SIZE;
+        if u64_at(region, off + SITE_HASH) != 0
+            && region[off + SITE_KIND] & KIND_BUGGIFY != 0
+            && region[off + SITE_STATE] != STATE_UNDRAWN
+        {
+            out.push(off + SITE_STATE);
+        }
+    }
+    out
+}
+
 /// Every backend's machine keeps its devices in `dev`, so one impl serves
 /// them all.
 #[cfg(any(
@@ -872,6 +895,24 @@ mod tests {
         let off = g.site("slow-commit", KIND_BUGGIFY);
         assert_eq!(site_offset(&g.0, name_hash(b"slow-commit")), Some(off));
         assert_eq!(site_offset(&g.0, name_hash(b"never-seen")), None);
+    }
+
+    #[test]
+    fn drawn_buggify_state_offsets_lists_only_drawn_buggify_sites() {
+        let mut g = Guest::booted();
+        let p = g.site("probe-only", KIND_PROBE);
+        g.0[p + SITE_STATE] = STATE_ACTIVE;
+        let undrawn = g.site("buggify-undrawn", KIND_BUGGIFY);
+        g.0[undrawn + SITE_STATE] = STATE_UNDRAWN;
+        let active = g.site("buggify-active", KIND_BUGGIFY);
+        g.0[active + SITE_STATE] = STATE_ACTIVE;
+        let inactive = g.site("buggify-inactive", KIND_BUGGIFY);
+        g.0[inactive + SITE_STATE] = STATE_INACTIVE;
+        let mut offs = drawn_buggify_state_offsets(&g.0);
+        offs.sort_unstable();
+        let mut expect = vec![active + SITE_STATE, inactive + SITE_STATE];
+        expect.sort_unstable();
+        assert_eq!(offs, expect);
     }
 
     #[test]

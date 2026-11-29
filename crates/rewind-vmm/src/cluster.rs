@@ -4382,6 +4382,9 @@ impl Cluster {
             b.buggify_enabled,
             &b.link_overrides,
         );
+        if b.buggify_enabled {
+            self.reset_buggify_sites()?;
+        }
         self.push_buggify()?;
         for &(hash, active) in &b.force_buggify {
             self.force_buggify_site(hash, active)?;
@@ -5788,6 +5791,20 @@ impl Cluster {
             }
         }
         Ok(probes)
+    }
+
+    /// Resets every drawn BUGGIFY site back to `STATE_UNDRAWN` so a new branch
+    /// draws fresh active/inactive states under its own seed.
+    fn reset_buggify_sites(&mut self) -> Result<()> {
+        for node in &mut self.nodes {
+            let Some(region) = node.read_coverage_region()? else {
+                continue;
+            };
+            for off in crate::coverage::drawn_buggify_state_offsets(&region) {
+                node.write_coverage_region(off, &[crate::coverage::STATE_UNDRAWN])?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes the switch's BUGGIFY settings into every live node's coverage
