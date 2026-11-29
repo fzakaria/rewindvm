@@ -202,9 +202,11 @@ static inline void rewind_test_end(const char *name, enum rewind_result result)
  * which the monitor reads it with; these numbers must agree with it.
  */
 #define REWIND_COV_DEVICE "/dev/rewind-cov"
-#define REWIND_COV_SIZE (128u << 10)
+#define REWIND_COV_SIZE (4u << 20)
+/* The header, the tables and the heap; the counter space follows. */
+#define REWIND_COV_CONTROL_LEN 0x10000u
 #define REWIND_COV_MAGIC 0x564f4352u /* "RCOV" */
-#define REWIND_COV_VERSION 1u
+#define REWIND_COV_VERSION 2u
 #define REWIND_COV_BUGGIFY_ENABLED 8
 #define REWIND_COV_BUGGIFY_ACTIVATE_PPM 12
 #define REWIND_COV_BUGGIFY_FIRE_PPM 16
@@ -215,13 +217,25 @@ static inline void rewind_test_end(const char *name, enum rewind_result result)
 #define REWIND_COV_SANCOV_MODULES 44
 #define REWIND_COV_SANCOV_PARTIAL 48
 #define REWIND_COV_SANCOV_LOST 56
+#define REWIND_COV_COUNTERS_USED 64
+#define REWIND_COV_MODULES_FULL 68
+#define REWIND_COV_MODULES_OFFSET 0x800u
+#define REWIND_COV_MODULE_SIZE 32u
+#define REWIND_COV_MODULES 64u
+#define REWIND_MOD_KEY 0
+#define REWIND_MOD_OFFSET 8
+#define REWIND_MOD_LEN 12
+#define REWIND_MOD_STATE 16
+#define REWIND_MODULE_CLAIMING 0u
+#define REWIND_MODULE_READY 1u
+#define REWIND_MODULE_NO_ROOM 2u
 #define REWIND_COV_SITES_OFFSET 0x1000u
 #define REWIND_COV_SITE_SIZE 32u
 #define REWIND_COV_SITES 1024u
 #define REWIND_COV_NAMES_OFFSET 0x9000u
 #define REWIND_COV_NAMES_LEN 0x7000u
-#define REWIND_COV_MAP_OFFSET 0x10000u
-#define REWIND_COV_MAP_LEN 0x10000u
+#define REWIND_COV_COUNTERS_OFFSET REWIND_COV_CONTROL_LEN
+#define REWIND_COV_COUNTERS_LEN (REWIND_COV_SIZE - REWIND_COV_CONTROL_LEN)
 #define REWIND_SITE_NAME_OFF 8
 #define REWIND_SITE_NAME_LEN 12
 #define REWIND_SITE_KIND 14
@@ -235,7 +249,7 @@ static inline void rewind_test_end(const char *name, enum rewind_result result)
 #define REWIND_STATE_ACTIVE 2u
 #define REWIND_NO_NAME 0xffffffffu
 
-/* The region, mapped once per program; NULL outside Rewind. */
+/* The region's control, mapped once per program; NULL outside Rewind. */
 static inline unsigned char *rewind_cov(void)
 {
 	static unsigned char *region;
@@ -255,7 +269,8 @@ static inline unsigned char *rewind_cov(void)
 	int fd = open(REWIND_COV_DEVICE, O_RDWR | O_CLOEXEC);
 
 	if (fd >= 0) {
-		void *p = mmap(NULL, REWIND_COV_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		void *p = mmap(NULL, REWIND_COV_CONTROL_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+			       0);
 
 		close(fd);
 		if (p != MAP_FAILED) {
@@ -266,7 +281,7 @@ static inline unsigned char *rewind_cov(void)
 			if (magic == REWIND_COV_MAGIC && version == REWIND_COV_VERSION)
 				mapped = p;
 			else
-				munmap(p, REWIND_COV_SIZE);
+				munmap(p, REWIND_COV_CONTROL_LEN);
 		}
 	}
 	region = mapped;
@@ -284,23 +299,6 @@ static inline uint64_t rewind_hash(const char *name)
 		h *= 0x100000001b3ull;
 	}
 	return h ? h : 1;
-}
-
-/*
- * The counter map slot of a probe of hash `hash`: the top 16 bits of the
- * hash through murmur3's finalizer (FNV-1a's own top bits barely depend on
- * a name's last byte).
- */
-static inline uint32_t rewind_probe_slot(uint64_t hash)
-{
-	uint64_t z = hash;
-
-	z ^= z >> 33;
-	z *= 0xff51afd7ed558ccdull;
-	z ^= z >> 33;
-	z *= 0xc4ceb9fe1a85ec53ull;
-	z ^= z >> 33;
-	return (uint32_t)(z >> 48);
 }
 
 /* A BUGGIFY draw: splitmix64 of the seed, the site and the call. */
@@ -397,7 +395,7 @@ static inline unsigned char *rewind_site_cached(unsigned char *cov, unsigned cha
 	return e == cov ? NULL : e;
 }
 
-/* A probe hit: its slot in the counter map, saturating, and its count. */
+/* A probe hit: one more on its site's exact count. */
 static inline void rewind_probe_at(unsigned char **cached, const char *name, uint64_t hash)
 {
 	unsigned char *cov = rewind_cov();
@@ -408,11 +406,6 @@ static inline void rewind_probe_at(unsigned char **cached, const char *name, uin
 
 	if (e)
 		__atomic_fetch_add(rewind_cov_u64(e, REWIND_SITE_HITS), 1, __ATOMIC_RELAXED);
-	unsigned char *counter = cov + REWIND_COV_MAP_OFFSET + rewind_probe_slot(hash);
-	unsigned char c = __atomic_load_n(counter, __ATOMIC_RELAXED);
-
-	if (c != 0xff)
-		__atomic_store_n(counter, (unsigned char)(c + 1), __ATOMIC_RELAXED);
 }
 
 /*

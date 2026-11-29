@@ -203,10 +203,8 @@ fn probes_make_no_exits_and_are_all_counted() {
         cov.probes(),
         BTreeMap::from([("loop".to_string(), 100_000), ("seven".to_string(), 14_286)])
     );
-    assert_eq!(
-        cov.map[coverage::probe_slot(coverage::name_hash(b"loop"))],
-        255
-    );
+    // A program built without sanitizer coverage has no edges.
+    assert_eq!(cov.edges, BTreeMap::new());
     assert_eq!(node_coverage(&plain).probes(), BTreeMap::new());
 }
 
@@ -373,11 +371,12 @@ fn buggify_draws_in_the_guest_without_the_host() {
     assert_eq!(calls, 1000 * active.len() as u64);
 }
 
-/// Sanitizer edge counters land in the counter map: the shim maps the map
-/// over the binary's page-aligned counter section, and without the linker
-/// script it maps only the section's whole pages and says how much it lost.
+/// Sanitizer edge counters land in the region: the shim maps a run of the
+/// counter space over the binary's page-aligned counter section, a module
+/// of its own, and without the linker script it maps only the section's
+/// whole pages and says how much it lost.
 #[test]
-fn sanitizer_edge_counters_land_in_the_map() {
+fn sanitizer_edge_counters_land_in_the_region() {
     let Some((guest, cpu)) = require_kvm_and_guest() else {
         return;
     };
@@ -398,17 +397,11 @@ fn sanitizer_edge_counters_land_in_the_map() {
     assert_eq!(cov.stats.sancov_modules, 1);
     assert_eq!(cov.stats.sancov_partial, 0);
     assert_eq!(cov.stats.sancov_lost, 0);
-    let probe_slots = [
-        coverage::probe_slot(coverage::name_hash(b"loop")),
-        coverage::probe_slot(coverage::name_hash(b"seven")),
-    ];
-    let edges = cov
-        .map
-        .iter()
-        .enumerate()
-        .filter(|(i, c)| **c > 0 && !probe_slots.contains(i))
-        .count();
-    assert!(edges > 10, "only {edges} edge slots counted");
+    assert_eq!(cov.edges.len(), 1, "one module");
+    let edges = cov.edges_reached();
+    assert!(edges > 10, "only {edges} edges counted");
+    // The probes count apart from the edges.
+    assert_eq!(cov.probes()["loop"], 10);
 
     // Bool flags, which never wrap, land the same way.
     let bools = TempDir::new("root-bools");
@@ -432,18 +425,10 @@ fn sanitizer_edge_counters_land_in_the_map() {
         ),
         (1, 0, 0)
     );
-    let flags_set = cov
-        .map
-        .iter()
-        .enumerate()
-        .filter(|(i, c)| **c == 1 && !probe_slots.contains(i))
-        .count();
+    let flags_set = cov.edges_reached();
     assert!(flags_set > 10, "only {flags_set} edge flags set");
     assert!(
-        cov.map
-            .iter()
-            .enumerate()
-            .all(|(i, c)| *c <= 1 || probe_slots.contains(&i)),
+        cov.edges.values().flatten().all(|c| *c <= 1),
         "a bool flag counted past 1"
     );
 

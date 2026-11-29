@@ -39,9 +39,11 @@ import threading
 from typing import Dict, Optional
 
 DEVICE = "/dev/rewind-cov"
-SIZE = 128 << 10
+# The header, the tables and the heap, which probes and BUGGIFY use; the
+# sanitizer's counter space after them is no concern of Python's.
+CONTROL_LEN = 0x10000
 MAGIC = int.from_bytes(b"RCOV", "little")
-VERSION = 1
+VERSION = 2
 BUGGIFY_ENABLED = 8
 BUGGIFY_ACTIVATE_PPM = 12
 BUGGIFY_FIRE_PPM = 16
@@ -54,7 +56,6 @@ SITE_SIZE = 32
 SITES = 1024
 NAMES_OFFSET = 0x9000
 NAMES_LEN = 0x7000
-MAP_OFFSET = 0x10000
 SITE_NAME_OFF = 8
 SITE_NAME_LEN = 12
 SITE_KIND = 14
@@ -80,17 +81,6 @@ def name_hash(name: str) -> int:
         h ^= b
         h = (h * 0x100000001B3) & _MASK
     return h or 1
-
-
-def probe_slot(h: int) -> int:
-    """A probe's counter map slot: the hash's top 16 bits through murmur3's finalizer."""
-    z = h
-    z ^= z >> 33
-    z = (z * 0xFF51AFD7ED558CCD) & _MASK
-    z ^= z >> 33
-    z = (z * 0xC4CEB9FE1A85EC53) & _MASK
-    z ^= z >> 33
-    return z >> 48
 
 
 def _draw(seed: int, h: int, call: int) -> int:
@@ -193,7 +183,7 @@ def _get() -> Optional[_Region]:
                 fd = -1
             if fd >= 0:
                 m = mmap.mmap(
-                    fd, SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
+                    fd, CONTROL_LEN, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
                 )
                 if (
                     _U32.unpack_from(m, 0)[0] == MAGIC
@@ -208,18 +198,15 @@ def _get() -> Optional[_Region]:
 
 
 def probe(name: str) -> None:
-    """Counts a hit of the probe named `name` (``CODE_PROBE``). No exit."""
+    """Counts a hit of the probe named `name` (``CODE_PROBE``) on its site's
+    exact count. No exit."""
     r = _get()
     if r is None:
         return
     with r.lock:
-        h, e = r.site(name, KIND_PROBE)
+        _, e = r.site(name, KIND_PROBE)
         if e >= 0:
             r.set_u64(e + SITE_HITS, r.u64(e + SITE_HITS) + 1)
-        slot = MAP_OFFSET + probe_slot(h)
-        c = r.m[slot]
-        if c != 0xFF:
-            r.m[slot] = c + 1
 
 
 def buggify(name: str, p: Optional[float] = None) -> bool:

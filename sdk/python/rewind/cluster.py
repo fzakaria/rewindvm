@@ -1101,8 +1101,9 @@ class Cluster:
     async def coverage(self, node: Optional[str] = None) -> Dict[str, Any]:
         """Every node's coverage so far (or ``node``'s), read straight from its
         coverage region with no exit: ``{name: {"probes", "buggify_sites",
-        "buggify", "features", "slots", "stats"}}``, where ``slots`` lists the
-        counter map's nonzero ``[slot, count]`` pairs."""
+        "buggify", "features", "edges_taken", "modules", "stats"}}``, where
+        ``probes`` maps each probe hit to its exact count and ``modules`` lists
+        each instrumented module's ``{"key", "edges", "taken"}``."""
         req = cluster_pb2.OptionalNodeRequest()
         if node is not None:
             req.node = node

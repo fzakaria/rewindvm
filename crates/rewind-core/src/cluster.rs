@@ -4256,7 +4256,7 @@ mod keyframe_file_tests {
     #[test]
     fn a_keyframe_file_keeps_the_coverage_carry() {
         let mut carry = Coverage::default();
-        carry.map[3] = 5;
+        carry.edges.insert(0xa, vec![0, 0, 0, 5]);
         let bytes = encode_keyframe(&keyframe(Some(Box::new(carry.clone())))).expect("encoding");
         let back = decode_keyframe(&bytes).expect("decoding");
         assert_eq!(back.nodes[0].coverage_carry.as_deref(), Some(&carry));

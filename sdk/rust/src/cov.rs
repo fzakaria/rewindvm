@@ -8,9 +8,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 const DEVICE: &str = "/dev/rewind-cov";
-const SIZE: usize = 128 << 10;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const SIZE: usize = 4 << 20;
+/// The header, the tables and the heap, which probes and BUGGIFY map.
+const CONTROL_LEN: usize = 0x10000;
 const MAGIC: u32 = u32::from_le_bytes(*b"RCOV");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const BUGGIFY_ENABLED: usize = 8;
 const BUGGIFY_ACTIVATE_PPM: usize = 12;
 const BUGGIFY_FIRE_PPM: usize = 16;
@@ -24,14 +27,37 @@ const SANCOV_MODULES: usize = 44;
 const SANCOV_PARTIAL: usize = 48;
 #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
 const SANCOV_LOST: usize = 56;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const COUNTERS_USED: usize = 64;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MODULES_FULL: usize = 68;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MODULES_OFFSET: usize = 0x800;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MODULE_SIZE: usize = 32;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MODULES: usize = 64;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MOD_OFFSET: usize = 8;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MOD_LEN: usize = 12;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MOD_STATE: usize = 16;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MODULE_CLAIMING: u32 = 0;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MODULE_READY: u32 = 1;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const MODULE_NO_ROOM: u32 = 2;
 const SITES_OFFSET: usize = 0x1000;
 const SITE_SIZE: usize = 32;
 const SITES: usize = 1024;
 const NAMES_OFFSET: usize = 0x9000;
 const NAMES_LEN: usize = 0x7000;
-const MAP_OFFSET: usize = 0x10000;
 #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
-const MAP_LEN: usize = 0x10000;
+const COUNTERS_OFFSET: usize = CONTROL_LEN;
+#[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+const COUNTERS_LEN: usize = SIZE - CONTROL_LEN;
 const SITE_NAME_OFF: usize = 8;
 const SITE_NAME_LEN: usize = 12;
 const SITE_KIND: usize = 14;
@@ -85,18 +111,6 @@ pub const fn site_record<const N: usize>(kind: u8, name: &str) -> [u8; N] {
     out
 }
 
-/// The counter map slot of a probe of hash `hash`: the top 16 bits of the
-/// hash through murmur3's finalizer.
-const fn probe_slot(hash: u64) -> usize {
-    let mut z = hash;
-    z ^= z >> 33;
-    z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    z ^= z >> 33;
-    z = z.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    z ^= z >> 33;
-    (z >> 48) as usize
-}
-
 const fn draw(seed: u64, hash: u64, call: u64) -> u64 {
     let mut z = seed ^ hash ^ call.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -145,7 +159,7 @@ unsafe impl Sync for Region {}
 
 impl Region {
     fn at<T>(self, off: usize) -> &'static T {
-        // SAFETY: `off` is inside the 128 KiB mapping and aligned for `T`,
+        // SAFETY: `off` is inside the control's mapping and aligned for `T`,
         // which the layout's offsets are; the mapping lives as long as the
         // process.
         unsafe { &*self.0.add(off).cast::<T>() }
@@ -177,7 +191,7 @@ fn map_region() -> Option<Region> {
     let p = unsafe {
         sys::mmap(
             std::ptr::null_mut(),
-            SIZE,
+            CONTROL_LEN,
             sys::PROT_READ | sys::PROT_WRITE,
             sys::MAP_SHARED,
             file.as_raw_fd(),
@@ -235,18 +249,13 @@ impl Site {
         (e != r.0).then(|| e as usize - r.0 as usize)
     }
 
-    /// Counts a hit of this probe.
+    /// Counts a hit of this probe, on its site's exact count.
     pub fn probe(&self) {
         let Some(r) = region() else {
             return;
         };
         if let Some(e) = self.entry(r) {
             r.u64(e + SITE_HITS).fetch_add(1, Ordering::Relaxed);
-        }
-        let counter = r.u8(MAP_OFFSET + probe_slot(self.hash));
-        let c = counter.load(Ordering::Relaxed);
-        if c != u8::MAX {
-            counter.store(c + 1, Ordering::Relaxed);
         }
     }
 
@@ -408,54 +417,122 @@ mod sancov {
         map_section(start.cast(), stop.cast());
     }
 
+    /// The key of the `n`th counter section of `len` bytes this process
+    /// maps: the program's path, the length and `n`, hashed, as the C shim
+    /// (sdk/c/rewind-cov.c) makes it.
+    fn module_key(len: u64, n: u64) -> u64 {
+        let path = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+        let path = path.as_os_str().as_encoded_bytes();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in path {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let key = draw(if h == 0 { 1 } else { h }, len, n);
+        if key == 0 { 1 } else { key }
+    }
+
+    /// The offset of module `key`'s entry, claimed, with a run of `len`
+    /// counters taken, if new; waits for another process that is claiming
+    /// it. None when the table is full.
+    fn module(r: Region, key: u64, len: u32) -> Option<usize> {
+        for i in 0..MODULES {
+            let e = MODULES_OFFSET + i * MODULE_SIZE;
+            let slot = r.u64(e);
+            let have = slot.load(Ordering::Acquire);
+            if have == 0
+                && slot
+                    .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let off = r.u32(COUNTERS_USED).fetch_add(len, Ordering::Relaxed);
+                let fits = (off as usize) <= COUNTERS_LEN && len as usize <= COUNTERS_LEN - off as usize;
+                if !fits {
+                    r.u32(MODULES_FULL).fetch_add(1, Ordering::Relaxed);
+                }
+                r.u32(e + MOD_OFFSET).store(off, Ordering::Relaxed);
+                r.u32(e + MOD_LEN).store(len, Ordering::Relaxed);
+                r.u32(e + MOD_STATE).store(
+                    if fits { MODULE_READY } else { MODULE_NO_ROOM },
+                    Ordering::Release,
+                );
+                return Some(e);
+            }
+            if slot.load(Ordering::Acquire) == key {
+                while r.u32(e + MOD_STATE).load(Ordering::Acquire) == MODULE_CLAIMING {
+                    std::thread::yield_now();
+                }
+                return Some(e);
+            }
+        }
+        r.u32(MODULES_FULL).fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Maps a run of the counter space over the bytes `[start, stop)` of
+    /// a counter section, as sdk/c/rewind-cov.c does.
     fn map_section(start: *mut u8, stop: *mut u8) {
         use std::os::fd::AsRawFd;
+        use std::sync::Mutex;
+        // The sections mapped already: a section's constructor may run more
+        // than once.
+        static MAPPED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         if start >= stop {
             return;
         }
         let Some(r) = region() else {
             return;
         };
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(DEVICE)
-        else {
-            return;
+        let n = {
+            let mut mapped = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+            if mapped.contains(&(start as usize)) || mapped.len() == MODULES {
+                return;
+            }
+            mapped.push(start as usize);
+            mapped.len() as u64 - 1
         };
+        r.u32(SANCOV_MODULES).fetch_add(1, Ordering::Relaxed);
         // SAFETY: sysconf has no preconditions.
         let page = unsafe { sys::sysconf(sys::SC_PAGESIZE) } as usize;
         let (start, stop) = (start as usize, stop as usize);
         let first = start.next_multiple_of(page);
         let last = stop & !(page - 1);
-        let chunks = MAP_LEN / page;
         let mut lost = (stop - start) as u64;
         if first < last {
             lost = ((first - start) + (stop - last)) as u64;
-            let mut at = first;
-            while at < last {
-                let chunk = ((at - first) / page) % chunks;
-                let len = ((chunks - chunk) * page).min(last - at);
+            let len = (last - first) as u32;
+            let mapped = module(r, module_key(u64::from(len), n), len).is_some_and(|e| {
+                if r.u32(e + MOD_STATE).load(Ordering::Acquire) != MODULE_READY
+                    || r.u32(e + MOD_LEN).load(Ordering::Relaxed) != len
+                {
+                    return false;
+                }
+                let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(DEVICE)
+                else {
+                    return false;
+                };
+                let off = r.u32(e + MOD_OFFSET).load(Ordering::Relaxed) as usize;
                 // SAFETY: the pages hold only the counters, which the
                 // compiler reads and writes through this address alone.
                 let p = unsafe {
                     sys::mmap(
-                        at as *mut _,
-                        len,
+                        first as *mut _,
+                        len as usize,
                         sys::PROT_READ | sys::PROT_WRITE,
                         sys::MAP_SHARED | sys::MAP_FIXED,
                         file.as_raw_fd(),
-                        (MAP_OFFSET + chunk * page) as i64,
+                        (COUNTERS_OFFSET + off) as i64,
                     )
                 };
-                if sys::failed(p) {
-                    lost += (last - at) as u64;
-                    break;
-                }
-                at += len;
+                !sys::failed(p)
+            });
+            if !mapped {
+                lost = (stop - start) as u64;
             }
         }
-        r.u32(SANCOV_MODULES).fetch_add(1, Ordering::Relaxed);
         if lost > 0 {
             r.u32(SANCOV_PARTIAL).fetch_add(1, Ordering::Relaxed);
             r.u64(SANCOV_LOST).fetch_add(lost, Ordering::Relaxed);

@@ -1117,9 +1117,9 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             report.failed
         );
         println!(
-            "  coverage: {} features in {} slots, {} corpus entries, {} probes reached",
+            "  coverage: {} features at {} points (probes and edges), {} corpus entries, {} probes reached",
             report.features,
-            report.slots,
+            report.points,
             report.corpus_size,
             report.probes.len()
         );
@@ -1139,6 +1139,13 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 "  warning: {} instrumented module(s) had counters that were not page aligned; \
                  {} edge counters were not counted (link with -Wl,-T,sdk/c/rewind-cov.ld)",
                 report.sancov.sancov_partial, report.sancov.sancov_lost
+            );
+        }
+        if report.sancov.modules_full > 0 {
+            println!(
+                "  warning: {} instrumented module(s) found no room in the coverage region; \
+                 their edges were not counted",
+                report.sancov.modules_full
             );
         }
         if !report.probes.is_empty() {

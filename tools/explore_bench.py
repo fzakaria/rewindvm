@@ -24,7 +24,7 @@ Each (workload, seed) runs:
   `timeout` at the budget; a search stopped that way found no failure.
 
 Every run stops at its first failure, so `first_failure_ms` is the time to
-the first failure (absent where none was found). Coverage (features, slots,
+the first failure (absent where none was found). Coverage (features, points,
 probes) is this build's, read from the nodes' coverage regions; the baseline
 cannot read them.
 
@@ -169,7 +169,7 @@ def summary(mode: str, seed: int, report, wall_s: float) -> dict:
         "elapsed_ms": report["elapsed_ms"],
         "branches_per_sec": round(report["branches_per_sec"], 2),
         "features": report.get("features"),
-        "slots": report.get("slots"),
+        "points": report.get("points", report.get("slots")),
         "probes": len(report["probes"]) if "probes" in report else None,
         "corpus": report.get("corpus_size"),
         "first_failure_ms": first_ms if fail is not None else None,

@@ -1294,12 +1294,18 @@ fn handle_worker_op(
                 if p.node.as_ref().is_some_and(|n| *n != name) {
                     continue;
                 }
-                let slots: Vec<(usize, u8)> = cov
-                    .map
+                // Each module's key, as hex, with its counters and how many
+                // of its edges were taken.
+                let modules: Vec<_> = cov
+                    .edges
                     .iter()
-                    .enumerate()
-                    .filter(|(_, c)| **c != 0)
-                    .map(|(i, c)| (i, *c))
+                    .map(|(key, counters)| {
+                        json!({
+                            "key": format!("{key:016x}"),
+                            "edges": counters.len(),
+                            "taken": counters.iter().filter(|c| **c != 0).count(),
+                        })
+                    })
                     .collect();
                 nodes.insert(
                     name,
@@ -1307,8 +1313,9 @@ fn handle_worker_op(
                         "probes": cov.probes(),
                         "buggify_sites": cov.buggify_sites(),
                         "buggify": cov.buggify,
-                        "features": slots.len(),
-                        "slots": slots,
+                        "features": crate::coverage::features(0, &cov).len(),
+                        "edges_taken": cov.edges_reached(),
+                        "modules": modules,
                         "stats": cov.stats,
                     }),
                 );

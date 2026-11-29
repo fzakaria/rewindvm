@@ -9,7 +9,7 @@
 //! reproduction, and running one takes no checkpoint beyond the root's.
 //!
 //! As a lineage runs, the worker reads the nodes' coverage regions straight
-//! from guest memory at every sample, so the host learns which (node, slot,
+//! from guest memory at every sample, so the host learns which (node, point,
 //! bucket) features the run set and when each first appeared, at no cost to
 //! the guest. The pool keeps a virgin map of the features all its workers'
 //! runs have set, and a corpus of the runs that set new ones:
@@ -48,7 +48,7 @@ use crate::cluster::{
     ClusterRun, ClusterRunOptions, InMemoryJudgeObserver, PreparedClusterTemplate,
     append_cluster_stop_failure, format_reason, judge_cluster_node_with_assertions,
 };
-use crate::coverage::{Feature, Virgin, cluster_features, slot_names};
+use crate::coverage::{Feature, Point, Virgin, cluster_features};
 use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 
@@ -92,7 +92,7 @@ pub struct BranchOutcome {
     pub depth: usize,
     /// The run's whole reproduction, from the root checkpoint.
     pub lineage: Vec<LineageStep>,
-    /// (node, slot, bucket) features the run set.
+    /// (node, point, bucket) features the run set.
     #[serde(default)]
     pub features: usize,
     /// Of those, the ones no earlier run had set.
@@ -273,7 +273,6 @@ impl Sampler {
         let mut stats = RegionStats::default();
         for cov in coverage.iter().flatten() {
             for site in cov.sites.values() {
-                // Only a probe counts in the map, so only a probe names a slot.
                 if site.kind & KIND_PROBE != 0
                     && let Some(name) = &site.name
                 {
@@ -283,11 +282,7 @@ impl Sampler {
                     *drawn.entry(site.hash).or_insert(false) |= site.state == STATE_ACTIVE;
                 }
             }
-            stats.sites_full += cov.stats.sites_full;
-            stats.names_full += cov.stats.names_full;
-            stats.sancov_modules += cov.stats.sancov_modules;
-            stats.sancov_partial += cov.stats.sancov_partial;
-            stats.sancov_lost += cov.stats.sancov_lost;
+            stats.add(&cov.stats);
         }
         Ok(RunCoverage {
             features,
@@ -711,7 +706,7 @@ pub struct GrowthPoint {
     pub at_ms: u64,
     pub branches: usize,
     pub features: usize,
-    pub slots: usize,
+    pub points: usize,
     pub corpus: usize,
 }
 
@@ -725,12 +720,12 @@ pub struct CorpusEntry {
     pub branch: usize,
     pub found_ms: u64,
     pub new_features: usize,
-    /// Probes it reached first: the names of the probes in the slots it was
-    /// the first run to reach.
+    /// Probes it was the first run to reach, by name (or `#hash`, for a
+    /// probe whose name no run's region held).
     pub new_probes: Vec<String>,
-    /// Other slots it reached first, as (node, slot): sanitizer edges, or
-    /// probes whose names no run reported.
-    pub new_edges: Vec<(u16, u16)>,
+    /// Edges it was the first run to take, as (node, module key, index in
+    /// the module's counter section, which is its index in the pc-table).
+    pub new_edges: Vec<(u16, u64, u32)>,
     pub picks: u32,
 }
 
@@ -741,7 +736,7 @@ pub struct SearchResult {
     pub corpus: Vec<CorpusEntry>,
     pub growth: Vec<GrowthPoint>,
     pub features: usize,
-    pub slots: usize,
+    pub points: usize,
     /// Every probe name a run reported.
     pub probes: Vec<String>,
     /// The guests' sanitizer stats, from the run with the most modules.
@@ -994,13 +989,19 @@ impl<'a> Search<'a> {
         outcome.new_features = novelty.features.len();
         outcome.at_ms = at_ms;
         if !novelty.is_empty() {
-            let by_slot = slot_names(&self.names);
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
-            for &(node, slot) in &novelty.slots {
-                match by_slot.get(&slot) {
-                    Some(names) => new_probes.extend(names.iter().cloned()),
-                    None => new_edges.push((node, slot)),
+            for &(node, point) in &novelty.points {
+                match point {
+                    Point::Probe(hash) => {
+                        new_probes.insert(
+                            self.names
+                                .get(&hash)
+                                .cloned()
+                                .unwrap_or_else(|| format!("#{hash:016x}")),
+                        );
+                    }
+                    Point::Edge { module, index } => new_edges.push((node, module, index)),
                 }
             }
             let first_seen: HashMap<Feature, u64> = coverage.features.iter().copied().collect();
@@ -1035,7 +1036,7 @@ impl<'a> Search<'a> {
                 at_ms,
                 branches: branch + 1,
                 features: self.virgin.features(),
-                slots: self.virgin.slots(),
+                points: self.virgin.points(),
                 corpus: self.corpus.len(),
             });
         }
@@ -1061,7 +1062,7 @@ impl<'a> Search<'a> {
             corpus: self.corpus.into_iter().map(|e| e.report).collect(),
             growth: self.growth,
             features: self.virgin.features(),
-            slots: self.virgin.slots(),
+            points: self.virgin.points(),
             probes: self.names.into_values().collect::<BTreeSet<_>>().into_iter().collect(),
             sancov: self.sancov,
         }
@@ -1325,9 +1326,10 @@ pub struct ExploreReport {
     pub total_branches: usize,
     pub passed: usize,
     pub failed: usize,
-    /// (node, slot, bucket) features reached, and (node, slot) pairs.
+    /// (node, point, bucket) features reached, and (node, point) pairs: a
+    /// point is a probe or an edge.
     pub features: usize,
-    pub slots: usize,
+    pub points: usize,
     pub corpus_size: usize,
     /// Every probe name a run reported reaching.
     pub probes: Vec<String>,
@@ -1519,7 +1521,7 @@ pub fn explore_cluster_spec(
         passed,
         failed: total_branches - passed - errors,
         features: found.features,
-        slots: found.slots,
+        points: found.points,
         corpus_size: found.corpus.len(),
         unreached_probes: known_probes
             .into_iter()
@@ -1670,10 +1672,10 @@ mod tests {
         }
     }
 
-    fn feature(slot: u16) -> Feature {
+    fn feature(probe: u16) -> Feature {
         Feature {
             node: 0,
-            slot,
+            point: Point::Probe(u64::from(probe)),
             bucket: 1,
         }
     }
@@ -1721,9 +1723,9 @@ mod tests {
     fn cheap_entries_are_picked_more() {
         let cfg = config(ExploreMode::Guided);
         let mut s = Search::new(&cfg, 0, 0);
-        for (slot, wall_ms) in [(1u16, 100u64), (2, 1_000)] {
+        for (probe, wall_ms) in [(1u16, 100u64), (2, 1_000)] {
             let job = s.next_job().expect("a job");
-            let mut r = result(&[(feature(slot), 5)], 10);
+            let mut r = result(&[(feature(probe), 5)], 10);
             r.outcome.wall_ms = wall_ms;
             s.take(job, r);
         }
