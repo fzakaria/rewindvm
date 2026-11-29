@@ -134,6 +134,12 @@ int main(int argc, char **argv)
 			fired += (unsigned long)f;
 		}
 		say("buggify", fired);
+	} else if (strcmp(mode, "max") == 0) {
+		for (unsigned long i = 0; i < n; i++) {
+			REWIND_PROBE_MAX("loop", i);
+		}
+		REWIND_PROBE("loop");
+		say("max", n);
 	} else {
 		say("usage", 0);
 		return 2;
