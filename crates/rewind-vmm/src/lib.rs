@@ -1092,6 +1092,8 @@ impl Machine {
         obs: &mut dyn Observer,
     ) -> Result<Outcome> {
         let until_step = self.dev.step.saturating_add(max_steps);
+        // The time the SDKs stamp the events they log in this slice with.
+        self.set_coverage_now(self.now())?;
         self.run_bounded(Some(until_step), Some(horizon_ns), allow_idle_skip, obs)
     }
 

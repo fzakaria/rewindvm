@@ -3081,11 +3081,18 @@ impl LiveNode {
     }
 
     /// The node's coverage over all its boots: its region now, with what
-    /// earlier boots counted before a crash took their RAM.
+    /// earlier boots counted before a crash took their RAM. The guest stamps
+    /// events with the node's local clock; they come back in cluster time.
     fn coverage(&self) -> Result<Option<Coverage>> {
         let now = self
             .read_coverage_region()?
-            .and_then(|bytes| Coverage::parse(&bytes));
+            .and_then(|bytes| Coverage::parse(&bytes))
+            .map(|mut cov| {
+                for e in &mut cov.events {
+                    e.time_ns = self.local_to_cluster_ns(e.time_ns);
+                }
+                cov
+            });
         Ok(match (now, &self.coverage_carry) {
             (Some(mut now), Some(carry)) => {
                 now.absorb(carry);

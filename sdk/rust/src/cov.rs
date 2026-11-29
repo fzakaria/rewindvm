@@ -10,10 +10,11 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 const DEVICE: &str = "/dev/rewind-cov";
 #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
 const SIZE: usize = 4 << 20;
-/// The header, the tables and the heap, which probes and BUGGIFY map.
-const CONTROL_LEN: usize = 0x10000;
+/// The header, the tables, the heap and the event log, which probes and
+/// BUGGIFY map.
+const CONTROL_LEN: usize = 0x28000;
 const MAGIC: u32 = u32::from_le_bytes(*b"RCOV");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const BUGGIFY_ENABLED: usize = 8;
 const BUGGIFY_ACTIVATE_PPM: usize = 12;
 const BUGGIFY_FIRE_PPM: usize = 16;
@@ -49,6 +50,14 @@ const MODULE_CLAIMING: u32 = 0;
 const MODULE_READY: u32 = 1;
 #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
 const MODULE_NO_ROOM: u32 = 2;
+const NOW_NS: usize = 72;
+const EVENTS_USED: usize = 80;
+const EVENTS_OFFSET: usize = 0x10000;
+const EVENT_SIZE: usize = 24;
+const EVENTS: u32 = 4096;
+const EV_HASH: usize = 0;
+const EV_TIME: usize = 8;
+const EV_BUCKET: usize = 16;
 const SITES_OFFSET: usize = 0x1000;
 const SITE_SIZE: usize = 32;
 const SITES: usize = 1024;
@@ -109,6 +118,22 @@ pub const fn site_record<const N: usize>(kind: u8, name: &str) -> [u8; N] {
         i += 1;
     }
     out
+}
+
+/// AFL's bucket of a hit count, one bit each: 1, 2, 3, 4-7, 8-15, 16-31,
+/// 32-127 and 128 or more; 0 for none.
+const fn bucket(count: u64) -> u8 {
+    match count {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4..=7 => 8,
+        8..=15 => 16,
+        16..=31 => 32,
+        32..=127 => 64,
+        _ => 128,
+    }
 }
 
 const fn draw(seed: u64, hash: u64, call: u64) -> u64 {
@@ -249,13 +274,19 @@ impl Site {
         (e != r.0).then(|| e as usize - r.0 as usize)
     }
 
-    /// Counts a hit of this probe, on its site's exact count.
+    /// Counts a hit of this probe, on its site's exact count, and logs an
+    /// event when the count enters a new bucket.
     pub fn probe(&self) {
         let Some(r) = region() else {
             return;
         };
-        if let Some(e) = self.entry(r) {
-            r.u64(e + SITE_HITS).fetch_add(1, Ordering::Relaxed);
+        let Some(e) = self.entry(r) else {
+            return;
+        };
+        let was = r.u64(e + SITE_HITS).fetch_add(1, Ordering::Relaxed);
+        let b = bucket(was + 1);
+        if b != bucket(was) {
+            log_event(r, self.hash, b);
         }
     }
 
@@ -298,6 +329,21 @@ impl Site {
         let ppm = ppm.unwrap_or_else(|| r.u32(BUGGIFY_FIRE_PPM).load(Ordering::Relaxed));
         draw(seed, self.hash, call) % 1_000_000 < u64::from(ppm)
     }
+}
+
+/// Logs probe `hash` entering `bucket` at the time the monitor last wrote:
+/// claims a slot, writes the time and the bucket, and the hash last, which
+/// marks the slot filled. A full log takes nothing; its count says so.
+fn log_event(r: Region, hash: u64, bucket: u8) {
+    let i = r.u32(EVENTS_USED).fetch_add(1, Ordering::Relaxed);
+    if i >= EVENTS {
+        return;
+    }
+    let e = EVENTS_OFFSET + i as usize * EVENT_SIZE;
+    let now = r.u64(NOW_NS).load(Ordering::Relaxed);
+    r.u64(e + EV_TIME).store(now, Ordering::Relaxed);
+    r.u8(e + EV_BUCKET).store(bucket, Ordering::Relaxed);
+    r.u64(e + EV_HASH).store(hash, Ordering::Release);
 }
 
 /// The offset of the table entry for `hash`, made if new and marked as of

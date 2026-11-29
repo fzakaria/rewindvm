@@ -208,7 +208,10 @@ pub(crate) struct ClusterExploreArgs {
     #[arg(long = "time-budget", value_name = "SECONDS")]
     pub(crate) time_budget: Option<u64>,
     /// How often a guided run's coverage is read, in virtual milliseconds,
-    /// to learn when it found what it found; 0 reads it only at the end.
+    /// to learn when it took the sanitizer edges it took. When a probe
+    /// first entered each hit-count bucket comes from the coverage region's
+    /// event log, to within a slice, whatever this is. 0 reads it only at
+    /// the end.
     #[arg(long = "sample-ms", default_value_t = 20)]
     pub(crate) sample_ms: u64,
     /// Virtual-time root checkpoint before branching (ms).

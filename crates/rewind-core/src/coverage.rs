@@ -15,21 +15,7 @@ use std::collections::HashMap;
 use rewind_vmm::coverage::{Coverage, KIND_PROBE};
 use serde::{Deserialize, Serialize};
 
-/// AFL's buckets of a hit count, one bit each: 1, 2, 3, 4-7, 8-15, 16-31,
-/// 32-127 and 128 or more. A count of 0 sets none.
-pub const fn bucket(count: u64) -> u8 {
-    match count {
-        0 => 0,
-        1 => 1 << 0,
-        2 => 1 << 1,
-        3 => 1 << 2,
-        4..=7 => 1 << 3,
-        8..=15 => 1 << 4,
-        16..=31 => 1 << 5,
-        32..=127 => 1 << 6,
-        _ => 1 << 7,
-    }
-}
+pub use rewind_vmm::coverage::bucket;
 
 /// Something a run can reach: a probe, by its name's hash, or an edge of a
 /// module, by the module's key and the edge's index in its counter section.
@@ -220,18 +206,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use rewind_vmm::coverage::{KIND_BUGGIFY, Site};
-
-    #[test]
-    fn buckets_are_afls() {
-        let got: Vec<u8> = [0u64, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 127, 128, 255, 1 << 40]
-            .iter()
-            .map(|&c| bucket(c))
-            .collect();
-        assert_eq!(
-            got,
-            [0, 1, 2, 4, 8, 8, 16, 16, 32, 32, 64, 64, 128, 128, 128]
-        );
-    }
 
     fn f(node: u16, point: Point, count: u64) -> Feature {
         Feature {

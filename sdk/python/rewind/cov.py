@@ -41,9 +41,9 @@ from typing import Dict, Optional
 DEVICE = "/dev/rewind-cov"
 # The header, the tables and the heap, which probes and BUGGIFY use; the
 # sanitizer's counter space after them is no concern of Python's.
-CONTROL_LEN = 0x10000
+CONTROL_LEN = 0x28000
 MAGIC = int.from_bytes(b"RCOV", "little")
-VERSION = 2
+VERSION = 3
 BUGGIFY_ENABLED = 8
 BUGGIFY_ACTIVATE_PPM = 12
 BUGGIFY_FIRE_PPM = 16
@@ -51,6 +51,14 @@ BUGGIFY_SEED = 24
 NAMES_USED = 32
 SITES_FULL = 36
 NAMES_FULL = 40
+NOW_NS = 72
+EVENTS_USED = 80
+EVENTS_OFFSET = 0x10000
+EVENT_SIZE = 24
+EVENTS = 4096
+EV_HASH = 0
+EV_TIME = 8
+EV_BUCKET = 16
 SITES_OFFSET = 0x1000
 SITE_SIZE = 32
 SITES = 1024
@@ -81,6 +89,19 @@ def name_hash(name: str) -> int:
         h ^= b
         h = (h * 0x100000001B3) & _MASK
     return h or 1
+
+
+def bucket(count: int) -> int:
+    """AFL's bucket of a hit count, one bit each: 1, 2, 3, 4-7, 8-15, 16-31,
+    32-127 and 128 or more; 0 for none."""
+    if count <= 0:
+        return 0
+    if count <= 3:
+        return 1 << (count - 1)
+    for bit, top in ((3, 7), (4, 15), (5, 31), (6, 127)):
+        if count <= top:
+            return 1 << bit
+    return 1 << 7
 
 
 def _draw(seed: int, h: int, call: int) -> int:
@@ -152,6 +173,19 @@ class _Region:
                 return e
         return -1
 
+    def log_event(self, h: int, b: int) -> None:
+        """Logs probe `h` entering bucket `b` at the time the monitor last
+        wrote, the hash last, which marks the slot filled. A full log takes
+        nothing; its count says so."""
+        i = self.u32(EVENTS_USED)
+        self.set_u32(EVENTS_USED, i + 1)
+        if i >= EVENTS:
+            return
+        e = EVENTS_OFFSET + i * EVENT_SIZE
+        self.set_u64(e + EV_TIME, self.u64(NOW_NS))
+        self.m[e + EV_BUCKET] = b
+        self.set_u64(e + EV_HASH, h)
+
     def _store_name(self, e: int, name: str) -> None:
         raw = name.encode("utf-8")[:0xFFFF]
         at = self.u32(NAMES_USED)
@@ -199,14 +233,20 @@ def _get() -> Optional[_Region]:
 
 def probe(name: str) -> None:
     """Counts a hit of the probe named `name` (``CODE_PROBE``) on its site's
-    exact count. No exit."""
+    exact count, and logs an event when the count enters a new bucket. No
+    exit."""
     r = _get()
     if r is None:
         return
     with r.lock:
-        _, e = r.site(name, KIND_PROBE)
-        if e >= 0:
-            r.set_u64(e + SITE_HITS, r.u64(e + SITE_HITS) + 1)
+        h, e = r.site(name, KIND_PROBE)
+        if e < 0:
+            return
+        was = r.u64(e + SITE_HITS)
+        r.set_u64(e + SITE_HITS, was + 1)
+        b = bucket(was + 1)
+        if b != bucket(was):
+            r.log_event(h, b)
 
 
 def buggify(name: str, p: Optional[float] = None) -> bool:

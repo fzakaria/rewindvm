@@ -203,10 +203,10 @@ static inline void rewind_test_end(const char *name, enum rewind_result result)
  */
 #define REWIND_COV_DEVICE "/dev/rewind-cov"
 #define REWIND_COV_SIZE (4u << 20)
-/* The header, the tables and the heap; the counter space follows. */
-#define REWIND_COV_CONTROL_LEN 0x10000u
+/* The header, the tables, the heap and the event log; the counter space follows. */
+#define REWIND_COV_CONTROL_LEN 0x28000u
 #define REWIND_COV_MAGIC 0x564f4352u /* "RCOV" */
-#define REWIND_COV_VERSION 2u
+#define REWIND_COV_VERSION 3u
 #define REWIND_COV_BUGGIFY_ENABLED 8
 #define REWIND_COV_BUGGIFY_ACTIVATE_PPM 12
 #define REWIND_COV_BUGGIFY_FIRE_PPM 16
@@ -219,6 +219,14 @@ static inline void rewind_test_end(const char *name, enum rewind_result result)
 #define REWIND_COV_SANCOV_LOST 56
 #define REWIND_COV_COUNTERS_USED 64
 #define REWIND_COV_MODULES_FULL 68
+#define REWIND_COV_NOW_NS 72
+#define REWIND_COV_EVENTS_USED 80
+#define REWIND_COV_EVENTS_OFFSET 0x10000u
+#define REWIND_COV_EVENT_SIZE 24u
+#define REWIND_COV_EVENTS 4096u
+#define REWIND_EV_HASH 0
+#define REWIND_EV_TIME 8
+#define REWIND_EV_BUCKET 16
 #define REWIND_COV_MODULES_OFFSET 0x800u
 #define REWIND_COV_MODULE_SIZE 32u
 #define REWIND_COV_MODULES 64u
@@ -299,6 +307,27 @@ static inline uint64_t rewind_hash(const char *name)
 		h *= 0x100000001b3ull;
 	}
 	return h ? h : 1;
+}
+
+/*
+ * AFL's bucket of a hit count, one bit each: 1, 2, 3, 4-7, 8-15, 16-31,
+ * 32-127 and 128 or more; 0 for none.
+ */
+static inline unsigned char rewind_bucket(uint64_t count)
+{
+	if (count == 0)
+		return 0;
+	if (count <= 3)
+		return (unsigned char)(1u << (count - 1));
+	if (count <= 7)
+		return 1u << 3;
+	if (count <= 15)
+		return 1u << 4;
+	if (count <= 31)
+		return 1u << 5;
+	if (count <= 127)
+		return 1u << 6;
+	return 1u << 7;
 }
 
 /* A BUGGIFY draw: splitmix64 of the seed, the site and the call. */
@@ -395,7 +424,31 @@ static inline unsigned char *rewind_site_cached(unsigned char *cov, unsigned cha
 	return e == cov ? NULL : e;
 }
 
-/* A probe hit: one more on its site's exact count. */
+/*
+ * Logs probe `hash` entering `bucket` at the time the monitor last wrote:
+ * claims a slot, writes the time and the bucket, and the hash last, which
+ * marks the slot filled. A full log takes nothing; its count says so.
+ */
+static inline void rewind_cov_event(unsigned char *cov, uint64_t hash, unsigned char bucket)
+{
+	uint32_t i = __atomic_fetch_add(rewind_cov_u32(cov, REWIND_COV_EVENTS_USED), 1,
+					__ATOMIC_RELAXED);
+
+	if (i >= REWIND_COV_EVENTS)
+		return;
+	unsigned char *e = cov + REWIND_COV_EVENTS_OFFSET + i * REWIND_COV_EVENT_SIZE;
+
+	__atomic_store_n(rewind_cov_u64(e, REWIND_EV_TIME),
+			 __atomic_load_n(rewind_cov_u64(cov, REWIND_COV_NOW_NS), __ATOMIC_RELAXED),
+			 __ATOMIC_RELAXED);
+	__atomic_store_n(e + REWIND_EV_BUCKET, bucket, __ATOMIC_RELAXED);
+	__atomic_store_n(rewind_cov_u64(e, REWIND_EV_HASH), hash, __ATOMIC_RELEASE);
+}
+
+/*
+ * A probe hit: one more on its site's exact count, and an event when the
+ * count enters a new bucket.
+ */
 static inline void rewind_probe_at(unsigned char **cached, const char *name, uint64_t hash)
 {
 	unsigned char *cov = rewind_cov();
@@ -404,8 +457,13 @@ static inline void rewind_probe_at(unsigned char **cached, const char *name, uin
 		return;
 	unsigned char *e = rewind_site_cached(cov, cached, hash, name, REWIND_KIND_PROBE);
 
-	if (e)
-		__atomic_fetch_add(rewind_cov_u64(e, REWIND_SITE_HITS), 1, __ATOMIC_RELAXED);
+	if (!e)
+		return;
+	uint64_t was = __atomic_fetch_add(rewind_cov_u64(e, REWIND_SITE_HITS), 1, __ATOMIC_RELAXED);
+	unsigned char bucket = rewind_bucket(was + 1);
+
+	if (bucket != rewind_bucket(was))
+		rewind_cov_event(cov, hash, bucket);
 }
 
 /*

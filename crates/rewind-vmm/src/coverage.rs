@@ -24,7 +24,8 @@
 //! | `0x0800`  | 2 KiB      | Module table: [`MODULES`] of [`MODULE_SIZE`]    |
 //! | `0x1000`  | 32 KiB     | Site table: [`SITES`] entries of [`SITE_SIZE`]  |
 //! | `0x9000`  | 28 KiB     | Name heap: site names, appended on first use    |
-//! | `0x10000` | to the end | Counter space: modules' edge counters           |
+//! | `0x10000` | 96 KiB     | Event log: [`EVENTS`] of [`EVENT_SIZE`]         |
+//! | `0x28000` | to the end | Counter space: modules' edge counters           |
 //!
 //! The first [`CONTROL_LEN`] bytes are what probes and BUGGIFY use; the
 //! counter space after them is the sanitizer's.
@@ -37,6 +38,18 @@
 //! entry by a compare-and-swap of the hash from 0, then fills in the rest.
 //! A probe's hit count is exact (64 bits) and its own: no two probes, and
 //! no probe and edge, share a counter.
+//!
+//! When a probe's count enters a new hit-count [`bucket`] (its first hit,
+//! its second, its fourth, its eighth...), the SDK appends an event to the
+//! log: the probe, the bucket, and the time in [`HDR_NOW_NS`], which the
+//! monitor sets to the node's virtual clock before every slice it runs the
+//! node for (and the cluster turns into cluster time as it reads them). That is at most eight events per probe, so the log costs the
+//! hot path one comparison, and it tells the host when each probe feature
+//! was first reached to within a slice, with no sampling. A guest claims a
+//! slot by advancing [`HDR_EVENTS_USED`], writes the time and the bucket,
+//! and writes the hash last, so a slot whose hash is 0 is not filled yet.
+//! The log fills up rather than wrapping: what a full log could not take,
+//! the count past [`EVENTS`] says.
 //!
 //! A module is one instrumented binary or library's sanitizer counter
 //! section, the compiler's byte per edge. The guest names it by a key of its
@@ -55,8 +68,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Bytes the coverage region takes at the top of guest RAM: 64 KiB of
-/// control and almost 4 MiB of counters, room for about four million edges.
+/// Bytes the coverage region takes at the top of guest RAM: 160 KiB of
+/// control and the rest counters, room for nearly four million edges.
 /// Pages no guest writes stay zero, cost nothing to checkpoint, and the
 /// monitor reads only the counter space modules have claimed.
 pub const REGION_SIZE: u64 = 4 << 20;
@@ -64,7 +77,7 @@ pub const REGION_SIZE: u64 = 4 << 20;
 /// "RCOV", little-endian, at [`HDR_MAGIC`].
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RCOV");
 /// The layout's version, at [`HDR_VERSION`].
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub const HDR_MAGIC: usize = 0;
 pub const HDR_VERSION: usize = 4;
@@ -96,6 +109,12 @@ pub const HDR_SANCOV_LOST: usize = 56;
 pub const HDR_COUNTERS_USED: usize = 64;
 /// Modules the module table or the counter space had no room for, `u32`.
 pub const HDR_MODULES_FULL: usize = 68;
+/// The node's virtual clock in nanoseconds as of the slice it runs, `u64`,
+/// which the monitor writes: what an event says it happened at.
+pub const HDR_NOW_NS: usize = 72;
+/// Event log slots claimed, `u32`, which guests advance atomically; past
+/// [`EVENTS`], the events a full log dropped.
+pub const HDR_EVENTS_USED: usize = 80;
 
 pub const MODULES_OFFSET: usize = 0x800;
 pub const MODULE_SIZE: usize = 32;
@@ -117,8 +136,17 @@ pub const SITE_SIZE: usize = 32;
 pub const SITES: usize = 1024;
 pub const NAMES_OFFSET: usize = 0x9000;
 pub const NAMES_LEN: usize = 0x7000;
-/// The header, the tables and the heap: what probes and BUGGIFY map.
-pub const CONTROL_LEN: usize = 0x10000;
+pub const EVENTS_OFFSET: usize = 0x10000;
+pub const EVENT_SIZE: usize = 24;
+pub const EVENTS: usize = 4096;
+/// Offsets within an event: the probe's name hash (`u64`, written last),
+/// the time (`u64`) and the bucket's bit (`u8`).
+pub const EV_HASH: usize = 0;
+pub const EV_TIME: usize = 8;
+pub const EV_BUCKET: usize = 16;
+/// The header, the tables, the heap and the event log: what probes and
+/// BUGGIFY map.
+pub const CONTROL_LEN: usize = 0x28000;
 pub const COUNTERS_OFFSET: usize = CONTROL_LEN;
 pub const COUNTERS_LEN: usize = REGION_SIZE as usize - COUNTERS_OFFSET;
 
@@ -150,10 +178,11 @@ pub const DEFAULT_ACTIVATE_PPM: u32 = 250_000;
 pub const DEFAULT_FIRE_PPM: u32 = 250_000;
 const PPM: u64 = 1_000_000;
 
-const _: () = assert!(HDR_MODULES_FULL + 4 <= MODULES_OFFSET);
+const _: () = assert!(HDR_EVENTS_USED + 4 <= MODULES_OFFSET);
 const _: () = assert!(MODULES_OFFSET + MODULES * MODULE_SIZE == SITES_OFFSET);
 const _: () = assert!(SITES_OFFSET + SITES * SITE_SIZE == NAMES_OFFSET);
-const _: () = assert!(NAMES_OFFSET + NAMES_LEN == CONTROL_LEN);
+const _: () = assert!(NAMES_OFFSET + NAMES_LEN == EVENTS_OFFSET);
+const _: () = assert!(EVENTS_OFFSET + EVENTS * EVENT_SIZE == CONTROL_LEN);
 const _: () = assert!(MOD_STATE + 4 <= MODULE_SIZE);
 
 /// A site's name hash: 64-bit FNV-1a of its bytes, with 0 (an empty table
@@ -167,6 +196,23 @@ pub const fn name_hash(name: &[u8]) -> u64 {
         i += 1;
     }
     if h == 0 { 1 } else { h }
+}
+
+/// AFL's buckets of a hit count, one bit each: 1, 2, 3, 4-7, 8-15, 16-31,
+/// 32-127 and 128 or more. A count of 0 sets none. The SDKs compute the
+/// same to know when a probe's count enters a new one.
+pub const fn bucket(count: u64) -> u8 {
+    match count {
+        0 => 0,
+        1 => 1 << 0,
+        2 => 1 << 1,
+        3 => 1 << 2,
+        4..=7 => 1 << 3,
+        8..=15 => 1 << 4,
+        16..=31 => 1 << 5,
+        32..=127 => 1 << 6,
+        _ => 1 << 7,
+    }
 }
 
 /// The site table entry a hash's probing starts from.
@@ -278,6 +324,8 @@ pub struct RegionStats {
     pub sancov_partial: u32,
     pub sancov_lost: u64,
     pub modules_full: u32,
+    /// Events a full log dropped.
+    pub events_dropped: u64,
 }
 
 impl RegionStats {
@@ -289,6 +337,7 @@ impl RegionStats {
         self.sancov_partial = self.sancov_partial.saturating_add(other.sancov_partial);
         self.sancov_lost = self.sancov_lost.saturating_add(other.sancov_lost);
         self.modules_full = self.modules_full.saturating_add(other.modules_full);
+        self.events_dropped = self.events_dropped.saturating_add(other.events_dropped);
     }
 }
 
@@ -298,6 +347,17 @@ fn u32_at(b: &[u8], off: usize) -> u32 {
 
 fn u64_at(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().expect("eight bytes"))
+}
+
+/// A probe's count entering a bucket, as the event log holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Event {
+    pub hash: u64,
+    /// The bucket's bit (see [`bucket`]).
+    pub bucket: u8,
+    /// When it happened, to within a slice: the node's virtual clock as
+    /// the region holds it, cluster time once the cluster has read it.
+    pub time_ns: u64,
 }
 
 /// One node's coverage as of a moment: the modules' edge counters, the
@@ -314,6 +374,8 @@ pub struct Coverage {
     pub stats: RegionStats,
     /// BUGGIFY's settings as the region's header held them.
     pub buggify: BuggifyConfig,
+    /// The probes' bucket crossings, in the order they were logged.
+    pub events: Vec<Event>,
 }
 
 impl Coverage {
@@ -372,9 +434,20 @@ impl Coverage {
                 edges.insert(key, run.to_vec());
             }
         }
+        let claimed = u32_at(region, HDR_EVENTS_USED) as usize;
+        let events = (0..claimed.min(EVENTS))
+            .map(|i| &region[EVENTS_OFFSET + i * EVENT_SIZE..EVENTS_OFFSET + (i + 1) * EVENT_SIZE])
+            .filter(|e| u64_at(e, EV_HASH) != 0)
+            .map(|e| Event {
+                hash: u64_at(e, EV_HASH),
+                bucket: e[EV_BUCKET],
+                time_ns: u64_at(e, EV_TIME),
+            })
+            .collect();
         Some(Coverage {
             edges,
             sites,
+            events,
             stats: RegionStats {
                 sites_full: u32_at(region, HDR_SITES_FULL),
                 names_full: u32_at(region, HDR_NAMES_FULL),
@@ -382,6 +455,7 @@ impl Coverage {
                 sancov_partial: u32_at(region, HDR_SANCOV_PARTIAL),
                 sancov_lost: u64_at(region, HDR_SANCOV_LOST),
                 modules_full: u32_at(region, HDR_MODULES_FULL),
+                events_dropped: claimed.saturating_sub(EVENTS) as u64,
             },
             buggify: BuggifyConfig {
                 enabled: u32_at(region, HDR_BUGGIFY_ENABLED) != 0,
@@ -421,6 +495,19 @@ impl Coverage {
             }
         }
         self.stats.add(&other.stats);
+        let mut events = other.events.clone();
+        events.append(&mut self.events);
+        self.events = events;
+    }
+
+    /// When each probe first entered each bucket, by (hash, bucket bit).
+    pub fn first_crossings(&self) -> BTreeMap<(u64, u8), u64> {
+        let mut out: BTreeMap<(u64, u8), u64> = BTreeMap::new();
+        for e in &self.events {
+            let t = out.entry((e.hash, e.bucket)).or_insert(e.time_ns);
+            *t = (*t).min(e.time_ns);
+        }
+        out
     }
 
     /// Edges taken at least once, over every module.
@@ -529,6 +616,16 @@ impl crate::Machine {
         self.dev.ram_write(info.addr + offset as u64, bytes)
     }
 
+    /// Writes the node's virtual clock into the region's header, which the
+    /// SDKs stamp the events they log with. A no-op on a machine without a
+    /// region.
+    pub fn set_coverage_now(&mut self, now_ns: u64) -> anyhow::Result<()> {
+        if self.dev.cov_region.is_none() {
+            return Ok(());
+        }
+        self.write_coverage_region(HDR_NOW_NS, &now_ns.to_le_bytes())
+    }
+
     /// Writes BUGGIFY's settings into the region's header, which the guest
     /// SDKs read on every BUGGIFY call. A no-op on a machine without one.
     pub fn set_buggify(&mut self, cfg: &BuggifyConfig) -> anyhow::Result<()> {
@@ -607,6 +704,18 @@ mod tests {
             self.0[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
 
+        /// Logs probe `hash` entering `bucket` at `time_ns`, as the SDKs do.
+        fn event(&mut self, hash: u64, bucket: u8, time_ns: u64) {
+            let i = u32_at(&self.0, HDR_EVENTS_USED) as usize;
+            self.set_u32(HDR_EVENTS_USED, i as u32 + 1);
+            if i < EVENTS {
+                let e = EVENTS_OFFSET + i * EVENT_SIZE;
+                self.0[e + EV_TIME..e + EV_TIME + 8].copy_from_slice(&time_ns.to_le_bytes());
+                self.0[e + EV_BUCKET] = bucket;
+                self.0[e + EV_HASH..e + EV_HASH + 8].copy_from_slice(&hash.to_le_bytes());
+            }
+        }
+
         /// Claims module `key`'s entry and a run of `len` counters, as the
         /// sanitizer shims do, and returns the run's offset in the region.
         fn module(&mut self, key: u64, len: usize) -> usize {
@@ -672,6 +781,60 @@ mod tests {
         g.set_u32(MODULES_OFFSET + MODULE_SIZE + MOD_STATE, MODULE_NO_ROOM);
         let cov = Coverage::parse(&g.0).expect("valid region");
         assert_eq!(cov.edges, BTreeMap::new());
+    }
+
+    /// The log reads back in order; a slot claimed but not yet written is
+    /// skipped; a full log counts what it dropped; each probe's first time
+    /// in each bucket is the earliest logged.
+    #[test]
+    fn parses_the_event_log() {
+        let mut g = Guest::booted();
+        g.event(7, 1, 100);
+        g.event(7, 2, 250);
+        g.event(9, 1, 260);
+        // Claimed, not written.
+        g.set_u32(HDR_EVENTS_USED, 4);
+        let cov = Coverage::parse(&g.0).expect("valid region");
+        assert_eq!(
+            cov.events,
+            [
+                Event { hash: 7, bucket: 1, time_ns: 100 },
+                Event { hash: 7, bucket: 2, time_ns: 250 },
+                Event { hash: 9, bucket: 1, time_ns: 260 },
+            ]
+        );
+        assert_eq!(cov.stats.events_dropped, 0);
+        assert_eq!(
+            cov.first_crossings(),
+            BTreeMap::from([((7, 1), 100), ((7, 2), 250), ((9, 1), 260)])
+        );
+        g.set_u32(HDR_EVENTS_USED, EVENTS as u32 + 5);
+        assert_eq!(Coverage::parse(&g.0).expect("valid region").stats.events_dropped, 5);
+    }
+
+    /// An earlier boot's events come first, and a crossing logged in both
+    /// boots counts from the earlier.
+    #[test]
+    fn absorbing_keeps_the_earlier_boots_events() {
+        let mut before = Guest::booted();
+        before.event(7, 1, 100);
+        let mut after = Guest::booted();
+        after.event(7, 1, 900);
+        after.event(8, 1, 950);
+        let mut cov = Coverage::parse(&after.0).expect("valid region");
+        cov.absorb(&Coverage::parse(&before.0).expect("valid region"));
+        assert_eq!(cov.events[0].time_ns, 100);
+        assert_eq!(cov.first_crossings()[&(7, 1)], 100);
+        assert_eq!(cov.first_crossings()[&(8, 1)], 950);
+    }
+
+    #[test]
+    fn buckets_are_afls() {
+        let got: Vec<u8> = [0u64, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 127, 128, 255, 1 << 40]
+            .iter()
+            .map(|&c| bucket(c))
+            .collect();
+        assert_eq!(got, [0, 1, 2, 4, 8, 8, 16, 16, 32, 32, 64, 64, 128, 128, 128]);
     }
 
     #[test]

@@ -205,6 +205,23 @@ fn probes_make_no_exits_and_are_all_counted() {
     );
     // A program built without sanitizer coverage has no edges.
     assert_eq!(cov.edges, BTreeMap::new());
+    // The event log has each bucket "loop" entered, in order, with times
+    // that never go back, and logging them made no exit: the steps above
+    // match one probe's.
+    let loop_hash = coverage::name_hash(b"loop");
+    let crossings: Vec<u8> = cov
+        .events
+        .iter()
+        .filter(|e| e.hash == loop_hash)
+        .map(|e| e.bucket)
+        .collect();
+    assert_eq!(crossings, [1, 2, 4, 8, 16, 32, 64, 128]);
+    assert!(
+        cov.events.windows(2).all(|w| w[0].time_ns <= w[1].time_ns),
+        "{:?}",
+        cov.events
+    );
+    assert_eq!(cov.stats.events_dropped, 0);
     assert_eq!(node_coverage(&plain).probes(), BTreeMap::new());
 }
 

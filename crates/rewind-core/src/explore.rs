@@ -259,13 +259,27 @@ impl Sampler {
     }
 
     /// The run's features, its final buckets, each with the first time
-    /// its bucket was seen.
+    /// its bucket was reached: for a probe, when the event log says its
+    /// count entered the bucket; for an edge, the first sample that saw it.
     fn finish(self, cluster: &Cluster) -> Result<RunCoverage> {
         let now = cluster.cluster_ns();
         let coverage = cluster.coverage()?;
+        let crossings: Vec<BTreeMap<(u64, u8), u64>> = coverage
+            .iter()
+            .map(|c| c.as_ref().map(|c| c.first_crossings()).unwrap_or_default())
+            .collect();
         let mut features: Vec<(Feature, u64)> = cluster_features(&coverage)
             .into_iter()
-            .map(|f| (f, self.first_seen.get(&f).copied().unwrap_or(now)))
+            .map(|f| {
+                let sampled = self.first_seen.get(&f).copied().unwrap_or(now);
+                let logged = match f.point {
+                    Point::Probe(hash) => crossings
+                        .get(f.node as usize)
+                        .and_then(|c| c.get(&(hash, f.bucket)).copied()),
+                    Point::Edge { .. } => None,
+                };
+                (f, logged.map_or(sampled, |t| t.min(sampled)))
+            })
             .collect();
         features.sort_unstable();
         let mut names = BTreeMap::new();

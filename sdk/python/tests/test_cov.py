@@ -59,9 +59,34 @@ class CovTest(unittest.TestCase):
         name_off, name_len = struct.unpack_from("<IH", m, e + cov.SITE_NAME_OFF)
         start = cov.NAMES_OFFSET + name_off
         self.assertEqual(bytes(m[start : start + name_len]), b"recovery-complete")
-        # Nothing but the site's entry and its name changed.
+
+    def test_probe_logs_each_bucket_it_enters(self) -> None:
+        m = booted_region()
+        self.use(m)
+        h = cov.name_hash("recovery-complete")
+        for i in range(300):
+            # The monitor's clock, as it writes it before each slice.
+            struct.pack_into("<Q", m, cov.NOW_NS, 1000 + i)
+            cov.probe("recovery-complete")
+        used = struct.unpack_from("<I", m, cov.EVENTS_USED)[0]
+        events = []
+        for i in range(used):
+            e = cov.EVENTS_OFFSET + i * cov.EVENT_SIZE
+            hash_, time = struct.unpack_from("<QQ", m, e)
+            events.append((hash_, m[e + cov.EV_BUCKET], time))
+        # Hits 1, 2, 3, 4, 8, 16, 32 and 128 enter new buckets.
         self.assertEqual(
-            set(m[cov.SITES_OFFSET + cov.SITES * cov.SITE_SIZE + name_len :]), {0}
+            events,
+            [
+                (h, 1, 1000),
+                (h, 2, 1001),
+                (h, 4, 1002),
+                (h, 8, 1003),
+                (h, 16, 1007),
+                (h, 32, 1015),
+                (h, 64, 1031),
+                (h, 128, 1127),
+            ],
         )
 
     def test_buggify_is_false_while_off(self) -> None:
