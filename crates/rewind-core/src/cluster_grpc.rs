@@ -760,6 +760,7 @@ enum WorkerOp {
     SetBuggify(ToggleRequest),
     Probes(OptionalClusterRequest),
     BuggifySites(OptionalClusterRequest),
+    Coverage(OptionalNodeRequest),
     NetEvents(NetEventsRequest),
     Crash(NodeRequest),
     Restart(NodeRequest),
@@ -929,12 +930,12 @@ fn default_explore_warm_ms() -> u64 {
     50
 }
 
-fn default_explore_branch_factor() -> usize {
-    4
+fn default_explore_mode() -> crate::explore::ExploreMode {
+    crate::explore::ExploreMode::Guided
 }
 
-fn default_explore_frontier() -> usize {
-    4
+fn default_explore_sample_ms() -> u64 {
+    20
 }
 
 #[derive(Deserialize)]
@@ -959,16 +960,15 @@ struct ExploreParams {
     #[serde(default)]
     nodes: Vec<NodeStartParams>,
 
+    #[serde(default = "default_explore_mode")]
+    mode: crate::explore::ExploreMode,
     #[serde(default = "default_explore_branches")]
     branches: usize,
+    time_budget_ms: Option<u64>,
+    #[serde(default = "default_explore_sample_ms")]
+    sample_ms: u64,
     #[serde(default = "default_explore_warm_ms")]
     warm_ms: u64,
-    #[serde(default)]
-    depth_ms: Vec<u64>,
-    #[serde(default = "default_explore_branch_factor")]
-    branch_factor: usize,
-    #[serde(default = "default_explore_frontier")]
-    frontier: usize,
     #[serde(default)]
     seed: u64,
     jobs: Option<usize>,
@@ -1284,6 +1284,39 @@ fn handle_worker_op(
                 cluster_step: st.cluster_step,
                 boot_count,
             }))
+        }
+        WorkerOp::Coverage(p) => {
+            let s = require_session(session)?;
+            let mut nodes = serde_json::Map::new();
+            for (name, cov) in s.coverage()? {
+                if p.node.as_ref().is_some_and(|n| *n != name) {
+                    continue;
+                }
+                let slots: Vec<(usize, u8)> = cov
+                    .map
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c != 0)
+                    .map(|(i, c)| (i, *c))
+                    .collect();
+                nodes.insert(
+                    name,
+                    json!({
+                        "probes": cov.probes(),
+                        "buggify_sites": cov.buggify_sites(),
+                        "buggify": cov.buggify,
+                        "features": slots.len(),
+                        "slots": slots,
+                        "stats": cov.stats,
+                    }),
+                );
+            }
+            if let Some(n) = &p.node
+                && !nodes.contains_key(n)
+            {
+                bail!("node {n:?} has no coverage region");
+            }
+            Ok(WorkerResp::Json(json!({ "nodes": nodes }).to_string()))
         }
         WorkerOp::DiskStats(p) => {
             let s = require_session(session)?;
@@ -2043,11 +2076,11 @@ fn handle_worker_op(
                 .map(|u| u.saturating_mul(1_000))
                 .or_else(|| params.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
             let opts = ExploreSpecOptions {
+                mode: params.mode,
                 warm_ms: params.warm_ms,
                 branches: params.branches.max(1),
-                depth_ms: params.depth_ms,
-                branch_factor: params.branch_factor.max(1),
-                frontier: params.frontier.max(1),
+                time_budget: params.time_budget_ms.map(Duration::from_millis),
+                sample_ms: params.sample_ms,
                 seed: params.seed,
                 jobs,
                 epoch: params.epoch,
@@ -2418,6 +2451,13 @@ impl ClusterService for ClusterGrpcService {
         req: Request<NodeRequest>,
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::DiskStats(req.into_inner())).await
+    }
+
+    async fn coverage(
+        &self,
+        req: Request<OptionalNodeRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::Coverage(req.into_inner())).await
     }
 
     async fn set_disk_faults(

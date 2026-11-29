@@ -845,6 +845,10 @@ enum WorkerReq {
         schedule: Option<rewind_trace::schedule::Schedule>,
         disk_faults: Option<DiskFaultConfig>,
     },
+    SetBranch {
+        schedule: rewind_trace::schedule::Schedule,
+        disk_faults: Option<DiskFaultConfig>,
+    },
     RamHash,
     #[cfg(not(target_os = "macos"))]
     TakeMachine,
@@ -1402,6 +1406,21 @@ fn worker_loop(
                 })();
                 WorkerResp::Rewound(res)
             }
+            WorkerReq::SetBranch {
+                schedule,
+                disk_faults,
+            } => {
+                if let Some(m) = machine.as_mut() {
+                    m.set_schedule(schedule);
+                }
+                if let Some(df) = disk_faults
+                    && let Some(d) = &disk
+                    && let Ok(mut g) = d.lock()
+                {
+                    g.set_faults(df);
+                }
+                WorkerResp::Unit
+            }
             WorkerReq::RamHash => WorkerResp::RamHash(machine.as_ref().map(Machine::ram_hash)),
             WorkerReq::TakeMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
@@ -1561,6 +1580,10 @@ mod proc_worker {
             id: Option<CheckpointId>,
             disk_cp: Option<usize>,
             schedule: Option<rewind_trace::schedule::Schedule>,
+            disk_faults: Option<DiskFaultConfig>,
+        },
+        SetBranch {
+            schedule: rewind_trace::schedule::Schedule,
             disk_faults: Option<DiskFaultConfig>,
         },
         RamHash,
@@ -1863,6 +1886,13 @@ mod proc_worker {
                 } => WireReq::Rewind {
                     id,
                     disk_cp,
+                    schedule,
+                    disk_faults,
+                },
+                WorkerReq::SetBranch {
+                    schedule,
+                    disk_faults,
+                } => WireReq::SetBranch {
                     schedule,
                     disk_faults,
                 },
@@ -2366,6 +2396,21 @@ mod proc_worker {
                     .map_err(|e| format!("{e:#}"));
                     WireResp::Rewound(res)
                 }
+                WireReq::SetBranch {
+                    schedule,
+                    disk_faults,
+                } => {
+                    if let Some(m) = machine.as_mut() {
+                        m.set_schedule(schedule);
+                    }
+                    if let Some(df) = disk_faults
+                        && let Some(d) = &disk
+                        && let Ok(mut g) = d.lock()
+                    {
+                        g.set_faults(df);
+                    }
+                    WireResp::Unit
+                }
                 WireReq::RamHash => WireResp::RamHash(machine.as_ref().map(Machine::ram_hash)),
                 WireReq::Crash => {
                     let res = (|| -> Result<u64> {
@@ -2534,6 +2579,10 @@ pub struct BranchConfig {
     /// `(disk_faults.seed ^ branch.seed, node_idx)`).
     #[serde(default)]
     pub disk_faults: Option<DiskFaultConfig>,
+    /// BUGGIFY sites, by name hash, forced on (`true`) or off where the
+    /// guests have already drawn them, after the branch's seed applies.
+    #[serde(default)]
+    pub force_buggify: Vec<(u64, bool)>,
 }
 
 impl Default for BranchConfig {
@@ -2547,6 +2596,58 @@ impl Default for BranchConfig {
             buggify_enabled: false,
             link_overrides: Vec::new(),
             disk_faults: None,
+            force_buggify: Vec::new(),
+        }
+    }
+}
+
+fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// One node's part of a branch that starts at its step `at_step`: its
+/// schedule from there on, its RNG reseeded the step after when the seed
+/// changes, and its disk's faults.
+struct NodeBranch {
+    schedule: rewind_trace::schedule::Schedule,
+    disk_faults: Option<DiskFaultConfig>,
+    base_seed: u64,
+}
+
+impl NodeBranch {
+    fn new(b: &BranchConfig, idx: usize, at_step: u64, base_seed: u64) -> NodeBranch {
+        let node_seed = mix64(b.seed ^ (idx as u64).wrapping_add(1));
+        let node_sched = if b.schedule == 0 {
+            0
+        } else {
+            mix64(b.schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
+        };
+        let mut schedule = rewind_trace::schedule::Schedule {
+            seed: node_sched,
+            window: at_step..u64::MAX,
+            stall_max: rewind_trace::schedule::StallMax::default(),
+            earlier: Vec::new(),
+            reseeds: Vec::new(),
+        };
+        if node_seed != base_seed {
+            schedule.reseeds.push(rewind_trace::schedule::Reseed {
+                step: at_step.saturating_add(1),
+                seed: node_seed,
+            });
+        }
+        let disk_faults = b.disk_faults.map(|mut df| {
+            df.seed = mix64(
+                df.seed ^ b.seed ^ ((idx as u64 + 1).wrapping_mul(0x2545_f491_4f6c_dd1d)),
+            );
+            df
+        });
+        NodeBranch {
+            schedule,
+            disk_faults,
+            base_seed: node_seed,
         }
     }
 }
@@ -2990,6 +3091,41 @@ impl LiveNode {
             (Some(now), None) => Some(now),
             (None, carry) => carry.as_deref().cloned(),
         })
+    }
+
+    /// Puts the node under a branch's schedule and disk faults from here on.
+    fn set_branch(
+        &mut self,
+        schedule: rewind_trace::schedule::Schedule,
+        disk_faults: Option<DiskFaultConfig>,
+    ) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(opt) => {
+                if let Some(m) = opt.as_deref_mut() {
+                    m.set_schedule(schedule);
+                }
+                if let Some(df) = disk_faults
+                    && let Some(d) = &self.disk
+                    && let Ok(mut g) = d.lock()
+                {
+                    g.set_faults(df);
+                }
+                Ok(())
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetBranch {
+                    schedule,
+                    disk_faults,
+                })?;
+                match w.recv()? {
+                    WorkerResp::Unit => Ok(()),
+                    _ => bail!(
+                        "unexpected response to SetBranch from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
     }
 
     /// Writes BUGGIFY's settings into the node's coverage region.
@@ -3973,48 +4109,19 @@ impl Cluster {
         let cp_switch = cp.switch.clone();
         let node_count = self.nodes.len();
 
-        let mix64 = |mut z: u64| -> u64 {
-            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
-
-        // Precompute per-node branch schedules, seeds, and disk faults when branching.
+        // Per-node branch schedules, seeds and disk faults, from the steps
+        // the nodes were at in the checkpoint.
         let mut node_schedules: Vec<Option<rewind_trace::schedule::Schedule>> =
             vec![None; node_count];
         let mut node_disk_faults: Vec<Option<DiskFaultConfig>> = vec![None; node_count];
         let mut node_base_seeds: Vec<u64> = cp.nodes.iter().map(|n| n.base_seed).collect();
-
         if let Some(b) = branch {
-            for idx in 0..node_count {
-                let node_seed = mix64(b.seed ^ (idx as u64).wrapping_add(1));
-                let node_sched = if b.schedule == 0 {
-                    0
-                } else {
-                    mix64(b.schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95)))
-                        .max(1)
-                };
-                node_base_seeds[idx] = node_seed;
-                let cp_step = cp.nodes[idx].meta.as_ref().map_or(0, |m| m.step);
-                let mut sched = rewind_trace::schedule::Schedule {
-                    seed: node_sched,
-                    window: cp_step..u64::MAX,
-                    stall_max: rewind_trace::schedule::StallMax::default(),
-                    earlier: Vec::new(),
-                    reseeds: Vec::new(),
-                };
-                if node_seed != cp.nodes[idx].base_seed {
-                    sched.reseeds.push(rewind_trace::schedule::Reseed {
-                        step: cp_step.saturating_add(1),
-                        seed: node_seed,
-                    });
-                }
-                node_schedules[idx] = Some(sched);
-                if let Some(mut df) = b.disk_faults {
-                    df.seed = mix64(df.seed ^ b.seed ^ ((idx as u64 + 1).wrapping_mul(0x2545_f491_4f6c_dd1d)));
-                    node_disk_faults[idx] = Some(df);
-                }
+            for (idx, ncp) in cp.nodes.iter().enumerate() {
+                let at_step = ncp.meta.as_ref().map_or(0, |m| m.step);
+                let nb = NodeBranch::new(b, idx, at_step, ncp.base_seed);
+                node_schedules[idx] = Some(nb.schedule);
+                node_disk_faults[idx] = nb.disk_faults;
+                node_base_seeds[idx] = nb.base_seed;
             }
         }
 
@@ -4124,29 +4231,54 @@ impl Cluster {
         }
 
         self.switch = NetSwitch::restore(self.config.network.clone(), cp_switch);
-        if let Some(b) = branch {
-            let switch_seed = mix64(b.seed ^ b.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let effective_jitter = b.jitter_ns.or(
-                if b.schedule != 0 && self.config.network.jitter_ns == 0 {
-                    Some(self.config.network.latency_ns / 4)
-                } else {
-                    None
-                },
-            );
-            self.switch.reconfigure_for_branch(
-                cp_cluster_ns,
-                switch_seed,
-                b.fault_window.clone(),
-                effective_jitter,
-                b.nemesis.clone(),
-                b.buggify_enabled,
-                &b.link_overrides,
-            );
-            self.push_buggify()?;
-        }
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
+        if let Some(b) = branch {
+            self.branch_switch(b)?;
+        }
         Ok(stats)
+    }
+
+    /// Applies `branch` where the cluster is, with no checkpoint and no
+    /// rewind: from here on each node runs under the branch's schedule and
+    /// reseeded RNG, and the switch under its seed, faults and BUGGIFY, as
+    /// [`Cluster::rewind_with_branch`] to a checkpoint taken here would.
+    /// Running a lineage of branches this way from one checkpoint goes
+    /// through the same states every time, and leaves no checkpoint behind.
+    pub fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            let at_step = node.meta.as_ref().map_or(0, |m| m.step);
+            let nb = NodeBranch::new(branch, idx, at_step, node.cfg.base_seed);
+            node.cfg.base_seed = nb.base_seed;
+            node.set_branch(nb.schedule, nb.disk_faults)?;
+        }
+        self.branch_switch(branch)
+    }
+
+    /// The switch's part of a branch, at the cluster's time now.
+    fn branch_switch(&mut self, b: &BranchConfig) -> Result<()> {
+        let switch_seed = mix64(b.seed ^ b.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let effective_jitter = b.jitter_ns.or(
+            if b.schedule != 0 && self.config.network.jitter_ns == 0 {
+                Some(self.config.network.latency_ns / 4)
+            } else {
+                None
+            },
+        );
+        self.switch.reconfigure_for_branch(
+            self.cluster_ns,
+            switch_seed,
+            b.fault_window.clone(),
+            effective_jitter,
+            b.nemesis.clone(),
+            b.buggify_enabled,
+            &b.link_overrides,
+        );
+        self.push_buggify()?;
+        for &(hash, active) in &b.force_buggify {
+            self.force_buggify_site(hash, active)?;
+        }
+        Ok(())
     }
 
     /// Returns BLAKE3 hashes of every live node's full guest physical RAM (for

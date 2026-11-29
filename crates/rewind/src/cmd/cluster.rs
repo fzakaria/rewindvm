@@ -38,7 +38,7 @@ pub(crate) enum ClusterAction {
     Serve(ClusterServeArgs),
     /// Explore schedules, seeds, and nemesis faults by running a test script in parallel.
     Check(ClusterCheckArgs),
-    /// Explore a cluster spec at high throughput via warm multi-process in-RAM rewind (flat or multiverse tree mode).
+    /// Explore a cluster spec from a warm root over worker processes, guided by the nodes' coverage (or a flat seed sweep).
     Explore(ClusterExploreArgs),
     /// Boot and run a cluster from a JSON spec file.
     Run(ClusterRunArgs),
@@ -197,21 +197,23 @@ pub(crate) struct ClusterCheckArgs {
 pub(crate) struct ClusterExploreArgs {
     /// Path to a JSON cluster spec file.
     pub(crate) spec: PathBuf,
-    /// Total number of warm branches to evaluate.
+    /// `guided`: fork the runs that reached new coverage (probes, BUGGIFY
+    /// sites, sanitizer edges); `flat`: a seed sweep of the root.
+    #[arg(long, default_value = "guided")]
+    pub(crate) mode: rewind_core::explore::ExploreMode,
+    /// The most runs to make.
     #[arg(long, default_value_t = 32)]
     pub(crate) branches: usize,
+    /// Stop starting runs after this many seconds of wall time.
+    #[arg(long = "time-budget", value_name = "SECONDS")]
+    pub(crate) time_budget: Option<u64>,
+    /// How often a guided run's coverage is read, in virtual milliseconds,
+    /// to learn when it found what it found; 0 reads it only at the end.
+    #[arg(long = "sample-ms", default_value_t = 20)]
+    pub(crate) sample_ms: u64,
     /// Virtual-time root checkpoint before branching (ms).
     #[arg(long = "warm-ms", default_value_t = 50)]
     pub(crate) warm_ms: u64,
-    /// Intermediate virtual-time checkpoint depths (ms) for multiverse tree exploration (repeatable).
-    #[arg(long = "depth-ms", value_name = "MS")]
-    pub(crate) depth_ms: Vec<u64>,
-    /// Child branches spawned per frontier checkpoint in multiverse mode.
-    #[arg(long = "branch-factor", default_value_t = 4)]
-    pub(crate) branch_factor: usize,
-    /// Maximum state-hash-distinct frontier nodes kept per depth in multiverse mode.
-    #[arg(long, default_value_t = 4)]
-    pub(crate) frontier: usize,
     /// Base RNG seed for deterministic branch generation.
     #[arg(long, default_value_t = 0)]
     pub(crate) seed: u64,
@@ -1043,11 +1045,11 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     let disk_faults = disk_cfg.is_active().then_some(disk_cfg);
 
     let opts = ExploreSpecOptions {
+        mode: args.mode,
         warm_ms: args.warm_ms,
         branches: args.branches.max(1),
-        depth_ms: args.depth_ms.clone(),
-        branch_factor: args.branch_factor.max(1),
-        frontier: args.frontier.max(1),
+        time_budget: args.time_budget.map(Duration::from_secs),
+        sample_ms: args.sample_ms,
         seed: args.seed,
         jobs,
         epoch: args.epoch,
@@ -1108,11 +1110,33 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             report.passed,
             report.failed
         );
-        if report.tree_depth > 0 {
+        println!(
+            "  coverage: {} features in {} slots, {} corpus entries, {} probes reached",
+            report.features,
+            report.slots,
+            report.corpus_size,
+            report.probes.len()
+        );
+        if let Some(last) = report.growth.last() {
+            let half = report
+                .growth
+                .iter()
+                .find(|g| g.features * 2 >= last.features)
+                .map_or(0, |g| g.at_ms);
             println!(
-                "  multiverse: depth={}, unique_states={}, frontier_checkpoints={}",
-                report.tree_depth, report.unique_states, report.frontier_checkpoints
+                "  growth: half the features by {half}ms, the last new one at {}ms (run {})",
+                last.at_ms, last.branches
             );
+        }
+        if report.sancov.sancov_partial > 0 {
+            println!(
+                "  warning: {} instrumented module(s) had counters that were not page aligned; \
+                 {} edge counters were not counted (link with -Wl,-T,sdk/c/rewind-cov.ld)",
+                report.sancov.sancov_partial, report.sancov.sancov_lost
+            );
+        }
+        if !report.probes.is_empty() {
+            println!("  probes: {}", report.probes.join(", "));
         }
         if let Some(ref fail) = report.first_failure {
             let reason = fail
@@ -1120,7 +1144,8 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 .first()
                 .map_or("failed", String::as_str);
             println!(
-                "  first failure: seed={} schedule={} depth={} ({:.1}ms): {}",
+                "  first failure after {}ms: seed={} schedule={} depth={} ({:.1}ms): {}",
+                fail.at_ms,
                 fail.seed,
                 fail.schedule,
                 fail.depth,
@@ -1131,7 +1156,14 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 let path: Vec<String> = fail
                     .lineage
                     .iter()
-                    .map(|s| format!("({}:{})", s.seed, s.schedule))
+                    .map(|s| {
+                        format!(
+                            "{:.1}ms:{}:{}",
+                            s.from_ns as f64 / 1_000_000.0,
+                            s.seed,
+                            s.schedule
+                        )
+                    })
                     .collect();
                 println!("  lineage: {}", path.join(" -> "));
             }
