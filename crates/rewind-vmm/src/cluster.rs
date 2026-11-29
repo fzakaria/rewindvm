@@ -632,6 +632,7 @@ fn worker_commit_staged_disk(
 #[allow(clippy::too_many_arguments, reason = "worker restore helper")]
 fn worker_restore_full(
     machine: &mut Option<Machine>,
+    parked_machine: &mut Option<Machine>,
     shared_intr: &Arc<Mutex<Option<Interrupter>>>,
     store_cache: &mut WorkerStoreCache,
     config: &Config,
@@ -646,6 +647,7 @@ fn worker_restore_full(
         *g = None;
     }
     drop(machine.take());
+    drop(parked_machine.take());
     let mut m = match pages {
         PageSource::StorePath(path) => {
             let store = store_cache.open(&path)?;
@@ -669,6 +671,7 @@ fn worker_restore_full(
 #[allow(clippy::too_many_arguments, reason = "worker in-place restore helper")]
 fn worker_restore_in_place(
     machine: &mut Option<Machine>,
+    parked_machine: &mut Option<Machine>,
     shared_intr: &Arc<Mutex<Option<Interrupter>>>,
     store_cache: &mut WorkerStoreCache,
     config: &Config,
@@ -700,6 +703,7 @@ fn worker_restore_in_place(
     }
     let meta = worker_restore_full(
         machine,
+        parked_machine,
         shared_intr,
         store_cache,
         config,
@@ -795,6 +799,9 @@ enum WorkerReq {
     #[cfg(not(target_os = "macos"))]
     TakeMachine,
     Crash,
+    /// Drops the live/parked VM without triggering `disk.on_power_loss()` (used
+    /// during Phase 3 of snapshot restore when transitioning to a crashed target).
+    DropMachine,
     #[cfg(not(target_os = "macos"))]
     Shutdown,
 }
@@ -820,7 +827,7 @@ enum WorkerResp {
     ResultUnit(Result<()>),
     ResultBool(Result<bool>),
     #[cfg(not(target_os = "macos"))]
-    Machine(Option<Box<Machine>>),
+    Machine(Option<Box<(Machine, Vec<Option<DiskCheckpoint>>)>>),
     Crashed(u64),
 }
 
@@ -964,6 +971,7 @@ fn worker_loop(
             } => {
                 let res = worker_restore_full(
                     &mut machine,
+                    &mut parked_machine,
                     &shared_intr,
                     &mut store_cache,
                     &config,
@@ -987,6 +995,7 @@ fn worker_loop(
             } => {
                 let res = worker_restore_in_place(
                     &mut machine,
+                    &mut parked_machine,
                     &shared_intr,
                     &mut store_cache,
                     &config,
@@ -1253,9 +1262,10 @@ fn worker_loop(
                 if let Ok(mut g) = shared_intr.lock() {
                     *g = None;
                 }
+                let cps = std::mem::take(&mut disk_checkpoints);
                 let taken = machine.take().map(|mut m| {
                     m.release_counters();
-                    Box::new(m)
+                    Box::new((m, cps))
                 });
                 WorkerResp::Machine(taken)
             }
@@ -1279,6 +1289,14 @@ fn worker_loop(
                     None => 0,
                 };
                 WorkerResp::Crashed(steps)
+            }
+            WorkerReq::DropMachine => {
+                if let Ok(mut g) = shared_intr.lock() {
+                    *g = None;
+                }
+                drop(machine.take());
+                drop(parked_machine.take());
+                WorkerResp::Unit
             }
             WorkerReq::Shutdown => {
                 if let Ok(mut g) = shared_intr.lock() {
@@ -1388,6 +1406,7 @@ mod proc_worker {
         },
         RamHash,
         Crash,
+        DropMachine,
         Interrupt,
         Shutdown,
     }
@@ -1671,6 +1690,7 @@ mod proc_worker {
                 },
                 WorkerReq::RamHash => WireReq::RamHash,
                 WorkerReq::Crash => WireReq::Crash,
+                WorkerReq::DropMachine => WireReq::DropMachine,
             };
             let mut stdin = self
                 .stdin
@@ -1816,6 +1836,7 @@ mod proc_worker {
                 } => {
                     let res = worker_restore_full(
                         &mut machine,
+                        &mut parked_machine,
                         &shared_intr,
                         &mut store_cache,
                         &config,
@@ -1839,6 +1860,7 @@ mod proc_worker {
                 } => {
                     let res = worker_restore_in_place(
                         &mut machine,
+                        &mut parked_machine,
                         &shared_intr,
                         &mut store_cache,
                         &config,
@@ -2127,6 +2149,14 @@ mod proc_worker {
                     };
                     WireResp::Crashed(steps)
                 }
+                WireReq::DropMachine => {
+                    if let Ok(mut g) = shared_intr.lock() {
+                        *g = None;
+                    }
+                    drop(machine.take());
+                    drop(parked_machine.take());
+                    WireResp::Unit
+                }
                 WireReq::Interrupt => continue,
                 WireReq::Shutdown => {
                     if let Ok(mut g) = shared_intr.lock() {
@@ -2315,6 +2345,9 @@ struct LiveNode {
     /// Persistent disk owned inline for `NodeBackend::Local` (for `Worker`, the
     /// worker thread/process owns the disk directly across reboots).
     disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
+    /// Disk checkpoints transferred out of a Linux worker on `TakeMachine` so
+    /// earlier `worker_disk_cp` indices remain rewindable after handoff (#1023).
+    disk_checkpoints: Vec<Option<DiskCheckpoint>>,
     meta: Option<NodeMeta>,
     /// Cluster virtual time this node has reached.
     cluster_ns: u64,
@@ -2908,48 +2941,66 @@ impl LiveNode {
                 #[cfg(not(target_os = "macos"))]
                 {
                     w.send(WorkerReq::TakeMachine)?;
-                    let taken = match w.recv()? {
-                        WorkerResp::Machine(m) => m.map(|m| *m),
+                    match w.recv()? {
+                        WorkerResp::Machine(opt) => match opt {
+                            Some(boxed) => {
+                                let (m, cps) = *boxed;
+                                self.disk = m.disk();
+                                self.disk_checkpoints = cps;
+                                Some(m)
+                            }
+                            None => None,
+                        },
                         _ => bail!(
                             "unexpected response to TakeMachine from node {}",
                             self.cfg.name
                         ),
-                    };
-                    if let Some(m) = &taken {
-                        self.disk = m.disk();
                     }
-                    taken
                 }
                 #[cfg(target_os = "macos")]
                 {
                     if self.meta.is_none() {
                         None
                     } else {
-                        // Stage all fallible disk and machine transfers BEFORE
-                        // retiring the source worker so any error leaves the
-                        // source VM alive and untouched (#865, #867).
-                        let xfer = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
-                        w.send(WorkerReq::ExportDisk {
-                            path: xfer.0.clone(),
-                        })?;
-                        let has_disk = match w.recv()? {
-                            WorkerResp::ResultBool(res) => res?,
+                        // Only touch the spill directory if this worker actually
+                        // owns a disk (#1017), and stage all fallible transfers
+                        // BEFORE retiring the source worker (#865, #867).
+                        w.send(WorkerReq::DiskStats)?;
+                        let worker_has_disk = match w.recv()? {
+                            WorkerResp::DiskStats(opt) => opt.is_some(),
                             _ => bail!(
-                                "unexpected response to ExportDisk from node {}",
+                                "unexpected response to DiskStats from node {}",
                                 self.cfg.name
                             ),
                         };
-                        let imported_disk = if has_disk {
-                            Some(Arc::new(Mutex::new(
-                                crate::disk::VirtualDisk::import_transfer_file(
-                                    &xfer.0,
-                                    self.cfg.config.disk_dir.as_deref(),
-                                )?,
-                            )))
+                        let imported_disk = if worker_has_disk {
+                            let xfer =
+                                TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
+                            w.send(WorkerReq::ExportDisk {
+                                path: xfer.0.clone(),
+                            })?;
+                            let has_disk = match w.recv()? {
+                                WorkerResp::ResultBool(res) => res?,
+                                _ => bail!(
+                                    "unexpected response to ExportDisk from node {}",
+                                    self.cfg.name
+                                ),
+                            };
+                            let d = if has_disk {
+                                Some(Arc::new(Mutex::new(
+                                    crate::disk::VirtualDisk::import_transfer_file(
+                                        &xfer.0,
+                                        self.cfg.config.disk_dir.as_deref(),
+                                    )?,
+                                )))
+                            } else {
+                                None
+                            };
+                            drop(xfer);
+                            d
                         } else {
                             None
                         };
-                        drop(xfer);
 
                         w.send(WorkerReq::SnapshotNonDestructive)?;
                         let (kf, mem_pages, enc) = match w.recv()? {
@@ -3179,6 +3230,7 @@ impl Cluster {
                     backend: NodeBackend::Worker(worker),
                     parked_machine: None,
                     disk: None,
+                    disk_checkpoints: Vec::new(),
                     meta: Some(meta),
                     cluster_ns: 0,
                     boot_cluster_ns: 0,
@@ -3220,6 +3272,7 @@ impl Cluster {
                     backend: NodeBackend::Local(Some(Box::new(m))),
                     parked_machine: None,
                     disk,
+                    disk_checkpoints: Vec::new(),
                     meta: Some(meta),
                     cluster_ns: 0,
                     boot_cluster_ns: 0,
@@ -3287,7 +3340,11 @@ impl Cluster {
                 let worker = NodeWorker::spawn(idx, node_cfg.name.clone())?;
                 if last_nk.keyframe.is_some() {
                     let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-                    let mut m_cfg = node_cfg.config.clone();
+                    let mut m_cfg = if last_nk.disk.is_some() {
+                        strip_disk_config(&node_cfg.config)
+                    } else {
+                        node_cfg.config.clone()
+                    };
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(node_cfg.base_seed, last_nk.boot_count);
                     }
@@ -3336,6 +3393,7 @@ impl Cluster {
                     backend: NodeBackend::Worker(worker),
                     parked_machine: None,
                     disk: None,
+                    disk_checkpoints: Vec::new(),
                     meta,
                     cluster_ns: last_nk.cluster_ns,
                     boot_cluster_ns: last_nk.boot_cluster_ns,
@@ -3379,7 +3437,11 @@ impl Cluster {
                 return Ok(None);
             }
             let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-            let mut m_cfg = node_cfg.config.clone();
+            let mut m_cfg = if last_nk.disk.is_some() {
+                strip_disk_config(&node_cfg.config)
+            } else {
+                node_cfg.config.clone()
+            };
             if last_nk.boot_count > 1 {
                 m_cfg.seed = reboot_seed(node_cfg.base_seed, last_nk.boot_count);
             }
@@ -3442,6 +3504,7 @@ impl Cluster {
                 backend,
                 parked_machine: None,
                 disk: None,
+                disk_checkpoints: Vec::new(),
                 meta,
                 cluster_ns: last_nk.cluster_ns,
                 boot_cluster_ns: last_nk.boot_cluster_ns,
@@ -3642,7 +3705,11 @@ impl Cluster {
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             let ncp = &cp.nodes[idx];
             if let NodeBackend::Local(opt) = &mut node.backend {
-                if let (Some(d), Some(dcp)) = (&node.disk, &ncp.local_disk_cp)
+                let dcp_ref = ncp.local_disk_cp.as_ref().or_else(|| {
+                    ncp.worker_disk_cp
+                        .and_then(|i| node.disk_checkpoints.get(i).and_then(Option::as_ref))
+                });
+                if let (Some(d), Some(dcp)) = (&node.disk, dcp_ref)
                     && let Ok(mut g) = d.lock()
                 {
                     g.rewind(dcp);
@@ -3796,7 +3863,6 @@ impl Cluster {
         enum PendingRestore {
             InPlace,
             Full,
-            Crash,
         }
 
         let mut stats = RestoreStats::default();
@@ -3840,8 +3906,40 @@ impl Cluster {
                 }
             };
 
-        // Pre-build every worker restore request BEFORE sending any message so
-        // a page-source error never leaves another worker with an unread reply.
+        // Pre-probe RAM page readability for every live target node BEFORE
+        // sending any worker restore request so missing/moved RAM packs fail
+        // cleanly without partially mutating sibling nodes (#1011).
+        {
+            let mut probe_buf = vec![0u8; crate::layout::PAGE_SIZE];
+            for (idx, last_nk) in last.nodes.iter().enumerate() {
+                if last_nk.keyframe.is_none() {
+                    continue;
+                }
+                let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
+                for kf in &node_chain {
+                    if let Some(&(_, hash)) = kf
+                        .pages
+                        .iter()
+                        .find(|&&(_, h)| h != crate::snapshot::ZERO_PAGE)
+                        && let Err(e) = pages.get(&hash, &mut probe_buf)
+                    {
+                        discard_all_staged(&mut self.nodes, &mut staged_disks);
+                        return Err(e).with_context(|| {
+                            format!(
+                                "verifying RAM page store readability for node {}",
+                                self.nodes[idx].cfg.name
+                            )
+                        });
+                    }
+                }
+            }
+        }
+
+        // Pre-build every live worker restore request BEFORE sending any message
+        // so a page-source error never leaves another worker with an unread reply.
+        // Nodes whose target keyframe is crashed (`keyframe.is_none()`) are NOT
+        // torn down until Phase 3 so a sibling failure never powers off a live
+        // node or bumps its power-loss count (#1011).
         let mut worker_dispatches: Vec<(usize, PendingRestore, WorkerReq)> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if matches!(node.backend, NodeBackend::Worker(_)) {
@@ -3898,13 +3996,11 @@ impl Cluster {
                             },
                         ));
                     }
-                } else {
-                    worker_dispatches.push((idx, PendingRestore::Crash, WorkerReq::Crash));
                 }
             }
         }
 
-        // Phase 2: Dispatch all worker RAM/CPU restores concurrently.
+        // Phase 2: Dispatch all live worker RAM/CPU restores concurrently.
         let mut first_err: Option<anyhow::Error> = None;
         for (idx, kind, req) in worker_dispatches {
             let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
@@ -3921,7 +4017,7 @@ impl Cluster {
             }
         }
 
-        // Handle inline (Local) nodes while workers run concurrently, without
+        // Handle inline (Local) live nodes while workers run concurrently, without
         // returning early so all dispatched worker replies are always drained.
         if first_err.is_none() {
             for (idx, node) in self.nodes.iter_mut().enumerate() {
@@ -3929,53 +4025,51 @@ impl Cluster {
                     continue;
                 };
                 let last_nk = &last.nodes[idx];
+                if last_nk.keyframe.is_none() {
+                    continue;
+                }
                 let local_res: Result<()> = (|| {
-                    if last_nk.keyframe.is_some() {
-                        let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-                        let mut m_cfg = if staged_disks[idx].is_some() {
-                            strip_disk_config(&node.cfg.config)
-                        } else {
-                            node.cfg.config.clone()
-                        };
-                        if last_nk.boot_count > 1 {
-                            m_cfg.seed = reboot_seed(node.cfg.base_seed, last_nk.boot_count);
-                        }
-                        let trace = node_traces
-                            .get(idx)
-                            .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
-                        let can_reuse = self.dirty_log == DirtyLog::On
-                            && node.boot_count == last_nk.boot_count
-                            && opt.as_ref().is_some_and(|m| m.can_restore_in_place());
-                        if can_reuse {
-                            let m = opt.as_mut().expect("checked live above");
-                            let chain_refs: Vec<&Keyframe> = node_chain.iter().collect();
-                            let rewritten = m
-                                .restore_in_place_count(&chain_refs, pages, &trace)
-                                .with_context(|| {
-                                    format!("restoring cluster node {} in place", node.cfg.name)
-                                })?;
-                            m.set_cluster_mode(true);
-                            m.set_idle(last_nk.idle, last_nk.net_rx_pending);
-                            node.meta = Some(NodeMeta::from_machine(m));
-                            stats.in_place_nodes += 1;
-                            stats.pages_rewritten += rewritten;
-                        } else {
-                            *opt = None;
-                            let mut m =
-                                Machine::restore(&m_cfg, &node_chain, pages, &trace, self.dirty_log)
-                                    .with_context(|| {
-                                        format!("restoring cluster node {}", node.cfg.name)
-                                    })?;
-                            m.set_cluster_mode(true);
-                            m.set_idle(last_nk.idle, last_nk.net_rx_pending);
-                            node.meta = Some(NodeMeta::from_machine(&m));
-                            *opt = Some(Box::new(m));
-                            stats.full_restore_nodes += 1;
-                        }
+                    let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
+                    let mut m_cfg = if staged_disks[idx].is_some() {
+                        strip_disk_config(&node.cfg.config)
+                    } else {
+                        node.cfg.config.clone()
+                    };
+                    if last_nk.boot_count > 1 {
+                        m_cfg.seed = reboot_seed(node.cfg.base_seed, last_nk.boot_count);
+                    }
+                    let trace = node_traces
+                        .get(idx)
+                        .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
+                    let can_reuse = self.dirty_log == DirtyLog::On
+                        && node.boot_count == last_nk.boot_count
+                        && opt.as_ref().is_some_and(|m| m.can_restore_in_place());
+                    if can_reuse {
+                        let m = opt.as_mut().expect("checked live above");
+                        let chain_refs: Vec<&Keyframe> = node_chain.iter().collect();
+                        let rewritten = m
+                            .restore_in_place_count(&chain_refs, pages, &trace)
+                            .with_context(|| {
+                                format!("restoring cluster node {} in place", node.cfg.name)
+                            })?;
+                        m.set_cluster_mode(true);
+                        m.set_idle(last_nk.idle, last_nk.net_rx_pending);
+                        node.meta = Some(NodeMeta::from_machine(m));
+                        stats.in_place_nodes += 1;
+                        stats.pages_rewritten += rewritten;
                     } else {
                         *opt = None;
-                        node.meta = None;
-                        stats.crashed_nodes += 1;
+                        node.parked_machine = None;
+                        let mut m =
+                            Machine::restore(&m_cfg, &node_chain, pages, &trace, self.dirty_log)
+                                .with_context(|| {
+                                    format!("restoring cluster node {}", node.cfg.name)
+                                })?;
+                        m.set_cluster_mode(true);
+                        m.set_idle(last_nk.idle, last_nk.net_rx_pending);
+                        node.meta = Some(NodeMeta::from_machine(&m));
+                        *opt = Some(Box::new(m));
+                        stats.full_restore_nodes += 1;
                     }
                     Ok(())
                 })();
@@ -4033,15 +4127,6 @@ impl Cluster {
                         "unexpected response to Restore from node {}",
                         node.cfg.name
                     )),
-                    (PendingRestore::Crash, WorkerResp::Crashed(_)) => {
-                        node.meta = None;
-                        stats.crashed_nodes += 1;
-                        Ok(())
-                    }
-                    (PendingRestore::Crash, _) => Err(anyhow!(
-                        "unexpected response to Crash from node {}",
-                        node.cfg.name
-                    )),
                 },
             };
             if let Err(e) = reply_res
@@ -4056,10 +4141,31 @@ impl Cluster {
             return Err(err);
         }
 
-        // Phase 3: Commit all staged disk restores (infallible swap), update
-        // cluster-level metadata on every node, and restore the switch/clock.
+        // Phase 3: All live nodes restored cleanly. Drop any nodes whose target
+        // keyframe is crashed (without calling `disk.on_power_loss()`), commit
+        // all staged disk restores, and update cluster metadata/switch/clock.
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             let last_nk = &last.nodes[idx];
+            if last_nk.keyframe.is_none() {
+                match &mut node.backend {
+                    NodeBackend::Local(opt) => {
+                        *opt = None;
+                        node.parked_machine = None;
+                    }
+                    NodeBackend::Worker(w) => {
+                        w.send(WorkerReq::DropMachine)?;
+                        match w.recv()? {
+                            WorkerResp::Unit => {}
+                            _ => bail!(
+                                "unexpected response to DropMachine from node {}",
+                                node.cfg.name
+                            ),
+                        }
+                    }
+                }
+                node.meta = None;
+                stats.crashed_nodes += 1;
+            }
             node.cluster_ns = last_nk.cluster_ns;
             node.boot_cluster_ns = last_nk.boot_cluster_ns;
             node.local_base_ns = last_nk.local_base_ns;
@@ -4496,31 +4602,44 @@ impl Cluster {
                 if live.meta.is_none() {
                     bail!("node {} is currently crashed", live.cfg.name);
                 }
-                // Transfer the disk overlay via a host file streamed in 1 MiB
-                // chunks so multi-GiB overlays never hit the 4 GiB IPC frame
-                // limit or duplicate bulk bytes in RAM (#865).
-                let xfer = TempDiskTransferFile::new(live.cfg.config.disk_dir.as_deref())?;
-                w.send(WorkerReq::ExportDisk {
-                    path: xfer.0.clone(),
-                })?;
-                let has_disk = match w.recv()? {
-                    WorkerResp::ResultBool(res) => res?,
+                // Only touch the spill directory if this worker actually owns a
+                // disk (#1017), then stream the compacted overlay via a private
+                // host transfer file (#865, #1015, #1016, #1025).
+                w.send(WorkerReq::DiskStats)?;
+                let worker_has_disk = match w.recv()? {
+                    WorkerResp::DiskStats(opt) => opt.is_some(),
                     _ => bail!(
-                        "unexpected response to ExportDisk from node {}",
+                        "unexpected response to DiskStats from node {}",
                         live.cfg.name
                     ),
                 };
-                let cloned_disk = if has_disk {
-                    Some(Arc::new(Mutex::new(
-                        crate::disk::VirtualDisk::import_transfer_file(
-                            &xfer.0,
-                            live.cfg.config.disk_dir.as_deref(),
-                        )?,
-                    )))
+                let cloned_disk = if worker_has_disk {
+                    let xfer = TempDiskTransferFile::new(live.cfg.config.disk_dir.as_deref())?;
+                    w.send(WorkerReq::ExportDisk {
+                        path: xfer.0.clone(),
+                    })?;
+                    let has_disk = match w.recv()? {
+                        WorkerResp::ResultBool(res) => res?,
+                        _ => bail!(
+                            "unexpected response to ExportDisk from node {}",
+                            live.cfg.name
+                        ),
+                    };
+                    let d = if has_disk {
+                        Some(Arc::new(Mutex::new(
+                            crate::disk::VirtualDisk::import_transfer_file(
+                                &xfer.0,
+                                live.cfg.config.disk_dir.as_deref(),
+                            )?,
+                        )))
+                    } else {
+                        None
+                    };
+                    drop(xfer);
+                    d
                 } else {
                     None
                 };
-                drop(xfer);
 
                 w.send(WorkerReq::SnapshotNonDestructive)?;
                 let snap = match w.recv()? {

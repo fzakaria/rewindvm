@@ -343,9 +343,10 @@ pub(crate) fn convert_v3_keyframe(
 }
 
 /// Extracts every non-zero content-addressed page hash (guest RAM and disk
-/// blocks) referenced by a `.ckf` file, supporting both v4 and legacy v3
-/// keyframes so `rewind gc` never sweeps pages belonging to older recordings.
-pub(crate) fn decode_keyframe_live_hashes(bytes: &[u8]) -> Result<Vec<[u8; 32]>> {
+/// blocks) AND every `disk.base_image` path referenced by a `.ckf` file,
+/// supporting both v4 and legacy v3 keyframes so `rewind gc` never sweeps pages
+/// or base images belonging to recorded clusters (#1012).
+pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
     let header_len = CKF_MAGIC.len() + 4;
     if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
         bail!("not a valid cluster keyframe file");
@@ -356,6 +357,7 @@ pub(crate) fn decode_keyframe_live_hashes(bytes: &[u8]) -> Result<Vec<[u8; 32]>>
             .expect("four bytes"),
     );
     let mut hashes = Vec::new();
+    let mut images = Vec::new();
     match version {
         CKF_VERSION => {
             let ckf: ClusterKeyframe = bincode::deserialize(&bytes[header_len..])?;
@@ -369,6 +371,9 @@ pub(crate) fn decode_keyframe_live_hashes(bytes: &[u8]) -> Result<Vec<[u8; 32]>>
                     );
                 }
                 if let Some(disk) = node.disk {
+                    if let Some(base) = &disk.base_image {
+                        images.push(base.clone());
+                    }
                     hashes.extend(disk.referenced_hashes());
                 }
             }
@@ -390,7 +395,7 @@ pub(crate) fn decode_keyframe_live_hashes(bytes: &[u8]) -> Result<Vec<[u8; 32]>>
             bail!("cluster keyframe version {other} is not supported (expected {CKF_VERSION})");
         }
     }
-    Ok(hashes)
+    Ok((hashes, images))
 }
 
 /// Prepared, deterministic cluster ready to boot and execute.

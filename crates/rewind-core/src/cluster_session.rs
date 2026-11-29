@@ -678,6 +678,9 @@ pub(crate) fn decode_saved_snapshot_live_assets(
                         );
                     }
                     if let Some(disk) = node.disk {
+                        if let Some(base) = &disk.base_image {
+                            images.push(base.clone());
+                        }
                         hashes.extend(disk.referenced_hashes());
                     }
                 }
@@ -976,6 +979,10 @@ impl ClusterSession {
             .with_context(|| format!("reading cluster snapshot {}", path.display()))?;
         let mut store = Store::open(&home.store())?;
         let saved = decode_saved_snapshot(&bytes, &mut store)?;
+        // Register the opened snapshot path as a GC root so legacy v3 exports
+        // (including newly migrated disk pages) and moved v4 exports stay
+        // protected from `rewind gc` (#1014).
+        register_snapshot_root(&home, path)?;
         let mut manifest: rewind_trace::cluster::ClusterManifest =
             serde_json::from_str(&saved.manifest_json)
                 .context("decoding cluster manifest from saved snapshot")?;
@@ -2194,17 +2201,16 @@ impl ClusterSession {
             fs::create_dir_all(parent)?;
         }
         let encoded = encode_saved_snapshot(&saved)?;
-        crate::image::write_atomic(path, &encoded)?;
-        // Register the exported snapshot as a GC root in `home.snapshot_roots()`
-        // using the exact raw OsStr path bytes (no lossy conversion or trimming)
-        // so `rewind gc` preserves its RAM and disk pages until the file is removed.
-        use std::os::unix::ffi::OsStrExt;
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let roots_dir = self.home.snapshot_roots();
-        fs::create_dir_all(&roots_dir)?;
-        let path_bytes = canonical.as_os_str().as_bytes();
-        let root_file = roots_dir.join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
-        crate::image::write_atomic(&root_file, path_bytes)?;
+        // Register the GC root marker BEFORE publishing the final snapshot file
+        // so a failure or interruption never leaves an unregistered usable
+        // snapshot on disk (#1013).
+        let root_file = register_snapshot_root(&self.home, path)?;
+        if let Err(e) = crate::image::write_atomic(path, &encoded) {
+            if !path.is_file() {
+                let _ = fs::remove_file(&root_file);
+            }
+            return Err(e);
+        }
         Ok((label, snap.cluster_ns, snap.cluster_step))
     }
 
@@ -2641,6 +2647,35 @@ pub(crate) fn files_result_from_inspection(path: &str, insp: Inspection) -> Resu
             error: Some(msg),
         }),
     }
+}
+
+/// Resolves the canonical absolute path for `path` (even before `path` exists
+/// by canonicalizing its parent directory) and writes an atomic BLAKE3-named
+/// GC root marker under `home.snapshot_roots()` storing exact raw `OsStr` bytes.
+fn register_snapshot_root(home: &Home, path: &Path) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => {
+                    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+                }
+                _ => std::env::current_dir()?,
+            };
+            match path.file_name() {
+                Some(name) => parent.join(name),
+                None => path.to_path_buf(),
+            }
+        }
+    };
+    let roots_dir = home.snapshot_roots();
+    fs::create_dir_all(&roots_dir)?;
+    let path_bytes = canonical.as_os_str().as_bytes();
+    let root_file = roots_dir.join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
+    crate::image::write_atomic(&root_file, path_bytes)?;
+    Ok(root_file)
 }
 
 fn decode_exit_code(raw: i32) -> i32 {
