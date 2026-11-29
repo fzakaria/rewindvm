@@ -268,6 +268,9 @@ impl Machine {
         self.complete_pending_exit()?;
 
         let dirty = self.dirty_pages()?;
+        // Retain drained dirty pages until the coordinator commits the prepared
+        // keyframe so a store or sibling failure never drops delta pages (#1199).
+        self.dev.monitor_dirty_pages = dirty.clone();
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
             Some(_) => dirty,
@@ -275,7 +278,6 @@ impl Machine {
         if let Some(shared) = self.dev.shared {
             indices.push(shared as usize / PAGE_SIZE);
         }
-        indices.append(&mut self.dev.monitor_dirty_pages);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
@@ -322,20 +324,25 @@ impl Machine {
         let dirty = self.dirty_pages()?;
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
-            Some(_) => dirty,
+            Some(_) => dirty.clone(),
         };
         // The monitor writes the shared page and any RX ring slots itself,
         // and the dirty log only sees the guest's writes.
         if let Some(shared) = self.dev.shared {
             indices.push(shared as usize / PAGE_SIZE);
         }
-        indices.append(&mut self.dev.monitor_dirty_pages);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
         }
 
-        let stored = put_pages(pages, self.dev.ram.as_slice(), &indices, parent)?;
+        let stored = match put_pages(pages, self.dev.ram.as_slice(), &indices, parent) {
+            Ok(s) => s,
+            Err(e) => {
+                self.dev.monitor_dirty_pages = dirty;
+                return Err(e);
+            }
+        };
         if parent.is_none() && self.dirty_log == DirtyLog::On {
             self.set_keyframe_origin(stored.clone());
         }

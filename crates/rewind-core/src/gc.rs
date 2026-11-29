@@ -279,11 +279,27 @@ fn used_image_inodes(home: &Home) -> Result<HashSet<(u64, u64)>> {
             })?;
         named.extend(images);
     }
-    Ok(named
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|meta| (meta.dev(), meta.ino()))
-        .collect())
+    // Fail closed on permission or I/O errors while resolving referenced image
+    // paths so inaccessible references never cause GC to delete a live cached
+    // target (#1205).
+    let mut used = HashSet::new();
+    for path in &named {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                used.insert((meta.dev(), meta.ino()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "checking referenced image {} (fix permissions before running gc)",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(used)
 }
 
 fn unused_images_with_used(home: &Home, used: &HashSet<(u64, u64)>) -> Result<Vec<Image>> {
@@ -1335,7 +1351,7 @@ mod tests {
                 disk: Some(DiskSnapshot {
                     capacity_bytes: 4096,
                     base_image: Some(kf_only_base.clone()),
-                    base_image_hash: None,
+                    base_image_hash: Some(rewind_vmm::disk::hash_file(&kf_only_base).unwrap()),
                     committed_hashes: vec![(0, hashes[1])],
                     dirty_hashes: Vec::new(),
                     stats: DiskStats::default(),

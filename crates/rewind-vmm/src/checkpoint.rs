@@ -491,6 +491,18 @@ impl Machine {
         }
     }
 
+    /// Commits a previously prepared keyframe after all siblings and the page
+    /// store have persisted it, clearing the retained dirty-page buffer and
+    /// optionally anchoring `origin` (#1199).
+    pub(crate) fn commit_prepared_keyframe(&mut self, origin: Option<Vec<(u32, [u8; 32])>>) {
+        self.dev.monitor_dirty_pages.clear();
+        if let Some(pages) = origin
+            && self.dirty_log == crate::DirtyLog::On
+        {
+            self.set_keyframe_origin(pages);
+        }
+    }
+
     /// Whether [`Machine::restore_in_place`] can roll this machine back without
     /// rebuilding the VM from scratch.
     pub(crate) fn can_restore_in_place(&self) -> bool {

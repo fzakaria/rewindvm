@@ -270,6 +270,9 @@ impl Machine {
         self.complete_pending_exit()?;
 
         let dirty = self.dirty_pages()?;
+        // Retain drained dirty pages until the coordinator commits the prepared
+        // keyframe so a store or sibling failure never drops delta pages (#1199).
+        self.dev.monitor_dirty_pages = dirty.clone();
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
             Some(_) => dirty,
@@ -279,7 +282,6 @@ impl Machine {
         {
             indices.push(off as usize / PAGE_SIZE);
         }
-        indices.append(&mut self.dev.monitor_dirty_pages);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
@@ -308,6 +310,9 @@ impl Machine {
         self.complete_pending_exit()?;
 
         let dirty = self.dirty_pages()?;
+        // Retain drained dirty pages until the coordinator commits the prepared
+        // keyframe so a store or sibling failure never drops delta pages (#1199).
+        self.dev.monitor_dirty_pages = dirty.clone();
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
             Some(_) => dirty,
@@ -317,7 +322,6 @@ impl Machine {
         {
             indices.push(off as usize / PAGE_SIZE);
         }
-        indices.append(&mut self.dev.monitor_dirty_pages);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
@@ -328,6 +332,7 @@ impl Machine {
             self.set_keyframe_origin(stored.clone());
         }
         let (cpu, irqchips, devices) = self.state()?;
+        self.dev.monitor_dirty_pages.clear();
         Ok(Keyframe {
             step: self.dev.step,
             parent,

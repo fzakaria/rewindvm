@@ -461,12 +461,14 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
 }
 
 /// Collects every non-zero content-addressed page hash (guest RAM and disk
-/// blocks) and `disk.base_image` path referenced by a v4 [`ClusterKeyframe`].
+/// blocks) and `disk.base_image` path referenced by a v4 [`ClusterKeyframe`],
+/// enforcing the same `(base_image, base_image_hash)` pair invariant as
+/// [`rewind_vmm::disk::VirtualDisk::from_snapshot`] (#1207).
 pub(crate) fn collect_keyframe_live_assets(
     ckf: &ClusterKeyframe,
     hashes: &mut Vec<[u8; 32]>,
     images: &mut Vec<PathBuf>,
-) {
+) -> Result<()> {
     for node in &ckf.nodes {
         if let Some(kf) = &node.keyframe {
             hashes.extend(
@@ -477,12 +479,22 @@ pub(crate) fn collect_keyframe_live_assets(
             );
         }
         if let Some(disk) = &node.disk {
-            if let Some(base) = &disk.base_image {
-                images.push(base.clone());
+            match (&disk.base_image, disk.base_image_hash) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    bail!("cluster keyframe disk snapshot has `base_image` without `base_image_hash`");
+                }
+                (None, Some(_)) => {
+                    bail!("cluster keyframe disk snapshot has `base_image_hash` without `base_image`");
+                }
+                (Some(base), Some(_)) => {
+                    images.push(base.clone());
+                }
             }
             hashes.extend(disk.referenced_hashes());
         }
     }
+    Ok(())
 }
 
 /// Collects every non-zero guest RAM page hash referenced by a legacy v3
@@ -522,7 +534,7 @@ pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>
     match version {
         CKF_VERSION => {
             let ckf: ClusterKeyframe = bincode_deserialize_exact(&bytes[header_len..])?;
-            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images);
+            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
         }
         CKF_VERSION_V3 => {
             let ckf: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;

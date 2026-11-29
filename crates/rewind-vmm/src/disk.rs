@@ -2465,9 +2465,17 @@ impl VirtualDisk {
         snap: &DiskSnapshot,
         pages: &dyn Pages,
     ) -> Result<StagedDiskRestore> {
-        let base = match &snap.base_image {
-            Some(path) => Some(BaseDisk::open(path, snap.base_image_hash, spill_dir)?),
-            None => None,
+        let base = match (&snap.base_image, snap.base_image_hash) {
+            (None, None) => None,
+            (Some(_), None) => {
+                bail!("disk snapshot has `base_image` without `base_image_hash`");
+            }
+            (None, Some(_)) => {
+                bail!("disk snapshot has `base_image_hash` without `base_image`");
+            }
+            (Some(path), Some(expected_hash)) => {
+                Some(BaseDisk::open(path, Some(expected_hash), spill_dir)?)
+            }
         };
         let capacity_bytes = snap.capacity_bytes.max(1024 * 1024);
         let max_blocks = capacity_bytes.div_ceil(BLOCK_SIZE as u64);
@@ -3250,20 +3258,26 @@ impl VirtualDisk {
                         base_xfer.display()
                     );
                 }
-                let _ = fs::remove_file(&base_xfer);
                 let base_hash = hdr
                     .base_image_hash
                     .context("disk transfer cloned base missing base_image_hash")?;
                 // Keep O(1) import inside private `0o700` transfer directories
-                // owned by the current user (`TempDiskTransferFile`), and verify
-                // full content BLAKE3 whenever the caller chose a non-private
-                // directory (#1139, #1167).
+                // owned by the current user (`TempDiskTransferFile`). When the
+                // caller chose a non-private directory, seal into a private
+                // unlinked copy while hashing so neither a concurrent handle
+                // nor a failed unlink can mutate guest-visible bytes (#1139,
+                // #1167, #1208).
                 let dir_is_private = fs::metadata(&transfer_dir)
                     .map(|m| (m.mode() & 0o077) == 0 && m.uid() == euid)
                     .unwrap_or(false);
-                if !dir_is_private {
-                    let actual_hash = hash_open_file(&base_xfer, &base_file)?;
-                    if actual_hash != base_hash {
+                let adopted_file = if dir_is_private {
+                    let _ = fs::remove_file(&base_xfer);
+                    base_file
+                } else {
+                    let (private_copy, copied_len, actual_hash) =
+                        copy_and_hash_to_unlinked(&base_file, &base_xfer, spill_dir)?;
+                    let _ = fs::remove_file(&base_xfer);
+                    if copied_len != *len || actual_hash != base_hash {
                         bail!(
                             "transferred cloned base {} failed content hash verification (expected {}, got {})",
                             base_xfer.display(),
@@ -3271,14 +3285,15 @@ impl VirtualDisk {
                             blake3::Hash::from(actual_hash).to_hex()
                         );
                     }
-                }
+                    private_copy
+                };
                 let display_path = hdr
                     .base_image
                     .clone()
                     .unwrap_or_else(|| PathBuf::from("<transferred-base>"));
                 Some(BaseDisk::from_verified_unlinked_file(
                     display_path,
-                    base_file,
+                    adopted_file,
                     *len,
                     base_hash,
                 ))
@@ -4643,6 +4658,23 @@ mod tests {
         let mut sec = [0u8; SECTOR_SIZE];
         assert!(imported.read_sectors((count + 1) * 8, &mut sec));
         assert_eq!(sec, [0x5Bu8; SECTOR_SIZE]);
+
+        // 2. DiskSnapshot with `base_image` but missing `base_image_hash` (or
+        // vice versa) must be rejected on restore (#1207).
+        let mut pages = MemPages::default();
+        let snap = disk.snapshot_to_pages(&mut pages).unwrap();
+        let mut missing_hash = snap.clone();
+        missing_hash.base_image_hash = None;
+        assert!(
+            VirtualDisk::from_snapshot(&missing_hash, &pages, Some(&dir)).is_err(),
+            "DiskSnapshot with base_image and no base_image_hash must fail"
+        );
+        let mut missing_path = snap;
+        missing_path.base_image = None;
+        assert!(
+            VirtualDisk::from_snapshot(&missing_path, &pages, Some(&dir)).is_err(),
+            "DiskSnapshot with base_image_hash and no base_image must fail"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

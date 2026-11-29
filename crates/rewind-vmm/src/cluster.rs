@@ -809,7 +809,7 @@ enum WorkerReq {
     PrepareKeyframe {
         parent: Option<u64>,
     },
-    SetKeyframeOrigin(Vec<(u32, [u8; 32])>),
+    CommitPreparedKeyframe(Option<Vec<(u32, [u8; 32])>>),
     SnapshotNonDestructive,
     Encoders,
     SetEncoders(Box<EncodersPair>),
@@ -1212,9 +1212,9 @@ fn worker_loop(
                 };
                 WorkerResp::PreparedKeyframe(Box::new(res))
             }
-            WorkerReq::SetKeyframeOrigin(origin_pages) => {
+            WorkerReq::CommitPreparedKeyframe(origin_pages) => {
                 let can_restore = if let Some(m) = machine.as_mut() {
-                    m.set_keyframe_origin(origin_pages);
+                    m.commit_prepared_keyframe(origin_pages);
                     m.can_restore_in_place()
                 } else {
                     false
@@ -1277,6 +1277,9 @@ fn worker_loop(
                 if let Some(s) = staged_disk.take() {
                     worker_commit_staged_disk(&mut disk, &mut machine, s);
                 }
+                // Release invalidated disk checkpoints so old unlinked overlay
+                // generations and their file descriptors are reclaimed (#1201).
+                disk_checkpoints.clear();
                 WorkerResp::Unit
             }
             WorkerReq::DiscardStagedDisk => {
@@ -1499,7 +1502,7 @@ mod proc_worker {
         PrepareKeyframe {
             parent: Option<u64>,
         },
-        SetKeyframeOrigin(Vec<(u32, [u8; 32])>),
+        CommitPreparedKeyframe(Option<Vec<(u32, [u8; 32])>>),
         SnapshotNonDestructive,
         Encoders,
         SetEncoders(Box<EncodersPair>),
@@ -1783,7 +1786,7 @@ mod proc_worker {
                     WireReq::KeyframeDirect { parent, store_path }
                 }
                 WorkerReq::PrepareKeyframe { parent } => WireReq::PrepareKeyframe { parent },
-                WorkerReq::SetKeyframeOrigin(p) => WireReq::SetKeyframeOrigin(p),
+                WorkerReq::CommitPreparedKeyframe(p) => WireReq::CommitPreparedKeyframe(p),
                 WorkerReq::SnapshotNonDestructive => WireReq::SnapshotNonDestructive,
                 WorkerReq::Encoders => WireReq::Encoders,
                 WorkerReq::SetEncoders(p) => WireReq::SetEncoders(p),
@@ -2131,9 +2134,9 @@ mod proc_worker {
                     };
                     WireResp::PreparedKeyframe(Box::new(res.map_err(|e| format!("{e:#}"))))
                 }
-                WireReq::SetKeyframeOrigin(origin_pages) => {
+                WireReq::CommitPreparedKeyframe(origin_pages) => {
                     let can_restore = if let Some(m) = machine.as_mut() {
-                        m.set_keyframe_origin(origin_pages);
+                        m.commit_prepared_keyframe(origin_pages);
                         m.can_restore_in_place()
                     } else {
                         false
@@ -2199,6 +2202,9 @@ mod proc_worker {
                     if let Some(s) = staged_disk.take() {
                         worker_commit_staged_disk(&mut disk, &mut machine, s);
                     }
+                    // Release invalidated disk checkpoints so old unlinked overlay
+                    // generations and their file descriptors are reclaimed (#1201).
+                    disk_checkpoints.clear();
                     WireResp::Unit
                 }
                 WireReq::DiscardStagedDisk => {
@@ -2978,6 +2984,7 @@ impl LiveNode {
     }
 
     fn commit_staged_disk(&mut self, local_staged: Option<StagedWorkerDisk>) -> Result<()> {
+        self.disk_checkpoints.clear();
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if let Some(staged) = local_staged {
@@ -5140,7 +5147,7 @@ impl Cluster {
                     }
                 }
             }
-            let mut origin_acks = Vec::new();
+            let mut prepared_commits = Vec::new();
             for idx in worker_indices {
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
                     let reply_res: Result<()> = match w.recv() {
@@ -5153,23 +5160,16 @@ impl Cluster {
                                     let is_full = p.parent.is_none();
                                     match finish_keyframe(p, pages) {
                                         Ok(kf) => {
-                                            let send_res = if is_full
+                                            let origin = if is_full
                                                 && self.dirty_log == DirtyLog::On
                                             {
-                                                match w.send(WorkerReq::SetKeyframeOrigin(
-                                                    kf.pages.clone(),
-                                                )) {
-                                                    Ok(()) => {
-                                                        origin_acks.push(idx);
-                                                        Ok(())
-                                                    }
-                                                    Err(e) => Err(e),
-                                                }
+                                                Some(kf.pages.clone())
                                             } else {
-                                                Ok(())
+                                                None
                                             };
+                                            prepared_commits.push((idx, origin));
                                             node_kfs_opt[idx] = Some(kf);
-                                            send_res
+                                            Ok(())
                                         }
                                         Err(e) => Err(e),
                                     }
@@ -5190,7 +5190,27 @@ impl Cluster {
                     }
                 }
             }
-            for idx in origin_acks {
+            if let Some(err) = first_err {
+                // Workers kept their drained dirty pages in `monitor_dirty_pages`;
+                // skipping `CommitPreparedKeyframe` preserves them for retry (#1199).
+                return Err(err);
+            }
+            // All prepared keyframes persisted cleanly: clear retained dirty
+            // buffers (and anchor origins for full keyframes) on every worker.
+            let mut commit_acks = Vec::with_capacity(prepared_commits.len());
+            for (idx, origin) in prepared_commits {
+                if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                    match w.send(WorkerReq::CommitPreparedKeyframe(origin)) {
+                        Ok(()) => commit_acks.push(idx),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            for idx in commit_acks {
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
                     let ack_res: Result<()> = match w.recv() {
                         Err(e) => Err(e),
@@ -5204,7 +5224,7 @@ impl Cluster {
                             Err(e) => Err(e),
                         },
                         Ok(_) => Err(anyhow!(
-                            "unexpected response to SetKeyframeOrigin from node {}",
+                            "unexpected response to CommitPreparedKeyframe from node {}",
                             self.nodes[idx].cfg.name
                         )),
                     };

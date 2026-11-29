@@ -644,7 +644,7 @@ pub(crate) fn decode_saved_snapshot_live_assets(
                     .context("decoding embedded manifest_json in saved cluster snapshot")?,
             );
             for ckf in &snap.keyframes {
-                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images);
+                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
             }
         }
         SAVED_SNAP_VERSION_V3 => {
@@ -2070,6 +2070,14 @@ impl ClusterSession {
     /// Captures a named whole-cluster snapshot (VMs + switch + recorded faults
     /// + log buffers) that can be restored later to branch timelines.
     pub fn snapshot(&mut self, name: Option<String>) -> Result<(String, u64, u64)> {
+        let (label, snap) = self.capture_session_snapshot(name)?;
+        let ns = snap.cluster_ns;
+        let step = snap.cluster_step;
+        self.snapshots.insert(label.clone(), snap);
+        Ok((label, ns, step))
+    }
+
+    fn capture_session_snapshot(&mut self, name: Option<String>) -> Result<(String, SessionSnapshot)> {
         self.capture_keyframe_now()?;
         let label = name.unwrap_or_else(|| {
             let id = self.next_snap_id;
@@ -2092,10 +2100,7 @@ impl ClusterSession {
             cluster_ns: self.cluster.cluster_ns(),
             cluster_step: self.cluster.cluster_step(),
         };
-        let ns = snap.cluster_ns;
-        let step = snap.cluster_step;
-        self.snapshots.insert(label.clone(), snap);
-        Ok((label, ns, step))
+        Ok((label, snap))
     }
 
     /// Exports a named (or newly captured) whole-cluster snapshot to `path` so
@@ -2108,17 +2113,39 @@ impl ClusterSession {
         name: Option<String>,
         path: &Path,
     ) -> Result<(String, u64, u64)> {
-        let label = match name {
-            Some(ref existing) if self.snapshots.contains_key(existing) => existing.clone(),
-            other => self.snapshot(other)?.0,
+        // Reject non-file targets (such as existing directories) BEFORE
+        // capturing a new snapshot, creating directories, or writing any GC
+        // root marker (#1157, #1210).
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let ft = meta.file_type();
+            if !ft.is_file() && !ft.is_symlink() {
+                bail!(
+                    "snapshot destination {} is not a regular file",
+                    path.display()
+                );
+            }
+        }
+        // Stage any newly captured snapshot locally and only publish its label
+        // into `self.snapshots` after export succeeds (#1210).
+        let (label, staged_new) = match name {
+            Some(ref existing) if self.snapshots.contains_key(existing) => (existing.clone(), None),
+            other => {
+                let (lbl, snap) = self.capture_session_snapshot(other)?;
+                (lbl, Some(snap))
+            }
         };
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
         }
-        let snap = self
-            .snapshots
-            .get(&label)
-            .with_context(|| format!("unknown cluster snapshot {label:?}"))?;
+        let snap = match staged_new.as_ref() {
+            Some(s) => s,
+            None => self
+                .snapshots
+                .get(&label)
+                .with_context(|| format!("unknown cluster snapshot {label:?}"))?,
+        };
+        let cluster_ns = snap.cluster_ns;
+        let cluster_step = snap.cluster_step;
         let node_records: Vec<Vec<(u64, Vec<u8>)>> = self
             .recorder
             .node_records
@@ -2143,21 +2170,9 @@ impl ClusterSession {
             buffers: snap.buffers.clone(),
             signals: snap.signals.clone(),
             consumed_signals: snap.consumed_signals.clone(),
-            cluster_ns: snap.cluster_ns,
-            cluster_step: snap.cluster_step,
+            cluster_ns,
+            cluster_step,
         };
-        // Reject non-file targets (such as existing directories) BEFORE
-        // creating directories or writing any GC root marker so a failed save
-        // cannot leave an un-sweepable root marker behind (#1157).
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            let ft = meta.file_type();
-            if !ft.is_file() && !ft.is_symlink() {
-                bail!(
-                    "snapshot destination {} is not a regular file",
-                    path.display()
-                );
-            }
-        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -2167,13 +2182,13 @@ impl ClusterSession {
         // Register and durably fsync the GC root marker BEFORE publishing the
         // final snapshot file so neither a crash nor a concurrent writer can
         // leave an unregistered snapshot on disk (#1013, #1066, #1136, #1137).
-        // If `write_atomic` fails, leaving the marker is safe because `gc`
-        // automatically sweeps stale markers whose target does not exist,
-        // while never racing with a concurrent successful writer.
         let _ = register_snapshot_root(&self.home, path, false)?;
         crate::image::write_atomic(path, &encoded)?;
         sync_parent_dir(path)?;
-        Ok((label, snap.cluster_ns, snap.cluster_step))
+        if let Some(new_snap) = staged_new {
+            self.snapshots.insert(label.clone(), new_snap);
+        }
+        Ok((label, cluster_ns, cluster_step))
     }
 
     /// Rewinds the entire live cluster back to a previously captured named

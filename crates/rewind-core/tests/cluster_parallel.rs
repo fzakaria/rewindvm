@@ -1012,10 +1012,31 @@ fn restore_in_place_failure_preserves_siblings_checkpoints_and_worker_sync() {
     assert_eq!(cluster.ram_hashes().expect("post fault2 hashes"), pre_hashes);
 
     // Fault 3: Failing Pages::put_all in Cluster::keyframe must drain ALL
-    // workers so the next IPC call does not read a stale reply (#1164).
+    // workers AND retain dirty pages so retrying the delta succeeds with
+    // bit-for-bit identical RAM upon restore (#1164, #1199).
     let mut bad_pages = FailingPutPages;
-    assert!(cluster.keyframe(&mut bad_pages, None, &[None, None]).is_err());
+    assert!(
+        cluster
+            .keyframe(&mut bad_pages, Some(0), &[Some(0), Some(0)])
+            .is_err()
+    );
     assert_eq!(cluster.ram_hashes().expect("post keyframe-err hashes"), pre_hashes);
+    let kf1_retry = cluster
+        .keyframe(&mut pages, Some(0), &[Some(0), Some(0)])
+        .expect("retry delta after put_all failure");
+    let restored_from_retry = Cluster::restore(
+        prepared.cluster_config.clone(),
+        &[kf0.clone(), kf1_retry],
+        &pages,
+        &traces,
+        DirtyLog::On,
+    )
+    .expect("restore retried delta chain");
+    assert_eq!(
+        restored_from_retry.ram_hashes().expect("retried delta hashes"),
+        pre_hashes,
+        "retried delta keyframe lost dirty RAM after failed put_all (#1199)"
+    );
 
     // Pre-failure checkpoint still rewinds cleanly without panicking.
     let _ = cluster.rewind(cp).expect("rewind after failed restores");
@@ -1191,12 +1212,16 @@ fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkp
         let (cp_name, _, _) = session.checkpoint(Some("cp0".into())).expect("checkpoint");
 
         // Saving to an existing directory must fail BEFORE registering a GC
-        // root marker (#1157).
+        // root marker or publishing a new in-memory snapshot label (#1157, #1210).
         assert!(
             session
-                .save_snapshot(Some(snap_name.clone()), &existing_dir)
+                .save_snapshot(Some("unsaved-label".into()), &existing_dir)
                 .is_err(),
             "save_snapshot to an existing directory must fail"
+        );
+        assert!(
+            session.restore("unsaved-label").is_err(),
+            "rejected save_snapshot must not publish new snapshot label (#1210)"
         );
 
         // Restoring `s0` must invalidate `cp0` cleanly (Err, no panic, #1163).
