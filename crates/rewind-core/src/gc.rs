@@ -1164,7 +1164,7 @@ mod tests {
         // Images in home.images():
         // - disk_base.erofs: referenced only as a cluster node's `disk_image`
         // - kf_only_base.erofs: referenced ONLY by `DiskSnapshot.base_image` in an
-        //   exported snapshot whose manifest_json has `nodes: []` (#1012)
+        //   exported snapshot whose manifest node omits `disk_image` (#1012)
         // - unused.erofs: unreferenced (should be swept)
         let disk_base = image(&home.images().join("disk-base.erofs"), 64);
         let kf_only_base = image(&home.images().join("kf-only-base.erofs"), 64);
@@ -1308,27 +1308,10 @@ mod tests {
         // Create an exported v4 cluster snapshot with a trailing space in its
         // filename (verifying #854 exact path bytes without trimming) referencing
         // disk page `hashes[1]`, and register it under `home.snapshot_roots()`.
+        use std::collections::BTreeSet;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         let exported_snap = home.root().join("exported snapshot ");
-        #[derive(Clone, serde::Serialize)]
-        struct TestSavedSnap {
-            manifest_json: String,
-            keyframes: Vec<ClusterKeyframe>,
-            node_encoders: Vec<rewind_vmm::cluster::NodeEncoders>,
-            node_kf_parents: Vec<Option<u64>>,
-            node_kf_boots: Vec<u32>,
-            next_kf_ns: u64,
-            recorded_faults_json: String,
-            node_records: Vec<Vec<(u64, Vec<u8>)>>,
-            net_events_json: String,
-            statuses: Vec<Option<i32>>,
-            buffers: Vec<u8>,
-            signals: Vec<u8>,
-            consumed_signals: Vec<u64>,
-            cluster_ns: u64,
-            cluster_step: u64,
-        }
         let exported_ckf = ClusterKeyframe {
             cluster_step: 20,
             cluster_ns: 2000,
@@ -1362,26 +1345,31 @@ mod tests {
                 coverage_carry: None,
             }],
         };
-        let exported = TestSavedSnap {
-            manifest_json: r#"{"nodes":[]}"#.into(),
+        let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
+        let exported = crate::cluster_session::SavedClusterSnapshot {
+            manifest_json: serde_json::to_string(&exported_manifest).unwrap(),
             keyframes: vec![exported_ckf],
-            node_encoders: Vec::new(),
-            node_kf_parents: Vec::new(),
-            node_kf_boots: Vec::new(),
+            node_encoders: vec![None],
+            node_kf_parents: vec![None],
+            node_kf_boots: vec![1],
             next_kf_ns: 0,
             recorded_faults_json: "[]".into(),
-            node_records: Vec::new(),
+            node_records: vec![Vec::new()],
             net_events_json: "[]".into(),
-            statuses: Vec::new(),
-            buffers: Vec::new(),
+            statuses: vec![None],
+            buffers: vec![crate::cluster_session::NodeBuffers::default()],
             signals: Vec::new(),
-            consumed_signals: Vec::new(),
+            consumed_signals: BTreeSet::new(),
             cluster_ns: 2000,
             cluster_step: 20,
         };
-        let mut snap_bytes = b"rwcsnap\0".to_vec();
-        snap_bytes.extend_from_slice(&4u32.to_le_bytes());
-        snap_bytes.extend_from_slice(&bincode::serialize(&exported).unwrap());
+        let encode_v4 = |snap: &crate::cluster_session::SavedClusterSnapshot| {
+            let mut out = crate::cluster_session::SAVED_SNAP_MAGIC.to_vec();
+            out.extend_from_slice(&crate::cluster_session::SAVED_SNAP_VERSION_V4.to_le_bytes());
+            out.extend_from_slice(&bincode::serialize(snap).unwrap());
+            out
+        };
+        let snap_bytes = encode_v4(&exported);
         fs::write(&exported_snap, &snap_bytes).unwrap();
         let path_bytes = exported_snap.as_os_str().as_bytes();
         let root_file = home
@@ -1422,7 +1410,11 @@ mod tests {
 
         // Damaging embedded manifest_json inside an exported snapshot (invalid
         // JSON, missing `nodes`, typo in required `spec` / `image` key, or
-        // `disk_image_hash` without `disk_image`) must fail closed (#859, #1012, #1068, #1134).
+        // `disk_image_hash` without `disk_image`) must fail closed (#859, #1012, #1068, #1134, #1357).
+        let mut half_pair_manifest = exported_manifest.clone();
+        half_pair_manifest.nodes[0].disk_image = Some(PathBuf::from("/tmp/x"));
+        half_pair_manifest.nodes[0].disk_image_hash = None;
+        let half_pair_json = serde_json::to_string(&half_pair_manifest).unwrap();
         for bad_json in [
             "{not-json",
             "{}",
@@ -1430,18 +1422,24 @@ mod tests {
             r#"{"nodes":[{"spec":{"imagx":null}}]}"#,
             r#"{"nodes":[{"spec":{"image":null},"disk_imagx":"/tmp/x","disk_image_hash":"abc"}]}"#,
             r#"{"nodes":[{"spec":{"image":null},"disk_image":"/tmp/x"}]}"#,
+            half_pair_json.as_str(),
         ] {
             let mut bad_manifest_snap = exported.clone();
             bad_manifest_snap.manifest_json = bad_json.into();
-            let mut bad_snap_bytes = b"rwcsnap\0".to_vec();
-            bad_snap_bytes.extend_from_slice(&4u32.to_le_bytes());
-            bad_snap_bytes.extend_from_slice(&bincode::serialize(&bad_manifest_snap).unwrap());
-            fs::write(&exported_snap, &bad_snap_bytes).unwrap();
+            fs::write(&exported_snap, encode_v4(&bad_manifest_snap)).unwrap();
             assert!(
                 collect(&home, Act::DryRun).is_err(),
                 "GC must fail closed when an exported snapshot has manifest_json={bad_json}"
             );
         }
+        // Corrupt recorded_faults_json in an exported snapshot must fail closed (#1357).
+        let mut bad_faults_snap = exported.clone();
+        bad_faults_snap.recorded_faults_json = "{]".into();
+        fs::write(&exported_snap, encode_v4(&bad_faults_snap)).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when an exported snapshot has corrupt recorded_faults_json"
+        );
         // Trailing bytes on a keyframe/snapshot (e.g. damaged node count) must fail closed (#1135).
         let mut trailing_snap = snap_bytes.clone();
         trailing_snap.push(0x42);

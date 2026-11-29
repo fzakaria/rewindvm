@@ -192,6 +192,47 @@ impl DiskSnapshot {
             .chain(self.dirty_hashes.iter().map(|&(_, _, h)| h))
             .filter(|h| *h != ZERO_PAGE)
     }
+
+    /// Validates structural invariants enforced on restore without touching
+    /// external files or the page store, so restore and `rewind gc` reject
+    /// malformed disk snapshots identically.
+    pub fn validate_structure(&self) -> Result<()> {
+        match (&self.base_image, self.base_image_hash) {
+            (None, None) | (Some(_), Some(_)) => {}
+            (Some(_), None) => {
+                bail!("disk snapshot has `base_image` without `base_image_hash`");
+            }
+            (None, Some(_)) => {
+                bail!("disk snapshot has `base_image_hash` without `base_image`");
+            }
+        }
+        let capacity_bytes = self.capacity_bytes.max(1024 * 1024);
+        let max_blocks = capacity_bytes.div_ceil(BLOCK_SIZE as u64);
+        let mut seen_committed: HashSet<u64> = HashSet::with_capacity(self.committed_hashes.len());
+        for &(blk_idx, _) in &self.committed_hashes {
+            if blk_idx >= max_blocks {
+                bail!(
+                    "disk snapshot committed block {blk_idx} exceeds capacity ({max_blocks} blocks)"
+                );
+            }
+            if !seen_committed.insert(blk_idx) {
+                bail!("disk snapshot contains duplicate committed block {blk_idx}");
+            }
+        }
+        let mut seen_dirty: HashSet<u64> = HashSet::with_capacity(self.dirty_hashes.len());
+        for &(blk_idx, mask, _) in &self.dirty_hashes {
+            if blk_idx >= max_blocks {
+                bail!("disk snapshot dirty block {blk_idx} exceeds capacity ({max_blocks} blocks)");
+            }
+            if mask == 0 {
+                bail!("disk snapshot dirty block {blk_idx} has empty sector mask");
+            }
+            if !seen_dirty.insert(blk_idx) {
+                bail!("disk snapshot contains duplicate dirty block {blk_idx}");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2623,26 +2664,18 @@ impl VirtualDisk {
         snap: &DiskSnapshot,
         pages: &dyn Pages,
     ) -> Result<StagedDiskRestore> {
-        let base = match (&snap.base_image, snap.base_image_hash) {
-            (None, None) => None,
-            (Some(_), None) => {
-                bail!("disk snapshot has `base_image` without `base_image_hash`");
-            }
-            (None, Some(_)) => {
-                bail!("disk snapshot has `base_image_hash` without `base_image`");
-            }
-            (Some(path), Some(expected_hash)) => {
-                Some(BaseDisk::open(path, Some(expected_hash), spill_dir)?)
-            }
+        snap.validate_structure()?;
+        let base = if let (Some(path), Some(expected_hash)) = (&snap.base_image, snap.base_image_hash)
+        {
+            Some(BaseDisk::open(path, Some(expected_hash), spill_dir)?)
+        } else {
+            None
         };
         let capacity_bytes = snap.capacity_bytes.max(1024 * 1024);
-        let max_blocks = capacity_bytes.div_ceil(BLOCK_SIZE as u64);
 
         let new_backing = BackingFile::create(owner_id, spill_dir)?;
         let mut new_committed = BlockMap::default();
-        let mut seen_committed: HashSet<u64> = HashSet::with_capacity(snap.committed_hashes.len());
         let mut new_dirty: BTreeMap<u64, DirtyBlock> = BTreeMap::new();
-        let mut seen_dirty: HashSet<u64> = HashSet::with_capacity(snap.dirty_hashes.len());
         let mut new_dirty_sector_count = 0u64;
         let mut new_log_len = 0u64;
 
@@ -2673,14 +2706,6 @@ impl VirtualDisk {
         };
 
         for &(blk_idx, hash) in &snap.committed_hashes {
-            if blk_idx >= max_blocks {
-                bail!(
-                    "disk snapshot committed block {blk_idx} exceeds capacity ({max_blocks} blocks)"
-                );
-            }
-            if !seen_committed.insert(blk_idx) {
-                bail!("disk snapshot contains duplicate committed block {blk_idx}");
-            }
             if hash == ZERO_PAGE {
                 let entry = if base.is_some() {
                     BlockEntry::ExplicitZero
@@ -2744,15 +2769,6 @@ impl VirtualDisk {
         };
 
         for &(blk_idx, mask, hash) in &snap.dirty_hashes {
-            if blk_idx >= max_blocks {
-                bail!("disk snapshot dirty block {blk_idx} exceeds capacity ({max_blocks} blocks)");
-            }
-            if mask == 0 {
-                bail!("disk snapshot dirty block {blk_idx} has empty sector mask");
-            }
-            if !seen_dirty.insert(blk_idx) {
-                bail!("disk snapshot contains duplicate dirty block {blk_idx}");
-            }
             if mask == 0xFF && hash == ZERO_PAGE {
                 new_dirty.insert(blk_idx, DirtyBlock::FullZero);
                 new_dirty_sector_count += SECTORS_PER_BLOCK;

@@ -77,7 +77,7 @@ impl LogStream {
 
 /// Live per-node line buffers (snapshot/restore-friendly).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct NodeBuffers {
+pub(crate) struct NodeBuffers {
     output_lines: Vec<String>,
     output_partial: String,
     console_lines: Vec<String>,
@@ -518,9 +518,9 @@ struct SessionCheckpoint {
     cluster_step: u64,
 }
 
-const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
+pub(crate) const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION_V3: u32 = 3;
-const SAVED_SNAP_VERSION_V4: u32 = 4;
+pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. Unshipped
@@ -532,26 +532,26 @@ const SAVED_SNAP_VERSION: u32 = 7;
 /// call [`ClusterSession::start_from_snapshot`] concurrently on the same file
 /// to fan out parallel branches (e.g. parallel E2E tests) from one warm setup.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct SavedClusterSnapshot {
+pub(crate) struct SavedClusterSnapshot {
     /// JSON-encoded `ClusterManifest` (`ClusterManifest` contains `serde_json::Value`,
     /// which requires a self-describing format rather than bincode).
-    manifest_json: String,
-    keyframes: Vec<ClusterKeyframe>,
-    node_encoders: Vec<NodeEncoders>,
-    node_kf_parents: Vec<Option<u64>>,
-    node_kf_boots: Vec<u32>,
-    next_kf_ns: u64,
+    pub(crate) manifest_json: String,
+    pub(crate) keyframes: Vec<ClusterKeyframe>,
+    pub(crate) node_encoders: Vec<NodeEncoders>,
+    pub(crate) node_kf_parents: Vec<Option<u64>>,
+    pub(crate) node_kf_boots: Vec<u32>,
+    pub(crate) next_kf_ns: u64,
     /// JSON-encoded `Vec<ScheduledFault>` (`FaultKind` uses tagged serde).
-    recorded_faults_json: String,
-    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    pub(crate) recorded_faults_json: String,
+    pub(crate) node_records: Vec<Vec<(u64, Vec<u8>)>>,
     /// JSON-encoded `Vec<NetEvent>` (`NetEvent` uses tagged serde).
-    net_events_json: String,
-    statuses: Vec<Option<i32>>,
-    buffers: Vec<NodeBuffers>,
-    signals: Vec<ControlSignal>,
-    consumed_signals: BTreeSet<u64>,
-    cluster_ns: u64,
-    cluster_step: u64,
+    pub(crate) net_events_json: String,
+    pub(crate) statuses: Vec<Option<i32>>,
+    pub(crate) buffers: Vec<NodeBuffers>,
+    pub(crate) signals: Vec<ControlSignal>,
+    pub(crate) consumed_signals: BTreeSet<u64>,
+    pub(crate) cluster_ns: u64,
+    pub(crate) cluster_step: u64,
 }
 
 fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
@@ -568,6 +568,7 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
 }
 
 #[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(Clone, serde::Serialize))]
 struct LegacySavedClusterSnapshotV3 {
     manifest_json: String,
     keyframes: Vec<crate::cluster::LegacyClusterKeyframeV3>,
@@ -582,18 +583,151 @@ struct LegacySavedClusterSnapshotV3 {
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    #[allow(dead_code, reason = "wire field in legacy v3 bincode layout")]
     cluster_ns: u64,
+    #[allow(dead_code, reason = "wire field in legacy v3 bincode layout")]
     cluster_step: u64,
 }
 
-enum DecodedSavedSnapshotFile {
-    Current(SavedClusterSnapshot),
-    LegacyV3(LegacySavedClusterSnapshotV3),
+enum DecodedSavedKeyframes {
+    Current(Vec<ClusterKeyframe>),
+    LegacyV3(Vec<crate::cluster::LegacyClusterKeyframeV3>),
+}
+
+/// Single authoritative parsed-and-validated saved cluster snapshot shared by
+/// [`ClusterSession::start_from_snapshot`] and
+/// [`decode_saved_snapshot_live_assets`] (`rewind gc`) (#1356, #1357).
+struct ValidatedSavedSnapshot {
+    manifest: rewind_trace::cluster::ClusterManifest,
+    manifest_images: Vec<PathBuf>,
+    keyframes: DecodedSavedKeyframes,
+    node_encoders: Vec<NodeEncoders>,
+    node_kf_parents: Vec<Option<u64>>,
+    node_kf_boots: Vec<u32>,
+    next_kf_ns: u64,
+    recorded_faults: Vec<ScheduledFault>,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events: Vec<NetEvent>,
+    statuses: Vec<Option<i32>>,
+    buffers: Vec<NodeBuffers>,
+    signals: Vec<ControlSignal>,
+    consumed_signals: BTreeSet<u64>,
+}
+
+/// Ready-to-restore saved snapshot with any legacy v3 inline disk blocks
+/// already migrated into the content-addressed page store.
+struct DecodedSavedSnapshot {
+    manifest: rewind_trace::cluster::ClusterManifest,
+    keyframes: Vec<ClusterKeyframe>,
+    node_encoders: Vec<NodeEncoders>,
+    node_kf_parents: Vec<Option<u64>>,
+    node_kf_boots: Vec<u32>,
+    next_kf_ns: u64,
+    recorded_faults: Vec<ScheduledFault>,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events: Vec<NetEvent>,
+    statuses: Vec<Option<i32>>,
+    buffers: Vec<NodeBuffers>,
+    signals: Vec<ControlSignal>,
+    consumed_signals: BTreeSet<u64>,
+}
+
+fn check_node_vec_len(field: &str, actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        bail!(
+            "saved cluster snapshot `{field}` has {actual} entries, manifest has {expected} nodes"
+        );
+    }
+    Ok(())
+}
+
+struct RawSavedSnapshot {
+    manifest_json: String,
+    keyframes: DecodedSavedKeyframes,
+    node_encoders: Vec<NodeEncoders>,
+    node_kf_parents: Vec<Option<u64>>,
+    node_kf_boots: Vec<u32>,
+    next_kf_ns: u64,
+    recorded_faults_json: String,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events_json: String,
+    statuses: Vec<Option<i32>>,
+    buffers: Vec<NodeBuffers>,
+    signals: Vec<ControlSignal>,
+    consumed_signals: BTreeSet<u64>,
+}
+
+fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSavedSnapshot> {
+    let manifest: rewind_trace::cluster::ClusterManifest =
+        serde_json::from_str(&raw.manifest_json)
+            .context("decoding cluster manifest from saved snapshot")?;
+    let manifest_images = crate::cluster::validate_manifest_and_collect_images(&manifest)
+        .context("validating cluster manifest from saved snapshot")?;
+    let recorded_faults: Vec<ScheduledFault> = serde_json::from_str(&raw.recorded_faults_json)
+        .context("decoding recorded faults from saved snapshot")?;
+    let net_events: Vec<NetEvent> = serde_json::from_str(&raw.net_events_json)
+        .context("decoding network events from saved snapshot")?;
+
+    let node_count = manifest.nodes.len();
+    match &raw.keyframes {
+        DecodedSavedKeyframes::Current(kfs) => {
+            if kfs.is_empty() {
+                bail!("saved cluster snapshot contains no keyframes");
+            }
+            for (idx, kf) in kfs.iter().enumerate() {
+                if kf.nodes.len() != node_count {
+                    bail!(
+                        "saved cluster snapshot keyframe {idx} has {} nodes, manifest has {node_count}",
+                        kf.nodes.len()
+                    );
+                }
+                crate::cluster::validate_keyframe(kf)?;
+            }
+        }
+        DecodedSavedKeyframes::LegacyV3(kfs) => {
+            if kfs.is_empty() {
+                bail!("saved cluster snapshot contains no keyframes");
+            }
+            for (idx, kf) in kfs.iter().enumerate() {
+                if kf.nodes.len() != node_count {
+                    bail!(
+                        "saved cluster snapshot keyframe {idx} has {} nodes, manifest has {node_count}",
+                        kf.nodes.len()
+                    );
+                }
+                crate::cluster::validate_v3_keyframe(kf)?;
+            }
+        }
+    }
+
+    check_node_vec_len("node_encoders", raw.node_encoders.len(), node_count)?;
+    check_node_vec_len("node_kf_parents", raw.node_kf_parents.len(), node_count)?;
+    check_node_vec_len("node_kf_boots", raw.node_kf_boots.len(), node_count)?;
+    check_node_vec_len("node_records", raw.node_records.len(), node_count)?;
+    check_node_vec_len("statuses", raw.statuses.len(), node_count)?;
+    check_node_vec_len("buffers", raw.buffers.len(), node_count)?;
+
+    Ok(ValidatedSavedSnapshot {
+        manifest,
+        manifest_images,
+        keyframes: raw.keyframes,
+        node_encoders: raw.node_encoders,
+        node_kf_parents: raw.node_kf_parents,
+        node_kf_boots: raw.node_kf_boots,
+        next_kf_ns: raw.next_kf_ns,
+        recorded_faults,
+        node_records: raw.node_records,
+        net_events,
+        statuses: raw.statuses,
+        buffers: raw.buffers,
+        signals: raw.signals,
+        consumed_signals: raw.consumed_signals,
+    })
 }
 
 /// Single authoritative decoder/validator shared by both snapshot restore and
 /// `rewind gc` live-asset scanning.
-fn parse_saved_snapshot_file(bytes: &[u8]) -> Result<DecodedSavedSnapshotFile> {
+fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnapshot> {
     let hdr = SAVED_SNAP_MAGIC.len() + 4;
     if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
         bail!("not a valid rewind cluster snapshot file");
@@ -603,7 +737,7 @@ fn parse_saved_snapshot_file(bytes: &[u8]) -> Result<DecodedSavedSnapshotFile> {
             .try_into()
             .expect("four bytes"),
     );
-    match version {
+    let raw = match version {
         SAVED_SNAP_VERSION => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
@@ -619,31 +753,47 @@ fn parse_saved_snapshot_file(bytes: &[u8]) -> Result<DecodedSavedSnapshotFile> {
             for (kf, c) in snap.keyframes.iter_mut().zip(carries) {
                 crate::cluster::restore_carries(kf, c)?;
             }
-            Ok(DecodedSavedSnapshotFile::Current(snap))
-        }
-        SAVED_SNAP_VERSION_V4 => Ok(DecodedSavedSnapshotFile::Current(
-            crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?,
-        )),
-        SAVED_SNAP_VERSION_V3 => Ok(DecodedSavedSnapshotFile::LegacyV3(
-            crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?,
-        )),
-        _ => bail!(
-            "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
-        ),
-    }
-}
-
-fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedClusterSnapshot> {
-    match parse_saved_snapshot_file(bytes)? {
-        DecodedSavedSnapshotFile::Current(snap) => Ok(snap),
-        DecodedSavedSnapshotFile::LegacyV3(legacy) => {
-            let mut keyframes = Vec::with_capacity(legacy.keyframes.len());
-            for lckf in legacy.keyframes {
-                keyframes.push(crate::cluster::convert_v3_keyframe(lckf, Some(store))?);
+            RawSavedSnapshot {
+                manifest_json: snap.manifest_json,
+                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
+                node_encoders: snap.node_encoders,
+                node_kf_parents: snap.node_kf_parents,
+                node_kf_boots: snap.node_kf_boots,
+                next_kf_ns: snap.next_kf_ns,
+                recorded_faults_json: snap.recorded_faults_json,
+                node_records: snap.node_records,
+                net_events_json: snap.net_events_json,
+                statuses: snap.statuses,
+                buffers: snap.buffers,
+                signals: snap.signals,
+                consumed_signals: snap.consumed_signals,
             }
-            Ok(SavedClusterSnapshot {
+        }
+        SAVED_SNAP_VERSION_V4 => {
+            let snap: SavedClusterSnapshot =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
+            RawSavedSnapshot {
+                manifest_json: snap.manifest_json,
+                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
+                node_encoders: snap.node_encoders,
+                node_kf_parents: snap.node_kf_parents,
+                node_kf_boots: snap.node_kf_boots,
+                next_kf_ns: snap.next_kf_ns,
+                recorded_faults_json: snap.recorded_faults_json,
+                node_records: snap.node_records,
+                net_events_json: snap.net_events_json,
+                statuses: snap.statuses,
+                buffers: snap.buffers,
+                signals: snap.signals,
+                consumed_signals: snap.consumed_signals,
+            }
+        }
+        SAVED_SNAP_VERSION_V3 => {
+            let legacy: LegacySavedClusterSnapshotV3 =
+                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
+            RawSavedSnapshot {
                 manifest_json: legacy.manifest_json,
-                keyframes,
+                keyframes: DecodedSavedKeyframes::LegacyV3(legacy.keyframes),
                 node_encoders: legacy.node_encoders,
                 node_kf_parents: legacy.node_kf_parents,
                 node_kf_boots: legacy.node_kf_boots,
@@ -655,38 +805,63 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedCluster
                 buffers: legacy.buffers,
                 signals: legacy.signals,
                 consumed_signals: legacy.consumed_signals,
-                cluster_ns: legacy.cluster_ns,
-                cluster_step: legacy.cluster_step,
-            })
+            }
         }
-    }
+        _ => bail!(
+            "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
+        ),
+    };
+    validate_saved_snapshot_fields(raw)
+}
+
+fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSavedSnapshot> {
+    let validated = parse_and_validate_saved_snapshot(bytes)?;
+    let keyframes = match validated.keyframes {
+        DecodedSavedKeyframes::Current(kfs) => kfs,
+        DecodedSavedKeyframes::LegacyV3(legacy) => {
+            let mut kfs = Vec::with_capacity(legacy.len());
+            for lckf in legacy {
+                kfs.push(crate::cluster::convert_v3_keyframe(lckf, Some(store))?);
+            }
+            kfs
+        }
+    };
+    Ok(DecodedSavedSnapshot {
+        manifest: validated.manifest,
+        keyframes,
+        node_encoders: validated.node_encoders,
+        node_kf_parents: validated.node_kf_parents,
+        node_kf_boots: validated.node_kf_boots,
+        next_kf_ns: validated.next_kf_ns,
+        recorded_faults: validated.recorded_faults,
+        node_records: validated.node_records,
+        net_events: validated.net_events,
+        statuses: validated.statuses,
+        buffers: validated.buffers,
+        signals: validated.signals,
+        consumed_signals: validated.consumed_signals,
+    })
 }
 
 /// Extracts all live store page hashes (guest RAM + disk blocks) and referenced
-/// image paths (`spec.image` + `disk_image`) from a saved cluster snapshot file,
-/// sharing [`parse_saved_snapshot_file`] with restore so `rewind gc` validates
-/// identically and fails closed on corrupt or unsupported snapshots.
+/// image paths (`spec.image` + `disk_image` + `disk.base_image`) from a saved
+/// cluster snapshot file, sharing [`parse_and_validate_saved_snapshot`] with
+/// restore so `rewind gc` validates identically and fails closed on corrupt or
+/// unsupported snapshots.
 pub(crate) fn decode_saved_snapshot_live_assets(
     bytes: &[u8],
 ) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+    let validated = parse_and_validate_saved_snapshot(bytes)?;
     let mut hashes = Vec::new();
-    let mut images = Vec::new();
-    match parse_saved_snapshot_file(bytes)? {
-        DecodedSavedSnapshotFile::Current(snap) => {
-            images.extend(
-                crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
-                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
-            );
-            for ckf in &snap.keyframes {
+    let mut images = validated.manifest_images;
+    match &validated.keyframes {
+        DecodedSavedKeyframes::Current(kfs) => {
+            for ckf in kfs {
                 crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
             }
         }
-        DecodedSavedSnapshotFile::LegacyV3(legacy) => {
-            images.extend(
-                crate::cluster::extract_cluster_manifest_images(legacy.manifest_json.as_bytes())
-                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
-            );
-            for ckf in &legacy.keyframes {
+        DecodedSavedKeyframes::LegacyV3(kfs) => {
+            for ckf in kfs {
                 crate::cluster::collect_v3_keyframe_live_assets(ckf, &mut hashes);
             }
         }
@@ -958,14 +1133,9 @@ impl ClusterSession {
             .with_context(|| format!("reading cluster snapshot {}", path.display()))?;
         let mut store = Store::open(&home.store())?;
         let saved = decode_saved_snapshot(&bytes, &mut store)?;
-        let mut manifest: rewind_trace::cluster::ClusterManifest =
-            serde_json::from_str(&saved.manifest_json)
-                .context("decoding cluster manifest from saved snapshot")?;
-        let recorded_faults: Vec<ScheduledFault> =
-            serde_json::from_str(&saved.recorded_faults_json)
-                .context("decoding recorded faults from saved snapshot")?;
-        let net_events: Vec<NetEvent> = serde_json::from_str(&saved.net_events_json)
-            .context("decoding network events from saved snapshot")?;
+        let mut manifest = saved.manifest;
+        let recorded_faults = saved.recorded_faults;
+        let net_events = saved.net_events;
         if let Some(name) = name_override {
             manifest.name = name;
         }
@@ -2771,8 +2941,114 @@ fn decode_exit_code(raw: i32) -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluster::ClusterManifest {
+    use rewind_init::{Job, Output, Root, Sandbox};
+    use rewind_trace::cluster::{CLUSTER_MANIFEST_VERSION, ClusterManifest, ClusterNodeManifest};
+    use rewind_trace::machine::{ClockSource, CpuModel, Extras, Preemption};
+    use rewind_trace::manifest::{RunId, Spec};
+    use rewind_trace::schedule::StallMax;
+    use rewind_vmm::net::mac_for_node;
+
+    let nodes = node_names
+        .iter()
+        .enumerate()
+        .map(|(idx, &name)| ClusterNodeManifest {
+            name: name.to_string(),
+            ip: format!("10.0.0.{}", idx + 2),
+            mac: mac_for_node(idx),
+            role: "service".to_string(),
+            zone: None,
+            rack: None,
+            dc: None,
+            clock_skew_ns: 0,
+            clock_drift_ppm: 0,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib: None,
+            disk_image: None,
+            disk_image_hash: None,
+            disk_mount: None,
+            nested_kvm: false,
+            coverage: true,
+            spec: Spec {
+                kernel: PathBuf::from("/tmp/fake-kernel"),
+                initrd: PathBuf::from("/tmp/fake-initrd"),
+                kernel_debug: None,
+                image: None,
+                image_hash: None,
+                mem_mib: 64,
+                cores: 1,
+                seed: (idx as u64) + 1,
+                epoch: 1_700_000_000,
+                quantum: 10_000,
+                schedule: 0,
+                schedule_from: 0,
+                schedule_until: u64::MAX,
+                stall_max: StallMax::default(),
+                inherited_schedules: Vec::new(),
+                reseeds: Vec::new(),
+                cpu: CpuModel::default(),
+                clock: ClockSource::default(),
+                preemption: Preemption::default(),
+                extras: Extras::default(),
+                cmdline: "console=ttyS0".to_string(),
+                job: Job {
+                    program: None,
+                    argv: vec!["/bin/true".to_string()],
+                    env: Vec::new(),
+                    cwd: "/".to_string(),
+                    uid: 0,
+                    gid: 0,
+                    hostname: name.to_string(),
+                    root: Root::Initramfs,
+                    files: Vec::new(),
+                    outputs: Vec::new(),
+                    output: Output::Plain,
+                    sandbox: Sandbox::Shared,
+                    net: None,
+                    disk_mount: None,
+                },
+            },
+        })
+        .collect();
+
+    ClusterManifest {
+        version: CLUSTER_MANIFEST_VERSION,
+        id: RunId::parse("0123456789abcdef").expect("valid run id"),
+        name: "test-cluster".to_string(),
+        created: 0,
+        spec_source: "{}".to_string(),
+        seed: 1,
+        schedule: 0,
+        fault_window_from_ns: 0,
+        fault_window_until_ns: 0,
+        epoch: 1_700_000_000,
+        cpu: CpuModel::default(),
+        clock: ClockSource::default(),
+        stop_when: "all".to_string(),
+        max_virtual_ns: None,
+        stop_at_step: None,
+        slice_ns: 1_000_000,
+        network_json: serde_json::to_value(NetSwitchConfig::default()).expect("network json"),
+        nodes,
+        parent: None,
+        outcome: None,
+        verdict: ClusterVerdict::Unfinished,
+        trace_hash: None,
+        probes: BTreeMap::new(),
+        buggify_sites: BTreeMap::new(),
+        recorded_by: "test".to_string(),
+    }
+}
+
+#[cfg(test)]
 mod saved_snapshot_tests {
     use super::*;
+    use crate::cluster::{
+        LegacyClusterKeyframeV3, LegacyClusterNodeKeyframeV3, LegacyDiskSnapshotV3,
+        LegacyDiskStatsV3,
+    };
     use rewind_vmm::cluster::ClusterNodeKeyframe;
     use rewind_vmm::coverage::Coverage;
     use rewind_vmm::net::{NetSwitch, NetSwitchConfig};
@@ -2799,6 +3075,10 @@ mod saved_snapshot_tests {
     }
 
     fn sample_snapshot(nodes: Vec<ClusterNodeKeyframe>) -> SavedClusterSnapshot {
+        let n = nodes.len();
+        let node_names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+        let node_refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
+        let manifest = test_cluster_manifest(&node_refs);
         let kf = ClusterKeyframe {
             cluster_step: 1,
             cluster_ns: 10,
@@ -2806,31 +3086,85 @@ mod saved_snapshot_tests {
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes,
         };
-        let manifest_json = serde_json::json!({
-            "version": 1,
-            "nodes": [],
-            "network": {},
-            "stop_when": "all_exit",
-            "slice_ns": 1_000_000u64,
-        })
-        .to_string();
         SavedClusterSnapshot {
-            manifest_json,
+            manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
             keyframes: vec![kf],
-            node_encoders: Vec::new(),
-            node_kf_parents: Vec::new(),
-            node_kf_boots: Vec::new(),
+            node_encoders: vec![None; n],
+            node_kf_parents: vec![None; n],
+            node_kf_boots: vec![1; n],
             next_kf_ns: 0,
             recorded_faults_json: "[]".into(),
-            node_records: Vec::new(),
+            node_records: vec![Vec::new(); n],
             net_events_json: "[]".into(),
-            statuses: Vec::new(),
-            buffers: Vec::new(),
+            statuses: vec![None; n],
+            buffers: vec![NodeBuffers::default(); n],
             signals: Vec::new(),
             consumed_signals: BTreeSet::new(),
             cluster_ns: 10,
             cluster_step: 1,
         }
+    }
+
+    fn encode_v3_saved_snapshot(snap: &LegacySavedClusterSnapshotV3) -> Vec<u8> {
+        let mut out = SAVED_SNAP_MAGIC.to_vec();
+        out.extend_from_slice(&SAVED_SNAP_VERSION_V3.to_le_bytes());
+        out.extend_from_slice(&bincode::serialize(snap).expect("serialize v3 snap"));
+        out
+    }
+
+    fn sample_v3_snapshot(disk: LegacyDiskSnapshotV3) -> LegacySavedClusterSnapshotV3 {
+        let manifest = test_cluster_manifest(&["n0"]);
+        let kf = LegacyClusterKeyframeV3 {
+            cluster_step: 1,
+            cluster_ns: 10,
+            parent: None,
+            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
+            nodes: vec![LegacyClusterNodeKeyframeV3 {
+                keyframe: None,
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 10,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count: 1,
+                step_base: 0,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: None,
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: Some(disk),
+                pending_rx: Vec::new(),
+            }],
+        };
+        LegacySavedClusterSnapshotV3 {
+            manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
+            keyframes: vec![kf],
+            node_encoders: vec![None],
+            node_kf_parents: vec![None],
+            node_kf_boots: vec![1],
+            next_kf_ns: 0,
+            recorded_faults_json: "[]".into(),
+            node_records: vec![Vec::new()],
+            net_events_json: "[]".into(),
+            statuses: vec![None],
+            buffers: vec![NodeBuffers::default()],
+            signals: Vec::new(),
+            consumed_signals: BTreeSet::new(),
+            cluster_ns: 10,
+            cluster_step: 1,
+        }
+    }
+
+    fn assert_both_reject(bytes: &[u8], store: &mut Store, label: &str) {
+        assert!(
+            decode_saved_snapshot(bytes, store).is_err(),
+            "restore must reject {label}"
+        );
+        assert!(
+            decode_saved_snapshot_live_assets(bytes).is_err(),
+            "gc must reject {label}"
+        );
     }
 
     #[test]
@@ -2860,6 +3194,7 @@ mod saved_snapshot_tests {
             decoded.keyframes[0].nodes[0].coverage_carry.as_deref(),
             Some(&carry)
         );
+        assert_eq!(decoded.manifest.nodes.len(), 2);
         decode_saved_snapshot_live_assets(&good).expect("gc accepts v7");
 
         // Valid v4 (pre-coverage) decodes in both restore and GC.
@@ -2877,8 +3212,7 @@ mod saved_snapshot_tests {
             raw.extend_from_slice(&bincode::serialize(&snap).expect("serialize"));
             let carries: Vec<Vec<Option<Box<Coverage>>>> = vec![vec![None, None]];
             raw.extend_from_slice(&bincode::serialize(&carries).expect("carries"));
-            assert!(decode_saved_snapshot(&raw, &mut store).is_err());
-            assert!(decode_saved_snapshot_live_assets(&raw).is_err());
+            assert_both_reject(&raw, &mut store, &format!("unshipped v{bad_ver}"));
         }
 
         // Inner per-keyframe node-count mismatch (2 nodes, 0 carries for kf 0)
@@ -2888,18 +3222,251 @@ mod saved_snapshot_tests {
         inner_mismatch.extend_from_slice(&bincode::serialize(&snap).expect("serialize"));
         let bad_carries: Vec<Vec<Option<Box<Coverage>>>> = vec![Vec::new()];
         inner_mismatch.extend_from_slice(&bincode::serialize(&bad_carries).expect("carries"));
-        assert!(decode_saved_snapshot(&inner_mismatch, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(&inner_mismatch).is_err());
+        assert_both_reject(&inner_mismatch, &mut store, "inner carries mismatch");
 
         // Trailing garbage and truncation fail closed in both.
         let mut trailing = good.clone();
         trailing.push(0x99);
-        assert!(decode_saved_snapshot(&trailing, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(&trailing).is_err());
+        assert_both_reject(&trailing, &mut store, "trailing garbage");
 
         let truncated = &good[..good.len() - 1];
-        assert!(decode_saved_snapshot(truncated, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(truncated).is_err());
+        assert_both_reject(truncated, &mut store, "truncated snapshot");
+
+        // Corrupt 1st byte of recorded_faults_json (preserving byte length)
+        // must be rejected by BOTH restore AND GC (#1357).
+        let mut bad_faults = snap.clone();
+        bad_faults.recorded_faults_json = "{]".into();
+        let raw = encode_saved_snapshot(&bad_faults).expect("encode bad faults");
+        assert_both_reject(&raw, &mut store, "corrupt recorded_faults_json");
+
+        // Corrupt net_events_json (same length) fails both (#1357).
+        let mut bad_net = snap.clone();
+        bad_net.net_events_json = "{]".into();
+        let raw = encode_saved_snapshot(&bad_net).expect("encode bad net");
+        assert_both_reject(&raw, &mut store, "corrupt net_events_json");
+
+        // Corrupt manifest_json (syntax, wrong version, bad stop_when, bad role,
+        // bad network_json, half disk_image pair) fails both (#1357).
+        let mut bad_manifest_syntax = snap.clone();
+        bad_manifest_syntax.manifest_json = "{not-json".into();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_manifest_syntax).expect("encode"),
+            &mut store,
+            "corrupt manifest_json syntax",
+        );
+
+        let mut bad_ver_manifest = test_cluster_manifest(&["n0", "n1"]);
+        bad_ver_manifest.version = 99;
+        let mut bad_manifest_ver = snap.clone();
+        bad_manifest_ver.manifest_json = serde_json::to_string(&bad_ver_manifest).unwrap();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_manifest_ver).expect("encode"),
+            &mut store,
+            "wrong manifest version",
+        );
+
+        let mut bad_stop_manifest = test_cluster_manifest(&["n0", "n1"]);
+        bad_stop_manifest.stop_when = "all_exit".into();
+        let mut bad_stop = snap.clone();
+        bad_stop.manifest_json = serde_json::to_string(&bad_stop_manifest).unwrap();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_stop).expect("encode"),
+            &mut store,
+            "invalid manifest stop_when",
+        );
+
+        let mut bad_role_manifest = test_cluster_manifest(&["n0", "n1"]);
+        bad_role_manifest.nodes[0].role = "bogus".into();
+        let mut bad_role = snap.clone();
+        bad_role.manifest_json = serde_json::to_string(&bad_role_manifest).unwrap();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_role).expect("encode"),
+            &mut store,
+            "invalid manifest node role",
+        );
+
+        let mut bad_net_cfg_manifest = test_cluster_manifest(&["n0", "n1"]);
+        bad_net_cfg_manifest.network_json = serde_json::json!("not-an-object");
+        let mut bad_net_cfg = snap.clone();
+        bad_net_cfg.manifest_json = serde_json::to_string(&bad_net_cfg_manifest).unwrap();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_net_cfg).expect("encode"),
+            &mut store,
+            "invalid manifest network_json",
+        );
+
+        let mut half_disk_manifest = test_cluster_manifest(&["n0", "n1"]);
+        half_disk_manifest.nodes[0].disk_image = Some(PathBuf::from("/tmp/base.img"));
+        half_disk_manifest.nodes[0].disk_image_hash = None;
+        let mut half_disk = snap.clone();
+        half_disk.manifest_json = serde_json::to_string(&half_disk_manifest).unwrap();
+        assert_both_reject(
+            &encode_saved_snapshot(&half_disk).expect("encode"),
+            &mut store,
+            "manifest disk_image without disk_image_hash",
+        );
+
+        // Empty keyframes fails both (#1357).
+        let mut empty_kfs = snap.clone();
+        empty_kfs.keyframes.clear();
+        assert_both_reject(
+            &encode_saved_snapshot(&empty_kfs).expect("encode"),
+            &mut store,
+            "empty keyframes",
+        );
+
+        // Keyframe node count != manifest node count fails both (#1357).
+        let mut kf_node_mismatch = snap.clone();
+        kf_node_mismatch.keyframes[0].nodes.pop();
+        assert_both_reject(
+            &encode_saved_snapshot(&kf_node_mismatch).expect("encode"),
+            &mut store,
+            "keyframe node count mismatch",
+        );
+
+        // Second keyframe mismatching manifest node count also fails both.
+        let mut second_kf_mismatch = snap.clone();
+        let mut extra_kf = snap.keyframes[0].clone();
+        extra_kf.nodes.pop();
+        second_kf_mismatch.keyframes.push(extra_kf);
+        assert_both_reject(
+            &encode_saved_snapshot(&second_kf_mismatch).expect("encode"),
+            &mut store,
+            "second keyframe node count mismatch",
+        );
+
+        // Mismatched per-node metadata vector lengths fail both (#1357).
+        let mut bad_encoders = snap.clone();
+        bad_encoders.node_encoders.pop();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_encoders).expect("encode"),
+            &mut store,
+            "node_encoders length mismatch",
+        );
+
+        let mut bad_parents = snap.clone();
+        bad_parents.node_kf_parents.pop();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_parents).expect("encode"),
+            &mut store,
+            "node_kf_parents length mismatch",
+        );
+
+        let mut bad_boots = snap.clone();
+        bad_boots.node_kf_boots.pop();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_boots).expect("encode"),
+            &mut store,
+            "node_kf_boots length mismatch",
+        );
+
+        let mut bad_records = snap.clone();
+        bad_records.node_records.pop();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_records).expect("encode"),
+            &mut store,
+            "node_records length mismatch",
+        );
+
+        let mut bad_statuses = snap.clone();
+        bad_statuses.statuses.pop();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_statuses).expect("encode"),
+            &mut store,
+            "statuses length mismatch",
+        );
+
+        let mut bad_buffers = snap.clone();
+        bad_buffers.buffers.pop();
+        assert_both_reject(
+            &encode_saved_snapshot(&bad_buffers).expect("encode"),
+            &mut store,
+            "buffers length mismatch",
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Legacy v3 saved snapshots must validate inline disk blocks and sectors
+    /// identically across restore and `rewind gc` (#1356).
+    #[test]
+    fn saved_snapshot_v3_disk_validation_matches_between_restore_and_gc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-snap-v3-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut store = Store::open(&tmp.join("pages")).unwrap();
+
+        let cap = (2 * rewind_vmm::disk::BLOCK_SIZE) as u64; // 2 blocks = 16 sectors
+        let base_disk = LegacyDiskSnapshotV3 {
+            capacity_bytes: cap,
+            committed: vec![(0, vec![0x33u8; rewind_vmm::disk::BLOCK_SIZE])],
+            dirty: vec![(2, vec![0x44u8; rewind_vmm::disk::SECTOR_SIZE])],
+            stats: LegacyDiskStatsV3 {
+                capacity_bytes: cap,
+                ..LegacyDiskStatsV3::default()
+            },
+            faults: DiskFaultConfig::default(),
+            rng_state: 0,
+        };
+
+        // Valid v3 snapshot succeeds in both restore and GC.
+        let good_v3 = encode_v3_saved_snapshot(&sample_v3_snapshot(base_disk.clone()));
+        assert!(decode_saved_snapshot(&good_v3, &mut store).is_ok());
+        assert!(decode_saved_snapshot_live_assets(&good_v3).is_ok());
+
+        // Invalid committed block length.
+        let mut bad = base_disk.clone();
+        bad.committed = vec![(0, vec![0u8; rewind_vmm::disk::BLOCK_SIZE - 1])];
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
+            &mut store,
+            "v3 invalid committed block length",
+        );
+
+        // Out-of-bounds committed block index.
+        let mut bad = base_disk.clone();
+        bad.committed = vec![(2, vec![0u8; rewind_vmm::disk::BLOCK_SIZE])];
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
+            &mut store,
+            "v3 committed block index >= cap_blocks",
+        );
+
+        // Duplicate committed block index.
+        let mut bad = base_disk.clone();
+        bad.committed = vec![
+            (0, vec![0u8; rewind_vmm::disk::BLOCK_SIZE]),
+            (0, vec![0u8; rewind_vmm::disk::BLOCK_SIZE]),
+        ];
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
+            &mut store,
+            "v3 duplicate committed block",
+        );
+
+        // Invalid dirty sector length.
+        let mut bad = base_disk.clone();
+        bad.dirty = vec![(0, vec![0u8; rewind_vmm::disk::SECTOR_SIZE + 1])];
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
+            &mut store,
+            "v3 invalid dirty sector length",
+        );
+
+        // Out-of-bounds dirty sector index.
+        let mut bad = base_disk.clone();
+        bad.dirty = vec![(16, vec![0u8; rewind_vmm::disk::SECTOR_SIZE])];
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
+            &mut store,
+            "v3 dirty sector index >= cap_sectors",
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
