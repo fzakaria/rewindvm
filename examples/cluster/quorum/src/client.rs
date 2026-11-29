@@ -19,7 +19,12 @@ use crate::rng::Rng;
 const TIMEOUT: Duration = Duration::from_millis(75);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(20);
 const ATTEMPTS: usize = 20;
-const FINAL_ATTEMPTS: usize = 60;
+const FINAL_ATTEMPTS: usize = 40;
+/// How long the workers start new operations for. A long stretch without a
+/// leader makes every operation retry to its limit, and the run must still
+/// end well inside the cluster's virtual time limit, so that only a wrong
+/// read fails it: an exploration looks for safety bugs here, not slowness.
+const WORKLOAD_LIMIT: Duration = Duration::from_secs(8);
 
 pub struct Config {
     pub peers: Vec<SocketAddr>,
@@ -95,6 +100,10 @@ impl Worker<'_> {
 
     async fn work(&mut self, ops: usize) {
         for _ in 0..ops {
+            if self.start.elapsed() > WORKLOAD_LIMIT {
+                probe!("workload-out-of-time");
+                break;
+            }
             let key = self.rng.below(0, u64::from(KEYS)) as u8;
             // Worker 0 mostly writes and worker 1 mostly reads, as a
             // writer and a reader of one store would.
