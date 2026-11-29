@@ -131,7 +131,7 @@ pub enum FaultKind {
     SetClockDrift { node: usize, drift_ppm: i32 },
     /// Enables or disables the automatic nemesis (quiet / settle phase).
     SetNemesis { enabled: bool },
-    /// Enables or disables `http://rewind/buggify/<name>` fault injection.
+    /// Turns BUGGIFY on or off in every node's coverage region.
     SetBuggify { enabled: bool },
     /// Injects deterministic console input bytes into `node`'s
     /// `/dev/rewind-console` device.
@@ -214,7 +214,7 @@ pub struct NetSwitchConfig {
     /// Static node metadata served by `GET http://rewind/meta`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_nodes: Vec<crate::control::ControlNodeMeta>,
-    /// Whether `http://rewind/buggify/<name>` starts enabled.
+    /// Whether BUGGIFY starts on.
     #[serde(default)]
     pub buggify_enabled: bool,
 }
@@ -280,6 +280,9 @@ pub enum FaultAction {
     SetClockDrift(usize, i32),
     SendInput(usize, Vec<u8>),
     HidEvents(usize, Vec<HidEvent>),
+    /// BUGGIFY was turned on or off: every node's coverage region takes
+    /// the switch's new settings (see [`NetSwitch::buggify`]).
+    Buggify,
 }
 
 /// Cumulative switch counters.
@@ -437,7 +440,6 @@ impl NetSwitch {
             config.control_ip,
             config.control_nodes.clone(),
             config.buggify_enabled,
-            config.seed,
         );
         NetSwitch {
             config,
@@ -491,7 +493,6 @@ impl NetSwitch {
         let control = crate::control::ControlPlane::restore(
             config.control_ip,
             config.control_nodes.clone(),
-            config.seed,
             state.control,
         );
         NetSwitch {
@@ -540,7 +541,7 @@ impl NetSwitch {
             self.config.jitter_ns = j;
         }
         self.config.buggify_enabled = buggify_enabled;
-        self.control.reseed_buggify(seed, buggify_enabled);
+        self.control.set_buggify(buggify_enabled);
         self.config.nemesis = nemesis;
         if let Some(nem) = &self.config.nemesis {
             self.nemesis_enabled = true;
@@ -708,12 +709,15 @@ impl NetSwitch {
         self.control.buggify_enabled()
     }
 
-    pub fn buggify_sites(&self) -> &BTreeMap<String, bool> {
-        self.control.buggify_sites()
-    }
-
-    pub fn probes(&self) -> &BTreeMap<String, u64> {
-        self.control.probes()
+    /// BUGGIFY's settings, which every node's coverage region holds: on or
+    /// off, drawn from the switch's seed, which a branch replaces, so a
+    /// branch draws other sites.
+    pub fn buggify(&self) -> crate::coverage::BuggifyConfig {
+        crate::coverage::BuggifyConfig {
+            enabled: self.control.buggify_enabled(),
+            seed: self.config.seed,
+            ..crate::coverage::BuggifyConfig::default()
+        }
     }
 
     fn clog_until(&self, src: usize, dst: usize) -> u64 {
@@ -1444,6 +1448,7 @@ impl NetSwitch {
                         ns: at_ns,
                         enabled: *enabled,
                     });
+                    actions.push(FaultAction::Buggify);
                 }
             }
             FaultKind::SendInput { node, data } => {

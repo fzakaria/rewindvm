@@ -112,6 +112,8 @@ pub struct BootSpec<'a> {
     pub extras_len: u64,
     /// Optional paravirtual framebuffer reserved at the top of low RAM.
     pub fb: Option<crate::FramebufferConfig>,
+    /// Whether the coverage region is reserved below the framebuffer.
+    pub coverage: bool,
 }
 
 /// A loadable segment of the kernel's ELF: `filesz` bytes of the file at
@@ -245,18 +247,16 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
     write_u16(&mut params, bp::XLOADFLAGS, XLF_KERNEL_64);
     params[bp::TYPE_OF_LOADER] = LOADER_UNDEFINED;
 
-    // Reserve top of low RAM for simpledrm framebuffer if display is enabled.
-    let low_raw = (ram.len() as u64).min(RAM_MAX);
-    let fb_reserved = match spec.fb {
-        Some(fb) => {
-            let (_info, fb_off, alloc_size) = crate::framebuffer_layout(0, low_raw, fb)?;
-            Some((fb_off, alloc_size))
-        }
-        None => None,
-    };
-    let low_usable = fb_reserved.map_or(low_raw, |(off, _)| off);
+    // The top of low RAM: the simpledrm framebuffer, if the machine has a
+    // display, and the coverage region below it, both kept from the kernel.
+    let top = crate::top_of_ram(0, (ram.len() as u64).min(RAM_MAX), spec.fb, spec.coverage)?;
+    let low_usable = top.usable_end;
+    if let Some((_, off)) = top.coverage {
+        ram.write(off, &crate::coverage::boot_header())?;
+    }
 
-    // The initramfs goes as high as the kernel allows, above the kernel and below any framebuffer.
+    // The initramfs goes as high as the kernel allows, above the kernel and
+    // below what the top of low RAM keeps.
     let initrd_max = INITRD_ADDR_MAX.min(low_usable - 1);
     let initrd_len = spec.initrd.len() as u64;
     if initrd_len > 0 {
@@ -304,14 +304,16 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
     // The memory map: conventional memory, RAM from 1 MiB up to the MMIO
     // hole and from 4 GiB on past it, and the input image as persistent
     // memory after that (`pmem_start`).
-    let [(_, low), (high_start, high)] = ram_parts(ram.len() as u64);
-    let low_ram_end = fb_reserved.map_or(low, |(off, _)| off);
+    let [_, (high_start, high)] = ram_parts(ram.len() as u64);
     let mut e820 = vec![
         (0, EBDA_START, E820::Ram),
         (EBDA_START, RAM_START - EBDA_START, E820::Reserved),
-        (RAM_START, low_ram_end - RAM_START, E820::Ram),
+        (RAM_START, low_usable - RAM_START, E820::Ram),
     ];
-    if let Some((fb_off, fb_len)) = fb_reserved {
+    if let Some((cov, off)) = top.coverage {
+        e820.push((off, u64::from(cov.size), E820::Reserved));
+    }
+    if let Some((_, fb_off, fb_len)) = top.fb {
         e820.push((fb_off, fb_len, E820::Reserved));
     }
     if high > 0 {
@@ -438,6 +440,7 @@ mod tests {
             pmem_len: 0,
             extras_len: 0,
             fb: None,
+            coverage: false,
         }
     }
 
@@ -547,6 +550,37 @@ mod tests {
                 (pmem_start(span), 2 << 20, E820::Pram as u32),
             ]
         );
+    }
+
+    /// The coverage region sits at the top of low RAM, reserved in the
+    /// memory map so the kernel never allocates it, with its header
+    /// written, and the initramfs goes below it.
+    #[test]
+    fn the_coverage_region_is_reserved_at_the_top_of_ram() {
+        let mem = 64u64 << 20;
+        let mut ram = Mapping::anonymous(mem as usize).unwrap();
+        let kernel = kernel();
+        let initrd = vec![7u8; 5000];
+        let mut spec = spec(&kernel, &initrd);
+        spec.coverage = true;
+        load(&mut ram, &spec).unwrap();
+
+        let region = mem - crate::coverage::REGION_SIZE;
+        assert_eq!(
+            e820_entries(&ram)[2..],
+            [
+                (RAM_START, region - RAM_START, E820::Ram as u32),
+                (region, crate::coverage::REGION_SIZE, E820::Reserved as u32),
+            ]
+        );
+        let mut magic = [0u8; 4];
+        ram.read(region, &mut magic).unwrap();
+        assert_eq!(magic, *b"RCOV");
+
+        let mut params = vec![0u8; bp::SIZE];
+        ram.read(BOOT_PARAMS, &mut params).unwrap();
+        let initrd_addr = read_u32(&params, bp::RAMDISK_IMAGE) as u64;
+        assert_eq!(initrd_addr, (region - 5000) & !(PAGE_SIZE as u64 - 1));
     }
 
     /// The command line `load` wrote, without its NUL.

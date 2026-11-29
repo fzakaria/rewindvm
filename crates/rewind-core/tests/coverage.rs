@@ -1,0 +1,394 @@
+//! The coverage region end to end: a guest program built with the C SDK
+//! (`tests/guest/cov_probes.c`) counts probes, draws BUGGIFY and maps its
+//! sanitizer edge counters into `/dev/rewind-cov`, and the host reads it
+//! straight from guest memory.
+//!
+//! Tests require `/dev/kvm`, `REWIND_KERNEL`/`REWIND_INITRD` and a C
+//! compiler that links static programs (`CC`, else `cc`; `clang` for the
+//! sanitizer test), and are skipped without KVM or the guest, as the other
+//! cluster tests are.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rewind_core::cluster::{ClusterRun, ClusterRunOptions, prepare_cluster};
+use rewind_core::run::{CompareMachine, Keyframes};
+use rewind_core::{Guest, Home};
+use rewind_trace::cluster::{ClusterSpecFile, NetworkSpecFile, NodeSpecFile};
+use rewind_vmm::cluster::{BranchConfig, Cluster, ClusterObserver, ClusterOutcome, ClusterStop};
+use rewind_vmm::coverage::{self, Coverage};
+use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-coverage-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("creating temp dir");
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn require_kvm_and_guest() -> Option<(Guest, CpuModel)> {
+    let Ok(kvm) = rewind_vmm::kvm::open() else {
+        eprintln!("skipped: /dev/kvm unavailable");
+        return None;
+    };
+    let Ok(guest) = Guest::from_env() else {
+        eprintln!("skipped: REWIND_KERNEL / REWIND_INITRD not set");
+        return None;
+    };
+    let cpu = rewind_vmm::cpu::default_model(&kvm).expect("default cpu model");
+    Some((guest, cpu))
+}
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Builds `tests/guest/cov_probes.c` static into `root`, with `cc` and the
+/// extra flags, as the node's root filesystem.
+fn build_program(root: &Path, cc: &str, extra: &[&str]) {
+    let sdk = repo().join("sdk/c");
+    let mut cmd = Command::new(cc);
+    cmd.args(["-static", "-O2", "-o"])
+        .arg(root.join("cov_probes"))
+        .arg("-I")
+        .arg(&sdk)
+        .args(extra)
+        .arg(repo().join("crates/rewind-core/tests/guest/cov_probes.c"));
+    if extra.iter().any(|f| f.starts_with("-fsanitize-coverage")) {
+        cmd.arg(sdk.join("rewind-cov.c"));
+    }
+    let status = cmd.status().unwrap_or_else(|e| panic!("running {cc}: {e}"));
+    assert!(status.success(), "{cc} failed to build cov_probes: {status}");
+}
+
+fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
+    let mut command = vec!["/cov_probes".to_string()];
+    command.extend(args.iter().map(|a| a.to_string()));
+    ClusterSpecFile {
+        name: "coverage-test".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: None,
+            latency_us: Some(1_000),
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: None,
+            duplicate_ppm: None,
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![NodeSpecFile {
+            name: "n1".into(),
+            ip: Some("10.0.0.1".into()),
+            root: Some(root.to_path_buf()),
+            packages: Vec::new(),
+            cwd: None,
+            command,
+            env: Vec::new(),
+            uid: None,
+            gid: None,
+            mem_mib: Some(128),
+            cores: Some(1),
+            clock_skew_ms: 0,
+            clock_drift_ppm: 0,
+            role: Some("driver".into()),
+            zone: None,
+            rack: None,
+            dc: None,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib: None,
+            disk_mount: None,
+            nested_kvm: false,
+            files: Vec::new(),
+        }],
+    }
+}
+
+struct Noop;
+impl ClusterObserver for Noop {}
+
+/// A booted one-node cluster running `cov_probes` with `args`.
+fn boot(home: &Home, guest: &Guest, cpu: CpuModel, root: &Path, args: &[&str]) -> Cluster {
+    let spec = spec(root, args);
+    let src = serde_json::to_string(&spec).expect("encoding the spec");
+    let opts = ClusterRunOptions {
+        seed: 7,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..ClusterRunOptions::default()
+    };
+    let mut prep = prepare_cluster(home, guest, &spec, Path::new("."), &src, &opts).expect("prepare");
+    prep.cluster_config.parallel = false;
+    Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot")
+}
+
+fn run_to_end(c: &mut Cluster) -> ClusterOutcome {
+    let out = c.run(&mut Noop, None, None).expect("run");
+    assert_eq!(out.stop, ClusterStop::Completed);
+    out
+}
+
+fn node_coverage(c: &Cluster) -> Coverage {
+    c.coverage()
+        .expect("reading coverage")
+        .remove(0)
+        .expect("node 1 has a coverage region")
+}
+
+/// A probe is a store, not an exit: a hundred thousand of them make exactly
+/// the steps one makes, and every one is counted. The one exit probing costs
+/// is the file event of a process's first open of `/dev/rewind-cov`, which
+/// the same program without probes does not make.
+#[test]
+fn probes_make_no_exits_and_are_all_counted() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root");
+    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    let home_dir = TempDir::new("home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+
+    let mut probed = boot(&home, &guest, cpu, &root.0, &["probe", "100000"]);
+    let probed_out = run_to_end(&mut probed);
+    let mut once = boot(&home, &guest, cpu, &root.0, &["probe", "1"]);
+    let once_out = run_to_end(&mut once);
+    let mut plain = boot(&home, &guest, cpu, &root.0, &["plain", "100000"]);
+    let plain_out = run_to_end(&mut plain);
+
+    assert_eq!(probed_out.nodes[0].steps, once_out.nodes[0].steps);
+    assert_eq!(probed_out.cluster_ns, once_out.cluster_ns);
+    assert_eq!(probed_out.nodes[0].steps, plain_out.nodes[0].steps + 1);
+
+    let cov = node_coverage(&probed);
+    assert_eq!(
+        cov.probes(),
+        BTreeMap::from([("loop".to_string(), 100_000), ("seven".to_string(), 14_286)])
+    );
+    assert_eq!(cov.map[coverage::probe_slot(coverage::name_hash(b"loop"))], 255);
+    assert_eq!(node_coverage(&plain).probes(), BTreeMap::new());
+}
+
+/// The region is RAM: a checkpoint holds it, a rewind puts it back, and the
+/// run from there counts the same bytes into it again.
+#[test]
+fn coverage_survives_checkpoint_rewind_and_branch() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root");
+    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    let home_dir = TempDir::new("home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root.0, &["phases"]);
+
+    // Probe "phase-a" comes before the first 100 ms sleep, wherever the job
+    // starts; stop between it and "phase-b".
+    let mut at_a = None;
+    for ms in (10..2_000).step_by(10) {
+        assert_eq!(
+            c.run(&mut Noop, Some(ms * 1_000_000), None).expect("run").stop,
+            ClusterStop::Paused
+        );
+        let probes = node_coverage(&c).probes();
+        if probes.contains_key("phase-a") {
+            assert_eq!(probes, BTreeMap::from([("phase-a".to_string(), 1)]));
+            at_a = Some(ms);
+            break;
+        }
+    }
+    assert!(at_a.is_some(), "phase-a never probed");
+    let before = node_coverage(&c);
+    let cp = c.checkpoint().expect("checkpoint");
+
+    run_to_end(&mut c);
+    let all = node_coverage(&c);
+    let three = BTreeMap::from([
+        ("phase-a".to_string(), 1),
+        ("phase-b".to_string(), 1),
+        ("phase-c".to_string(), 1),
+    ]);
+    assert_eq!(all.probes(), three);
+
+    c.rewind(cp).expect("rewind");
+    assert_eq!(node_coverage(&c), before);
+    run_to_end(&mut c);
+    assert_eq!(node_coverage(&c), all);
+
+    // A branch with another seed keeps what was counted before its step.
+    c.rewind_with_branch(
+        cp,
+        &BranchConfig {
+            seed: 99,
+            schedule: 3,
+            ..BranchConfig::default()
+        },
+    )
+    .expect("branch");
+    assert_eq!(node_coverage(&c).probes(), before.probes());
+    run_to_end(&mut c);
+    assert_eq!(node_coverage(&c).probes(), three);
+}
+
+/// Two recordings of the same inputs leave the same probes in their
+/// manifests, and a replay, which compares every page of the machine at its
+/// keyframes, the region's included, is identical.
+#[test]
+fn coverage_is_identical_across_replays() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root");
+    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    let home_dir = TempDir::new("home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let spec = spec(&root.0, &["phases"]);
+    let src = serde_json::to_string(&spec).expect("encoding the spec");
+    let opts = ClusterRunOptions {
+        seed: 3,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let prep = prepare_cluster(&home, &guest, &spec, Path::new("."), &src, &opts).expect("prepare");
+    let run = ClusterRun::record(&home, &prep, Keyframes::Take, false, None).expect("record");
+    assert_eq!(
+        run.manifest.probes,
+        BTreeMap::from([
+            ("phase-a".to_string(), 1),
+            ("phase-b".to_string(), 1),
+            ("phase-c".to_string(), 1),
+        ])
+    );
+    let replayed = run.replay(&home, CompareMachine::Every).expect("replay");
+    assert!(replayed.identical, "replay diverged: {replayed:?}");
+    assert!(replayed.keyframes_compared >= 1);
+}
+
+/// BUGGIFY draws in the guest: nothing fires while it is off, a branch that
+/// turns it on fires the same calls every time for one seed, and forcing a
+/// site off stops it firing.
+#[test]
+fn buggify_draws_in_the_guest_without_the_host() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root");
+    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    let home_dir = TempDir::new("home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root.0, &["buggify", "16000"]);
+    let cp = c.checkpoint().expect("checkpoint at boot");
+
+    run_to_end(&mut c);
+    let off = node_coverage(&c);
+    assert_eq!(off.buggify_sites(), BTreeMap::new());
+
+    let on = BranchConfig {
+        seed: 5,
+        buggify_enabled: true,
+        ..BranchConfig::default()
+    };
+    let mut drawn = Vec::new();
+    for _ in 0..2 {
+        c.rewind_with_branch(cp, &on).expect("branch");
+        run_to_end(&mut c);
+        drawn.push(node_coverage(&c));
+    }
+    assert_eq!(drawn[0], drawn[1]);
+    let sites = drawn[0].buggify_sites();
+    assert_eq!(sites.len(), 16);
+    let active: Vec<&String> = sites.iter().filter(|(_, a)| **a).map(|(n, _)| n).collect();
+    // The branch's seed is mixed into the switch's, which the region holds;
+    // each site's activation is the monitor's draw under it.
+    let seed = drawn[0].buggify.seed;
+    assert!(drawn[0].buggify.enabled);
+    for (name, is_active) in &sites {
+        let h = coverage::name_hash(name.as_bytes());
+        let expect =
+            coverage::draw_hits(coverage::buggify_draw(seed, h, 0), coverage::DEFAULT_ACTIVATE_PPM);
+        assert_eq!(*is_active, expect, "site {name}");
+    }
+    assert!(!active.is_empty(), "seed 5 activates no site of 16");
+    let calls: u64 = drawn[0].sites.values().map(|s| s.calls).sum();
+    assert_eq!(calls, 1000 * active.len() as u64);
+}
+
+/// Sanitizer edge counters land in the counter map: the shim maps the map
+/// over the binary's page-aligned counter section, and without the linker
+/// script it maps only the section's whole pages and says how much it lost.
+#[test]
+fn sanitizer_edge_counters_land_in_the_map() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let ld = repo().join("sdk/c/rewind-cov.ld");
+    let ld_arg = format!("-Wl,-T,{}", ld.display());
+    let flags = [
+        "-fsanitize-coverage=inline-8bit-counters,pc-table",
+        "-fno-sanitize-link-runtime",
+    ];
+
+    let aligned = TempDir::new("root-aligned");
+    build_program(&aligned.0, "clang", &[flags[0], flags[1], &ld_arg]);
+    let home_dir = TempDir::new("home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &aligned.0, &["probe", "10"]);
+    run_to_end(&mut c);
+    let cov = node_coverage(&c);
+    assert_eq!(cov.stats.sancov_modules, 1);
+    assert_eq!(cov.stats.sancov_partial, 0);
+    assert_eq!(cov.stats.sancov_lost, 0);
+    let probe_slots = [
+        coverage::probe_slot(coverage::name_hash(b"loop")),
+        coverage::probe_slot(coverage::name_hash(b"seven")),
+    ];
+    let edges = cov
+        .map
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| **c > 0 && !probe_slots.contains(i))
+        .count();
+    assert!(edges > 10, "only {edges} edge slots counted");
+
+    let unaligned = TempDir::new("root-unaligned");
+    build_program(&unaligned.0, "clang", &flags);
+    let mut c = boot(&home, &guest, cpu, &unaligned.0, &["probe", "10"]);
+    run_to_end(&mut c);
+    let cov = node_coverage(&c);
+    assert_eq!(cov.stats.sancov_modules, 1);
+    assert_eq!(cov.stats.sancov_partial, 1);
+    assert!(cov.stats.sancov_lost > 0);
+}

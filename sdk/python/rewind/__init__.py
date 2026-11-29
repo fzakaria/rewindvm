@@ -17,11 +17,16 @@ Example::
             await n1.wait_exit()
 
     asyncio.run(main())
+
+Code inside a cluster VM imports ``rewind.guest`` alone, which needs nothing
+but the standard library: the host classes, which need ``grpclib`` and
+``protobuf``, load only when first named.
 """
 
+import importlib
+from typing import Any
+
 from . import guest
-from .cluster import Cluster, ClusterInspection, LocalTcpProxy
-from .grpc_client import TunnelReader, TunnelWriter
 from .hid import (
     ABS_X,
     ABS_Y,
@@ -37,7 +42,6 @@ from .hid import (
     REL_WHEEL,
     SYN_REPORT,
 )
-from .node import NodeHandle
 from .types import (
     BranchConfig,
     ClusterError,
@@ -46,6 +50,26 @@ from .types import (
     Nemesis,
     SignalEvent,
 )
+
+# The host side: module of each name, imported on first use (PEP 562).
+_HOST = {
+    "Cluster": "cluster",
+    "ClusterInspection": "cluster",
+    "LocalTcpProxy": "cluster",
+    "NodeHandle": "node",
+    "TunnelReader": "grpc_client",
+    "TunnelWriter": "grpc_client",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module = _HOST.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "BranchConfig",

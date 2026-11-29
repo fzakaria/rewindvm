@@ -927,7 +927,7 @@ impl ClusterSession {
     }
 
     /// Returns the live status of the cluster and every node.
-    pub fn status(&self) -> ClusterStatus {
+    pub fn status(&self) -> Result<ClusterStatus> {
         let active_partitions = self
             .cluster
             .active_partitions()
@@ -935,7 +935,7 @@ impl ClusterSession {
             .map(|(a, b)| (self.node_names[a].clone(), self.node_names[b].clone()))
             .collect();
         let waiting_barriers = self.waiting_barriers();
-        ClusterStatus {
+        Ok(ClusterStatus {
             id: self.prepared.id.as_str().to_string(),
             name: self.prepared.manifest.name.clone(),
             seed: self.prepared.manifest.seed,
@@ -947,9 +947,9 @@ impl ClusterSession {
             stats: self.cluster.switch_stats(),
             active_partitions,
             waiting_barriers,
-            probes: self.cluster.probes().clone(),
+            probes: self.cluster.probes()?,
             nodes: self.node_statuses(),
-        }
+        })
     }
 
     fn waiting_barriers(&self) -> Vec<ParkedBarrier> {
@@ -1593,19 +1593,33 @@ impl ClusterSession {
         self.apply_interactive_fault(FaultKind::SetNemesis { enabled })
     }
 
-    /// Enables or disables `http://rewind/buggify/<name>` fault injection.
+    /// Turns BUGGIFY on or off in every node's coverage region.
     pub fn set_buggify(&mut self, enabled: bool) -> Result<()> {
         self.apply_interactive_fault(FaultKind::SetBuggify { enabled })
     }
 
-    /// Returns hit counts for every `http://rewind/probe/<name>` hit so far.
-    pub fn probes(&self) -> BTreeMap<String, u64> {
-        self.cluster.probes().clone()
+    /// Hit counts of every probe hit so far, read from the nodes' coverage
+    /// regions.
+    pub fn probes(&self) -> Result<BTreeMap<String, u64>> {
+        self.cluster.probes()
     }
 
-    /// Returns activation decisions for every `http://rewind/buggify/<name>` site hit so far.
-    pub fn buggify_sites(&self) -> BTreeMap<String, bool> {
-        self.cluster.buggify_sites().clone()
+    /// Whether each BUGGIFY site drawn so far is active, read from the
+    /// nodes' coverage regions.
+    pub fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
+        self.cluster.buggify_sites()
+    }
+
+    /// Every node's coverage so far, read from its coverage region, by node
+    /// name (absent for a node whose region holds nothing yet).
+    pub fn coverage(&self) -> Result<BTreeMap<String, rewind_vmm::coverage::Coverage>> {
+        Ok(self
+            .node_names
+            .iter()
+            .cloned()
+            .zip(self.cluster.coverage()?)
+            .filter_map(|(name, cov)| cov.map(|c| (name, c)))
+            .collect())
     }
 
     /// Sends deterministic console input bytes to `node`'s `/dev/rewind-console`
@@ -2406,8 +2420,8 @@ impl ClusterSession {
         });
         manifest.verdict = verdict;
         manifest.trace_hash = trace_hash;
-        manifest.probes = self.cluster.probes().clone();
-        manifest.buggify_sites = self.cluster.buggify_sites().clone();
+        manifest.probes = self.cluster.probes()?;
+        manifest.buggify_sites = self.cluster.buggify_sites()?;
 
         if !skip_disk {
             crate::image::write_atomic(

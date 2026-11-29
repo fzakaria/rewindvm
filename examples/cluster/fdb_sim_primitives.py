@@ -9,9 +9,9 @@
   3. Dynamic mid-run clock faults (`step_clock` + `set_clock_drift`).
   4. Quiet / settle phase (`set_nemesis`) + protected nodes (`protect_nodes`).
   5. Fault-domain locality (`zone`, `rack`, `dc`, `nodes_in`, `partition_zone`).
-  6. Language-agnostic `http://rewind` `BUGGIFY` (`/buggify/<name>`) & `CODE_PROBE`
-     (`/probe/<name>`), persisted in the cluster manifest and verified by
-     `replay(machine="every")`.
+  6. Two-stage `BUGGIFY` & `CODE_PROBE`, plain stores into each node's coverage
+     region (`/dev/rewind-cov`, no exits), read back by the host, persisted in
+     the cluster manifest and verified by `replay(machine="every")`.
 
 Run with:
     python3 examples/cluster/fdb_sim_primitives.py

@@ -1,0 +1,95 @@
+"""The guest side of the coverage region (rewind/cov.py) against an anonymous
+mapping laid out as the monitor boots one, so the numbers here are checked
+against the layout crates/rewind-vmm/src/coverage.rs reads.
+
+Run with ``python3 -m unittest discover -s sdk/python/tests``.
+"""
+
+import mmap
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from rewind import cov  # noqa: E402
+
+
+def booted_region(enabled: bool = False, seed: int = 0) -> mmap.mmap:
+    m = mmap.mmap(-1, cov.SIZE)
+    struct.pack_into("<II", m, 0, cov.MAGIC, cov.VERSION)
+    struct.pack_into(
+        "<IIIIQ", m, cov.BUGGIFY_ENABLED, int(enabled), 250_000, 250_000, 0, seed
+    )
+    return m
+
+
+class CovTest(unittest.TestCase):
+    def use(self, m: mmap.mmap) -> None:
+        cov._region = cov._Region(m)
+        cov._tried = True
+        self.addCleanup(self.reset)
+
+    @staticmethod
+    def reset() -> None:
+        cov._region = None
+        cov._tried = False
+
+    def site(self, m: mmap.mmap, name: str):
+        h = cov.name_hash(name)
+        for i in range(cov.SITES):
+            e = cov.SITES_OFFSET + ((h % cov.SITES + i) % cov.SITES) * cov.SITE_SIZE
+            if struct.unpack_from("<Q", m, e)[0] == h:
+                return e
+        self.fail(f"no entry for {name}")
+
+    def test_hash_matches_the_monitor(self) -> None:
+        self.assertEqual(cov.name_hash(""), 0xCBF29CE484222325)
+        self.assertEqual(cov.name_hash("a"), 0xAF63DC4C8601EC8C)
+
+    def test_probe_counts_hits_and_its_slot(self) -> None:
+        m = booted_region()
+        self.use(m)
+        for _ in range(300):
+            cov.probe("recovery-complete")
+        e = self.site(m, "recovery-complete")
+        self.assertEqual(struct.unpack_from("<Q", m, e + cov.SITE_HITS)[0], 300)
+        self.assertEqual(m[e + cov.SITE_KIND], cov.KIND_PROBE)
+        name_off, name_len = struct.unpack_from("<IH", m, e + cov.SITE_NAME_OFF)
+        start = cov.NAMES_OFFSET + name_off
+        self.assertEqual(bytes(m[start : start + name_len]), b"recovery-complete")
+        slot = cov.MAP_OFFSET + (cov.name_hash("recovery-complete") >> 48)
+        self.assertEqual(m[slot], 255)
+
+    def test_buggify_is_false_while_off(self) -> None:
+        m = booted_region(enabled=False, seed=7)
+        self.use(m)
+        self.assertFalse(any(cov.buggify(f"site-{i}", p=1.0) for i in range(64)))
+        self.assertEqual(set(m[cov.SITES_OFFSET : cov.NAMES_OFFSET]), {0})
+
+    def test_buggify_activates_as_the_monitor_draws(self) -> None:
+        m = booted_region(enabled=True, seed=7)
+        self.use(m)
+        fired = {f"site-{i}": cov.buggify(f"site-{i}", p=1.0) for i in range(1000)}
+        # The first 1000 of the 4000 sites whose 1006 active ones under seed
+        # 7 crates/rewind-vmm/src/coverage.rs pins.
+        self.assertEqual(sum(fired.values()), 254)
+        for name, f in fired.items():
+            e = self.site(m, name)
+            state = cov.STATE_ACTIVE if f else cov.STATE_INACTIVE
+            self.assertEqual(m[e + cov.SITE_STATE], state, name)
+
+    def test_a_forced_site_follows_the_monitor(self) -> None:
+        m = booted_region(enabled=True, seed=7)
+        self.use(m)
+        cov.buggify("slow-commit", p=1.0)
+        e = self.site(m, "slow-commit")
+        m[e + cov.SITE_STATE] = cov.STATE_INACTIVE
+        self.assertFalse(cov.buggify("slow-commit", p=1.0))
+        m[e + cov.SITE_STATE] = cov.STATE_ACTIVE
+        self.assertTrue(cov.buggify("slow-commit", p=1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

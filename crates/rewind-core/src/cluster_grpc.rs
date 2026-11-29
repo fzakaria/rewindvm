@@ -671,7 +671,7 @@ fn handle_worker_op(
                 &defaults.workdir,
                 &opts,
             )?;
-            let status = s.status();
+            let status = s.status()?;
             *session = Some(s);
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
         }
@@ -694,13 +694,13 @@ fn handle_worker_op(
                 kf_mode,
                 p.echo,
             )?;
-            let status = s.status();
+            let status = s.status()?;
             *session = Some(s);
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
         }
         WorkerOp::Status => {
             let s = require_session(session)?;
-            Ok(WorkerResp::Json(serde_json::to_string(&s.status())?))
+            Ok(WorkerResp::Json(serde_json::to_string(&s.status()?)?))
         }
         WorkerOp::Advance(p) => {
             let delta_ns = p
@@ -747,7 +747,7 @@ fn handle_worker_op(
             let s = require_session(session)?;
             let released =
                 s.release_barrier(&p.name, p.node.as_deref(), status, p.content_type, p.body)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Release(ReleaseResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -776,7 +776,7 @@ fn handle_worker_op(
             let s = require_session(session)?;
             let b = if p.has_b { Some(p.b.as_slice()) } else { None };
             let blocked = s.partition(&p.a, b, p.symmetric)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Partition(PartitionResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -788,7 +788,7 @@ fn handle_worker_op(
             let a = if p.has_a { Some(p.a.as_slice()) } else { None };
             let b = if p.has_b { Some(p.b.as_slice()) } else { None };
             s.heal(a, b)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -813,7 +813,7 @@ fn handle_worker_op(
                 p.duplicate_ppm,
                 p.bidirectional,
             )?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -822,7 +822,7 @@ fn handle_worker_op(
         WorkerOp::Crash(p) => {
             let s = require_session(session)?;
             let boot_count = s.crash(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::BootCount(BootCountResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -832,7 +832,7 @@ fn handle_worker_op(
         WorkerOp::Restart(p) => {
             let s = require_session(session)?;
             let boot_count = s.restart(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::BootCount(BootCountResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -859,7 +859,7 @@ fn handle_worker_op(
                 io_error_ppm: p.io_error_ppm,
             };
             s.set_disk_faults(&p.node, cfg)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -873,7 +873,7 @@ fn handle_worker_op(
                 .context("ClogLink requires duration_ms, duration_us, or duration_ns")?;
             let s = require_session(session)?;
             let until_ns = s.clog_link(&p.from, &p.to, duration_ns, p.bidirectional)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Until(UntilResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -883,7 +883,7 @@ fn handle_worker_op(
         WorkerOp::UnclogLink(p) => {
             let s = require_session(session)?;
             s.unclog_link(&p.from, &p.to, p.bidirectional)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -903,7 +903,7 @@ fn handle_worker_op(
             };
             let s = require_session(session)?;
             let until_ns = s.clog_node(&p.node, duration_ns, mode)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Until(UntilResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -913,7 +913,7 @@ fn handle_worker_op(
         WorkerOp::Unclog(p) => {
             let s = require_session(session)?;
             s.unclog(p.node.as_deref())?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -922,7 +922,7 @@ fn handle_worker_op(
         WorkerOp::Pause(p) => {
             let s = require_session(session)?;
             s.pause(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -931,7 +931,7 @@ fn handle_worker_op(
         WorkerOp::Resume(p) => {
             let s = require_session(session)?;
             s.resume(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -945,7 +945,7 @@ fn handle_worker_op(
                 .context("StepClock requires delta_ms, delta_us, or delta_ns")?;
             let s = require_session(session)?;
             s.step_clock(&p.node, delta_ns)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -954,7 +954,7 @@ fn handle_worker_op(
         WorkerOp::SetClockDrift(p) => {
             let s = require_session(session)?;
             s.set_clock_drift(&p.node, p.drift_ppm)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -963,7 +963,7 @@ fn handle_worker_op(
         WorkerOp::SetNemesis(p) => {
             let s = require_session(session)?;
             s.set_nemesis(p.enabled)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Toggle(ToggleResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -973,7 +973,7 @@ fn handle_worker_op(
         WorkerOp::SetBuggify(p) => {
             let s = require_session(session)?;
             s.set_buggify(p.enabled)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Toggle(ToggleResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -991,7 +991,7 @@ fn handle_worker_op(
                 run.manifest.probes.into_iter().collect()
             } else {
                 let s = require_session(session)?;
-                s.probes().into_iter().collect()
+                s.probes()?.into_iter().collect()
             };
             Ok(WorkerResp::Probes(ProbesResponse { probes }))
         }
@@ -1006,14 +1006,14 @@ fn handle_worker_op(
                 run.manifest.buggify_sites.into_iter().collect()
             } else {
                 let s = require_session(session)?;
-                s.buggify_sites().into_iter().collect()
+                s.buggify_sites()?.into_iter().collect()
             };
             Ok(WorkerResp::BuggifySites(BuggifySitesResponse { sites }))
         }
         WorkerOp::SendInput(p) => {
             let s = require_session(session)?;
             s.send_input(&p.node, p.data)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1031,7 +1031,7 @@ fn handle_worker_op(
                 .collect();
             let s = require_session(session)?;
             s.send_hid(&p.node, events)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,

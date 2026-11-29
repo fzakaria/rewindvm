@@ -14,6 +14,23 @@
 //! An id has no spaces. A message is formatted only when it is written.
 //! Each id writes a pass or a hit once, and a failure or a miss once, per
 //! process, since every write costs the VM an exit.
+//!
+//! Probes and BUGGIFY cost no exit, so they can go in hot loops:
+//!
+//! ```
+//! rewind_sdk::probe!("recovery-complete");
+//! if rewind_sdk::buggify!("slow-commit") {
+//!     std::thread::sleep(std::time::Duration::from_millis(100));
+//! }
+//! ```
+//!
+//! A probe counts how often the program got there, which `rewind cluster
+//! explore` reads to tell a run that reached new code from one that did
+//! not. BUGGIFY is true only where the exploring host turned it on: each
+//! site is active in a branch or not, as a function of the branch's seed,
+//! and an active site fires on a share of its calls.
+
+pub mod cov;
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
