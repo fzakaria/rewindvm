@@ -113,6 +113,12 @@ async def main() -> None:
         print("[2] set_buggify(False) OK", flush=True)
 
         assert (await c.probes()).get("boot-ok") == 2
+        # Each node's coverage region, read in place with no exit.
+        n1_cov = await n1.coverage()
+        assert n1_cov["probes"]["boot-ok"] == 1, n1_cov
+        assert len(n1_cov["buggify_sites"]) == 24, n1_cov
+        assert n1_cov["buggify"]["enabled"] is False, n1_cov
+        print(f"[2b] coverage(): {n1_cov['features']} counter slots set on n1", flush=True)
 
         # 2. Network Clogging (packets queued with 0 drops, burst on unclog)
         await c.wait_signal("udp-listening", node="n2", timeout_ms=10_000)

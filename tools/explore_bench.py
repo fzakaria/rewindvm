@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Compare `rewind cluster explore`'s modes on the same workloads under the
+same wall-clock budget and worker count.
+
+    python3 tools/explore_bench.py --workload maze --budget-s 300 --seeds 1,2,3 \\
+        --baseline-rev 82d908c --out target/explore-bench/maze.json
+    python3 tools/explore_bench.py --workload fdb --budget-s 900 --seeds 1 \\
+        --warm-ms 3100 --depth-ms 3600,4200,4800 --nemesis --buggify \\
+        --out target/explore-bench/fdb.json
+
+Each (workload, seed) runs:
+
+- `guided`: this build's coverage-guided search;
+- `flat`: this build's seed sweep of the warm root;
+- `multiverse`: the multiverse tree mode of the build at `--baseline-rev`
+  (the RAM-hash-deduplicated, level-by-level search this branch replaced),
+  when given, with `--depth-ms` levels. It has no time budget of its own, so
+  it gets a run cap large enough to outlast the budget and is stopped by
+  `timeout` at the budget; a search stopped that way found no failure.
+
+Every run stops at its first failure, so `first_failure_ms` is the time to
+the first failure (absent where none was found). Coverage (features, slots,
+probes) is this build's, read from the nodes' coverage regions; the baseline
+cannot read them.
+
+The guest kernel and initramfs come from `nix build .#kernel .#initrd`, this
+build from `cargo build --release`, and the baseline from a git worktree of
+`--baseline-rev` built into its own target directory. The maze's spec comes
+from `examples/cluster/probe_maze.py`; FoundationDB's from
+`examples/cluster/foundationdb_explore.py`, which needs the image
+`examples/cluster/foundationdb/build_image.sh` builds.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def run(cmd, **kw):
+    print("+", " ".join(str(c) for c in cmd), flush=True)
+    return subprocess.run(cmd, check=True, **kw)
+
+
+def guest(out: Path) -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    run(["nix", "build", "--print-out-paths", ".#kernel", ".#initrd", "-o", str(out / "result")], cwd=REPO)
+    return {
+        "REWIND_KERNEL": str(out / "result" / "vmlinux"),
+        "REWIND_INITRD": str(out / "result-1" / "initrd"),
+    }
+
+
+def this_build() -> Path:
+    run(["cargo", "build", "--release", "-p", "rewind"], cwd=REPO)
+    return REPO / "target" / "release" / "rewind"
+
+
+def baseline_build(rev: str, work: Path) -> Path:
+    src = work / f"src-{rev}"
+    if not src.exists():
+        run(["git", "worktree", "add", "--detach", str(src), rev], cwd=REPO)
+    target = work / f"target-{rev}"
+    run(["cargo", "build", "--release", "-p", "rewind", "--target-dir", str(target)], cwd=src)
+    return target / "release" / "rewind"
+
+
+def write_spec(workload: str, out: Path) -> Path:
+    path = out / f"{workload}.json"
+    script = {
+        "maze": "examples/cluster/probe_maze.py",
+        "fdb": "examples/cluster/foundationdb_explore.py",
+    }[workload]
+    run([sys.executable, str(REPO / script), "--write-spec", str(path)])
+    return path
+
+
+def explore(binary: Path, spec: Path, args: list, env: dict, timeout_s: int, home: Path):
+    """Runs one search; returns its report, or None when `timeout` stopped it."""
+    env = {**os.environ, **env, "REWIND_HOME": str(home)}
+    cmd = ["timeout", str(timeout_s), str(binary), "cluster", "explore", str(spec), "--json", *args]
+    print("+", " ".join(cmd), flush=True)
+    started = time.monotonic()
+    p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    wall_s = time.monotonic() - started
+    if p.returncode == 124:
+        return None, wall_s
+    # Exit status 1 is "a branch failed", which is what a search looks for.
+    if p.returncode not in (0, 1):
+        sys.stderr.write(p.stderr[-4000:])
+        raise SystemExit(f"explore exited {p.returncode}")
+    return json.loads(p.stdout), wall_s
+
+
+def summary(mode: str, seed: int, report, wall_s: float) -> dict:
+    if report is None:
+        return {"mode": mode, "seed": seed, "stopped_at_budget": True, "wall_s": round(wall_s, 1)}
+    fail = report.get("first_failure")
+    first_ms = report.get("first_failure_ms")
+    if fail is not None and first_ms is None:
+        # The baseline's report has no time of first failure; it stops at its
+        # first failure, so its whole search is the time to it.
+        first_ms = report["elapsed_ms"]
+    return {
+        "mode": mode,
+        "seed": seed,
+        "branches": report["total_branches"],
+        "elapsed_ms": report["elapsed_ms"],
+        "branches_per_sec": round(report["branches_per_sec"], 2),
+        "features": report.get("features"),
+        "slots": report.get("slots"),
+        "probes": len(report["probes"]) if "probes" in report else None,
+        "corpus": report.get("corpus_size"),
+        "first_failure_ms": first_ms if fail is not None else None,
+        "first_failure_depth": fail["depth"] if fail is not None else None,
+        "errors": report.get("errors"),
+        "wall_s": round(wall_s, 1),
+    }
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--workload", choices=["maze", "fdb"], required=True)
+    p.add_argument("--budget-s", type=int, default=300)
+    p.add_argument("--seeds", default="1")
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--warm-ms", type=int, default=5)
+    p.add_argument("--depth-ms", default="1000,2000,3000",
+                   help="the baseline multiverse's levels, comma-separated")
+    p.add_argument("--nemesis", action="store_true")
+    p.add_argument("--buggify", action="store_true", help="BUGGIFY in this build's modes")
+    p.add_argument("--baseline-rev", default=None)
+    p.add_argument("--modes", default="guided,flat,multiverse")
+    p.add_argument("--work", type=Path, default=REPO / "target" / "explore-bench")
+    p.add_argument("--out", type=Path, required=True)
+    args = p.parse_args()
+
+    args.work.mkdir(parents=True, exist_ok=True)
+    env = guest(args.work / "guest")
+    binary = this_build()
+    modes = args.modes.split(",")
+    baseline = baseline_build(args.baseline_rev, args.work) if args.baseline_rev and "multiverse" in modes else None
+    spec = write_spec(args.workload, args.work)
+
+    common = ["-j", str(args.jobs), "--warm-ms", str(args.warm_ms)]
+    if args.nemesis:
+        common.append("--nemesis")
+    results = []
+    for seed in [int(s) for s in args.seeds.split(",")]:
+        for mode in modes:
+            home = args.work / "home" / f"{mode}-{seed}"
+            if mode in ("guided", "flat"):
+                extra = ["--mode", mode, "--branches", "1000000", "--time-budget", str(args.budget_s),
+                         "--seed", str(seed)]
+                if args.buggify:
+                    extra.append("--buggify")
+                # The budget stops new runs; the ones under way finish.
+                report, wall = explore(binary, spec, common + extra, env, args.budget_s + 300, home)
+            elif baseline is not None:
+                extra = ["--branches", "1000000", "--seed", str(seed)]
+                for d in args.depth_ms.split(","):
+                    extra += ["--depth-ms", d]
+                report, wall = explore(baseline, spec, common + extra, env, args.budget_s, home)
+            else:
+                continue
+            row = summary(mode, seed, report, wall)
+            print(json.dumps(row), flush=True)
+            results.append(row)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps({
+        "workload": args.workload,
+        "budget_s": args.budget_s,
+        "jobs": args.jobs,
+        "warm_ms": args.warm_ms,
+        "nemesis": args.nemesis,
+        "buggify": args.buggify,
+        "baseline_rev": args.baseline_rev,
+        "results": results,
+    }, indent=2), encoding="utf-8")
+    print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()
