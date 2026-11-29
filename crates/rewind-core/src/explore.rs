@@ -102,6 +102,42 @@ pub struct BranchOutcome {
     /// Milliseconds into the exploration the run ended.
     #[serde(default)]
     pub at_ms: u64,
+    /// Why the run could not be run to its end, if Rewind itself failed
+    /// (the guest neither passed nor failed); its lineage reproduces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl BranchOutcome {
+    /// A run Rewind failed to make, `error` saying why.
+    fn errored(lineage: Vec<LineageStep>, error: String) -> BranchOutcome {
+        let last = lineage.last();
+        BranchOutcome {
+            seed: last.map_or(0, |s| s.seed),
+            schedule: last.map_or(0, |s| s.schedule),
+            passed: false,
+            stop: ClusterStop::Stalled,
+            cluster_ns: 0,
+            cluster_step: 0,
+            wall_ms: 0,
+            rewind_us: 0,
+            pages_rewritten: 0,
+            failure_reasons: vec![format!("rewind: {error}")],
+            depth: lineage.len().saturating_sub(1),
+            lineage,
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 0,
+            error: Some(error),
+        }
+    }
+
+    /// Whether the guest failed the run, as opposed to passing it or Rewind
+    /// failing to make it.
+    pub fn failed(&self) -> bool {
+        !self.passed && self.error.is_none()
+    }
 }
 
 /// A BUGGIFY site a run drew, as its last step left it, and when it was
@@ -392,6 +428,7 @@ impl WarmCluster {
                 new_features: 0,
                 corpus_entry: None,
                 at_ms: 0,
+                error: None,
             },
             coverage,
         })
@@ -575,12 +612,15 @@ impl WorkerHandle {
         }
     }
 
+    /// Runs a lineage: the outer error is the worker's (it is gone, or
+    /// spoke nonsense), the inner one the run's (Rewind failed to make it,
+    /// and the worker goes on to the next).
     fn run(
         &mut self,
         steps: &[(u64, BranchConfig)],
         sample_ns: Option<u64>,
         wall_timeout_ms: Option<u64>,
-    ) -> Result<RunResult> {
+    ) -> Result<std::result::Result<RunResult, String>> {
         let steps = steps
             .iter()
             .map(|(at, b)| Ok((*at, serde_json::to_string(b)?)))
@@ -595,7 +635,7 @@ impl WorkerHandle {
             },
         )?;
         match read_frame::<_, ExploreResp>(&mut self.stdout)? {
-            Some(ExploreResp::Run(res)) => (*res).map_err(|e| anyhow!("explore run failed: {e}")),
+            Some(ExploreResp::Run(res)) => Ok(*res),
             Some(ExploreResp::Error(e)) => bail!("explore worker error: {e}"),
             Some(_) => bail!("unexpected response from explore worker"),
             None => bail!("explore worker exited unexpectedly"),
@@ -985,9 +1025,18 @@ impl<'a> Search<'a> {
                 corpus: self.corpus.len(),
             });
         }
-        if !outcome.passed {
+        if outcome.failed() {
             self.failed = true;
         }
+        self.outcomes.push(outcome.clone());
+        outcome
+    }
+
+    /// Takes in a run Rewind failed to make: reported with its lineage, it
+    /// stops nothing, since the guest neither passed nor failed it.
+    fn take_error(&mut self, job: Job, error: String) -> BranchOutcome {
+        let mut outcome = BranchOutcome::errored(job.lineage, error);
+        outcome.at_ms = self.started.elapsed().as_millis() as u64;
         self.outcomes.push(outcome.clone());
         outcome
     }
@@ -1103,9 +1152,20 @@ impl ExplorePool {
                         let Some(b) = branches.get(idx) else {
                             break;
                         };
+                        let lineage = vec![LineageStep {
+                            from_ns: root_ns,
+                            seed: b.seed,
+                            schedule: b.schedule,
+                            buggify: b.buggify_enabled,
+                            nemesis: b.nemesis.is_some(),
+                            force_buggify: b.force_buggify.clone(),
+                        }];
                         let res = worker
                             .run(&[(root_ns, b.clone())], None, timeout_ms)
-                            .map(|r| r.outcome);
+                            .map(|r| match r {
+                                Ok(r) => r.outcome,
+                                Err(e) => BranchOutcome::errored(lineage, e),
+                            });
                         match &res {
                             Ok(o) if stop_on_passed == Some(o.passed) => {
                                 stop_ref.store(true, Ordering::Release)
@@ -1170,7 +1230,11 @@ impl ExplorePool {
                             (job, steps)
                         };
                         let res = worker.run(&steps, sample_ns, timeout_ms).map(|r| {
-                            search.lock().expect("explore search lock").take(job, r)
+                            let mut st = search.lock().expect("explore search lock");
+                            match r {
+                                Ok(r) => st.take(job, r),
+                                Err(e) => st.take_error(job, e),
+                            }
                         });
                         let failed = res.is_err();
                         if tx.send(res).is_err() || failed {
@@ -1260,6 +1324,9 @@ pub struct ExploreReport {
     pub first_failure: Option<BranchOutcome>,
     /// Milliseconds into the search the first failure ended.
     pub first_failure_ms: Option<u64>,
+    /// Runs Rewind failed to make, and the first of them, with its lineage.
+    pub errors: usize,
+    pub first_error: Option<BranchOutcome>,
     pub recorded_run_id: Option<String>,
     pub growth: Vec<GrowthPoint>,
     pub corpus: Vec<CorpusEntry>,
@@ -1382,6 +1449,7 @@ pub fn explore_cluster_spec(
 
     let total_branches = found.outcomes.len();
     let passed = found.outcomes.iter().filter(|o| o.passed).count();
+    let errors = found.outcomes.iter().filter(|o| o.error.is_some()).count();
     let avg_rewind_ms = if total_branches > 0 {
         found.outcomes.iter().map(|o| o.rewind_us).sum::<u64>() as f64
             / total_branches as f64
@@ -1394,7 +1462,8 @@ pub fn explore_cluster_spec(
     } else {
         0.0
     };
-    let first_failure = found.outcomes.iter().find(|o| !o.passed).cloned();
+    let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
+    let first_error = found.outcomes.iter().find(|o| o.error.is_some()).cloned();
 
     // A recording boots under one seed and schedule with faults from the
     // root on: a run like a branch of the root, not the branch itself, which
@@ -1434,7 +1503,7 @@ pub fn explore_cluster_spec(
         branches_per_sec,
         total_branches,
         passed,
-        failed: total_branches - passed,
+        failed: total_branches - passed - errors,
         features: found.features,
         slots: found.slots,
         corpus_size: found.corpus.len(),
@@ -1447,6 +1516,8 @@ pub fn explore_cluster_spec(
         avg_rewind_ms,
         first_failure_ms: first_failure.as_ref().map(|f| f.at_ms),
         first_failure,
+        errors,
+        first_error,
         recorded_run_id,
         growth: found.growth,
         corpus: found.corpus,
@@ -1528,6 +1599,7 @@ mod tests {
                 new_features: 0,
                 corpus_entry: None,
                 at_ms: 0,
+                error: None,
             },
             coverage: RunCoverage {
                 features: features.to_vec(),
@@ -1596,6 +1668,20 @@ mod tests {
             s.take(job, result(&[(feature(i as u16), 60)], 1_000));
         }
         assert_eq!(s.corpus.len(), 5);
+    }
+
+    /// A run Rewind failed to make is reported with its lineage and stops
+    /// nothing; the guest's own failure stops the search.
+    #[test]
+    fn an_errored_run_is_reported_and_the_search_goes_on() {
+        let cfg = config(ExploreMode::Flat);
+        let mut s = Search::new(&cfg, 0, 1);
+        let job = s.next_job().expect("a job");
+        let lineage = job.lineage.clone();
+        let out = s.take_error(job, "cluster scheduler made no progress".into());
+        assert_eq!(out.lineage, lineage);
+        assert!(!out.failed());
+        assert!(s.next_job().is_some());
     }
 
     /// The search stops at its run budget and at its first failure.

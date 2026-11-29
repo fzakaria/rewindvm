@@ -1177,6 +1177,19 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 println!("  lineage: {}", path.join(" -> "));
             }
         }
+        if let Some(ref err) = report.first_error {
+            let path: Vec<String> = err
+                .lineage
+                .iter()
+                .map(|s| format!("{:.1}ms:{}:{}", s.from_ns as f64 / 1_000_000.0, s.seed, s.schedule))
+                .collect();
+            println!(
+                "  {} run(s) Rewind failed to make; the first: {} (lineage {})",
+                report.errors,
+                err.error.as_deref().unwrap_or(""),
+                path.join(" -> ")
+            );
+        }
         if let Some(ref id) = report.recorded_run_id {
             println!("  recorded failing run: cluster {id}");
         }
