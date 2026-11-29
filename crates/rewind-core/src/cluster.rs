@@ -414,6 +414,7 @@ pub(crate) fn convert_v3_keyframe(
             reset_io_next: ln.reset_io_next,
             disk,
             pending_rx: ln.pending_rx,
+            coverage_carry: None,
         });
     }
     if wrote_pages

@@ -1359,6 +1359,7 @@ mod tests {
                     rng_state: 0,
                 }),
                 pending_rx: Vec::new(),
+                coverage_carry: None,
             }],
         };
         let exported = TestSavedSnap {

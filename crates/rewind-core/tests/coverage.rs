@@ -128,6 +128,7 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
             display_width: None,
             display_height: None,
             disk_mib: None,
+            disk_image: None,
             disk_mount: None,
             nested_kvm: false,
             files: Vec::new(),
