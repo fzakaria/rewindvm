@@ -1883,6 +1883,7 @@ class Cluster:
         all: bool = False,
         record_failure: bool = False,
         wall_timeout_ms: Optional[int] = None,
+        sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
     ) -> Dict[str, Any]:
         """Explores the cluster from a warm root over worker processes, as
         ``rewind cluster explore`` does.
@@ -1892,7 +1893,9 @@ class Cluster:
         coverage region) and forks them at virtual times along their runs;
         ``mode="flat"`` is a seed sweep of the root. ``branches`` caps the
         runs and ``time_budget_ms`` the wall time; ``sample_ms`` is how often
-        a guided run's coverage is read.
+        a guided run's coverage is read. ``sites_from`` names guest binaries
+        (host paths) built with the C or Rust SDK, whose probes no run reached
+        the report lists as ``unreached_probes``.
 
         Either pass ``spec_path`` pointing to a JSON cluster spec file, or call on a
         configured ``Cluster`` instance with nodes registered via :meth:`add_node`.
@@ -1961,6 +1964,8 @@ class Cluster:
             )
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
+        if sites_from:
+            params["sites_from"] = [os.fspath(p) for p in sites_from]
         resp = await self._grpc.invoke(
             lambda s: s.Explore(
                 cluster_pb2.ExploreRequest(params_json=json.dumps(params))

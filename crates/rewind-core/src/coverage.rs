@@ -141,6 +141,63 @@ pub fn slot_names(names: &BTreeMap<u64, String>) -> BTreeMap<u16, Vec<String>> {
     by_slot
 }
 
+/// The sites a program's C and Rust SDK calls name, read offline from its
+/// ELF's `rewind_sites` section: each record a kind byte
+/// ([`rewind_vmm::coverage::KIND_PROBE`] or `KIND_BUGGIFY`), the name, and a
+/// NUL. Every site the program has is there, the ones no run reached
+/// included; a program without SDK sites has none.
+pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
+    use anyhow::{Context, bail};
+    let u16_at = |off: usize| -> anyhow::Result<u16> {
+        Ok(u16::from_le_bytes(
+            elf.get(off..off + 2).context("truncated ELF")?.try_into()?,
+        ))
+    };
+    let u32_at = |off: usize| -> anyhow::Result<u32> {
+        Ok(u32::from_le_bytes(
+            elf.get(off..off + 4).context("truncated ELF")?.try_into()?,
+        ))
+    };
+    let u64_at = |off: usize| -> anyhow::Result<u64> {
+        Ok(u64::from_le_bytes(
+            elf.get(off..off + 8).context("truncated ELF")?.try_into()?,
+        ))
+    };
+    if elf.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
+        bail!("not a little-endian 64-bit ELF");
+    }
+    let shoff = u64_at(0x28)? as usize;
+    let shentsize = u16_at(0x3a)? as usize;
+    let shnum = u16_at(0x3c)? as usize;
+    let shstrndx = u16_at(0x3e)? as usize;
+    let section = |i: usize| -> anyhow::Result<(u32, usize, usize)> {
+        let at = shoff + i * shentsize;
+        Ok((u32_at(at)?, u64_at(at + 0x18)? as usize, u64_at(at + 0x20)? as usize))
+    };
+    let (_, strtab, strtab_len) = section(shstrndx)?;
+    let names = elf
+        .get(strtab..strtab + strtab_len)
+        .context("section names past the end of the ELF")?;
+    let mut sites = Vec::new();
+    for i in 0..shnum {
+        let (name_off, off, len) = section(i)?;
+        let name = names
+            .get(name_off as usize..)
+            .and_then(|n| n.split(|b| *b == 0).next())
+            .unwrap_or_default();
+        if name != b"rewind_sites" {
+            continue;
+        }
+        let data = elf.get(off..off + len).context("rewind_sites past the end of the ELF")?;
+        for record in data.split(|b| *b == 0).filter(|r| r.len() > 1) {
+            sites.push((record[0], String::from_utf8_lossy(&record[1..]).into_owned()));
+        }
+    }
+    sites.sort();
+    sites.dedup();
+    Ok(sites)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +248,41 @@ mod tests {
             features(1, &map),
             [f(1, 3, 200), f(1, (MAP_LEN - 1) as u16, 2)]
         );
+    }
+
+    /// An ELF with a `rewind_sites` section, as a linker lays one out: the
+    /// section names' table and the section, after the ELF header.
+    fn elf_with_sites(records: &[u8]) -> Vec<u8> {
+        let shstr = b"\0.shstrtab\0rewind_sites\0";
+        let data_off = 64usize;
+        let str_off = data_off + records.len();
+        let sh_off = (str_off + shstr.len()).next_multiple_of(8);
+        let mut elf = vec![0u8; sh_off + 3 * 64];
+        elf[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1]);
+        elf[0x28..0x30].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes());
+        elf[data_off..str_off].copy_from_slice(records);
+        elf[str_off..str_off + shstr.len()].copy_from_slice(shstr);
+        let mut header = |i: usize, name: u32, off: usize, len: usize| {
+            let at = sh_off + i * 64;
+            elf[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            elf[at + 0x18..at + 0x20].copy_from_slice(&(off as u64).to_le_bytes());
+            elf[at + 0x20..at + 0x28].copy_from_slice(&(len as u64).to_le_bytes());
+        };
+        header(1, 1, str_off, shstr.len());
+        header(2, 11, data_off, records.len());
+        elf
+    }
+
+    #[test]
+    fn sites_come_from_the_rewind_sites_section() {
+        let elf = elf_with_sites(b"\x01loop\0\x02slow-commit\0\x01loop\0");
+        assert_eq!(
+            sites_in_elf(&elf).expect("an ELF"),
+            [(1, "loop".to_string()), (2, "slow-commit".to_string())]
+        );
+        assert!(sites_in_elf(b"#!/bin/sh").is_err());
     }
 }

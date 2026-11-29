@@ -987,6 +987,8 @@ struct ExploreParams {
     #[serde(default)]
     record_failure: bool,
     wall_timeout_ms: Option<u64>,
+    #[serde(default)]
+    sites_from: Vec<PathBuf>,
 }
 
 fn node_start_to_spec(n: NodeStartParams) -> NodeSpecFile {
@@ -2097,6 +2099,7 @@ fn handle_worker_op(
                 run_all: params.all,
                 record_failure: params.record_failure,
                 wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
+                sites_from: params.sites_from,
             };
             let report = explore_cluster_spec(
                 &defaults.home,

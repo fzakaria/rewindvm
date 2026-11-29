@@ -1229,6 +1229,9 @@ pub struct ExploreSpecOptions {
     pub run_all: bool,
     pub record_failure: bool,
     pub wall_timeout: Option<Duration>,
+    /// Guest binaries (host paths) whose `rewind_sites` sections list every
+    /// probe they have, so the report can name the ones no run reached.
+    pub sites_from: Vec<PathBuf>,
 }
 
 /// Structured result returned by [`explore_cluster_spec`].
@@ -1250,6 +1253,8 @@ pub struct ExploreReport {
     pub corpus_size: usize,
     /// Every probe name a run reported reaching.
     pub probes: Vec<String>,
+    /// The probes the `sites_from` binaries have that no run reached.
+    pub unreached_probes: Vec<String>,
     pub sancov: RegionStats,
     pub avg_rewind_ms: f64,
     pub first_failure: Option<BranchOutcome>,
@@ -1343,6 +1348,19 @@ pub fn explore_cluster_spec(
         force_buggify: Vec::new(),
     };
 
+    let mut known_probes = BTreeSet::new();
+    for bin in &opts.sites_from {
+        let elf = std::fs::read(bin).with_context(|| format!("reading {}", bin.display()))?;
+        let sites = crate::coverage::sites_in_elf(&elf)
+            .with_context(|| format!("reading the sites of {}", bin.display()))?;
+        known_probes.extend(
+            sites
+                .into_iter()
+                .filter(|(kind, _)| *kind & rewind_vmm::coverage::KIND_PROBE != 0)
+                .map(|(_, name)| name),
+        );
+    }
+
     let workers = opts.jobs.max(1).min(opts.branches.max(1));
     let mut pool = ExplorePool::spawn(&base_cfg, root_until_ns, workers)?;
     let boot_ms = pool.avg_boot_ms();
@@ -1420,6 +1438,10 @@ pub fn explore_cluster_spec(
         features: found.features,
         slots: found.slots,
         corpus_size: found.corpus.len(),
+        unreached_probes: known_probes
+            .into_iter()
+            .filter(|p| !found.probes.contains(p))
+            .collect(),
         probes: found.probes,
         sancov: found.sancov,
         avg_rewind_ms,
