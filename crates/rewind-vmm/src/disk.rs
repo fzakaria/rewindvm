@@ -681,6 +681,17 @@ impl FreeSlotBitmap {
     }
 
     #[cfg(test)]
+    fn contains(&self, slot_bytes: u64) -> bool {
+        let idx = (slot_bytes / BLOCK_SIZE as u64) as usize;
+        let l1_idx = idx / FREE_LEAF_BITS;
+        let bit = idx % FREE_LEAF_BITS;
+        self.l1
+            .get(l1_idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|leaf| (leaf[bit / 64] & (1u64 << (bit % 64))) != 0)
+    }
+
+    #[cfg(test)]
     fn count(&self) -> usize {
         self.l1
             .iter()
@@ -1742,7 +1753,7 @@ impl VirtualDisk {
             done += take as u64;
         }
 
-        // All I/O succeeded — publish every staged committed/dirty update atomically.
+        // All I/O succeeded; publish every staged committed/dirty update atomically.
         for item in staged {
             if let Some(entry) = item.committed
                 && let BlockEntry::Slot(old) = self.committed.set(item.blk, entry)
@@ -1821,7 +1832,7 @@ impl VirtualDisk {
             prepared_partials.push((blk_idx, entry, dirty_slot));
         }
 
-        // Phase 2: all fallible I/O succeeded — commit atomically in memory.
+        // Phase 2: all fallible I/O succeeded; commit atomically in memory.
         let mut partial_iter = prepared_partials.into_iter().peekable();
         let dirty = Arc::try_unwrap(std::mem::take(&mut self.dirty))
             .unwrap_or_else(|a| (*a).clone());
@@ -2099,7 +2110,7 @@ impl VirtualDisk {
             done += take;
         }
 
-        // All I/O succeeded — publish every staged block atomically.
+        // All I/O succeeded; publish every staged block atomically.
         for item in staged {
             if let BlockEntry::Slot(old) = self.committed.set(item.blk_idx, item.committed) {
                 self.recycle_slot(old);
@@ -3597,5 +3608,351 @@ mod tests {
         assert_eq!(&out[510..514], &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(out[0], 0x11);
         assert_eq!(out[514], 0x11);
+    }
+
+    impl VirtualDisk {
+        /// Checks every structural and slot-conservation invariant of a live
+        /// [`VirtualDisk`]. Any leaked slot, double-allocated slot, out-of-range
+        /// block index, zero-mask dirty entry, or counter drift panics here.
+        fn assert_invariants(&self) {
+            assert_eq!(
+                self.log_len % BLOCK_SIZE as u64,
+                0,
+                "log_len {} is not block-aligned",
+                self.log_len
+            );
+            let max_blocks = self.capacity_bytes / BLOCK_SIZE as u64;
+            let mut live_slots = HashSet::<u64>::new();
+            let mut committed_count = 0u64;
+            for (blk_idx, entry) in self.committed.iter() {
+                assert!(
+                    blk_idx < max_blocks,
+                    "committed block {blk_idx} out of range (max {max_blocks})"
+                );
+                committed_count += 1;
+                if let BlockEntry::Slot(slot) = entry {
+                    assert_eq!(slot % BLOCK_SIZE as u64, 0, "committed slot {slot} unaligned");
+                    assert!(
+                        slot < self.log_len,
+                        "committed slot {slot} >= log_len {}",
+                        self.log_len
+                    );
+                    assert!(
+                        live_slots.insert(slot),
+                        "duplicate live backing slot {slot} in committed block {blk_idx}"
+                    );
+                    assert!(
+                        !self.free_bitmap.contains(slot),
+                        "committed slot {slot} is also marked free in free_bitmap"
+                    );
+                }
+            }
+            assert_eq!(
+                self.committed.mapped_count, committed_count,
+                "BlockMap::mapped_count drifted"
+            );
+
+            let mut dirty_sectors = 0u64;
+            for (&blk_idx, db) in self.dirty.iter() {
+                assert!(
+                    blk_idx < max_blocks,
+                    "dirty block {blk_idx} out of range (max {max_blocks})"
+                );
+                let (mask, slot_opt) = match *db {
+                    DirtyBlock::FullZero => (0xFFu8, None),
+                    DirtyBlock::Full { slot } => (0xFFu8, Some(slot)),
+                    DirtyBlock::Partial { slot, mask } => {
+                        assert_ne!(mask, 0, "dirty block {blk_idx} has zero sector mask");
+                        (mask, Some(slot))
+                    }
+                };
+                dirty_sectors += mask.count_ones() as u64;
+                if let Some(slot) = slot_opt {
+                    assert_eq!(slot % BLOCK_SIZE as u64, 0, "dirty slot {slot} unaligned");
+                    assert!(
+                        slot < self.log_len,
+                        "dirty slot {slot} >= log_len {}",
+                        self.log_len
+                    );
+                    assert!(
+                        live_slots.insert(slot),
+                        "duplicate live backing slot {slot} in dirty block {blk_idx}"
+                    );
+                    assert!(
+                        !self.free_bitmap.contains(slot),
+                        "dirty slot {slot} is also marked free in free_bitmap"
+                    );
+                }
+            }
+            assert_eq!(
+                self.dirty_sector_count, dirty_sectors,
+                "dirty_sector_count drifted"
+            );
+
+            assert!(
+                !self.free_bitmap.l1.last().is_some_and(Option::is_none),
+                "free_bitmap retains trailing empty L1 entries"
+            );
+            if let Some(max_free) = self.free_bitmap.max_slot_bytes() {
+                assert!(
+                    max_free < self.log_len,
+                    "free_bitmap contains slot {max_free} >= log_len {}",
+                    self.log_len
+                );
+            }
+            let total_slots = self.log_len / BLOCK_SIZE as u64;
+            let free_slots = self.free_bitmap.count() as u64;
+            assert_eq!(
+                live_slots.len() as u64 + free_slots,
+                total_slots,
+                "slot conservation violated: live={} + free={} != total={}",
+                live_slots.len(),
+                free_slots,
+                total_slots
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_disk_model_and_fault_injection_invariants() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 16 blocks = 64 KiB disk backed by a non-zero read-only base image so
+        // every read/write exercises fallthrough, zero-shadowing, partial merges,
+        // FUA, flush, power-loss, checkpoints, snapshots, corruption, EIO, and
+        // transfer files against a byte-exact reference model.
+        const NUM_BLOCKS: usize = 16;
+        const DISK_BYTES: usize = NUM_BLOCKS * BLOCK_SIZE;
+        const NUM_SECTORS: usize = DISK_BYTES / SECTOR_SIZE;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-disk-prop-{}",
+            NEXT_DISK_FILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let mut base_bytes = vec![0u8; DISK_BYTES];
+        for (i, b) in base_bytes.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 8)) as u8).wrapping_add(1);
+        }
+        fs::write(&base_path, &base_bytes).unwrap();
+
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: DISK_BYTES as u64,
+            base_image: Some(base_path.clone()),
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .unwrap();
+        let mut committed_model = base_bytes.clone();
+        let mut visible_model = base_bytes.clone();
+
+        struct SavedCp {
+            cp: DiskCheckpoint,
+            committed: Vec<u8>,
+            visible: Vec<u8>,
+        }
+        struct SavedSnap {
+            snap: DiskSnapshot,
+            committed: Vec<u8>,
+            visible: Vec<u8>,
+        }
+
+        let mut pages = MemPages::default();
+        let mut checkpoints: Vec<SavedCp> = Vec::new();
+        let mut snapshots: Vec<SavedSnap> = Vec::new();
+        let mut rng: u64 = 0x5EED_C0DE_1234_5678;
+
+        let check_state = |disk: &mut VirtualDisk, visible: &[u8], step: usize| {
+            disk.assert_invariants();
+            let mut got = vec![0u8; DISK_BYTES];
+            assert!(
+                disk.read_sectors(0, &mut got),
+                "step {step}: full disk read failed"
+            );
+            assert_eq!(got, visible, "step {step}: visible disk bytes diverged from model");
+        };
+
+        check_state(&mut disk, &visible_model, 0);
+
+        for step in 1..=350usize {
+            let op = splitmix64_next(&mut rng) % 100;
+            match op {
+                // Normal or FUA write (including all-zero writes & unaligned multi-sector writes).
+                0..=44 => {
+                    let start_sec = (splitmix64_next(&mut rng) as usize) % NUM_SECTORS;
+                    let max_len = (NUM_SECTORS - start_sec).min(12);
+                    let sec_len = ((splitmix64_next(&mut rng) as usize) % max_len) + 1;
+                    let fua = (splitmix64_next(&mut rng) & 1) == 1;
+                    let all_zero = splitmix64_next(&mut rng).is_multiple_of(5);
+                    let mut payload = vec![0u8; sec_len * SECTOR_SIZE];
+                    if !all_zero {
+                        let fill = ((splitmix64_next(&mut rng) & 0xFF) as u8).max(1);
+                        for (i, b) in payload.iter_mut().enumerate() {
+                            *b = fill.wrapping_add((i & 0x1F) as u8);
+                        }
+                    }
+                    let byte_off = start_sec * SECTOR_SIZE;
+                    assert!(disk.write_sectors(start_sec as u64, &payload, fua));
+                    visible_model[byte_off..byte_off + payload.len()].copy_from_slice(&payload);
+                    if fua {
+                        committed_model[byte_off..byte_off + payload.len()]
+                            .copy_from_slice(&payload);
+                    }
+                }
+                // Adversarial out-of-bounds write + fault-injected crash (partial flush & torn sector):
+                // OOB write must fail without mutating state; crash must preserve invariants and leave
+                // every sector as committed, visible, or a valid torn prefix+suffix.
+                45..=52 => {
+                    let fua = (splitmix64_next(&mut rng) & 1) == 1;
+                    assert!(
+                        !disk.write_sectors(disk.sectors() - 1, &[0xEEu8; SECTOR_SIZE * 2], fua),
+                        "step {step}: out-of-bounds write must fail"
+                    );
+                    check_state(&mut disk, &visible_model, step);
+
+                    let saved_faults = disk.faults();
+                    disk.set_faults(DiskFaultConfig {
+                        seed: step as u64,
+                        partial_flush_on_crash_ppm: 500_000,
+                        torn_write_on_crash_ppm: 300_000,
+                        ..Default::default()
+                    });
+                    disk.on_power_loss();
+                    disk.set_faults(saved_faults);
+                    disk.assert_invariants();
+
+                    let mut after = vec![0u8; DISK_BYTES];
+                    assert!(disk.read_sectors(0, &mut after));
+                    for sec in 0..NUM_SECTORS {
+                        let s = sec * SECTOR_SIZE;
+                        let e = s + SECTOR_SIZE;
+                        let got_sec = &after[s..e];
+                        let old_c = &committed_model[s..e];
+                        let old_v = &visible_model[s..e];
+                        if got_sec != old_c && got_sec != old_v {
+                            // Must be a valid torn sector: prefix from visible, suffix from committed.
+                            let split = got_sec
+                                .iter()
+                                .zip(old_v.iter())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            assert_eq!(
+                                &got_sec[split..],
+                                &old_c[split..],
+                                "step {step} sector {sec}: post-crash bytes are neither committed, visible, nor a valid torn sector"
+                            );
+                        }
+                    }
+                    committed_model.copy_from_slice(&after);
+                    visible_model.copy_from_slice(&after);
+                }
+                // Flush volatile cache to durable storage.
+                53..=62 => {
+                    disk.flush().unwrap();
+                    committed_model.copy_from_slice(&visible_model);
+                }
+                // Clean power loss: visible reverts exactly to committed.
+                63..=70 => {
+                    disk.on_power_loss();
+                    visible_model.copy_from_slice(&committed_model);
+                }
+                // Checkpoint (retain up to 6 live checkpoints, dropping randomly to stress pins).
+                71..=78 => {
+                    if checkpoints.len() >= 6 {
+                        let drop_idx = (splitmix64_next(&mut rng) as usize) % checkpoints.len();
+                        checkpoints.remove(drop_idx);
+                    }
+                    let cp = disk.checkpoint();
+                    checkpoints.push(SavedCp {
+                        cp,
+                        committed: committed_model.clone(),
+                        visible: visible_model.clone(),
+                    });
+                }
+                // Rewind to a random live checkpoint.
+                79..=84 if !checkpoints.is_empty() => {
+                    let idx = (splitmix64_next(&mut rng) as usize) % checkpoints.len();
+                    disk.rewind(&checkpoints[idx].cp);
+                    committed_model.copy_from_slice(&checkpoints[idx].committed);
+                    visible_model.copy_from_slice(&checkpoints[idx].visible);
+                }
+                // Snapshot + restore (plus occasional missing-page rollback check).
+                85..=90 => {
+                    let snap = disk.snapshot_to_pages(&mut pages).unwrap();
+                    if snapshots.len() >= 4 {
+                        snapshots.remove(0);
+                    }
+                    snapshots.push(SavedSnap {
+                        snap,
+                        committed: committed_model.clone(),
+                        visible: visible_model.clone(),
+                    });
+                    if !snapshots.is_empty() && (splitmix64_next(&mut rng) & 1) == 0 {
+                        let idx = (splitmix64_next(&mut rng) as usize) % snapshots.len();
+                        // First verify a missing-page snapshot fails atomically without altering live state.
+                        let mut broken = snapshots[idx].snap.clone();
+                        broken.committed_hashes.push((0, [0x99u8; 32]));
+                        assert!(
+                            disk.restore_from_pages(&broken, &pages).is_err(),
+                            "step {step}: missing page must fail restore"
+                        );
+                        check_state(&mut disk, &visible_model, step);
+
+                        // Then restore the valid snapshot.
+                        disk.restore_from_pages(&snapshots[idx].snap, &pages)
+                            .unwrap();
+                        committed_model.copy_from_slice(&snapshots[idx].committed);
+                        visible_model.copy_from_slice(&snapshots[idx].visible);
+                    }
+                }
+                // Silent corruption across arbitrary byte ranges (updates both committed and dirty).
+                91..=94 => {
+                    let off = (splitmix64_next(&mut rng) as usize) % (DISK_BYTES - 16);
+                    let len = ((splitmix64_next(&mut rng) as usize) % 16) + 1;
+                    let bytes: Vec<u8> = (0..len)
+                        .map(|i| ((step + i) as u8).wrapping_mul(17).max(1))
+                        .collect();
+                    assert!(disk.corrupt_bytes(off as u64, &bytes));
+                    committed_model[off..off + len].copy_from_slice(&bytes);
+                    visible_model[off..off + len].copy_from_slice(&bytes);
+                }
+                // Export + import transfer file: verify 0600 mode, immediate unlink, zero bloat, exact state.
+                _ => {
+                    let xfer = dir.join(format!("prop-xfer-{step}.bin"));
+                    disk.export_transfer_file(&xfer).unwrap();
+                    let mode = fs::metadata(&xfer).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600, "step {step}: transfer file mode must be 0600");
+                    let mut imported =
+                        VirtualDisk::import_transfer_file(&xfer, Some(&dir)).unwrap();
+                    assert!(
+                        !xfer.exists(),
+                        "step {step}: import_transfer_file must unlink transfer file"
+                    );
+                    imported.assert_invariants();
+                    // Verify visible bytes before power loss AND committed bytes after power loss.
+                    let mut got_vis = vec![0u8; DISK_BYTES];
+                    assert!(imported.read_sectors(0, &mut got_vis));
+                    assert_eq!(got_vis, visible_model, "step {step}: transfer visible mismatch");
+                    imported.on_power_loss();
+                    imported.assert_invariants();
+                    let mut got_com = vec![0u8; DISK_BYTES];
+                    assert!(imported.read_sectors(0, &mut got_com));
+                    assert_eq!(
+                        got_com, committed_model,
+                        "step {step}: transfer committed mismatch"
+                    );
+                }
+            }
+            check_state(&mut disk, &visible_model, step);
+        }
+
+        // Finally drop all checkpoints, flush, and confirm invariants hold.
+        checkpoints.clear();
+        disk.flush().unwrap();
+        committed_model.copy_from_slice(&visible_model);
+        check_state(&mut disk, &visible_model, 999);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

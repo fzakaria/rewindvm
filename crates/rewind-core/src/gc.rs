@@ -663,21 +663,6 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// Minimal subset of `cluster.json` needed by GC to discover image paths
-/// (`spec.image` and `disk_image`) without breaking across manifest schema changes.
-#[derive(Deserialize)]
-struct ClusterManifestImages {
-    nodes: Vec<ClusterNodeImages>,
-}
-
-#[derive(Deserialize)]
-struct ClusterNodeImages {
-    #[serde(default)]
-    spec: Option<UsesSpec>,
-    #[serde(default)]
-    disk_image: Option<PathBuf>,
-}
-
 fn cluster_named_images(dir: &Path) -> Result<Vec<PathBuf>> {
     let nodes_dir = dir.join(rewind_trace::cluster::CLUSTER_NODES_DIR);
     let mut images = Vec::new();
@@ -698,21 +683,14 @@ fn cluster_named_images(dir: &Path) -> Result<Vec<PathBuf>> {
     let manifest_path = dir.join(rewind_trace::cluster::CLUSTER_MANIFEST);
     match fs::read(&manifest_path) {
         Ok(bytes) => {
-            let manifest: ClusterManifestImages =
-                serde_json::from_slice(&bytes).with_context(|| {
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(&bytes).with_context(|| {
                     format!(
                         "{} does not say which images the cluster uses; remove the cluster or the file",
                         manifest_path.display()
                     )
-                })?;
-            for node in manifest.nodes {
-                if let Some(img) = node.spec.and_then(|s| s.image) {
-                    images.push(img);
-                }
-                if let Some(disk_img) = node.disk_image {
-                    images.push(disk_img);
-                }
-            }
+                })?,
+            );
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -1236,7 +1214,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         let exported_snap = home.root().join("exported snapshot ");
-        #[derive(serde::Serialize)]
+        #[derive(Clone, serde::Serialize)]
         struct TestSavedSnap {
             manifest_json: String,
             keyframes: Vec<ClusterKeyframe>,
@@ -1344,24 +1322,31 @@ mod tests {
         );
         fs::write(&ckf_path, &orig_ckf).unwrap();
 
-        // Damaging embedded manifest_json inside an exported snapshot must fail closed (#859).
-        let mut bad_manifest_snap = exported;
-        bad_manifest_snap.manifest_json = "{not-json".into();
-        let mut bad_snap_bytes = b"rwcsnap\0".to_vec();
-        bad_snap_bytes.extend_from_slice(&4u32.to_le_bytes());
-        bad_snap_bytes.extend_from_slice(&bincode::serialize(&bad_manifest_snap).unwrap());
-        fs::write(&exported_snap, &bad_snap_bytes).unwrap();
-        assert!(
-            collect(&home, Act::DryRun).is_err(),
-            "GC must fail closed when an exported snapshot has invalid manifest_json"
-        );
+        // Damaging embedded manifest_json inside an exported snapshot (either
+        // invalid JSON or missing required `nodes`) must fail closed (#859, #1012).
+        for bad_json in ["{not-json", "{}"] {
+            let mut bad_manifest_snap = exported.clone();
+            bad_manifest_snap.manifest_json = bad_json.into();
+            let mut bad_snap_bytes = b"rwcsnap\0".to_vec();
+            bad_snap_bytes.extend_from_slice(&4u32.to_le_bytes());
+            bad_snap_bytes.extend_from_slice(&bincode::serialize(&bad_manifest_snap).unwrap());
+            fs::write(&exported_snap, &bad_snap_bytes).unwrap();
+            assert!(
+                collect(&home, Act::DryRun).is_err(),
+                "GC must fail closed when an exported snapshot has manifest_json={bad_json}"
+            );
+        }
         fs::write(&exported_snap, &snap_bytes).unwrap();
 
-        // Interrupted dead-PID disk transfer file and root-marker temp file
+        // Interrupted dead-PID disk transfer/spill files and root-marker temp file
         // must be swept by GC (#1013, #1020).
         fs::create_dir_all(home.disks()).unwrap();
         let stale_xfer = home.disks().join(format!("rewind-xfer-{NO_PROCESS}-0.bin"));
+        let stale_disk = home.disks().join(format!("rewind-disk-{NO_PROCESS}-0.bin"));
+        let stale_base = home.disks().join(format!("rewind-base-{NO_PROCESS}-0.bin"));
         fs::write(&stale_xfer, vec![0xAAu8; 128]).unwrap();
+        fs::write(&stale_disk, vec![0xBBu8; 128]).unwrap();
+        fs::write(&stale_base, vec![0xCCu8; 128]).unwrap();
         let stale_root_tmp = home
             .snapshot_roots()
             .join(format!(".tmp-{NO_PROCESS}-0"));
@@ -1372,7 +1357,7 @@ mod tests {
         // - hashes[2] (unreferenced) GOES
         // - disk_base.erofs and kf_only_base.erofs STAY, unused.erofs GOES
         // - root_file STAYS (even though filename ends in a space!)
-        // - stale_xfer and stale_root_tmp GO
+        // - stale_xfer, stale_disk, stale_base, and stale_root_tmp GO
         let collected = settled(&home, Act::Remove);
         assert_eq!(collected.unreadable_keyframes, 0);
         assert_eq!(collected.pages.pages, 1);
@@ -1381,6 +1366,8 @@ mod tests {
         assert!(!unused_img.exists());
         assert!(root_file.exists());
         assert!(!stale_xfer.exists());
+        assert!(!stale_disk.exists());
+        assert!(!stale_base.exists());
         assert!(!stale_root_tmp.exists());
         {
             let store = Store::open(&home.store()).unwrap();

@@ -1,6 +1,6 @@
 //! Interactive, reactive multi-node cluster controller (`ClusterSession`).
 //!
-//! Drives a live deterministic multi-VM [`Cluster`] imperatively — advancing
+//! Drives a live deterministic multi-VM [`Cluster`] imperatively: advancing
 //! virtual time, waiting for guest output/console/marks, mutating partitions
 //! and links, crashing/restarting nodes, inspecting live guest files without
 //! perturbing determinism, and branching timelines via named snapshots.
@@ -634,78 +634,25 @@ pub(crate) fn decode_saved_snapshot_live_assets(
     );
     let mut hashes = Vec::new();
     let mut images = Vec::new();
-    let collect_manifest_images = |manifest_json: &str, out: &mut Vec<PathBuf>| -> Result<()> {
-        #[derive(serde::Deserialize)]
-        struct MinSpec {
-            #[serde(default)]
-            image: Option<PathBuf>,
-        }
-        #[derive(serde::Deserialize)]
-        struct MinNode {
-            #[serde(default)]
-            spec: Option<MinSpec>,
-            #[serde(default)]
-            disk_image: Option<PathBuf>,
-        }
-        #[derive(serde::Deserialize)]
-        struct MinManifest {
-            nodes: Vec<MinNode>,
-        }
-        let manifest: MinManifest = serde_json::from_str(manifest_json)
-            .context("decoding embedded manifest_json in saved cluster snapshot")?;
-        for node in manifest.nodes {
-            if let Some(img) = node.spec.and_then(|s| s.image) {
-                out.push(img);
-            }
-            if let Some(disk_img) = node.disk_image {
-                out.push(disk_img);
-            }
-        }
-        Ok(())
-    };
     match version {
         SAVED_SNAP_VERSION => {
             let snap: SavedClusterSnapshot = bincode::deserialize(&bytes[hdr..])?;
-            collect_manifest_images(&snap.manifest_json, &mut images)?;
-            for ckf in snap.keyframes {
-                for node in ckf.nodes {
-                    if let Some(kf) = node.keyframe {
-                        hashes.extend(
-                            kf.pages
-                                .into_iter()
-                                .map(|(_, h)| h)
-                                .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
-                        );
-                    }
-                    if let Some(disk) = node.disk {
-                        if let Some(base) = &disk.base_image {
-                            images.push(base.clone());
-                        }
-                        hashes.extend(disk.referenced_hashes());
-                    }
-                }
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
+                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
+            );
+            for ckf in &snap.keyframes {
+                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images);
             }
         }
         SAVED_SNAP_VERSION_V3 => {
-            #[derive(serde::Deserialize)]
-            struct LegacyPrefixV3 {
-                manifest_json: String,
-                keyframes: Vec<crate::cluster::LegacyClusterKeyframeV3>,
-            }
-            let mut cursor = &bytes[hdr..];
-            let prefix: LegacyPrefixV3 = bincode::deserialize_from(&mut cursor)?;
-            collect_manifest_images(&prefix.manifest_json, &mut images)?;
-            for ckf in prefix.keyframes {
-                for node in ckf.nodes {
-                    if let Some(kf) = node.keyframe {
-                        hashes.extend(
-                            kf.pages
-                                .into_iter()
-                                .map(|(_, h)| h)
-                                .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
-                        );
-                    }
-                }
+            let legacy: LegacySavedClusterSnapshotV3 = bincode::deserialize(&bytes[hdr..])?;
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(legacy.manifest_json.as_bytes())
+                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
+            );
+            for ckf in &legacy.keyframes {
+                crate::cluster::collect_v3_keyframe_live_assets(ckf, &mut hashes);
             }
         }
         other => {

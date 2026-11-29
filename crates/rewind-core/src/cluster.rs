@@ -342,10 +342,87 @@ pub(crate) fn convert_v3_keyframe(
     })
 }
 
+/// Single authoritative extractor for image paths (`spec.image` and
+/// `disk_image`) named by a cluster manifest JSON blob (recorded `cluster.json`
+/// or embedded inside an exported snapshot). Fails closed if `nodes` is missing
+/// or the JSON is malformed.
+pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct MinSpec {
+        #[serde(default)]
+        image: Option<PathBuf>,
+    }
+    #[derive(serde::Deserialize)]
+    struct MinNode {
+        #[serde(default)]
+        spec: Option<MinSpec>,
+        #[serde(default)]
+        disk_image: Option<PathBuf>,
+    }
+    #[derive(serde::Deserialize)]
+    struct MinManifest {
+        nodes: Vec<MinNode>,
+    }
+    let manifest: MinManifest = serde_json::from_slice(bytes)?;
+    let mut images = Vec::new();
+    for node in manifest.nodes {
+        if let Some(img) = node.spec.and_then(|s| s.image) {
+            images.push(img);
+        }
+        if let Some(disk_img) = node.disk_image {
+            images.push(disk_img);
+        }
+    }
+    Ok(images)
+}
+
+/// Collects every non-zero content-addressed page hash (guest RAM and disk
+/// blocks) and `disk.base_image` path referenced by a v4 [`ClusterKeyframe`].
+pub(crate) fn collect_keyframe_live_assets(
+    ckf: &ClusterKeyframe,
+    hashes: &mut Vec<[u8; 32]>,
+    images: &mut Vec<PathBuf>,
+) {
+    for node in &ckf.nodes {
+        if let Some(kf) = &node.keyframe {
+            hashes.extend(
+                kf.pages
+                    .iter()
+                    .map(|&(_, h)| h)
+                    .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
+            );
+        }
+        if let Some(disk) = &node.disk {
+            if let Some(base) = &disk.base_image {
+                images.push(base.clone());
+            }
+            hashes.extend(disk.referenced_hashes());
+        }
+    }
+}
+
+/// Collects every non-zero guest RAM page hash referenced by a legacy v3
+/// [`LegacyClusterKeyframeV3`] (v3 disk blocks were stored inline).
+pub(crate) fn collect_v3_keyframe_live_assets(
+    ckf: &LegacyClusterKeyframeV3,
+    hashes: &mut Vec<[u8; 32]>,
+) {
+    for node in &ckf.nodes {
+        if let Some(kf) = &node.keyframe {
+            hashes.extend(
+                kf.pages
+                    .iter()
+                    .map(|&(_, h)| h)
+                    .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
+            );
+        }
+    }
+}
+
 /// Extracts every non-zero content-addressed page hash (guest RAM and disk
-/// blocks) AND every `disk.base_image` path referenced by a `.ckf` file,
+/// blocks) and every `disk.base_image` path referenced by a `.ckf` file,
 /// supporting both v4 and legacy v3 keyframes so `rewind gc` never sweeps pages
-/// or base images belonging to recorded clusters (#1012).
+/// or base images belonging to recorded clusters.
 pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
     let header_len = CKF_MAGIC.len() + 4;
     if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
@@ -361,35 +438,11 @@ pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>
     match version {
         CKF_VERSION => {
             let ckf: ClusterKeyframe = bincode::deserialize(&bytes[header_len..])?;
-            for node in ckf.nodes {
-                if let Some(kf) = node.keyframe {
-                    hashes.extend(
-                        kf.pages
-                            .into_iter()
-                            .map(|(_, h)| h)
-                            .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
-                    );
-                }
-                if let Some(disk) = node.disk {
-                    if let Some(base) = &disk.base_image {
-                        images.push(base.clone());
-                    }
-                    hashes.extend(disk.referenced_hashes());
-                }
-            }
+            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images);
         }
         CKF_VERSION_V3 => {
             let ckf: LegacyClusterKeyframeV3 = bincode::deserialize(&bytes[header_len..])?;
-            for node in ckf.nodes {
-                if let Some(kf) = node.keyframe {
-                    hashes.extend(
-                        kf.pages
-                            .into_iter()
-                            .map(|(_, h)| h)
-                            .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
-                    );
-                }
-            }
+            collect_v3_keyframe_live_assets(&ckf, &mut hashes);
         }
         other => {
             bail!("cluster keyframe version {other} is not supported (expected {CKF_VERSION})");

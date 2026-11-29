@@ -5092,7 +5092,7 @@ impl Cluster {
                     all_tx.push((tx_cns, idx, seq, frame));
                 }
 
-                // Drain queued RX frames for EVERY node that ran — including
+                // Drain queued RX frames for EVERY node that ran, including
                 // nodes that freed ring slots and went idle in the same slice.
                 self.drain_pending_rx(idx, &mut net_events)?;
 
