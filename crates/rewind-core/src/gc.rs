@@ -252,12 +252,26 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
         }
     }
     for snap_path in live_snapshot_root_paths(home)? {
-        if let Ok(bytes) = fs::read(&snap_path)
-            && let Ok((_, images)) =
-                crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
-        {
-            named.extend(images);
-        }
+        let bytes = match fs::read(&snap_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                        snap_path.display()
+                    )
+                });
+            }
+        };
+        let (_, images) = crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
+            .with_context(|| {
+                format!(
+                    "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
+                    snap_path.display()
+                )
+            })?;
+        named.extend(images);
     }
     let used: HashSet<(u64, u64)> = named
         .iter()
@@ -373,22 +387,42 @@ fn leftovers(home: &Home) -> Result<Vec<Leftover>> {
     }
 
     // Stale exported snapshot root markers whose target file was deleted.
-    if let Ok(entries) = fs::read_dir(home.snapshot_roots()) {
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let target_exists = fs::read_to_string(&path)
-                .ok()
-                .map(|s| PathBuf::from(s.trim()))
-                .is_some_and(|p| p.is_file());
-            if !target_exists {
-                let bytes = entry.metadata()?.len();
-                found.push(Leftover { path, bytes });
+    // Any non-NotFound error (such as EACCES on a live snapshot's parent dir)
+    // fails closed so GC never deletes an active root marker.
+    match fs::read_dir(home.snapshot_roots()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let target = read_snapshot_root_target(&path)?;
+                match fs::metadata(&target) {
+                    Ok(meta) if meta.is_file() => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let bytes = entry.metadata()?.len();
+                        found.push(Leftover { path, bytes });
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "checking registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                                target.display()
+                            )
+                        });
+                    }
+                    Ok(_) => {
+                        anyhow::bail!(
+                            "registered cluster snapshot path {} is not a regular file",
+                            target.display()
+                        );
+                    }
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("reading exported snapshot roots"),
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
@@ -489,17 +523,39 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
         }
     }
     for snap_path in live_snapshot_root_paths(home)? {
-        let Ok(bytes) = fs::read(&snap_path) else {
-            continue;
+        let bytes = match fs::read(&snap_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                        snap_path.display()
+                    )
+                });
+            }
         };
-        let Ok((hashes, _)) = crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
-        else {
-            unreadable += 1;
-            continue;
-        };
+        let (hashes, _) = crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
+            .with_context(|| {
+                format!(
+                    "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
+                    snap_path.display()
+                )
+            })?;
         live.extend(hashes);
     }
     Ok((live, unreadable))
+}
+
+fn read_snapshot_root_target(marker: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(marker)
+        .with_context(|| format!("reading snapshot root marker {}", marker.display()))?;
+    if bytes.is_empty() {
+        anyhow::bail!("snapshot root marker {} is empty", marker.display());
+    }
+    Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
 fn live_snapshot_root_paths(home: &Home) -> Result<Vec<PathBuf>> {
@@ -514,13 +570,23 @@ fn live_snapshot_root_paths(home: &Home) -> Result<Vec<PathBuf>> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(entry.path()) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    paths.push(p);
-                }
+        let target = read_snapshot_root_target(&entry.path())?;
+        match fs::metadata(&target) {
+            Ok(meta) if meta.is_file() => paths.push(target),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "checking registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                        target.display()
+                    )
+                });
+            }
+            Ok(_) => {
+                anyhow::bail!(
+                    "registered cluster snapshot path {} is not a regular file",
+                    target.display()
+                );
             }
         }
     }
@@ -1080,9 +1146,12 @@ mod tests {
         v3_bytes.extend_from_slice(&bincode::serialize(&v3_ckf).unwrap());
         fs::write(ckf_dir.join("0000000000000010.ckf"), v3_bytes).unwrap();
 
-        // Create an exported v4 cluster snapshot referencing disk page `hashes[1]`
-        // and register it under `home.snapshot_roots()`.
-        let exported_snap = home.root().join("exported.snap");
+        // Create an exported v4 cluster snapshot with a trailing space in its
+        // filename (verifying #854 exact path bytes without trimming) referencing
+        // disk page `hashes[1]`, and register it under `home.snapshot_roots()`.
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let exported_snap = home.root().join("exported snapshot ");
         #[derive(serde::Serialize)]
         struct TestSavedSnap {
             manifest_json: String,
@@ -1156,13 +1225,22 @@ mod tests {
         fs::write(&exported_snap, snap_bytes).unwrap();
         let root_file = home.snapshot_roots().join("exported.root");
         fs::create_dir_all(home.snapshot_roots()).unwrap();
-        fs::write(&root_file, exported_snap.to_string_lossy().as_bytes()).unwrap();
+        fs::write(&root_file, exported_snap.as_os_str().as_bytes()).unwrap();
+
+        // Removing read permission on a live exported snapshot must make GC
+        // fail closed instead of sweeping its pages (#853).
+        fs::set_permissions(&exported_snap, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when a live exported snapshot is unreadable"
+        );
+        fs::set_permissions(&exported_snap, fs::Permissions::from_mode(0o644)).unwrap();
 
         // First GC pass:
         // - hashes[0] (v3 ckf) and hashes[1] (exported snap disk block) STAY
         // - hashes[2] (unreferenced) GOES
         // - disk_base.erofs STAYS, unused.erofs GOES
-        // - root_file STAYS
+        // - root_file STAYS (even though filename ends in a space!)
         let collected = settled(&home, Act::Remove);
         assert_eq!(collected.unreadable_keyframes, 0);
         assert_eq!(collected.pages.pages, 1);

@@ -206,6 +206,7 @@ impl Machine {
                 disk: crate::disk::VirtualDisk::from_config(
                     config.disk_mib,
                     config.disk_image.as_deref(),
+                    config.disk_image_hash,
                     config.disk_dir.as_deref(),
                 )?
                 .map(|d| Arc::new(std::sync::Mutex::new(d))),
@@ -1147,6 +1148,7 @@ mod tests {
             fb: None,
             disk_mib: None,
             disk_image: None,
+            disk_image_hash: None,
             disk_dir: None,
             nested_kvm: false,
         }

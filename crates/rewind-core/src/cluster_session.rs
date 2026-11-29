@@ -2151,17 +2151,15 @@ impl ClusterSession {
         let encoded = encode_saved_snapshot(&saved)?;
         crate::image::write_atomic(path, &encoded)?;
         // Register the exported snapshot as a GC root in `home.snapshot_roots()`
-        // so `rewind gc` preserves its RAM and disk pages until the snapshot
-        // file is removed by the caller.
+        // using the exact raw OsStr path bytes (no lossy conversion or trimming)
+        // so `rewind gc` preserves its RAM and disk pages until the file is removed.
+        use std::os::unix::ffi::OsStrExt;
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let roots_dir = self.home.snapshot_roots();
         fs::create_dir_all(&roots_dir)?;
-        let canonical_str = canonical.to_string_lossy();
-        let root_file = roots_dir.join(format!(
-            "{}.root",
-            blake3::hash(canonical_str.as_bytes()).to_hex()
-        ));
-        crate::image::write_atomic(&root_file, canonical_str.as_bytes())?;
+        let path_bytes = canonical.as_os_str().as_bytes();
+        let root_file = roots_dir.join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
+        crate::image::write_atomic(&root_file, path_bytes)?;
         Ok((label, snap.cluster_ns, snap.cluster_step))
     }
 

@@ -23,13 +23,13 @@
 //!   via [`crate::snapshot::Pages`] (streamed in 1 MiB batches) instead of
 //!   embedding raw disk bytes inline.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ const ENTRY_ZERO: u64 = u64::MAX;
 const SNAPSHOT_BATCH_BLOCKS: usize = 256;
 
 static NEXT_DISK_FILE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DISK_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Deterministic disk fault injection profile for a [`VirtualDisk`].
 ///
@@ -115,6 +116,10 @@ pub struct DiskOptions {
     pub capacity_bytes: u64,
     /// Optional read-only raw base image file; unmodified blocks fall through to it.
     pub base_image: Option<PathBuf>,
+    /// Optional expected BLAKE3 digest of `base_image`, verified against the
+    /// exact file descriptor attached to the guest so atomic renames or
+    /// in-place mutations fail loudly instead of silently serving different bytes.
+    pub expected_base_hash: Option<[u8; 32]>,
     /// Optional host directory for the unlinked CoW backing file (defaults to
     /// `REWIND_DISK_DIR`, `$REWIND_HOME/tmp/disks`, or `$XDG_DATA_HOME/rewind/tmp/disks`).
     pub spill_dir: Option<PathBuf>,
@@ -320,16 +325,45 @@ impl DirtyBlock {
     }
 }
 
-type FileHashCacheKey = (PathBuf, u64, u64, u64, i64, i64);
+type FileHashCacheKey = (u64, u64, u64, i64, i64, i64, i64);
+
+/// Minimum age of a file's inode `ctime` before its BLAKE3 digest is eligible
+/// for in-process stat-caching (racy-clean guard against same-tick rewrites).
+const HASH_CACHE_RACY_GUARD: Duration = Duration::from_millis(100);
 
 fn file_hash_cache() -> &'static Mutex<HashMap<FileHashCacheKey, [u8; 32]>> {
     static CACHE: OnceLock<Mutex<HashMap<FileHashCacheKey, [u8; 32]>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn file_hash_key(meta: &fs::Metadata) -> FileHashCacheKey {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+fn ctime_is_cache_safe(meta: &fs::Metadata) -> bool {
+    let ctime_sec = meta.ctime();
+    let ctime_nsec = meta.ctime_nsec();
+    if ctime_sec < 0 || ctime_nsec < 0 {
+        return false;
+    }
+    let ctime = UNIX_EPOCH + Duration::new(ctime_sec as u64, ctime_nsec as u32);
+    SystemTime::now()
+        .duration_since(ctime)
+        .is_ok_and(|age| age >= HASH_CACHE_RACY_GUARD)
+}
+
 /// Computes the streaming BLAKE3 content hash of `path`, cached in-process by
-/// `(canonical_path, dev, ino, len, mtime_sec, mtime_nsec)` so repeated opens
-/// of an unchanged multi-GiB base image pay zero re-hash cost.
+/// `(dev, ino, len, mtime, ctime)` with a racy-clean `ctime` age guard so
+/// repeated opens of an unchanged multi-GiB base image pay zero re-hash cost
+/// while in-place rewrites (even with preserved `mtime`) are always detected.
 pub fn hash_file_cached(path: &Path) -> Result<[u8; 32]> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let file = File::open(&canonical)
@@ -337,38 +371,40 @@ pub fn hash_file_cached(path: &Path) -> Result<[u8; 32]> {
     hash_open_file_cached(&canonical, &file)
 }
 
-fn hash_open_file_cached(canonical: &Path, file: &File) -> Result<[u8; 32]> {
-    let meta = file
+/// Hashes the exact open file descriptor `file` via positional `pread`
+/// (`FileExt::read_at`), never reopening the pathname so atomic renames cannot
+/// cause the verified digest to differ from the descriptor attached to the guest.
+fn hash_open_file_cached(display_path: &Path, file: &File) -> Result<[u8; 32]> {
+    let meta_before = file
         .metadata()
-        .with_context(|| format!("stat disk base image {}", canonical.display()))?;
-    let key: FileHashCacheKey = (
-        canonical.to_path_buf(),
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-    );
-    if let Ok(cache) = file_hash_cache().lock()
+        .with_context(|| format!("stat disk base image {}", display_path.display()))?;
+    let key = file_hash_key(&meta_before);
+    let cache_safe_before = ctime_is_cache_safe(&meta_before);
+    if cache_safe_before
+        && let Ok(cache) = file_hash_cache().lock()
         && let Some(&h) = cache.get(&key)
     {
         return Ok(h);
     }
-    let mut reader = File::open(canonical)
-        .with_context(|| format!("opening disk base image {} for hashing", canonical.display()))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
+    let mut off = 0u64;
     loop {
-        let n = reader
-            .read(&mut buf)
-            .with_context(|| format!("hashing disk base image {}", canonical.display()))?;
+        let n = file
+            .read_at(&mut buf, off)
+            .with_context(|| format!("hashing disk base image {}", display_path.display()))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        off = off.saturating_add(n as u64);
     }
     let hash = *hasher.finalize().as_bytes();
-    if let Ok(mut cache) = file_hash_cache().lock() {
+    if let Ok(meta_after) = file.metadata()
+        && file_hash_key(&meta_after) == key
+        && ctime_is_cache_safe(&meta_after)
+        && let Ok(mut cache) = file_hash_cache().lock()
+    {
         cache.insert(key, hash);
     }
     Ok(hash)
@@ -383,15 +419,25 @@ struct BaseDisk {
 }
 
 impl BaseDisk {
-    fn open(path: &Path) -> Result<Arc<Self>> {
+    fn open(path: &Path, expected_hash: Option<[u8; 32]>) -> Result<Arc<Self>> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let file = File::open(&canonical)
             .with_context(|| format!("opening read-only disk base image {}", canonical.display()))?;
+        let hash = hash_open_file_cached(&canonical, &file)?;
+        if let Some(expected) = expected_hash
+            && hash != expected
+        {
+            bail!(
+                "base disk image {} changed on disk (content hash mismatch; expected {}, got {})",
+                canonical.display(),
+                blake3::Hash::from(expected).to_hex(),
+                blake3::Hash::from(hash).to_hex()
+            );
+        }
         let len = file
             .metadata()
             .with_context(|| format!("stat disk base image {}", canonical.display()))?
             .len();
-        let hash = hash_open_file_cached(&canonical, &file)?;
         Ok(Arc::new(Self {
             path: canonical,
             file,
@@ -424,14 +470,16 @@ impl BaseDisk {
 /// a [`VirtualDisk`] and all [`DiskCheckpoint`]s taken against that generation.
 #[derive(Debug)]
 struct BackingFile {
+    owner_id: u64,
     file: File,
     pins: Mutex<Vec<Weak<u64>>>,
 }
 
 impl BackingFile {
-    fn create(explicit_dir: Option<&Path>) -> Result<Arc<Self>> {
+    fn create(owner_id: u64, explicit_dir: Option<&Path>) -> Result<Arc<Self>> {
         let file = create_unlinked_backing_file(explicit_dir)?;
         Ok(Arc::new(Self {
+            owner_id,
             file,
             pins: Mutex::new(Vec::new()),
         }))
@@ -474,7 +522,26 @@ pub struct DiskCheckpoint {
     dirty: BTreeMap<u64, DirtyBlock>,
     dirty_sector_count: u64,
     log_len: u64,
+    /// Unreferenced slots `< log_len` at checkpoint time so rewinding back to
+    /// this checkpoint can reclaim them once pinning checkpoints drop.
+    holes: Vec<u64>,
     _pin: Arc<u64>,
+    stats: DiskStats,
+    faults: DiskFaultConfig,
+    rng_state: u64,
+}
+
+/// Fully staged, verified snapshot restore ready to be installed atomically
+/// into a [`VirtualDisk`] without any further fallible I/O.
+#[derive(Debug)]
+pub struct StagedDiskRestore {
+    capacity_bytes: u64,
+    base: Option<Arc<BaseDisk>>,
+    backing: Arc<BackingFile>,
+    committed: BlockMap,
+    dirty: BTreeMap<u64, DirtyBlock>,
+    dirty_sector_count: u64,
+    log_len: u64,
     stats: DiskStats,
     faults: DiskFaultConfig,
     rng_state: u64,
@@ -485,6 +552,7 @@ pub struct DiskCheckpoint {
 /// deterministic fault injection, and copy-on-write checkpoints.
 #[derive(Debug)]
 pub struct VirtualDisk {
+    owner_id: u64,
     capacity_bytes: u64,
     spill_dir: Option<PathBuf>,
     base: Option<Arc<BaseDisk>>,
@@ -494,7 +562,7 @@ pub struct VirtualDisk {
     /// Immediately reusable slots (`>= pinned_len`) unreferenced by live state or checkpoints.
     free_slots: Vec<u64>,
     /// Unreferenced slots `< pinned_len` waiting for older checkpoints to drop before reuse.
-    deferred_free_slots: Vec<u64>,
+    deferred_free_slots: BTreeSet<u64>,
     /// Durable storage (4 KiB sparse CoW blocks), survives `on_power_loss()`.
     committed: BlockMap,
     /// Volatile write cache (stored in `backing`), dropped/partially flushed on `on_power_loss()`.
@@ -594,6 +662,7 @@ impl VirtualDisk {
         Self::open(DiskOptions {
             capacity_bytes: size_mib.max(1).saturating_mul(1024 * 1024),
             base_image: None,
+            expected_base_hash: None,
             spill_dir: None,
         })
         .expect("creating virtual disk backing file")
@@ -603,7 +672,7 @@ impl VirtualDisk {
     /// read-only base image, and optional spill directory.
     pub fn open(opts: DiskOptions) -> Result<VirtualDisk> {
         let base = match &opts.base_image {
-            Some(path) => Some(BaseDisk::open(path)?),
+            Some(path) => Some(BaseDisk::open(path, opts.expected_base_hash)?),
             None => None,
         };
         let base_rounded = base
@@ -614,8 +683,10 @@ impl VirtualDisk {
             .div_ceil(BLOCK_SIZE as u64)
             .saturating_mul(BLOCK_SIZE as u64);
         let capacity_bytes = req_rounded.max(base_rounded).max(1024 * 1024);
-        let backing = BackingFile::create(opts.spill_dir.as_deref())?;
+        let owner_id = NEXT_DISK_OWNER_ID.fetch_add(1, Ordering::Relaxed);
+        let backing = BackingFile::create(owner_id, opts.spill_dir.as_deref())?;
         Ok(VirtualDisk {
+            owner_id,
             capacity_bytes,
             spill_dir: opts.spill_dir,
             base,
@@ -623,7 +694,7 @@ impl VirtualDisk {
             log_len: 0,
             pinned_len: 0,
             free_slots: Vec::new(),
-            deferred_free_slots: Vec::new(),
+            deferred_free_slots: BTreeSet::new(),
             committed: BlockMap::default(),
             dirty: BTreeMap::new(),
             dirty_sector_count: 0,
@@ -637,11 +708,12 @@ impl VirtualDisk {
     }
 
     /// Convenience constructor from node/VM config fields (`disk_mib`,
-    /// `disk_image`, `disk_dir`). Returns `Ok(None)` when neither `disk_mib`
-    /// nor `disk_image` is configured.
+    /// `disk_image`, `disk_image_hash`, `disk_dir`). Returns `Ok(None)` when
+    /// neither `disk_mib` nor `disk_image` is configured.
     pub fn from_config(
         disk_mib: Option<u64>,
         disk_image: Option<&Path>,
+        disk_image_hash: Option<[u8; 32]>,
         disk_dir: Option<&Path>,
     ) -> Result<Option<VirtualDisk>> {
         if disk_mib.is_none() && disk_image.is_none() {
@@ -651,6 +723,7 @@ impl VirtualDisk {
         Ok(Some(Self::open(DiskOptions {
             capacity_bytes,
             base_image: disk_image.map(Path::to_path_buf),
+            expected_base_hash: disk_image_hash,
             spill_dir: disk_dir.map(Path::to_path_buf),
         })?))
     }
@@ -757,23 +830,23 @@ impl VirtualDisk {
         if slot >= self.pinned_len {
             self.free_slots.push(slot);
         } else {
-            self.deferred_free_slots.push(slot);
+            self.deferred_free_slots.insert(slot);
         }
     }
 
     fn refresh_pinned_len(&mut self) {
         let new_pinned = self.backing.max_live_pin();
+        if new_pinned >= self.pinned_len {
+            return;
+        }
         self.pinned_len = new_pinned;
-        if !self.deferred_free_slots.is_empty() {
-            let mut still_deferred = Vec::new();
-            for slot in self.deferred_free_slots.drain(..) {
-                if slot >= new_pinned {
-                    self.free_slots.push(slot);
-                } else {
-                    still_deferred.push(slot);
-                }
+        while let Some(&slot) = self.deferred_free_slots.last() {
+            if slot >= new_pinned {
+                self.deferred_free_slots.pop_last();
+                self.free_slots.push(slot);
+            } else {
+                break;
             }
-            self.deferred_free_slots = still_deferred;
         }
     }
 
@@ -789,6 +862,18 @@ impl VirtualDisk {
             .file
             .write_all_at(data, slot)
             .with_context(|| format!("writing virtual disk backing block at offset {slot}"))
+    }
+
+    /// Allocates a fresh unused slot and writes `data` into it. If the host
+    /// write fails (including a short write on `EFBIG`/`ENOSPC`), the unused
+    /// slot is released back to the allocator and no live mapping is touched.
+    fn write_new_slot(&mut self, data: &[u8; BLOCK_SIZE]) -> Result<u64> {
+        let slot = self.alloc_slot();
+        if let Err(e) = self.write_backing_block(slot, data) {
+            self.release_unused_slot(slot);
+            return Err(e);
+        }
+        Ok(slot)
     }
 
     fn read_committed_block(&self, blk_idx: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<()> {
@@ -808,29 +893,69 @@ impl VirtualDisk {
         }
     }
 
-    fn read_effective_block(&self, blk_idx: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<()> {
+    /// Reads `take` sectors starting at sub-sector `sub` within `blk_idx`
+    /// directly into `out`, avoiding reads of underlying committed/base blocks
+    /// whenever the requested sector range is completely covered by `dirty`.
+    fn read_effective_sectors(
+        &self,
+        blk_idx: u64,
+        sub: usize,
+        take: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        debug_assert_eq!(out.len(), take * SECTOR_SIZE);
+        let src_off = sub * SECTOR_SIZE;
+        let mut req_mask = 0u8;
+        for k in 0..take {
+            req_mask |= 1u8 << (sub + k);
+        }
         match self.dirty.get(&blk_idx) {
-            Some(&DirtyBlock::Full { slot }) => self.read_backing_block(slot, out),
+            Some(&DirtyBlock::Full { slot }) => self
+                .backing
+                .file
+                .read_exact_at(out, slot + src_off as u64)
+                .with_context(|| format!("reading dirty backing sectors at offset {slot}")),
             Some(&DirtyBlock::FullZero) => {
                 out.fill(0);
                 Ok(())
             }
-            Some(&DirtyBlock::Partial { slot, mask }) => {
-                self.read_committed_block(blk_idx, out)?;
+            Some(&DirtyBlock::Partial { slot, mask }) if (mask & req_mask) == req_mask => self
+                .backing
+                .file
+                .read_exact_at(out, slot + src_off as u64)
+                .with_context(|| format!("reading partial dirty sectors at offset {slot}")),
+            Some(&DirtyBlock::Partial { slot, mask }) if (mask & req_mask) != 0 => {
+                let mut cblk = [0u8; BLOCK_SIZE];
+                self.read_committed_block(blk_idx, &mut cblk)?;
                 let mut dblk = [0u8; BLOCK_SIZE];
                 self.read_backing_block(slot, &mut dblk)?;
-                for sub in 0..8usize {
-                    if (mask & (1u8 << sub)) != 0 {
-                        let off = sub * SECTOR_SIZE;
-                        out[off..off + SECTOR_SIZE].copy_from_slice(&dblk[off..off + SECTOR_SIZE]);
+                for k in 0..take {
+                    let lane = sub + k;
+                    let blk_off = lane * SECTOR_SIZE;
+                    let dst_off = k * SECTOR_SIZE;
+                    if (mask & (1u8 << lane)) != 0 {
+                        out[dst_off..dst_off + SECTOR_SIZE]
+                            .copy_from_slice(&dblk[blk_off..blk_off + SECTOR_SIZE]);
+                    } else {
+                        out[dst_off..dst_off + SECTOR_SIZE]
+                            .copy_from_slice(&cblk[blk_off..blk_off + SECTOR_SIZE]);
                     }
                 }
                 Ok(())
             }
-            None => self.read_committed_block(blk_idx, out),
+            Some(&DirtyBlock::Partial { .. }) | None => {
+                let mut cblk = [0u8; BLOCK_SIZE];
+                self.read_committed_block(blk_idx, &mut cblk)?;
+                out.copy_from_slice(&cblk[src_off..src_off + out.len()]);
+                Ok(())
+            }
         }
     }
 
+    /// Commits `data` to durable storage for `blk_idx` via pure copy-on-write:
+    /// always writes to a fresh unused slot before swapping the committed entry
+    /// and recycling the previous slot, so a short or failed host write never
+    /// tears previously acknowledged data.
     fn commit_block_bytes(&mut self, blk_idx: u64, data: &[u8; BLOCK_SIZE]) -> Result<()> {
         self.maybe_refresh_pinned_len();
         if is_all_zero(data) {
@@ -844,19 +969,7 @@ impl VirtualDisk {
             }
             return Ok(());
         }
-        // Fast path: if this block already owns an unpinned committed slot,
-        // overwrite it in place to avoid freelist churn.
-        if let BlockEntry::Slot(existing) = self.committed.get(blk_idx)
-            && existing >= self.pinned_len
-        {
-            self.write_backing_block(existing, data)?;
-            return Ok(());
-        }
-        let slot = self.alloc_slot();
-        if let Err(e) = self.write_backing_block(slot, data) {
-            self.release_unused_slot(slot);
-            return Err(e);
-        }
+        let slot = self.write_new_slot(data)?;
         if let BlockEntry::Slot(old) = self.committed.set(blk_idx, BlockEntry::Slot(slot)) {
             self.recycle_slot(old);
         }
@@ -931,7 +1044,7 @@ impl VirtualDisk {
             match src {
                 Src::Partial => {
                     let mut tmp = [0u8; BLOCK_SIZE];
-                    self.read_effective_block(blk, &mut tmp)?;
+                    self.read_effective_sectors(blk, 0, SECTORS_PER_BLOCK as usize, &mut tmp)?;
                     out[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(&tmp);
                     i += 1;
                 }
@@ -995,17 +1108,14 @@ impl VirtualDisk {
     fn read_unaligned_sectors(&self, sector: u64, out: &mut [u8]) -> Result<()> {
         let total_sectors = (out.len() / SECTOR_SIZE) as u64;
         let mut done = 0u64;
-        let mut tmp = [0u8; BLOCK_SIZE];
         while done < total_sectors {
             let cur = sector + done;
             let blk = cur / SECTORS_PER_BLOCK;
             let sub = (cur % SECTORS_PER_BLOCK) as usize;
             let take = ((SECTORS_PER_BLOCK as usize) - sub).min((total_sectors - done) as usize);
-            self.read_effective_block(blk, &mut tmp)?;
-            let src_off = sub * SECTOR_SIZE;
             let dst_off = (done as usize) * SECTOR_SIZE;
             let byte_len = take * SECTOR_SIZE;
-            out[dst_off..dst_off + byte_len].copy_from_slice(&tmp[src_off..src_off + byte_len]);
+            self.read_effective_sectors(blk, sub, take, &mut out[dst_off..dst_off + byte_len])?;
             done += take as u64;
         }
         Ok(())
@@ -1070,16 +1180,53 @@ impl VirtualDisk {
         self.maybe_refresh_pinned_len();
         let num_blocks = data.len() / BLOCK_SIZE;
 
-        // Fast contiguous append path when no recycled slots are pending and
-        // we are not overwriting an existing unpinned single-block FUA slot:
-        // write contiguous non-zero runs in a single `pwrite` syscall (up to 1 MiB).
-        if self.free_slots.is_empty() && !(fua && num_blocks == 1) {
+        // Fast contiguous append path when no recycled slots are pending:
+        // stage every contiguous non-zero run past `self.log_len` in coalesced
+        // `pwrite` syscalls, and only advance `self.log_len` + publish mappings
+        // once all runs succeed.
+        if self.free_slots.is_empty() {
+            let mut staged: Vec<(u64, Option<u64>)> = Vec::with_capacity(num_blocks);
+            let mut next_log_len = self.log_len;
             let mut i = 0usize;
             while i < num_blocks {
                 let slice = &data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
                 let blk = start_blk + i as u64;
                 if is_all_zero(slice) {
-                    if fua {
+                    staged.push((blk, None));
+                    i += 1;
+                    continue;
+                }
+                let mut run = 1usize;
+                while i + run < num_blocks
+                    && !is_all_zero(&data[(i + run) * BLOCK_SIZE..(i + run + 1) * BLOCK_SIZE])
+                {
+                    run += 1;
+                }
+                let run_off = next_log_len;
+                let run_bytes = run * BLOCK_SIZE;
+                if let Err(e) = self
+                    .backing
+                    .file
+                    .write_all_at(&data[i * BLOCK_SIZE..i * BLOCK_SIZE + run_bytes], run_off)
+                    .with_context(|| {
+                        format!("coalesced backing write of {run_bytes}B at offset {run_off}")
+                    })
+                {
+                    let _ = self.backing.file.set_len(self.log_len);
+                    return Err(e);
+                }
+                next_log_len += run_bytes as u64;
+                for k in 0..run {
+                    let b = start_blk + (i + k) as u64;
+                    let slot = run_off + (k as u64) * BLOCK_SIZE as u64;
+                    staged.push((b, Some(slot)));
+                }
+                i += run;
+            }
+            self.log_len = next_log_len;
+            for (blk, slot_opt) in staged {
+                match (fua, slot_opt) {
+                    (true, None) => {
                         let entry = if self.base.is_some() {
                             BlockEntry::ExplicitZero
                         } else {
@@ -1089,72 +1236,76 @@ impl VirtualDisk {
                             self.recycle_slot(old);
                         }
                         self.remove_dirty_entry(blk);
-                    } else {
-                        self.set_dirty_entry(blk, DirtyBlock::FullZero);
                     }
-                    i += 1;
-                    continue;
-                }
-                // Count contiguous non-zero blocks to write in one syscall.
-                let mut run = 1usize;
-                while i + run < num_blocks
-                    && !is_all_zero(&data[(i + run) * BLOCK_SIZE..(i + run + 1) * BLOCK_SIZE])
-                {
-                    run += 1;
-                }
-                let run_off = self.log_len;
-                let run_bytes = run * BLOCK_SIZE;
-                self.backing
-                    .file
-                    .write_all_at(&data[i * BLOCK_SIZE..i * BLOCK_SIZE + run_bytes], run_off)
-                    .with_context(|| {
-                        format!("coalesced backing write of {run_bytes}B at offset {run_off}")
-                    })?;
-                self.log_len += run_bytes as u64;
-                for k in 0..run {
-                    let b = start_blk + (i + k) as u64;
-                    let slot = run_off + (k as u64) * BLOCK_SIZE as u64;
-                    if fua {
+                    (true, Some(slot)) => {
                         if let BlockEntry::Slot(old) =
-                            self.committed.set(b, BlockEntry::Slot(slot))
+                            self.committed.set(blk, BlockEntry::Slot(slot))
                         {
                             self.recycle_slot(old);
                         }
-                        self.remove_dirty_entry(b);
-                    } else {
-                        self.set_dirty_entry(b, DirtyBlock::Full { slot });
+                        self.remove_dirty_entry(blk);
+                    }
+                    (false, None) => {
+                        self.set_dirty_entry(blk, DirtyBlock::FullZero);
+                    }
+                    (false, Some(slot)) => {
+                        self.set_dirty_entry(blk, DirtyBlock::Full { slot });
                     }
                 }
-                i += run;
             }
             return Ok(());
         }
 
-        // Steady-state freelist / in-place reuse path: recycle unpinned slots so
-        // heavy overwrites stay bounded to the live dataset size.
+        // Steady-state freelist CoW path: stage all fresh slots before updating
+        // any committed/dirty mapping so a short or failed host write never
+        // tears acknowledged data or leaks reserved slots.
+        let mut staged: Vec<(u64, Option<u64>)> = Vec::with_capacity(num_blocks);
         for i in 0..num_blocks {
             let blk = start_blk + i as u64;
             let slice: &[u8; BLOCK_SIZE] = data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]
                 .try_into()
                 .expect("4 KiB block");
-            if fua {
-                // Commit durable replacement BEFORE removing buffered entry so a
-                // failed backing write never discards an earlier acknowledged write.
-                self.commit_block_bytes(blk, slice)?;
-                self.remove_dirty_entry(blk);
-            } else if is_all_zero(slice) {
-                self.set_dirty_entry(blk, DirtyBlock::FullZero);
-            } else if let Some(&DirtyBlock::Full { slot }) = self.dirty.get(&blk)
-                && slot >= self.pinned_len
-            {
-                self.write_backing_block(slot, slice)?;
+            if is_all_zero(slice) {
+                staged.push((blk, None));
             } else {
-                let slot = self.alloc_slot();
-                if let Err(e) = self.write_backing_block(slot, slice) {
-                    self.release_unused_slot(slot);
-                    return Err(e);
+                match self.write_new_slot(slice) {
+                    Ok(slot) => staged.push((blk, Some(slot))),
+                    Err(e) => {
+                        for (_, s) in staged.into_iter().rev() {
+                            if let Some(slot) = s {
+                                self.release_unused_slot(slot);
+                            }
+                        }
+                        return Err(e);
+                    }
                 }
-                self.set_dirty_entry(blk, DirtyBlock::Full { slot });
+            }
+        }
+        for (blk, slot_opt) in staged {
+            match (fua, slot_opt) {
+                (true, None) => {
+                    let entry = if self.base.is_some() {
+                        BlockEntry::ExplicitZero
+                    } else {
+                        BlockEntry::Unmapped
+                    };
+                    if let BlockEntry::Slot(old) = self.committed.set(blk, entry) {
+                        self.recycle_slot(old);
+                    }
+                    self.remove_dirty_entry(blk);
+                }
+                (true, Some(slot)) => {
+                    if let BlockEntry::Slot(old) = self.committed.set(blk, BlockEntry::Slot(slot)) {
+                        self.recycle_slot(old);
+                    }
+                    self.remove_dirty_entry(blk);
+                }
+                (false, None) => {
+                    self.set_dirty_entry(blk, DirtyBlock::FullZero);
+                }
+                (false, Some(slot)) => {
+                    self.set_dirty_entry(blk, DirtyBlock::Full { slot });
+                }
             }
         }
         Ok(())
@@ -1163,6 +1314,28 @@ impl VirtualDisk {
     fn write_unaligned_sectors(&mut self, sector: u64, data: &[u8], fua: bool) -> Result<()> {
         self.maybe_refresh_pinned_len();
         let total_sectors = (data.len() / SECTOR_SIZE) as u64;
+
+        enum StagedDirtyOp {
+            Keep,
+            Remove,
+            Set(DirtyBlock),
+        }
+        struct StagedUnaligned {
+            blk: u64,
+            committed: Option<BlockEntry>,
+            dirty: StagedDirtyOp,
+            allocated: Vec<u64>,
+        }
+
+        let mut staged: Vec<StagedUnaligned> = Vec::new();
+        let rollback = |disk: &mut Self, items: Vec<StagedUnaligned>| {
+            for item in items.into_iter().rev() {
+                for slot in item.allocated.into_iter().rev() {
+                    disk.release_unused_slot(slot);
+                }
+            }
+        };
+
         let mut done = 0u64;
         while done < total_sectors {
             let cur = sector + done;
@@ -1173,151 +1346,145 @@ impl VirtualDisk {
             let byte_len = take * SECTOR_SIZE;
             let chunk = &data[src_off..src_off + byte_len];
 
-            if sub == 0 && take == SECTORS_PER_BLOCK as usize {
-                self.write_aligned_blocks(blk, chunk, fua)?;
-                done += take as u64;
-                continue;
-            }
-
             let mut write_mask = 0u8;
             for k in 0..take {
                 write_mask |= 1u8 << (sub + k);
             }
 
-            if fua {
-                // FUA writes go straight to durable `committed` and supersede
-                // any dirty sectors overlapping `write_mask`.
-                let mut cblk = [0u8; BLOCK_SIZE];
-                self.read_committed_block(blk, &mut cblk)?;
-                cblk[sub * SECTOR_SIZE..sub * SECTOR_SIZE + byte_len].copy_from_slice(chunk);
-                self.commit_block_bytes(blk, &cblk)?;
-
-                if let Some(&existing_dirty) = self.dirty.get(&blk) {
-                    let old_mask = match existing_dirty {
-                        DirtyBlock::Full { .. } | DirtyBlock::FullZero => 0xFF,
-                        DirtyBlock::Partial { mask, .. } => mask,
-                    };
-                    let remaining_mask = old_mask & !write_mask;
-                    if remaining_mask == 0 {
-                        self.remove_dirty_entry(blk);
+            let mut allocated = Vec::new();
+            let step_res: Result<(Option<BlockEntry>, StagedDirtyOp)> = (|| {
+                if fua {
+                    // Stage durable replacement first, plus any materialized dirty
+                    // zero-mask slot, BEFORE publishing either mapping.
+                    let mut cblk = [0u8; BLOCK_SIZE];
+                    if !(sub == 0 && take == SECTORS_PER_BLOCK as usize) {
+                        self.read_committed_block(blk, &mut cblk)?;
+                    }
+                    cblk[sub * SECTOR_SIZE..sub * SECTOR_SIZE + byte_len].copy_from_slice(chunk);
+                    let committed_entry = if is_all_zero(&cblk) {
+                        if self.base.is_some() {
+                            BlockEntry::ExplicitZero
+                        } else {
+                            BlockEntry::Unmapped
+                        }
                     } else {
-                        match existing_dirty {
-                            DirtyBlock::Full { slot } => {
-                                self.set_dirty_entry(
-                                    blk,
-                                    DirtyBlock::Partial {
+                        let slot = self.write_new_slot(&cblk)?;
+                        allocated.push(slot);
+                        BlockEntry::Slot(slot)
+                    };
+
+                    let dirty_op = if let Some(&existing_dirty) = self.dirty.get(&blk) {
+                        let old_mask = match existing_dirty {
+                            DirtyBlock::Full { .. } | DirtyBlock::FullZero => 0xFF,
+                            DirtyBlock::Partial { mask, .. } => mask,
+                        };
+                        let remaining_mask = old_mask & !write_mask;
+                        if remaining_mask == 0 {
+                            StagedDirtyOp::Remove
+                        } else {
+                            match existing_dirty {
+                                DirtyBlock::Full { slot } | DirtyBlock::Partial { slot, .. } => {
+                                    StagedDirtyOp::Set(DirtyBlock::Partial {
                                         slot,
                                         mask: remaining_mask,
-                                    },
-                                );
-                            }
-                            DirtyBlock::FullZero => {
-                                let new_slot = self.alloc_slot();
-                                self.write_backing_block(new_slot, &[0u8; BLOCK_SIZE])?;
-                                self.set_dirty_entry(
-                                    blk,
-                                    DirtyBlock::Partial {
+                                    })
+                                }
+                                DirtyBlock::FullZero => {
+                                    let new_slot = self.write_new_slot(&[0u8; BLOCK_SIZE])?;
+                                    allocated.push(new_slot);
+                                    StagedDirtyOp::Set(DirtyBlock::Partial {
                                         slot: new_slot,
                                         mask: remaining_mask,
-                                    },
-                                );
-                            }
-                            DirtyBlock::Partial { slot, .. } => {
-                                self.set_dirty_entry(
-                                    blk,
-                                    DirtyBlock::Partial {
-                                        slot,
-                                        mask: remaining_mask,
-                                    },
-                                );
+                                    })
+                                }
                             }
                         }
+                    } else {
+                        StagedDirtyOp::Keep
+                    };
+
+                    Ok((Some(committed_entry), dirty_op))
+                } else {
+                    // Normal buffered write: always stage into a fresh CoW slot
+                    // (or FullZero) so a short/failed write never tears an
+                    // existing acknowledged dirty block.
+                    if sub == 0 && take == SECTORS_PER_BLOCK as usize {
+                        if is_all_zero(chunk) {
+                            return Ok((None, StagedDirtyOp::Set(DirtyBlock::FullZero)));
+                        }
+                        let block: &[u8; BLOCK_SIZE] = chunk.try_into().expect("4 KiB block");
+                        let new_slot = self.write_new_slot(block)?;
+                        allocated.push(new_slot);
+                        return Ok((None, StagedDirtyOp::Set(DirtyBlock::Full { slot: new_slot })));
                     }
-                }
-            } else {
-                // Normal buffered write into volatile `dirty`.
-                let existing = self.dirty.get(&blk).copied();
-                match existing {
-                    Some(DirtyBlock::Full { slot }) if slot >= self.pinned_len => {
-                        self.backing
-                            .file
-                            .write_all_at(chunk, slot + (sub * SECTOR_SIZE) as u64)
-                            .with_context(|| format!("updating dirty block at {slot}"))?;
-                    }
-                    Some(DirtyBlock::Partial { slot, mask }) if slot >= self.pinned_len => {
-                        self.backing
-                            .file
-                            .write_all_at(chunk, slot + (sub * SECTOR_SIZE) as u64)
-                            .with_context(|| format!("updating partial dirty block at {slot}"))?;
-                        let new_mask = mask | write_mask;
-                        let updated = if new_mask == 0xFF {
-                            DirtyBlock::Full { slot }
-                        } else {
-                            DirtyBlock::Partial {
-                                slot,
-                                mask: new_mask,
-                            }
-                        };
-                        self.set_dirty_entry(blk, updated);
-                    }
-                    Some(DirtyBlock::Full { slot: old_slot }) => {
-                        // Pinned slot: CoW to a fresh slot.
-                        let mut buf = [0u8; BLOCK_SIZE];
-                        self.read_backing_block(old_slot, &mut buf)?;
-                        buf[sub * SECTOR_SIZE..sub * SECTOR_SIZE + byte_len]
-                            .copy_from_slice(chunk);
-                        let new_slot = self.alloc_slot();
-                        self.write_backing_block(new_slot, &buf)?;
-                        self.set_dirty_entry(blk, DirtyBlock::Full { slot: new_slot });
-                    }
-                    Some(DirtyBlock::FullZero) => {
-                        let mut buf = [0u8; BLOCK_SIZE];
-                        buf[sub * SECTOR_SIZE..sub * SECTOR_SIZE + byte_len]
-                            .copy_from_slice(chunk);
-                        let new_slot = self.alloc_slot();
-                        self.write_backing_block(new_slot, &buf)?;
-                        self.set_dirty_entry(blk, DirtyBlock::Full { slot: new_slot });
-                    }
-                    Some(DirtyBlock::Partial {
-                        slot: old_slot,
-                        mask,
-                    }) => {
-                        // Pinned partial slot: CoW to a fresh slot.
-                        let mut buf = [0u8; BLOCK_SIZE];
-                        self.read_backing_block(old_slot, &mut buf)?;
-                        buf[sub * SECTOR_SIZE..sub * SECTOR_SIZE + byte_len]
-                            .copy_from_slice(chunk);
-                        let new_slot = self.alloc_slot();
-                        self.write_backing_block(new_slot, &buf)?;
-                        let new_mask = mask | write_mask;
-                        let updated = if new_mask == 0xFF {
+
+                    let existing = self.dirty.get(&blk).copied();
+                    let mut buf = [0u8; BLOCK_SIZE];
+                    let new_mask = match existing {
+                        Some(DirtyBlock::Full { slot }) => {
+                            self.read_backing_block(slot, &mut buf)?;
+                            0xFF
+                        }
+                        Some(DirtyBlock::FullZero) => 0xFF,
+                        Some(DirtyBlock::Partial { slot, mask }) => {
+                            self.read_backing_block(slot, &mut buf)?;
+                            mask | write_mask
+                        }
+                        None => write_mask,
+                    };
+                    buf[sub * SECTOR_SIZE..sub * SECTOR_SIZE + byte_len].copy_from_slice(chunk);
+
+                    let dirty_entry = if new_mask == 0xFF && is_all_zero(&buf) {
+                        DirtyBlock::FullZero
+                    } else {
+                        let new_slot = self.write_new_slot(&buf)?;
+                        allocated.push(new_slot);
+                        if new_mask == 0xFF {
                             DirtyBlock::Full { slot: new_slot }
                         } else {
                             DirtyBlock::Partial {
                                 slot: new_slot,
                                 mask: new_mask,
                             }
-                        };
-                        self.set_dirty_entry(blk, updated);
+                        }
+                    };
+                    Ok((None, StagedDirtyOp::Set(dirty_entry)))
+                }
+            })();
+
+            match step_res {
+                Ok((committed, dirty)) => {
+                    staged.push(StagedUnaligned {
+                        blk,
+                        committed,
+                        dirty,
+                        allocated,
+                    });
+                }
+                Err(e) => {
+                    for slot in allocated.into_iter().rev() {
+                        self.release_unused_slot(slot);
                     }
-                    None => {
-                        let mut buf = [0u8; BLOCK_SIZE];
-                        buf[sub * SECTOR_SIZE..sub * SECTOR_SIZE + byte_len]
-                            .copy_from_slice(chunk);
-                        let new_slot = self.alloc_slot();
-                        self.write_backing_block(new_slot, &buf)?;
-                        self.set_dirty_entry(
-                            blk,
-                            DirtyBlock::Partial {
-                                slot: new_slot,
-                                mask: write_mask,
-                            },
-                        );
-                    }
+                    rollback(self, staged);
+                    return Err(e);
                 }
             }
 
             done += take as u64;
+        }
+
+        // All I/O succeeded — publish every staged committed/dirty update atomically.
+        for item in staged {
+            if let Some(entry) = item.committed
+                && let BlockEntry::Slot(old) = self.committed.set(item.blk, entry)
+            {
+                self.recycle_slot(old);
+            }
+            match item.dirty {
+                StagedDirtyOp::Keep => {}
+                StagedDirtyOp::Remove => self.remove_dirty_entry(item.blk),
+                StagedDirtyOp::Set(entry) => self.set_dirty_entry(item.blk, entry),
+            }
         }
         Ok(())
     }
@@ -1536,7 +1703,8 @@ impl VirtualDisk {
     /// Injects byte-level corruption directly into durable storage at `offset`,
     /// also updating any overlapping volatile `dirty` sectors without altering
     /// I/O counters or dirty-cache membership (preserving pre-file-backed
-    /// fault-injection API semantics).
+    /// fault-injection API semantics). Stages all replacement slots before
+    /// publishing so any host I/O error leaves live state completely untouched.
     pub fn corrupt_bytes(&mut self, offset: u64, bytes: &[u8]) -> bool {
         let Some(end) = offset.checked_add(bytes.len() as u64) else {
             return false;
@@ -1549,6 +1717,22 @@ impl VirtualDisk {
         }
         self.maybe_refresh_pinned_len();
 
+        struct StagedCorrupt {
+            blk_idx: u64,
+            committed: BlockEntry,
+            dirty: Option<DirtyBlock>,
+            allocated: Vec<u64>,
+        }
+
+        let mut staged: Vec<StagedCorrupt> = Vec::new();
+        let rollback = |disk: &mut Self, items: Vec<StagedCorrupt>| {
+            for item in items.into_iter().rev() {
+                for slot in item.allocated.into_iter().rev() {
+                    disk.release_unused_slot(slot);
+                }
+            }
+        };
+
         let mut done = 0usize;
         while done < bytes.len() {
             let pos = offset + done as u64;
@@ -1557,76 +1741,102 @@ impl VirtualDisk {
             let take = (BLOCK_SIZE - b_off).min(bytes.len() - done);
             let slice = &bytes[done..done + take];
 
-            // 1. Update durable committed bytes.
-            let mut cblk = [0u8; BLOCK_SIZE];
-            if self.read_committed_block(blk_idx, &mut cblk).is_err() {
-                return false;
-            }
-            cblk[b_off..b_off + take].copy_from_slice(slice);
-            if self.commit_block_bytes(blk_idx, &cblk).is_err() {
-                return false;
-            }
-
-            // 2. Update any overlapping dirty sectors without changing dirty membership.
-            if let Some(&db) = self.dirty.get(&blk_idx) {
-                let mask = match db {
-                    DirtyBlock::Full { .. } | DirtyBlock::FullZero => 0xFF,
-                    DirtyBlock::Partial { mask, .. } => mask,
+            let mut allocated = Vec::new();
+            let step_res: Result<(BlockEntry, Option<DirtyBlock>)> = (|| {
+                // 1. Stage durable committed replacement via pure CoW.
+                let mut cblk = [0u8; BLOCK_SIZE];
+                self.read_committed_block(blk_idx, &mut cblk)?;
+                cblk[b_off..b_off + take].copy_from_slice(slice);
+                let committed = if is_all_zero(&cblk) {
+                    if self.base.is_some() {
+                        BlockEntry::ExplicitZero
+                    } else {
+                        BlockEntry::Unmapped
+                    }
+                } else {
+                    let slot = self.write_new_slot(&cblk)?;
+                    allocated.push(slot);
+                    BlockEntry::Slot(slot)
                 };
-                let mut dblk = [0u8; BLOCK_SIZE];
-                match db {
-                    DirtyBlock::Full { slot } | DirtyBlock::Partial { slot, .. } => {
-                        if self.read_backing_block(slot, &mut dblk).is_err() {
-                            return false;
-                        }
-                    }
-                    DirtyBlock::FullZero => {}
-                }
-                let mut touched_dirty = false;
-                for (i, &b) in slice.iter().enumerate() {
-                    let off = b_off + i;
-                    let sub = off / SECTOR_SIZE;
-                    if (mask & (1u8 << sub)) != 0 {
-                        dblk[off] = b;
-                        touched_dirty = true;
-                    }
-                }
-                if touched_dirty {
+
+                // 2. Stage any overlapping dirty replacement via pure CoW.
+                let mut dirty_update = None;
+                if let Some(&db) = self.dirty.get(&blk_idx) {
+                    let mask = match db {
+                        DirtyBlock::Full { .. } | DirtyBlock::FullZero => 0xFF,
+                        DirtyBlock::Partial { mask, .. } => mask,
+                    };
+                    let mut dblk = [0u8; BLOCK_SIZE];
                     match db {
-                        DirtyBlock::Full { slot } | DirtyBlock::Partial { slot, .. }
-                            if slot >= self.pinned_len =>
-                        {
-                            if self.write_backing_block(slot, &dblk).is_err() {
-                                return false;
-                            }
+                        DirtyBlock::Full { slot } | DirtyBlock::Partial { slot, .. } => {
+                            self.read_backing_block(slot, &mut dblk)?;
                         }
-                        DirtyBlock::Full { .. } | DirtyBlock::FullZero => {
-                            let new_slot = self.alloc_slot();
-                            if self.write_backing_block(new_slot, &dblk).is_err() {
-                                self.release_unused_slot(new_slot);
-                                return false;
-                            }
-                            self.set_dirty_entry(blk_idx, DirtyBlock::Full { slot: new_slot });
+                        DirtyBlock::FullZero => {}
+                    }
+                    let mut touched_dirty = false;
+                    for (i, &b) in slice.iter().enumerate() {
+                        let off = b_off + i;
+                        let sub = off / SECTOR_SIZE;
+                        if (mask & (1u8 << sub)) != 0 {
+                            dblk[off] = b;
+                            touched_dirty = true;
                         }
-                        DirtyBlock::Partial { mask, .. } => {
-                            let new_slot = self.alloc_slot();
-                            if self.write_backing_block(new_slot, &dblk).is_err() {
-                                self.release_unused_slot(new_slot);
-                                return false;
+                    }
+                    if touched_dirty {
+                        let new_dirty = match db {
+                            DirtyBlock::Full { .. } | DirtyBlock::FullZero => {
+                                if is_all_zero(&dblk) {
+                                    DirtyBlock::FullZero
+                                } else {
+                                    let new_slot = self.write_new_slot(&dblk)?;
+                                    allocated.push(new_slot);
+                                    DirtyBlock::Full { slot: new_slot }
+                                }
                             }
-                            self.set_dirty_entry(
-                                blk_idx,
+                            DirtyBlock::Partial { mask, .. } => {
+                                let new_slot = self.write_new_slot(&dblk)?;
+                                allocated.push(new_slot);
                                 DirtyBlock::Partial {
                                     slot: new_slot,
                                     mask,
-                                },
-                            );
-                        }
+                                }
+                            }
+                        };
+                        dirty_update = Some(new_dirty);
                     }
+                }
+                Ok((committed, dirty_update))
+            })();
+
+            match step_res {
+                Ok((committed, dirty)) => {
+                    staged.push(StagedCorrupt {
+                        blk_idx,
+                        committed,
+                        dirty,
+                        allocated,
+                    });
+                }
+                Err(_) => {
+                    for slot in allocated.into_iter().rev() {
+                        self.release_unused_slot(slot);
+                    }
+                    rollback(self, staged);
+                    return false;
                 }
             }
 
             done += take;
+        }
+
+        // All I/O succeeded — publish every staged block atomically.
+        for item in staged {
+            if let BlockEntry::Slot(old) = self.committed.set(item.blk_idx, item.committed) {
+                self.recycle_slot(old);
+            }
+            if let Some(new_dirty) = item.dirty {
+                self.set_dirty_entry(item.blk_idx, new_dirty);
+            }
         }
         true
     }
@@ -1648,11 +1858,17 @@ impl VirtualDisk {
                 if slot >= self.pinned_len {
                     keep_free.push(slot);
                 } else {
-                    self.deferred_free_slots.push(slot);
+                    self.deferred_free_slots.insert(slot);
                 }
             }
             self.free_slots = keep_free;
         }
+        let holes: Vec<u64> = self
+            .deferred_free_slots
+            .iter()
+            .copied()
+            .filter(|&s| s < self.log_len)
+            .collect();
         DiskCheckpoint {
             capacity_bytes: self.capacity_bytes,
             base: self.base.clone(),
@@ -1661,6 +1877,7 @@ impl VirtualDisk {
             dirty: self.dirty.clone(),
             dirty_sector_count: self.dirty_sector_count,
             log_len: self.log_len,
+            holes,
             _pin: pin,
             stats: self.stats,
             faults: self.faults,
@@ -1672,7 +1889,16 @@ impl VirtualDisk {
     /// block bytes, switching back to its backing generation if needed and
     /// truncating the backing file to reclaim all space written after the
     /// highest still-live checkpoint pin.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cp` was created by a different [`VirtualDisk`] instance, to
+    /// enforce exclusive ownership of each backing file generation.
     pub fn rewind(&mut self, cp: &DiskCheckpoint) {
+        assert_eq!(
+            cp.backing.owner_id, self.owner_id,
+            "cannot rewind a VirtualDisk to a DiskCheckpoint created by a different VirtualDisk"
+        );
         let same_gen = Arc::ptr_eq(&self.backing, &cp.backing);
         if !same_gen {
             self.backing = Arc::clone(&cp.backing);
@@ -1681,7 +1907,8 @@ impl VirtualDisk {
                 .file
                 .metadata()
                 .map(|m| m.len())
-                .unwrap_or(cp.log_len);
+                .unwrap_or(cp.log_len)
+                .max(cp.log_len);
         }
         self.capacity_bytes = cp.capacity_bytes;
         self.base = cp.base.clone();
@@ -1699,6 +1926,18 @@ impl VirtualDisk {
         if self.log_len > target_len {
             let _ = self.backing.file.set_len(target_len);
             self.log_len = target_len;
+        }
+        // Restore reusable/deferred holes below `cp.log_len` as well as any
+        // slots in `[cp.log_len, self.log_len)` pinned only by other checkpoints.
+        for &slot in &cp.holes {
+            if slot < self.log_len {
+                self.recycle_slot(slot);
+            }
+        }
+        let mut s = cp.log_len;
+        while s < self.log_len {
+            self.recycle_slot(s);
+            s += BLOCK_SIZE as u64;
         }
     }
 
@@ -1824,41 +2063,58 @@ impl VirtualDisk {
         })
     }
 
-    /// Restores committed and volatile disk state from a content-addressed
-    /// [`DiskSnapshot`] atomically: stages all reads and writes into a fresh
-    /// unlinked backing generation and swaps it in only after every page
-    /// succeeds, leaving the live disk untouched on error and keeping prior
-    /// [`DiskCheckpoint`]s valid on their own backing generation.
-    pub fn restore_from_pages(&mut self, snap: &DiskSnapshot, pages: &dyn Pages) -> Result<()> {
+    /// Stages a full snapshot restore into a fresh unlinked backing generation
+    /// without mutating `self`. Always opens and verifies `snap.base_image`
+    /// against `snap.base_image_hash` so in-place base mutations are rejected
+    /// even when restoring back into the original disk.
+    pub fn stage_restore_from_pages(
+        &self,
+        snap: &DiskSnapshot,
+        pages: &dyn Pages,
+    ) -> Result<StagedDiskRestore> {
+        Self::stage_restore_internal(self.owner_id, self.spill_dir.as_deref(), snap, pages)
+    }
+
+    /// Stages a brand-new [`VirtualDisk`] directly from a [`DiskSnapshot`]
+    /// (used when restoring a disk for a node that had no active disk yet).
+    pub fn from_snapshot(
+        snap: &DiskSnapshot,
+        pages: &dyn Pages,
+        spill_dir: Option<&Path>,
+    ) -> Result<VirtualDisk> {
+        let owner_id = NEXT_DISK_OWNER_ID.fetch_add(1, Ordering::Relaxed);
+        let staged = Self::stage_restore_internal(owner_id, spill_dir, snap, pages)?;
+        Ok(VirtualDisk {
+            owner_id,
+            capacity_bytes: staged.capacity_bytes,
+            spill_dir: spill_dir.map(Path::to_path_buf),
+            base: staged.base,
+            backing: staged.backing,
+            log_len: staged.log_len,
+            pinned_len: 0,
+            free_slots: Vec::new(),
+            deferred_free_slots: BTreeSet::new(),
+            committed: staged.committed,
+            dirty: staged.dirty,
+            dirty_sector_count: staged.dirty_sector_count,
+            stats: staged.stats,
+            faults: staged.faults,
+            rng_state: staged.rng_state,
+        })
+    }
+
+    fn stage_restore_internal(
+        owner_id: u64,
+        spill_dir: Option<&Path>,
+        snap: &DiskSnapshot,
+        pages: &dyn Pages,
+    ) -> Result<StagedDiskRestore> {
         let base = match &snap.base_image {
-            Some(path) => {
-                let opened = match &self.base {
-                    Some(existing)
-                        if existing.path == *path
-                            && snap
-                                .base_image_hash
-                                .is_none_or(|expected| existing.hash == expected) =>
-                    {
-                        Arc::clone(existing)
-                    }
-                    _ => BaseDisk::open(path)?,
-                };
-                if let Some(expected) = snap.base_image_hash
-                    && opened.hash != expected
-                {
-                    bail!(
-                        "base disk image {} changed on disk (content hash mismatch; expected {}, got {})",
-                        opened.path.display(),
-                        blake3::Hash::from(expected).to_hex(),
-                        blake3::Hash::from(opened.hash).to_hex()
-                    );
-                }
-                Some(opened)
-            }
+            Some(path) => Some(BaseDisk::open(path, snap.base_image_hash)?),
             None => None,
         };
 
-        let new_backing = BackingFile::create(self.spill_dir.as_deref())?;
+        let new_backing = BackingFile::create(owner_id, spill_dir)?;
         let mut new_committed = BlockMap::default();
         let mut new_dirty: BTreeMap<u64, DirtyBlock> = BTreeMap::new();
         let mut new_dirty_sector_count = 0u64;
@@ -1985,20 +2241,50 @@ impl VirtualDisk {
             &mut new_dirty_sector_count,
         )?;
 
-        // All I/O succeeded — install the new backing generation atomically.
-        self.capacity_bytes = snap.capacity_bytes.max(1024 * 1024);
-        self.base = base;
-        self.backing = new_backing;
-        self.log_len = new_log_len;
+        Ok(StagedDiskRestore {
+            capacity_bytes: snap.capacity_bytes.max(1024 * 1024),
+            base,
+            backing: new_backing,
+            committed: new_committed,
+            dirty: new_dirty,
+            dirty_sector_count: new_dirty_sector_count,
+            log_len: new_log_len,
+            stats: snap.stats,
+            faults: snap.faults,
+            rng_state: snap.rng_state,
+        })
+    }
+
+    /// Atomically installs a previously staged restore without performing any
+    /// fallible I/O.
+    pub fn apply_staged_restore(&mut self, staged: StagedDiskRestore) {
+        assert_eq!(
+            staged.backing.owner_id, self.owner_id,
+            "cannot apply a StagedDiskRestore created for a different VirtualDisk"
+        );
+        self.capacity_bytes = staged.capacity_bytes;
+        self.base = staged.base;
+        self.backing = staged.backing;
+        self.log_len = staged.log_len;
         self.pinned_len = 0;
         self.free_slots.clear();
         self.deferred_free_slots.clear();
-        self.committed = new_committed;
-        self.dirty = new_dirty;
-        self.dirty_sector_count = new_dirty_sector_count;
-        self.stats = snap.stats;
-        self.faults = snap.faults;
-        self.rng_state = snap.rng_state;
+        self.committed = staged.committed;
+        self.dirty = staged.dirty;
+        self.dirty_sector_count = staged.dirty_sector_count;
+        self.stats = staged.stats;
+        self.faults = staged.faults;
+        self.rng_state = staged.rng_state;
+    }
+
+    /// Restores committed and volatile disk state from a content-addressed
+    /// [`DiskSnapshot`] atomically: stages all reads and writes into a fresh
+    /// unlinked backing generation and swaps it in only after every page
+    /// succeeds, leaving the live disk untouched on error and keeping prior
+    /// [`DiskCheckpoint`]s valid on their own backing generation.
+    pub fn restore_from_pages(&mut self, snap: &DiskSnapshot, pages: &dyn Pages) -> Result<()> {
+        let staged = self.stage_restore_from_pages(snap, pages)?;
+        self.apply_staged_restore(staged);
         Ok(())
     }
 
@@ -2222,6 +2508,7 @@ mod tests {
         let mut disk = VirtualDisk::open(DiskOptions {
             capacity_bytes: (BLOCK_SIZE * 8) as u64,
             base_image: Some(tmp.clone()),
+            expected_base_hash: None,
             spill_dir: None,
         })
         .unwrap();
@@ -2350,6 +2637,7 @@ mod tests {
         let mut disk = VirtualDisk::open(DiskOptions {
             capacity_bytes: BLOCK_SIZE as u64 * 4,
             base_image: Some(tmp.clone()),
+            expected_base_hash: None,
             spill_dir: None,
         })
         .unwrap();
@@ -2425,18 +2713,36 @@ mod tests {
         ));
         fs::write(&tmp, vec![0xAAu8; BLOCK_SIZE * 2]).unwrap();
 
-        let disk = VirtualDisk::open(DiskOptions {
+        let mut disk = VirtualDisk::open(DiskOptions {
             capacity_bytes: BLOCK_SIZE as u64 * 4,
             base_image: Some(tmp.clone()),
+            expected_base_hash: None,
             spill_dir: None,
         })
         .unwrap();
+        let orig_mtime = fs::metadata(&tmp).unwrap().modified().unwrap();
         let mut pages = MemPages::default();
         let snap = disk.snapshot_to_pages(&mut pages).unwrap();
         assert!(snap.base_image_hash.is_some());
 
-        // Mutate the base image on disk.
+        // Rewrite same-length bytes AND restore the original modification time
+        // to test both ctime-based cache invalidation (#850) and in-place
+        // restore verification on the original VirtualDisk (#849).
         fs::write(&tmp, vec![0xBBu8; BLOCK_SIZE * 2]).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+
+        let err_orig = disk
+            .restore_from_pages(&snap, &pages)
+            .expect_err("mutated base image must be rejected even on original disk");
+        assert!(
+            err_orig.to_string().contains("content hash mismatch"),
+            "unexpected error: {err_orig:#}"
+        );
 
         let mut restored = VirtualDisk::new(1);
         let err = restored
@@ -2448,6 +2754,79 @@ mod tests {
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn repeated_checkpoint_rewind_drop_preserves_holes_and_bounds_backing_file() {
+        let mut disk = VirtualDisk::new(4);
+        for iter in 0u8..100 {
+            assert!(disk.write_sectors(0, &[iter.wrapping_add(1); BLOCK_SIZE], false));
+            disk.flush().unwrap();
+            let cp = disk.checkpoint();
+            disk.rewind(&cp);
+            drop(cp);
+        }
+        assert!(
+            disk.backing_file_bytes() <= (BLOCK_SIZE * 3) as u64,
+            "rewind forgot holes below checkpoint watermark: {} bytes",
+            disk.backing_file_bytes()
+        );
+        let mut out = [0u8; BLOCK_SIZE];
+        assert!(disk.read_sectors(0, &mut out));
+        assert_eq!(out, [100u8; BLOCK_SIZE]);
+    }
+
+    #[test]
+    #[should_panic(expected = "different VirtualDisk")]
+    fn rewinding_disk_to_another_disks_checkpoint_panics() {
+        let mut disk_a = VirtualDisk::new(2);
+        let mut disk_b = VirtualDisk::new(2);
+        assert!(disk_a.write_sectors(0, &[1u8; BLOCK_SIZE], true));
+        let cp_a = disk_a.checkpoint();
+        disk_b.rewind(&cp_a);
+    }
+
+    #[test]
+    fn buffered_sector_read_succeeds_even_if_unrelated_base_is_unreadable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-dirty-read-test-{}.img",
+            std::process::id()
+        ));
+        fs::write(&tmp, vec![0x99u8; BLOCK_SIZE]).unwrap();
+
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: BLOCK_SIZE as u64 * 4,
+            base_image: Some(tmp.clone()),
+            expected_base_hash: None,
+            spill_dir: None,
+        })
+        .unwrap();
+        assert!(disk.write_sectors(0, &[0x55u8; SECTOR_SIZE], false));
+
+        // Truncate base file so reading uncommitted sectors of block 0 would fail.
+        fs::write(&tmp, []).unwrap();
+        let mut sec = [0u8; SECTOR_SIZE];
+        assert!(disk.read_sectors(0, &mut sec));
+        assert_eq!(sec, [0x55u8; SECTOR_SIZE]);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn pinned_overwrites_reclaim_deferred_slots_without_quadratic_scans() {
+        let mut disk = VirtualDisk::new(32);
+        let init = vec![1u8; BLOCK_SIZE * 512];
+        assert!(disk.write_sectors(0, &init, true));
+        let cp = disk.checkpoint();
+        for b in 0u64..512 {
+            assert!(disk.write_sectors(b * SECTORS_PER_BLOCK, &[2u8; BLOCK_SIZE], true));
+        }
+        assert_eq!(disk.deferred_free_slots.len(), 512);
+        drop(cp);
+        // Next write refreshes pin watermark and returns all 512 slots to free_slots.
+        assert!(disk.write_sectors(0, &[3u8; BLOCK_SIZE], true));
+        assert!(disk.deferred_free_slots.is_empty());
+        assert!(disk.free_slots.len() >= 512);
     }
 
     #[test]

@@ -1014,7 +1014,7 @@ pub fn prepare_cluster(
             },
         };
 
-        let (resolved_disk_image, disk_image_hash) = match &n.disk_image {
+        let (resolved_disk_image, disk_image_hash_bytes, disk_image_hash) = match &n.disk_image {
             Some(raw) => {
                 let path = if raw.is_absolute() {
                     raw.clone()
@@ -1037,9 +1037,9 @@ pub fn prepare_cluster(
                 })?;
                 let hash = rewind_vmm::disk::hash_file_cached(&canonical)?;
                 let hex = blake3::Hash::from(hash).to_hex().to_string();
-                (Some(canonical), Some(hex))
+                (Some(canonical), Some(hash), Some(hex))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
 
         let node_seed = mix64(opts.seed ^ (idx as u64).wrapping_add(1));
@@ -1084,6 +1084,7 @@ pub fn prepare_cluster(
         };
         cfg.disk_mib = n.disk_mib;
         cfg.disk_image = resolved_disk_image.clone();
+        cfg.disk_image_hash = disk_image_hash_bytes;
         cfg.disk_dir = Some(home.disks());
         cfg.nested_kvm = n.nested_kvm;
 
@@ -1225,6 +1226,36 @@ pub(crate) fn compute_cluster_id(
     RunId::of_hash(&hex).expect("BLAKE3 hex is longer than RunId")
 }
 
+/// Verifies that a node's base `disk_image` still matches its recorded BLAKE3
+/// digest and returns the parsed 32-byte digest so `VirtualDisk::open` also
+/// validates the exact open file descriptor attached to the guest.
+fn verify_and_parse_disk_image_hash(
+    node_name: &str,
+    disk_image: Option<&Path>,
+    expected_hex: Option<&str>,
+) -> Result<Option<[u8; 32]>> {
+    let (Some(img), Some(expected_hash)) = (disk_image, expected_hex) else {
+        return Ok(None);
+    };
+    let parsed = blake3::Hash::from_hex(expected_hash).with_context(|| {
+        format!(
+            "invalid recorded disk_image_hash {expected_hash:?} for node {node_name:?}"
+        )
+    })?;
+    let expected_bytes = *parsed.as_bytes();
+    let actual = rewind_vmm::disk::hash_file_cached(img)?;
+    if actual != expected_bytes {
+        bail!(
+            "node {:?} base disk image {} changed on disk (expected {}, got {})",
+            node_name,
+            img.display(),
+            expected_hash,
+            blake3::Hash::from(actual).to_hex()
+        );
+    }
+    Ok(Some(expected_bytes))
+}
+
 /// Rebuilds a [`ClusterConfig`] from a persisted [`ClusterManifest`].
 pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<ClusterConfig> {
     let network: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
@@ -1242,23 +1273,14 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
         } else {
             None
         };
-        if let Some(img) = &n.disk_image
-            && let Some(expected_hash) = &n.disk_image_hash
-        {
-            let actual = rewind_vmm::disk::hash_file_cached(img)?;
-            let actual_hex = blake3::Hash::from(actual).to_hex().to_string();
-            if actual_hex != *expected_hash {
-                bail!(
-                    "node {:?} base disk image {} changed on disk (expected {}, got {})",
-                    n.name,
-                    img.display(),
-                    expected_hash,
-                    actual_hex
-                );
-            }
-        }
+        let disk_image_hash = verify_and_parse_disk_image_hash(
+            &n.name,
+            n.disk_image.as_deref(),
+            n.disk_image_hash.as_deref(),
+        )?;
         cfg.disk_mib = n.disk_mib;
         cfg.disk_image = n.disk_image.clone();
+        cfg.disk_image_hash = disk_image_hash;
         cfg.disk_dir = Some(home.disks());
         cfg.nested_kvm = n.nested_kvm;
         nodes.push(ClusterNodeConfig {
@@ -2380,8 +2402,14 @@ impl ClusterRun {
             } else {
                 None
             };
+            let disk_image_hash = verify_and_parse_disk_image_hash(
+                &nm.name,
+                nm.disk_image.as_deref(),
+                nm.disk_image_hash.as_deref(),
+            )?;
             cfg.disk_mib = nm.disk_mib;
             cfg.disk_image = nm.disk_image.clone();
+            cfg.disk_image_hash = disk_image_hash;
             cfg.disk_dir = Some(home.disks());
             cfg.nested_kvm = nm.nested_kvm;
             nodes_cfg.push(ClusterNodeConfig {

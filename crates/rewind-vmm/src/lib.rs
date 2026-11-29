@@ -299,6 +299,10 @@ pub struct Config {
     /// writes land in an unlinked spill file without modifying the base image).
     #[serde(default)]
     pub disk_image: Option<PathBuf>,
+    /// Optional expected BLAKE3 content hash of `disk_image`, verified against
+    /// the exact open file descriptor attached to the guest.
+    #[serde(default)]
+    pub disk_image_hash: Option<[u8; 32]>,
     /// Optional host directory for unlinked virtual disk CoW backing files
     /// (avoids Linux RAM-backed `/tmp` `tmpfs` for multi-GiB disks).
     #[serde(default)]
@@ -775,6 +779,7 @@ impl Machine {
                 disk: disk::VirtualDisk::from_config(
                     config.disk_mib,
                     config.disk_image.as_deref(),
+                    config.disk_image_hash,
                     config.disk_dir.as_deref(),
                 )?
                 .map(|d| std::sync::Arc::new(std::sync::Mutex::new(d))),
@@ -2853,6 +2858,7 @@ mod machine_tests {
             fb: None,
             disk_mib: None,
             disk_image: None,
+            disk_image_hash: None,
             disk_dir: None,
             nested_kvm: false,
         }
