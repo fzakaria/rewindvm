@@ -357,6 +357,19 @@ mod sancov {
     /// binary's counter section, nothing else.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
+        map_section(start, stop);
+    }
+
+    /// # Safety
+    ///
+    /// As `__sanitizer_cov_8bit_counters_init`, for
+    /// `-sanitizer-coverage-inline-bool-flag`'s flags, which never wrap.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __sanitizer_cov_bool_flag_init(start: *mut bool, stop: *mut bool) {
+        map_section(start.cast(), stop.cast());
+    }
+
+    fn map_section(start: *mut u8, stop: *mut u8) {
         use std::os::fd::AsRawFd;
         if start >= stop {
             return;

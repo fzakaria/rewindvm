@@ -15,15 +15,19 @@ The layout is in ``crates/rewind-vmm/src/coverage.rs``, which the monitor
 reads it with; the numbers here must agree with it. Outside Rewind there is
 no ``/dev/rewind-cov``, ``probe`` does nothing and ``buggify`` is false.
 
-A guest switches tasks only where it makes an exit, and nothing here makes
-one, so a lookup or an insert into the region's table is never interleaved
-with another process's; a lock keeps this process's threads apart.
+Counting is a read and a write of the region with nothing between them that
+makes an exit, which is where a guest switches tasks, so another process's
+count does not come between them. Claiming a site's table entry, once per
+site and process, takes an exclusive flock on the device as well, since the
+interpreter can make a system call (to allocate) in the middle of it; a lock
+keeps this process's threads apart.
 
 Pure Python standard library, for guests with nothing else installed.
 """
 
 from __future__ import annotations
 
+import fcntl
 import mmap
 import os
 import struct
@@ -83,8 +87,11 @@ def _draw(seed: int, h: int, call: int) -> int:
 
 
 class _Region:
-    def __init__(self, m: mmap.mmap) -> None:
+    def __init__(self, m: mmap.mmap, fd: int = -1) -> None:
         self.m = m
+        # The device, held open for flock while claiming sites; -1 when the
+        # region is not the device's (tests).
+        self.fd = fd
         self.lock = threading.Lock()
         # Site name -> (hash, table entry offset, or -1 where the table
         # had no room).
@@ -114,7 +121,20 @@ class _Region:
             return cached
         h = name_hash(name)
         start = h % SITES
-        found = -1
+        if self.fd >= 0:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        try:
+            found = self._claim(h, start, name, kind)
+        finally:
+            if self.fd >= 0:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+        if found < 0:
+            self.set_u32(SITES_FULL, self.u32(SITES_FULL) + 1)
+        self.sites[name] = (h, found)
+        return h, found
+
+    def _claim(self, h: int, start: int, name: str, kind: int) -> int:
+        """The entry for hash `h`, claimed if none is; -1 when the table is full."""
         for i in range(SITES):
             e = SITES_OFFSET + ((start + i) % SITES) * SITE_SIZE
             have = self.u64(e)
@@ -124,12 +144,8 @@ class _Region:
                 have = h
             if have == h:
                 self.m[e + SITE_KIND] |= kind
-                found = e
-                break
-        if found < 0:
-            self.set_u32(SITES_FULL, self.u32(SITES_FULL) + 1)
-        self.sites[name] = (h, found)
-        return h, found
+                return e
+        return -1
 
     def _store_name(self, e: int, name: str) -> None:
         raw = name.encode("utf-8")[:0xFFFF]
@@ -161,17 +177,15 @@ def _get() -> Optional[_Region]:
             except OSError:
                 fd = -1
             if fd >= 0:
-                try:
-                    m = mmap.mmap(fd, SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-                finally:
-                    os.close(fd)
+                m = mmap.mmap(fd, SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
                 if (
                     _U32.unpack_from(m, 0)[0] == MAGIC
                     and _U32.unpack_from(m, 4)[0] == VERSION
                 ):
-                    _region = _Region(m)
+                    _region = _Region(m, fd)
                 else:
                     m.close()
+                    os.close(fd)
             _tried = True
     return _region
 

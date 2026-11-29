@@ -104,11 +104,13 @@ pub struct BranchOutcome {
     pub at_ms: u64,
 }
 
-/// A BUGGIFY site a run drew, as its last step left it.
+/// A BUGGIFY site a run drew, as its last step left it, and when it was
+/// first seen drawn.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DrawnSite {
     hash: u64,
     active: bool,
+    first_ns: u64,
 }
 
 /// What a worker reports of one run besides how it ended.
@@ -199,13 +201,21 @@ impl rewind_vmm::cluster::ClusterObserver for NoopObserver {}
 #[derive(Default)]
 struct Sampler {
     first_seen: HashMap<Feature, u64>,
+    /// BUGGIFY sites by hash, with when each was first seen drawn.
+    sites_seen: HashMap<u64, u64>,
 }
 
 impl Sampler {
     fn sample(&mut self, cluster: &Cluster) -> Result<()> {
         let now = cluster.cluster_ns();
-        for f in cluster_features(&cluster.coverage()?) {
+        let coverage = cluster.coverage()?;
+        for f in cluster_features(&coverage) {
             self.first_seen.entry(f).or_insert(now);
+        }
+        for site in coverage.iter().flatten().flat_map(|c| c.sites.values()) {
+            if site.kind & KIND_BUGGIFY != 0 && site.state != STATE_UNDRAWN {
+                self.sites_seen.entry(site.hash).or_insert(now);
+            }
         }
         Ok(())
     }
@@ -243,7 +253,11 @@ impl Sampler {
             names: names.into_iter().collect(),
             buggify_sites: drawn
                 .into_iter()
-                .map(|(hash, active)| DrawnSite { hash, active })
+                .map(|(hash, active)| DrawnSite {
+                    hash,
+                    active,
+                    first_ns: self.sites_seen.get(&hash).copied().unwrap_or(now),
+                })
                 .collect(),
             stats,
         })
@@ -422,7 +436,16 @@ pub fn run_explore_worker_stdio() -> Result<()> {
         let boot_started = Instant::now();
         let mut cluster = Cluster::boot(config, DirtyLog::On)?;
         if root_until_ns > 0 {
-            cluster.run(&mut NoopObserver, Some(root_until_ns), None)?;
+            let out = cluster.run(&mut NoopObserver, Some(root_until_ns), None)?;
+            if out.stop != ClusterStop::Paused {
+                bail!(
+                    "the cluster ended ({:?}) at {:.1} ms of virtual time, before the warm root \
+                     at {} ms: branches would start after the run; give a smaller --warm-ms",
+                    out.stop,
+                    out.cluster_ns as f64 / 1e6,
+                    root_until_ns / 1_000_000
+                );
+            }
         }
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
@@ -858,7 +881,14 @@ impl<'a> Search<'a> {
         if self.cfg.template.nemesis.is_some() && self.chance(4) {
             step.nemesis = !step.nemesis;
         }
-        let sites = self.corpus[parent].buggify_sites.clone();
+        // Only a site the parent had drawn by the fork has a table entry to
+        // force there.
+        let sites: Vec<DrawnSite> = self.corpus[parent]
+            .buggify_sites
+            .iter()
+            .filter(|s| s.first_ns <= step.from_ns)
+            .cloned()
+            .collect();
         if step.buggify && !sites.is_empty() && self.chance(4) {
             let site = &sites[(self.next_u64() % sites.len() as u64) as usize];
             step.force_buggify.push((site.hash, !site.active));
@@ -1348,9 +1378,11 @@ pub fn explore_cluster_spec(
     };
     let first_failure = found.outcomes.iter().find(|o| !o.passed).cloned();
 
-    // Recording replays from boot under one seed and schedule, which is the
-    // failing run itself only when it branched once, at the root; a deeper
-    // lineage is reported, and reproduces under explore's workers.
+    // A recording boots under one seed and schedule with faults from the
+    // root on: a run like a branch of the root, not the branch itself, which
+    // only its lineage reproduces (under explore's workers). A deeper
+    // lineage has no one seed and schedule to give it, so it is only
+    // reported.
     let recorded_run_id = match &first_failure {
         Some(fail) if opts.record_failure && fail.lineage.len() == 1 => {
             let mut rec_opts = run_opts.clone();

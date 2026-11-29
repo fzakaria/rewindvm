@@ -303,7 +303,9 @@ impl Coverage {
             }
             let name_off = u32_at(e, SITE_NAME_OFF);
             let name_len = u16::from_le_bytes([e[SITE_NAME_LEN], e[SITE_NAME_LEN + 1]]) as usize;
-            let name = (name_off != NO_NAME)
+            // A site claimed but not named yet reads as nameless, as one
+            // the heap had no room for does.
+            let name = (name_off != NO_NAME && name_len > 0)
                 .then(|| names.get(name_off as usize..name_off as usize + name_len))
                 .flatten()
                 .map(|b| String::from_utf8_lossy(b).into_owned());
