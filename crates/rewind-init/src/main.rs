@@ -134,6 +134,7 @@ fn run() -> Result<()> {
     mkdir("/dev/shm")?;
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777")?;
     dev_links()?;
+    open_tun()?;
 
     let job: Job = serde_json::from_slice(
         &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
@@ -1750,6 +1751,18 @@ fn device_report() -> String {
         .collect();
     let platform = Path::new("/sys/bus/platform/devices/e820_pmem").exists();
     format!("nd devices: {nd:?}\ne820_pmem platform device: {platform}\niomem: {iomem:?}")
+}
+
+/// Lets every user open /dev/net/tun, as udev's static node rule does on
+/// a host. devtmpfs makes the node with mode 0600, owned by init's root.
+/// A uid-range build runs as root of a user namespace that does not map
+/// init's root, so it cannot open the node: `vde_plug2tap` then makes no
+/// TAP device, and systemd-nspawn gives the container no /dev/net.
+fn open_tun() -> Result<()> {
+    if Path::new("/dev/net/tun").exists() {
+        chmod("/dev/net/tun", 0o666)?;
+    }
+    Ok(())
 }
 
 /// The links the Nix sandbox and most programs expect under /dev.
