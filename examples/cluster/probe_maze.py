@@ -52,7 +52,12 @@ NODES = [
 ]
 
 
-def spec() -> dict:
+def command(script: str, depth: int) -> list:
+    cmd = ["python3", "-u", f"/build/{script}"]
+    return cmd + [str(depth)] if script == "client.py" else cmd
+
+
+def spec(depth: int) -> dict:
     """The cluster as `rewind cluster explore` reads it."""
     return {
         "name": "probe-maze",
@@ -66,7 +71,7 @@ def spec() -> dict:
                 "name": name,
                 "ip": ip,
                 "role": role,
-                "command": ["python3", "-u", f"/build/{script}"],
+                "command": command(script, depth),
                 "files": [
                     {"path": path, "contents": contents}
                     for path, contents in guest_files(script).items()
@@ -91,7 +96,7 @@ async def explore(args: argparse.Namespace) -> dict:
         for name, ip, script, role in NODES:
             c.add_node(
                 name,
-                ["python3", "-u", f"/build/{script}"],
+                command(script, args.depth),
                 ip=ip,
                 role=role,
                 packages=["nixpkgs#python3"],
@@ -114,6 +119,12 @@ def main() -> None:
     p.add_argument(
         "--write-spec", type=Path, help="write the cluster spec JSON here and exit"
     )
+    p.add_argument(
+        "--depth",
+        type=int,
+        default=12,
+        help="the streak of rounds replica 2 must win for the client to fail",
+    )
     p.add_argument("--mode", choices=["guided", "flat"], default="guided")
     p.add_argument("--branches", type=int, default=2000)
     p.add_argument("--time-budget-s", type=int, default=None)
@@ -122,7 +133,7 @@ def main() -> None:
     p.add_argument("--jobs", type=int, default=None)
     args = p.parse_args()
     if args.write_spec:
-        args.write_spec.write_text(json.dumps(spec(), indent=2), encoding="utf-8")
+        args.write_spec.write_text(json.dumps(spec(args.depth), indent=2), encoding="utf-8")
         print(f"wrote {args.write_spec}")
         return
     report = asyncio.run(explore(args))

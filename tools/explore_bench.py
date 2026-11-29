@@ -36,6 +36,7 @@ from `examples/cluster/probe_maze.py`, quorum's (`--bug`, `--build`) from
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import subprocess
@@ -92,8 +93,11 @@ def write_spec(args, out: Path, repo: Path = REPO) -> Path:
     """The workload's spec, as `repo`'s tree writes it, under `out`."""
     out.mkdir(parents=True, exist_ok=True)
     if args.workload == "maze":
-        path = out / "maze.json"
-        cmd = ["examples/cluster/probe_maze.py"]
+        # The maze's spec holds its whole guest, so every build runs this
+        # tree's.
+        repo = REPO
+        path = out / f"maze-{args.maze_depth}.json"
+        cmd = ["examples/cluster/probe_maze.py", "--depth", str(args.maze_depth)]
     else:
         path = out / f"quorum-{args.bug}-{args.build}.json"
         cmd = [
@@ -186,7 +190,7 @@ def main() -> None:
     p.add_argument("--workload", choices=["maze", "quorum"], required=True)
     p.add_argument(
         "--bug",
-        choices=["none", "lease", "stale-vote", "truncate"],
+        choices=["none", "lease", "stale-vote", "truncate", "delta-snapshot"],
         default="lease",
         help="the bug planted in quorum's replicas",
     )
@@ -196,7 +200,25 @@ def main() -> None:
         default="sancov",
         help="quorum with its edges counted, or with only its probes",
     )
+    p.add_argument(
+        "--maze-depth",
+        type=int,
+        default=12,
+        help="the streak that fails the maze's client",
+    )
     p.add_argument("--budget-s", type=int, default=300)
+    p.add_argument(
+        "--max-runs",
+        type=int,
+        default=1_000_000,
+        help="stop each search after this many runs, as well as at the budget",
+    )
+    p.add_argument(
+        "--parallel",
+        type=int,
+        default=1,
+        help="searches to run at once, each with its --jobs workers",
+    )
     p.add_argument("--seeds", default="1")
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--warm-ms", type=int, default=5)
@@ -250,55 +272,62 @@ def main() -> None:
         common.append("--nemesis")
     # Each search's whole report, next to the summary.
     reports = args.out.with_suffix("")
-    results = []
-    for seed in [int(s) for s in args.seeds.split(",")]:
-        for mode in modes:
-            home = args.work / "home" / f"{mode}-{seed}"
-            name, _, rev = mode.partition("@")
-            mode_binary, mode_spec = at_rev[rev] if rev else (binary, spec)
-            if name in ("guided", "flat"):
-                extra = [
-                    "--mode",
-                    name,
-                    "--branches",
-                    "1000000",
-                    "--time-budget",
-                    str(args.budget_s),
-                    "--seed",
-                    str(seed),
-                ]
-                if args.buggify:
-                    extra.append("--buggify")
-                if name == "guided":
-                    extra += ["--sample-ms", str(args.sample_ms)]
-                # The budget stops new runs; the ones under way finish.
-                report, wall = explore(
-                    mode_binary,
-                    mode_spec,
-                    common + extra,
-                    env,
-                    args.budget_s + 300,
-                    home,
-                    reports / f"{mode}-{seed}.json",
-                )
-            elif baseline is not None:
-                extra = ["--branches", "1000000", "--seed", str(seed)]
-                for d in args.depth_ms.split(","):
-                    extra += ["--depth-ms", d]
-                report, wall = explore(
-                    baseline,
-                    spec,
-                    common + extra,
-                    env,
-                    args.budget_s,
-                    home,
-                    reports / f"{mode}-{seed}.json",
-                )
-            else:
-                continue
-            row = summary(mode, seed, report, wall)
-            print(json.dumps(row), flush=True)
-            results.append(row)
+
+    def search(seed: int, mode: str):
+        """One search: its summary row, or None for a mode with nothing to run."""
+        home = args.work / "home" / f"{mode}-{seed}"
+        name, _, rev = mode.partition("@")
+        mode_binary, mode_spec = at_rev[rev] if rev else (binary, spec)
+        if name in ("guided", "flat"):
+            extra = [
+                "--mode",
+                name,
+                "--branches",
+                str(args.max_runs),
+                "--time-budget",
+                str(args.budget_s),
+                "--seed",
+                str(seed),
+            ]
+            if args.buggify:
+                extra.append("--buggify")
+            if name == "guided":
+                extra += ["--sample-ms", str(args.sample_ms)]
+            # The budget stops new runs; the ones under way finish.
+            report, wall = explore(
+                mode_binary,
+                mode_spec,
+                common + extra,
+                env,
+                args.budget_s + 300,
+                home,
+                reports / f"{mode}-{seed}.json",
+            )
+        elif baseline is not None:
+            extra = ["--branches", "1000000", "--seed", str(seed)]
+            for d in args.depth_ms.split(","):
+                extra += ["--depth-ms", d]
+            report, wall = explore(
+                baseline,
+                spec,
+                common + extra,
+                env,
+                args.budget_s,
+                home,
+                reports / f"{mode}-{seed}.json",
+            )
+        else:
+            return None
+        row = summary(mode, seed, report, wall)
+        print(json.dumps(row), flush=True)
+        return row
+
+    tasks = [(int(seed), mode) for seed in args.seeds.split(",") for mode in modes]
+    # Searches at once: each takes --jobs workers of its own, so the host
+    # needs about parallel x jobs cores for them not to slow each other.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
+        rows = list(pool.map(lambda t: search(*t), tasks))
+    results = [r for r in rows if r is not None]
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(

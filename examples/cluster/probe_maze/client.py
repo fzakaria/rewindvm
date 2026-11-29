@@ -26,7 +26,8 @@ sys.path.insert(0, "/tmp/rewind_pkg")
 from rewind.guest import probe  # noqa: E402
 
 ROUNDS = 40
-DEPTH = 12
+# The streak that fails the client: 12 unless the command line says.
+DEPTH = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 REPLICAS = [("10.0.0.1", 9000), ("10.0.0.2", 9000)]
 
 
