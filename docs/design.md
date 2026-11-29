@@ -1791,34 +1791,6 @@ against guided's 3.8 and flat's 3.9, since its leaves rewind to a frontier's
 in-memory checkpoint where a lineage replays from the root, and it read no
 coverage; on seed 3 its tree happened to fork the right run early.
 
-`examples/cluster/foundationdb_explore.py` runs unmodified FoundationDB
-8.0.1, three fdbservers and a read-your-writes client with probes and 4
-BUGGIFY sites, under the nemesis, from a root after the database is
-configured, 3.1 s in. With 3 workers for 900 seconds on a 12-CPU cloud host,
-in an 8-vCPU workspace VM:
-
-| Mode       | Runs                  | Runs a second | Features | Slots |
-| ---------- | --------------------- | ------------- | -------- | ----- |
-| Guided     | 242                   | 0.27          | 38       | 17    |
-| Flat       | 500                   | 0.55          | 45       | 19    |
-| Multiverse | stopped at its 1st level | n/a        | n/a      | n/a   |
-
-No run lost an acknowledged write. Here the flat sweep reached more in the
-same time. FoundationDB's new behaviour comes in runs that sit out the
-client's timeouts while a partition or a crash lasts, which take several
-times as long as the rest, and a guided child replays its parent's run to
-its fork from the root, so a fork of a slow run costs about what the run
-did. Weighing entries by their runs' time, as AFL favours its fastest,
-raised guided from 108 runs and 31 features to the row above; reading no
-coverage until a run's end made 159 runs and 40 features, so sampling is
-not the cost. Keeping a lineage's checkpoints, so a fork resumes where its
-parent passed instead of from the root, is what would close it; it needs
-the in-memory checkpoints a worker takes to be freed, which they are not
-yet. Five runs, in the flat sweep and the guided one, stopped on
-`cluster scheduler made no progress`, which the search reports as errors
-with their lineages and goes on past; the multiverse mode of 82d908c stops
-the whole search on the first, which it reached before its first level.
-
 ## Where the time went
 
 `rewind time` and the app's Time tab read where a run's time went from its

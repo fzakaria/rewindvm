@@ -4,9 +4,6 @@ same wall-clock budget and worker count.
 
     python3 tools/explore_bench.py --workload maze --budget-s 300 --seeds 1,2,3 \\
         --baseline-rev 82d908c --out target/explore-bench/maze.json
-    python3 tools/explore_bench.py --workload fdb --budget-s 900 --seeds 1 \\
-        --warm-ms 3100 --depth-ms 3600,4200,4800 --nemesis --buggify \\
-        --out target/explore-bench/fdb.json
 
 Each (workload, seed) runs:
 
@@ -26,9 +23,7 @@ cannot read them.
 The guest kernel and initramfs come from `nix build .#kernel .#initrd`, this
 build from `cargo build --release`, and the baseline from a git worktree of
 `--baseline-rev` built into its own target directory. The maze's spec comes
-from `examples/cluster/probe_maze.py`; FoundationDB's from
-`examples/cluster/foundationdb_explore.py`, which needs the image
-`examples/cluster/foundationdb/build_image.sh` builds.
+from `examples/cluster/probe_maze.py`.
 """
 
 import argparse
@@ -88,7 +83,6 @@ def write_spec(workload: str, out: Path) -> Path:
     path = out / f"{workload}.json"
     script = {
         "maze": "examples/cluster/probe_maze.py",
-        "fdb": "examples/cluster/foundationdb_explore.py",
     }[workload]
     run([sys.executable, str(REPO / script), "--write-spec", str(path)])
     return path
@@ -157,7 +151,7 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--workload", choices=["maze", "fdb"], required=True)
+    p.add_argument("--workload", choices=["maze"], required=True)
     p.add_argument("--budget-s", type=int, default=300)
     p.add_argument("--seeds", default="1")
     p.add_argument("--jobs", type=int, default=4)
