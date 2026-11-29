@@ -117,6 +117,9 @@ impl Render for Scrubber {
             .on_action(cx.listener(|this, _: &ToggleThreads, _, cx| this.toggle_lanes(cx)))
             .on_action(cx.listener(|this, _: &ToggleTime, _, cx| this.toggle_time(cx)))
             .on_action(cx.listener(|this, _: &OpenRun, _, cx| this.prompt_open(cx)))
+            .on_action(cx.listener(|this, _: &crate::ui::OpenApiDialog, window, cx| {
+                this.open_api_dialog(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &EnterLicense, window, cx| {
                 this.open_license_dialog(window, cx)
             }))
@@ -133,7 +136,13 @@ impl Render for Scrubber {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
                 this.copy_selection(cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)));
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &rewind_text_input::Copy, _, cx| {
+                this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &rewind_text_input::SelectAll, _, cx| {
+                this.select_all(cx);
+            }));
 
         // A run on screen, or the empty state asking for one.
         let body: AnyElement = if self.session.is_some() {
@@ -181,6 +190,9 @@ impl Render for Scrubber {
         }
         if let Some(sheet) = self.render_shortcuts(cx) {
             window_root = window_root.child(sheet);
+        }
+        if let Some(dialog) = self.render_api_dialog(cx) {
+            window_root = window_root.child(dialog);
         }
         window_root = window_root.child(self.selection_listener(cx));
 
@@ -397,6 +409,8 @@ impl Scrubber {
             let open = self.right_tab == RightTab::Runs;
             let toggle = div()
                     .id("runs-toggle")
+                    .role(Role::Button)
+                    .aria_label(format!("Runs ({})", family.runs.len()))
                     .flex_none()
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -464,8 +478,11 @@ impl Scrubber {
         if let Some(stats) = stats {
             right = right.child(stats);
         }
-        // The browser viewer is free to use and has no license to show.
+        // The browser viewer is free to use and has no license or local API.
         if !cfg!(target_family = "wasm") {
+            if let Some(api_pill) = self.render_api_pill(cx) {
+                right = right.child(api_pill);
+            }
             right = right.child(self.render_license_pill(cx));
         }
         right = right.child(self.help_button(cx));
@@ -1134,12 +1151,15 @@ impl Scrubber {
             (forking, _) => Some(forking_note(forking)),
         };
         let fork = button("fork", ButtonStyle::Primary, Availability::Enabled)
+            .aria_label(label.clone())
             .rounded_r(px(0.0))
             .child(fork_icon)
             .child(label)
             .when_some(note, |b, note| b.tooltip(tooltip(note)))
             .on_click(cx.listener(|this, _, _, cx| this.act_here(cx)));
         let chooser = button("fork-menu", ButtonStyle::Primary, Availability::Enabled)
+            .aria_label("Choose action at playhead")
+            .aria_expanded(self.here_menu.is_some())
             .rounded_l(px(0.0))
             .px(px(size::CONTROL_GAP))
             .border_l_1()
@@ -1232,8 +1252,15 @@ impl Scrubber {
         }
 
         let console_on = filter == LogFilter::WithConsole;
+        let console_label = if console_on {
+            "kernel console: on"
+        } else {
+            "kernel console: off"
+        };
         let toggle = div()
             .id("console-toggle")
+            .role(Role::Button)
+            .aria_label(console_label)
             .cursor_pointer()
             .text_color(rgb(if console_on {
                 theme::AMBER
@@ -1241,11 +1268,7 @@ impl Scrubber {
                 theme::MUTED
             }))
             .hover(|s| s.text_color(rgb(theme::TEXT)))
-            .child(if console_on {
-                "kernel console: on"
-            } else {
-                "kernel console: off"
-            })
+            .child(console_label)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_console(cx)));
 
         let step_width = self.step_column_width();
@@ -1677,6 +1700,7 @@ impl Scrubber {
                             div()
                                 .id("show-event-file")
                                 .role(Role::Button)
+                                .aria_label(label.clone())
                                 .cursor_pointer()
                                 .text_color(rgb(theme::AMBER))
                                 .hover(|s| s.text_color(rgb(theme::AMBER_HI)))
@@ -1770,6 +1794,7 @@ impl Scrubber {
         // Inspect: engine actions at the playhead.
         let inspect = |id: &'static str, label: String, availability: Availability| {
             button(id, ButtonStyle::Neutral, availability)
+                .aria_label(label.clone())
                 .flex_1()
                 .min_w_0()
                 .h(px(size::INSPECT_BUTTON_HEIGHT))
@@ -1994,6 +2019,7 @@ impl Scrubber {
                     style,
                     Availability::Enabled,
                 )
+                .aria_label(action.label())
                 .h(px(size::NOTICE_BUTTON_HEIGHT))
                 .child(action.label())
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2013,9 +2039,11 @@ impl Scrubber {
                 .to_string(),
         };
         let open_file = button("open-file", ButtonStyle::Neutral, Availability::Enabled)
+            .aria_label("Open recording")
             .child("Open\u{2026}")
             .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx)));
         let open_link = button("open-link", ButtonStyle::Neutral, Availability::Enabled)
+            .aria_label("Open link")
             .child("Open link")
             .on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx)));
 
@@ -2226,9 +2254,12 @@ impl Scrubber {
                 entry.fault_count,
                 thousands(entry.tx_frames),
             );
+            let aria_cluster = format!("Open cluster {} ({headline})", entry.name);
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("recent-cluster-{i}")))
+                    .role(Role::Button)
+                    .aria_label(aria_cluster)
                     .flex()
                     .items_center()
                     .gap(px(size::CONTROL_GAP))
@@ -2361,9 +2392,12 @@ impl Scrubber {
                 .map(crate::describe::ago)
                 .unwrap_or_default();
             let summary = (family.runs.len() > 1).then(|| family.summary());
+            let aria_run = format!("Open run {} ({headline})", base.title);
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("recent-{i}")))
+                    .role(Role::Button)
+                    .aria_label(aria_run)
                     .flex()
                     .items_center()
                     .gap(px(size::CONTROL_GAP))

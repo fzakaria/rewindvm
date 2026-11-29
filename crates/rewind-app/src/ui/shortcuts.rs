@@ -66,6 +66,8 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "The app",
         &[
             ("Ctrl+o", "open a run"),
+            #[cfg(not(target_arch = "wasm32"))]
+            ("Ctrl+Shift+a", "local API & CLI"),
             ("F1", "start the tour"),
             ("?", "this sheet"),
             ("Ctrl+q", "quit"),
@@ -172,6 +174,7 @@ impl Scrubber {
                         ButtonStyle::Neutral,
                         Availability::Enabled,
                     )
+                    .aria_label("Start the tour")
                     .child("Start the tour")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_shortcuts(window, cx);

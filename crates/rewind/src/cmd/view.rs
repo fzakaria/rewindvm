@@ -60,7 +60,10 @@ pub(crate) fn open(home: &Home, args: OpenArgs) -> Result<ExitCode> {
             Some(resolved.dir)
         }
     };
-    let program = std::env::var_os(APP_ENV).unwrap_or_else(|| APP_PROGRAM.into());
+    let program = std::env::var_os(APP_ENV)
+        .filter(|v| !v.is_empty())
+        .or_else(bundled_app_program)
+        .unwrap_or_else(|| APP_PROGRAM.into());
     let args = app_args(&target_dir, step, compare_dir.as_deref());
 
     // exec only returns when the app did not start.
@@ -1146,10 +1149,25 @@ fn app_args(
     args
 }
 
-/// The desktop app, looked up on PATH unless REWIND_APP names it.
+/// The desktop app, looked up on PATH unless REWIND_APP names it or a sibling
+/// `rewind-app` sits beside this `rewind` executable (as inside `Rewind.app`).
 const APP_PROGRAM: &str = "rewind-app";
 
 const APP_ENV: &str = "REWIND_APP";
+
+fn bundled_app_program() -> Option<std::ffi::OsString> {
+    let exe = std::env::current_exe().ok()?;
+    let candidates = [std::fs::canonicalize(&exe).ok(), Some(exe)];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(dir) = candidate.parent() {
+            let sibling = dir.join(APP_PROGRAM);
+            if sibling.is_file() {
+                return Some(sibling.into_os_string());
+            }
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {

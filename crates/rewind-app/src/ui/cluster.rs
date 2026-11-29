@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, Context, Div, FontWeight, MouseButton, MouseDownEvent, Pixels, ScrollStrategy,
+    Bounds, Context, Div, FontWeight, MouseButton, MouseDownEvent, Pixels, Role, ScrollStrategy,
     SharedString, UniformListScrollHandle, canvas, div, fill, point, prelude::*, px, rgb, rgba,
     size as gpui_size, uniform_list,
 };
@@ -219,9 +219,16 @@ impl Scrubber {
             let boots = (node.boot_count > 1).then(|| format!("b{}", node.boot_count));
             let display_badge = node.display.then(|| "GUI".to_string());
             let disk_badge = node.disk_mib.map(|m| format!("{m}M"));
+            let aria_node = if active {
+                format!("Cluster node {label} (active)")
+            } else {
+                format!("Switch to cluster node {label}")
+            };
             nodes_row = nodes_row.child(
                 div()
                     .id(SharedString::from(format!("cluster-node-{idx}")))
+                    .role(Role::Button)
+                    .aria_label(aria_node)
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -373,6 +380,8 @@ impl Scrubber {
             filter_bar = filter_bar.child(
                 div()
                     .id(SharedString::from(format!("cluster-filter-{kind:?}")))
+                    .role(Role::Button)
+                    .aria_label(format!("Filter cluster events: {label}"))
                     .px(px(8.0))
                     .py(px(2.0))
                     .rounded(px(size::RADIUS_BUTTON))
@@ -660,6 +669,8 @@ impl Scrubber {
             labels = labels.child(
                 div()
                     .id(SharedString::from(format!("lane-label-{idx}")))
+                    .role(Role::Button)
+                    .aria_label(format!("Switch to node {}", node.name))
                     .h(px(LANE_ROW_H))
                     .flex()
                     .items_center()

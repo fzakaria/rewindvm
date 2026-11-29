@@ -388,6 +388,7 @@ impl Scrubber {
                     .child(
                         div().flex().child(
                             button("check-cancel", ButtonStyle::Neutral, Availability::Enabled)
+                                .aria_label("Cancel check")
                                 .h(px(size::NOTICE_BUTTON_HEIGHT))
                                 .child("Cancel")
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_check(cx))),
@@ -598,6 +599,7 @@ impl Scrubber {
                                 ButtonStyle::Divergence,
                                 Availability::Enabled,
                             )
+                            .aria_label("Compare")
                             .h(px(size::NOTICE_BUTTON_HEIGHT))
                             .child("Compare")
                             .on_click(cx.listener(
@@ -608,6 +610,7 @@ impl Scrubber {
                         )
                         .child(
                             button("check-open", ButtonStyle::Neutral, Availability::Enabled)
+                                .aria_label("Open")
                                 .h(px(size::NOTICE_BUTTON_HEIGHT))
                                 .child("Open")
                                 .on_click(cx.listener(move |this, _, _, cx| {

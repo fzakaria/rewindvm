@@ -21,7 +21,11 @@ from typing import (
 
 from . import hid
 from ._proto import cluster_pb2
-from .grpc_client import AsyncGrpcClient, TunnelReader, TunnelWriter
+from .grpc_client import (
+    AsyncGrpcClient,
+    TunnelReader,
+    TunnelWriter,
+)
 from .node import NodeHandle
 from .types import (
     BranchConfig,
@@ -200,6 +204,25 @@ class LocalTcpProxy:
             self._tasks.clear()
 
 
+def _prefix_cwd(path: str) -> str:
+    """Makes a relative host path absolute relative to caller cwd WITHOUT
+    lexically collapsing `..`, preserving OS symlink traversal semantics."""
+    if os.path.isabs(path):
+        return path
+    return os.path.join(os.getcwd(), path)
+
+
+def _resolve_local_cluster_selector(selector: str, is_local: bool) -> str:
+    """Resolves filesystem-path cluster selectors against caller cwd for local
+    daemons while preserving symbolic run IDs and names (including names
+    containing '/' such as 'nightly/network')."""
+    if not is_local or not selector or os.path.isabs(selector):
+        return selector
+    if os.path.isfile(os.path.join(selector, "cluster.json")):
+        return _prefix_cwd(selector)
+    return selector
+
+
 class ClusterInspection:
     """Async context manager holding a read-only historical inspection fork
     with zero-port gRPC bidirectional TCP streams (and optional host TCP forwards)."""
@@ -217,16 +240,32 @@ class ClusterInspection:
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
+        dedicated: bool = False,
     ) -> None:
         self._cluster_ref = cluster
         self._specs = [_normalize_forward_spec(f) for f in forward]
         self._at_ms_req = int(at_ms)
         self._bind = bind
         self._owns_client = grpc_client is None
+        if dedicated:
+            resolved_target = None
+            resolved_socket = None
+        else:
+            resolved_target = target or os.environ.get("REWIND_GRPC_TARGET")
+            resolved_socket = (
+                "auto"
+                if socket_path == "auto"
+                else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
+            )
         self._grpc = grpc_client or AsyncGrpcClient(
-            rewind_bin=rewind_bin or os.environ.get("REWIND_BIN") or "rewind",
-            target=target or os.environ.get("REWIND_GRPC_TARGET"),
-            socket_path=socket_path or os.environ.get("REWIND_CLUSTER_SOCK"),
+            rewind_bin=rewind_bin,
+            target=resolved_target,
+            socket_path=resolved_socket,
+        )
+        self._cluster_ref = (
+            _resolve_local_cluster_selector(cluster, self._grpc.is_local_target)
+            if cluster is not None
+            else None
         )
         self.id: Optional[int] = None
         self.cluster: str = cluster or ""
@@ -351,6 +390,7 @@ class Cluster:
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
+        dedicated: bool = False,
     ) -> None:
         self.name = name
         self._network: Dict[str, Any] = {
@@ -385,12 +425,24 @@ class Cluster:
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
+        if dedicated:
+            resolved_target = None
+            resolved_socket = None
+        else:
+            resolved_target = target or os.environ.get("REWIND_GRPC_TARGET")
+            resolved_socket = (
+                "auto"
+                if socket_path == "auto"
+                else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
+            )
+        explicit_server_opts = clock is not None or cpu is not None
         self._grpc = AsyncGrpcClient(
-            rewind_bin=rewind_bin or os.environ.get("REWIND_BIN") or "rewind",
-            target=target or os.environ.get("REWIND_GRPC_TARGET"),
-            socket_path=socket_path or os.environ.get("REWIND_CLUSTER_SOCK"),
+            rewind_bin=rewind_bin,
+            target=resolved_target,
+            socket_path=resolved_socket,
             clock=clock or os.environ.get("REWIND_CLOCK"),
             cpu=cpu,
+            strict_server_options=explicit_server_opts,
         )
 
         self._nodes: List[Dict[str, Any]] = []
@@ -398,6 +450,21 @@ class Cluster:
         self._started = False
         self._finished = False
         self.result: Optional[Dict[str, Any]] = None
+
+    def _host_path(self, path: Union[str, os.PathLike[str]]) -> str:
+        raw = os.fspath(path)
+        if self._grpc.is_local_target:
+            return _prefix_cwd(raw)
+        return raw
+
+    def _resolve_cluster(self, cluster: Optional[str]) -> Optional[str]:
+        if cluster is not None:
+            return _resolve_local_cluster_selector(cluster, self._grpc.is_local_target)
+        if self._finished and isinstance(self.result, dict):
+            run_id = self.result.get("id")
+            if isinstance(run_id, str) and run_id:
+                return run_id
+        return None
 
     def add_node(
         self,
@@ -457,7 +524,7 @@ class Cluster:
         if dc is not None:
             node["dc"] = dc
         if root is not None:
-            node["root"] = root
+            node["root"] = self._host_path(root)
         if packages is not None:
             node["packages"] = list(packages)
         if cwd is not None:
@@ -562,6 +629,8 @@ class Cluster:
             lambda s: s.Start(cluster_pb2.StartRequest(params_json=json.dumps(params)))
         )
         self._started = True
+        self._finished = False
+        self.result = None
         return json.loads(resp.json)
 
     async def status(self) -> Dict[str, Any]:
@@ -1012,15 +1081,17 @@ class Cluster:
 
     async def probes(self, cluster: Optional[str] = None) -> Dict[str, int]:
         req = cluster_pb2.OptionalClusterRequest()
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Probes(req))
         return {str(k): int(v) for k, v in resp.probes.items()}
 
     async def buggify_sites(self, cluster: Optional[str] = None) -> Dict[str, bool]:
         req = cluster_pb2.OptionalClusterRequest()
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.BuggifySites(req))
         return {str(k): bool(v) for k, v in resp.sites.items()}
 
@@ -1178,8 +1249,9 @@ class Cluster:
         )
         if step is not None:
             req.step = int(step)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Logs(req))
         return {"lines": list(resp.lines), "next_offset": int(resp.next_offset)}
 
@@ -1203,8 +1275,9 @@ class Cluster:
             req.from_ms = int(from_ms)
         if to_ms is not None:
             req.to_ms = int(to_ms)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.NetEvents(req))
         return json.loads(resp.json)
 
@@ -1219,8 +1292,9 @@ class Cluster:
         req = cluster_pb2.PsRequest(node=node, all=bool(all))
         if step is not None:
             req.step = int(step)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Ps(req))
         return json.loads(resp.json)
 
@@ -1237,8 +1311,9 @@ class Cluster:
             req.from_step = int(from_step)
         if to_step is not None:
             req.to_step = int(to_step)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Events(req))
         return list(json.loads(resp.json).get("events", []))
 
@@ -1256,8 +1331,9 @@ class Cluster:
             req.pid = int(pid)
         if step is not None:
             req.step = int(step)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Cat(req))
         if not resp.found:
             raise FileNotFoundError(resp.error or f"{node}:{path} not found")
@@ -1288,14 +1364,15 @@ class Cluster:
     ) -> Dict[str, Any]:
         """Writes guest file ``path`` directly to ``out_path`` on disk."""
         req = cluster_pb2.CatRequest(
-            node=node, path=path, out_path=os.fspath(out_path)
+            node=node, path=path, out_path=self._host_path(out_path)
         )
         if pid is not None:
             req.pid = int(pid)
         if step is not None:
             req.step = int(step)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Cat(req))
         if not resp.found:
             raise FileNotFoundError(resp.error or f"{node}:{path} not found")
@@ -1319,8 +1396,9 @@ class Cluster:
             req.pid = int(pid)
         if step is not None:
             req.step = int(step)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Files(req))
         res = json.loads(resp.json)
         if not res.get("found"):
@@ -1338,7 +1416,7 @@ class Cluster:
         """Captures ``node``'s live framebuffer directly to ``path`` on disk."""
         req = cluster_pb2.ScreenshotRequest(
             node=node,
-            path=os.fspath(path),
+            path=self._host_path(path),
             timestamp=bool(timestamp),
             show_input=bool(show_input),
         )
@@ -1359,7 +1437,7 @@ class Cluster:
     ) -> Dict[str, Any]:
         req = cluster_pb2.ExportVideoRequest(
             node=node,
-            path=os.fspath(path),
+            path=self._host_path(path),
             fps=int(fps),
             timestamp=bool(timestamp),
             show_input=bool(show_input),
@@ -1368,8 +1446,9 @@ class Cluster:
             req.from_ms = int(from_ms)
         if to_ms is not None:
             req.to_ms = int(to_ms)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.ExportVideo(req))
         return json.loads(resp.json)
 
@@ -1388,8 +1467,9 @@ class Cluster:
             max_width=int(max_width),
             show_input=bool(show_input),
         )
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.ExportFrames(req))
         return json.loads(resp.json)
 
@@ -1409,8 +1489,9 @@ class Cluster:
             forwards=[_normalize_forward_spec(f) for f in forward],
             bind=bind,
         )
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.OpenInspection(req))
         return {
             "id": int(resp.id),
@@ -1442,7 +1523,7 @@ class Cluster:
     ) -> ClusterInspection:
         """Opens a read-only inspection fork reusing this controller's gRPC connection."""
         return ClusterInspection(
-            cluster=cluster,
+            cluster=self._resolve_cluster(cluster),
             at_ms=at_ms,
             forward=forward,
             bind=bind,
@@ -1497,15 +1578,16 @@ class Cluster:
         to_ms: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        req = cluster_pb2.ExportPcapRequest(path=os.fspath(path))
+        req = cluster_pb2.ExportPcapRequest(path=self._host_path(path))
         if node is not None:
             req.node = node
         if from_ms is not None:
             req.from_ms = int(from_ms)
         if to_ms is not None:
             req.to_ms = int(to_ms)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.ExportPcap(req))
         return json.loads(resp.json)
 
@@ -1525,7 +1607,7 @@ class Cluster:
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        req = cluster_pb2.RunSpecRequest(path=os.fspath(path), echo=bool(echo))
+        req = cluster_pb2.RunSpecRequest(path=self._host_path(path), echo=bool(echo))
         if seed is not None:
             req.seed = int(seed)
         if schedule is not None:
@@ -1560,15 +1642,20 @@ class Cluster:
 
     async def show(self, cluster: Optional[str] = None) -> Dict[str, Any]:
         req = cluster_pb2.OptionalClusterRequest()
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.ShowCluster(req))
         return json.loads(resp.json)
 
     async def remove(self, *clusters: str) -> List[str]:
+        resolved = [
+            _resolve_local_cluster_selector(c, self._grpc.is_local_target)
+            for c in clusters
+        ]
         resp = await self._grpc.invoke(
             lambda s: s.RemoveClusters(
-                cluster_pb2.RemoveClustersRequest(clusters=list(clusters))
+                cluster_pb2.RemoveClustersRequest(clusters=resolved)
             )
         )
         return list(resp.removed)
@@ -1580,8 +1667,9 @@ class Cluster:
         machine: str = "every",
     ) -> Dict[str, Any]:
         req = cluster_pb2.ReplayRequest(machine=machine)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Replay(req))
         return json.loads(resp.json)
 
@@ -1603,8 +1691,9 @@ class Cluster:
         )
         if seed is not None:
             req.seed = int(seed)
-        if cluster is not None:
-            req.cluster = cluster
+        resolved_cluster = self._resolve_cluster(cluster)
+        if resolved_cluster is not None:
+            req.cluster = resolved_cluster
         resp = await self._grpc.invoke(lambda s: s.Fork(req))
         return json.loads(resp.json)
 
@@ -1618,7 +1707,7 @@ class Cluster:
     async def save_snapshot(
         self, path: Union[str, os.PathLike[str]], name: Optional[str] = None
     ) -> str:
-        req = cluster_pb2.SaveSnapshotRequest(path=os.fspath(path))
+        req = cluster_pb2.SaveSnapshotRequest(path=self._host_path(path))
         if name is not None:
             req.name = name
         resp = await self._grpc.invoke(lambda s: s.SaveSnapshot(req))
@@ -1637,6 +1726,7 @@ class Cluster:
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
+        dedicated: bool = False,
     ) -> "Cluster":
         c = cls(
             name=name or "snapshot-branch",
@@ -1647,16 +1737,23 @@ class Cluster:
             rewind_bin=rewind_bin,
             target=target,
             socket_path=socket_path,
+            dedicated=dedicated,
         )
         req = cluster_pb2.StartFromSnapshotRequest(
-            path=os.fspath(path), echo=bool(echo)
+            path=c._host_path(path), echo=bool(echo)
         )
         if name is not None:
             req.name = name
         if keyframes is not None:
             req.keyframes = bool(keyframes)
-        await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
+        try:
+            await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
+        except BaseException:
+            await c._grpc.close()
+            raise
         c._started = True
+        c._finished = False
+        c.result = None
         return c
 
     @classmethod
@@ -1673,8 +1770,20 @@ class Cluster:
         clock: Optional[str] = None,
         cpu: Optional[str] = None,
         rewind_bin: Optional[str] = None,
+        target: Optional[str] = None,
     ) -> List[Tuple[T, R]]:
         workers = max_workers or min(len(items), os.cpu_count() or 1) or 1
+        effective_target = target or os.environ.get("REWIND_GRPC_TARGET")
+        if effective_target:
+            if workers > 1 and len(items) > 1:
+                raise ValueError(
+                    "Cluster.fan_out with max_workers > 1 cannot share a single "
+                    "remote gRPC server (REWIND_GRPC_TARGET); set max_workers=1 "
+                    "or unset REWIND_GRPC_TARGET to spawn parallel local servers"
+                )
+            use_dedicated = False
+        else:
+            use_dedicated = True
         sem = asyncio.Semaphore(workers)
 
         async def _run_one(item: T) -> Tuple[T, R]:
@@ -1687,6 +1796,8 @@ class Cluster:
                     clock=clock,
                     cpu=cpu,
                     rewind_bin=rewind_bin,
+                    target=effective_target,
+                    dedicated=use_dedicated,
                 )
                 async with c:
                     return item, await worker_fn(c, item)
@@ -1776,7 +1887,7 @@ class Cluster:
             "record_failure": bool(record_failure),
         }
         if spec_path is not None:
-            params["spec_path"] = os.fspath(spec_path)
+            params["spec_path"] = self._host_path(spec_path)
         else:
             if not self._nodes:
                 raise ClusterError(

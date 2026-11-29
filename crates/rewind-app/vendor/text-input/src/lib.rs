@@ -44,21 +44,48 @@ const CARET_WIDTH: f32 = 2.0;
 /// The field's keys, for the app to bind once.
 pub fn bindings() -> Vec<KeyBinding> {
     let context = Some(KEY_CONTEXT);
-    vec![
-        KeyBinding::new("backspace", Backspace, context),
-        KeyBinding::new("delete", Delete, context),
-        KeyBinding::new("left", Left, context),
-        KeyBinding::new("right", Right, context),
-        KeyBinding::new("shift-left", SelectLeft, context),
-        KeyBinding::new("shift-right", SelectRight, context),
-        KeyBinding::new("ctrl-a", SelectAll, context),
-        KeyBinding::new("home", Home, context),
-        KeyBinding::new("end", End, context),
-        KeyBinding::new("ctrl-v", Paste, context),
-        KeyBinding::new("shift-insert", Paste, context),
-        KeyBinding::new("ctrl-c", Copy, context),
-        KeyBinding::new("ctrl-x", Cut, context),
-    ]
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            // Put macOS Command equivalents first so native AppKit Edit menu
+            // items pick Cmd+A/C/V/X rather than Control shortcuts.
+            KeyBinding::new("cmd-a", SelectAll, context),
+            KeyBinding::new("cmd-v", Paste, context),
+            KeyBinding::new("cmd-c", Copy, context),
+            KeyBinding::new("cmd-x", Cut, context),
+            KeyBinding::new("backspace", Backspace, context),
+            KeyBinding::new("delete", Delete, context),
+            KeyBinding::new("left", Left, context),
+            KeyBinding::new("right", Right, context),
+            KeyBinding::new("shift-left", SelectLeft, context),
+            KeyBinding::new("shift-right", SelectRight, context),
+            KeyBinding::new("ctrl-a", SelectAll, context),
+            KeyBinding::new("home", Home, context),
+            KeyBinding::new("end", End, context),
+            KeyBinding::new("ctrl-v", Paste, context),
+            KeyBinding::new("shift-insert", Paste, context),
+            KeyBinding::new("ctrl-c", Copy, context),
+            KeyBinding::new("ctrl-x", Cut, context),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![
+            KeyBinding::new("backspace", Backspace, context),
+            KeyBinding::new("delete", Delete, context),
+            KeyBinding::new("left", Left, context),
+            KeyBinding::new("right", Right, context),
+            KeyBinding::new("shift-left", SelectLeft, context),
+            KeyBinding::new("shift-right", SelectRight, context),
+            KeyBinding::new("ctrl-a", SelectAll, context),
+            KeyBinding::new("home", Home, context),
+            KeyBinding::new("end", End, context),
+            KeyBinding::new("ctrl-v", Paste, context),
+            KeyBinding::new("shift-insert", Paste, context),
+            KeyBinding::new("ctrl-c", Copy, context),
+            KeyBinding::new("ctrl-x", Cut, context),
+        ]
+    }
 }
 
 /// How the field looks: its placeholder and its colors.

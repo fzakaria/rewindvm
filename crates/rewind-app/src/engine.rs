@@ -648,9 +648,11 @@ pub struct CliEngine {
 }
 
 impl CliEngine {
-    /// The `rewind` on PATH, or the command `REWIND_BIN` names.
+    /// The `rewind` named by `REWIND_BIN`, or a sibling `rewind` bundled
+    /// beside `rewind-app` (e.g. inside `Rewind.app/Contents/MacOS`), else
+    /// `rewind` on `PATH`.
     pub fn from_env() -> CliEngine {
-        let program = std::env::var_os(PROGRAM_ENV).unwrap_or_else(|| DEFAULT_PROGRAM.into());
+        let program = crate::api_daemon::BundleInfo::discover().rewind_bin;
         CliEngine::new(program)
     }
 

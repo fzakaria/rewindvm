@@ -27,7 +27,28 @@ fn main() {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     if let Some(dir) = &git_dir {
-        println!("cargo:rerun-if-changed={dir}/HEAD");
+        let head_path = std::path::Path::new(dir).join("HEAD");
+        println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Ok(head) = std::fs::read_to_string(&head_path)
+            && let Some(symref) = head.trim().strip_prefix("ref: ")
+        {
+            let common_dir = Command::new("git")
+                .args(["rev-parse", "--git-common-dir"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|| dir.clone());
+            let common = std::path::Path::new(&common_dir);
+            // Always watch the loose branch ref path (even when currently packed)
+            // so Cargo re-runs the build script as soon as a commit creates it.
+            let ref_file = common.join(symref);
+            println!("cargo:rerun-if-changed={}", ref_file.display());
+            let packed = common.join("packed-refs");
+            if packed.exists() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+        }
     }
 
     let given = std::env::var(COMMIT_ENV).ok().filter(|c| !c.is_empty());

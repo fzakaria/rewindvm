@@ -551,11 +551,7 @@ fn cmd_serve(home: &Home, args: ClusterServeArgs) -> Result<ExitCode> {
     } else if let Some(sock) = args.socket {
         GrpcBind::Unix(sock)
     } else {
-        let path = std::env::temp_dir().join(format!(
-            "rewind-cluster-grpc-{}.sock",
-            std::process::id()
-        ));
-        GrpcBind::Unix(path)
+        GrpcBind::UnixEphemeralIn(std::env::temp_dir())
     };
     serve_grpc(bind, defaults, args.exit_on_stdin_eof)?;
     Ok(ExitCode::SUCCESS)

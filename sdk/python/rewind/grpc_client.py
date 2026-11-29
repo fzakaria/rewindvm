@@ -6,6 +6,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import socket as _socket
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Tuple, TypeVar
 from urllib.parse import urlparse
 
@@ -17,6 +20,125 @@ from ._proto import cluster_grpc, cluster_pb2
 from .types import ClusterError
 
 T = TypeVar("T")
+
+
+def _rewind_home() -> Path:
+    env_home = os.environ.get("REWIND_HOME")
+    if env_home:
+        return Path(env_home)
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / "rewind"
+    return Path.home() / ".local" / "share" / "rewind"
+
+
+def find_rewind_bin(explicit: Optional[str] = None) -> str:
+    """Locates the ``rewind`` CLI binary.
+
+    Search order: explicit argument, ``REWIND_BIN``, ``PATH``, standard macOS
+    ``Applications`` locations (``Rewind VM.app`` / ``Rewind.app``), and
+    finally bare ``"rewind"``.
+    """
+    if explicit:
+        return explicit
+    env_bin = os.environ.get("REWIND_BIN")
+    if env_bin:
+        return env_bin
+
+    on_path = shutil.which("rewind")
+    if on_path:
+        return on_path
+
+    for candidate in (
+        Path("/Applications/Rewind VM.app/Contents/MacOS/rewind"),
+        Path.home() / "Applications" / "Rewind VM.app" / "Contents" / "MacOS" / "rewind",
+        Path("/Applications/Rewind.app/Contents/MacOS/rewind"),
+        Path.home() / "Applications" / "Rewind.app" / "Contents" / "MacOS" / "rewind",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
+    return "rewind"
+
+
+def _lock_held_by_rewind(path: Path) -> bool:
+    """Returns True when a Rewind server holds the sibling `<socket>.lock` flock."""
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    lock_path = path.with_name(path.name + ".lock")
+    try:
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), flags)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _unix_socket_live(path: Path) -> bool:
+    if not path.exists():
+        return False
+    sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.25)
+        sock.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+async def _rewind_socket_responds_to_ping(path: Path) -> bool:
+    """Verifies that `path` is a live Rewind gRPC ClusterService via `Ping`."""
+    channel = grpclib.client.Channel(path=str(path))
+    try:
+        stub = cluster_grpc.ClusterServiceStub(channel)
+        resp = await asyncio.wait_for(
+            stub.Ping(cluster_pb2.PingRequest()), timeout=0.5
+        )
+        return bool(resp.ok)
+    except Exception:
+        return False
+    finally:
+        channel.close()
+
+
+def default_app_socket() -> Optional[str]:
+    """Returns the live Unix domain socket exposed by a running ``Rewind VM.app``
+    (``REWIND_CLUSTER_SOCK``, or ``<REWIND_HOME>/rewind.sock`` owned by a Rewind
+    server), or ``None`` if no live Rewind socket is found."""
+    env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
+    if env_sock:
+        return env_sock
+
+    default_sock = _rewind_home() / "rewind.sock"
+    if _lock_held_by_rewind(default_sock) and _unix_socket_live(default_sock):
+        return str(default_sock)
+    return None
+
+
+async def discover_app_socket() -> Optional[str]:
+    """Async equivalent of :func:`default_app_socket` that verifies the default
+    Unix socket responds to gRPC ``Ping`` without blocking the event loop."""
+    env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
+    if env_sock:
+        return env_sock
+
+    default_sock = _rewind_home() / "rewind.sock"
+    if await _rewind_socket_responds_to_ping(default_sock):
+        return str(default_sock)
+    return None
 
 
 def _open_channel(endpoint: str) -> grpclib.client.Channel:
@@ -253,23 +375,33 @@ class AsyncGrpcClient:
     def __init__(
         self,
         *,
-        rewind_bin: str,
+        rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
         clock: Optional[str] = None,
         cpu: Optional[str] = None,
+        strict_server_options: bool = False,
     ) -> None:
-        self._rewind_bin = rewind_bin
+        self._rewind_bin: Optional[str] = rewind_bin
+        self._auto_socket = False
         if target:
             self._target: Optional[str] = target
+        elif socket_path == "auto":
+            self._target = None
+            self._auto_socket = True
         elif socket_path:
             self._target = (
                 socket_path
                 if socket_path.startswith("unix:")
-                else f"unix://{os.path.abspath(socket_path)}"
+                else f"unix://{os.path.join(os.getcwd(), socket_path) if not os.path.isabs(socket_path) else socket_path}"
             )
         else:
             self._target = None
+        if self._target is not None and strict_server_options and (clock or cpu):
+            raise ValueError(
+                "clock and cpu cannot be configured when connecting to an "
+                "existing gRPC server via target or socket_path"
+            )
         self._clock = clock
         self._cpu = cpu
         self._proc: Optional[asyncio.subprocess.Process] = None
@@ -277,6 +409,11 @@ class AsyncGrpcClient:
         self._stub: Optional[cluster_grpc.ClusterServiceStub] = None
         self._connect_lock: Optional[asyncio.Lock] = None
         self.endpoint: Optional[str] = self._target
+
+    @property
+    def is_local_target(self) -> bool:
+        """True when this client talks to a local server (spawned or Unix socket)."""
+        return self._target is None or self._target.startswith("unix:")
 
     @property
     def connected(self) -> bool:
@@ -291,9 +428,18 @@ class AsyncGrpcClient:
             if self._stub is not None:
                 return self._stub
             endpoint = self._target
+            if endpoint is None and self._auto_socket and not self._clock and not self._cpu:
+                discovered = await discover_app_socket()
+                if discovered:
+                    endpoint = (
+                        discovered
+                        if discovered.startswith("unix:")
+                        else f"unix://{os.path.join(os.getcwd(), discovered) if not os.path.isabs(discovered) else discovered}"
+                    )
             if endpoint is None:
+                rewind_bin = self._rewind_bin or await asyncio.to_thread(find_rewind_bin)
                 cmd = [
-                    self._rewind_bin,
+                    rewind_bin,
                     "cluster",
                     "serve",
                     "--exit-on-stdin-eof",
