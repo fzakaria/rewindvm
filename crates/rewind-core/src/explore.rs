@@ -757,6 +757,9 @@ struct Entry {
     novel_ns: u64,
     new: Vec<Feature>,
     buggify_sites: Vec<DrawnSite>,
+    /// The host time its run took, about what a child of it costs: a child
+    /// replays the entry's run to its fork and runs on from there.
+    wall_ms: u64,
 }
 
 /// A run to make: its lineage and the entry it forks.
@@ -871,8 +874,12 @@ impl<'a> Search<'a> {
     }
 
     /// An entry, by weight: the rarer the features it found, the more; the
-    /// more often picked already, the less.
+    /// more often picked already, the less; and the longer its run took,
+    /// the less, as AFL favours the cheap entries (a run that sat out
+    /// timeouts is often new, and every child of it sits them out again).
     fn pick(&mut self) -> usize {
+        let mean_ms = self.corpus.iter().map(|e| e.wall_ms.max(1) as f64).sum::<f64>()
+            / self.corpus.len().max(1) as f64;
         let weights: Vec<f64> = self
             .corpus
             .iter()
@@ -882,7 +889,8 @@ impl<'a> Search<'a> {
                     .iter()
                     .map(|f| 1.0 / f64::from(self.hits.get(f).copied().unwrap_or(1).max(1)))
                     .sum();
-                (1.0 + rarity) / (1.0 + f64::from(e.report.picks))
+                let cost = (e.wall_ms.max(1) as f64 / mean_ms).clamp(0.1, 10.0);
+                (1.0 + rarity) / (1.0 + f64::from(e.report.picks)) / cost
             })
             .collect();
         let total: f64 = weights.iter().sum();
@@ -1021,6 +1029,7 @@ impl<'a> Search<'a> {
                 novel_ns,
                 new: novelty.features,
                 buggify_sites: coverage.buggify_sites,
+                wall_ms: outcome.wall_ms,
             });
             self.growth.push(GrowthPoint {
                 at_ms,
@@ -1704,6 +1713,28 @@ mod tests {
         assert_eq!(s.corpus.len(), 1);
         assert_eq!(s.corpus[0].report.picks, 20);
         assert_eq!(s.corpus[0].novel_ns, 60);
+    }
+
+    /// Of two entries that found as rare a feature, the one whose run took a
+    /// tenth the time is picked about ten times as often.
+    #[test]
+    fn cheap_entries_are_picked_more() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 0, 0);
+        for (slot, wall_ms) in [(1u16, 100u64), (2, 1_000)] {
+            let job = s.next_job().expect("a job");
+            let mut r = result(&[(feature(slot), 5)], 10);
+            r.outcome.wall_ms = wall_ms;
+            s.take(job, r);
+        }
+        let mut picks = [0u32; 2];
+        for _ in 0..11_000 {
+            picks[s.pick()] += 1;
+            for e in &mut s.corpus {
+                e.report.picks = 0;
+            }
+        }
+        assert!(picks[0] > picks[1] * 8, "{picks:?}");
     }
 
     /// A flat sweep numbers seeds and schedules as before, from the root.
