@@ -1193,6 +1193,10 @@ struct MaxFrontier {
     skyline: Vec<MaxPoint>,
     /// Number of runs that strictly raised `best_value()`.
     improvements: u64,
+    /// Number of fresh root runs that strictly raised `best_value()`: a
+    /// trivial always-increasing counter improves on most roots, whereas a
+    /// genuine progress gradient improves on forks.
+    root_improvements: u64,
     /// Number of runs that reached `best_value()`.
     runs_at_best: u64,
 }
@@ -1229,10 +1233,26 @@ impl MaxFrontier {
         (self.runs_at_best <= 16, false)
     }
 
+    /// Whether jumping from `old_best` to `new_val` is a major milestone
+    /// (every step below 16, or at least +25% above 16) that warrants
+    /// preempting active bursts and resetting the plateau counter.
+    fn is_milestone(old_best: u64, new_val: u64) -> bool {
+        new_val > old_best && (old_best < 16 || new_val >= old_best.saturating_add(old_best / 4))
+    }
+
     /// Inserts `(value, entry, at_ns, node)` into the skyline and prunes any
     /// points it dominates (`p.value <= value && p.at_ns >= at_ns`).
-    fn insert(&mut self, value: u64, entry: usize, at_ns: u64, node: u16) {
-        let strict = value > self.best_value();
+    fn insert(&mut self, value: u64, entry: usize, at_ns: u64, node: u16, is_root: bool) {
+        let old_best = self.best_value();
+        let strict = value > old_best;
+        let milestone = Self::is_milestone(old_best, value);
+        // Micro-increments past 16 inherit half the previous peak's picks so
+        // +1 ticks (40 -> 41 -> 42) cannot loop the Max pool forever.
+        let init_picks = if strict && !milestone {
+            self.best_picks() / 2
+        } else {
+            0
+        };
         self.skyline
             .retain(|p| !(p.value <= value && p.at_ns >= at_ns));
         self.skyline.push(MaxPoint {
@@ -1240,7 +1260,7 @@ impl MaxFrontier {
             entry,
             at_ns,
             node,
-            picks: 0,
+            picks: init_picks,
         });
         self.skyline.sort_unstable_by_key(|p| (p.value, p.at_ns));
         if self.skyline.len() > MAX_SKYLINE_LEN {
@@ -1256,8 +1276,15 @@ impl MaxFrontier {
         }
         if strict {
             self.improvements += 1;
+            if is_root {
+                self.root_improvements += 1;
+            }
             self.runs_at_best = 1;
         }
+    }
+
+    fn is_trivial_counter(&self, root_runs: u64) -> bool {
+        self.root_improvements >= 6 && self.root_improvements * 2 > root_runs
     }
 
     fn note_pick(&mut self, value: u64) {
@@ -1322,6 +1349,7 @@ struct Search<'a> {
     started: Instant,
     dispatched: usize,
     completed_runs: u64,
+    root_runs: u64,
     /// Runs of the first wave, which branch the root.
     first_wave: usize,
     virgin: Virgin,
@@ -1382,6 +1410,7 @@ impl<'a> Search<'a> {
             started: Instant::now(),
             dispatched: 0,
             completed_runs: 0,
+            root_runs: 0,
             first_wave,
             virgin: Virgin::default(),
             corpus: Vec::new(),
@@ -1615,22 +1644,23 @@ impl<'a> Search<'a> {
         let mean_ms =
             self.corpus.iter().map(full_ms).sum::<f64>() / self.corpus.len().max(1) as f64;
         let completed = self.completed_runs.max(1);
+        let root_runs = self.root_runs.max(1);
         let has_features = !self.earliest.is_empty();
         let has_max = !self.max_frontier.is_empty();
         let has_fresh_max = self.max_frontier.values().any(|mf| {
-            let noisy = completed >= 16 && mf.improvements * 3 > completed;
-            !noisy && mf.best_picks() < 8 && mf.runs_at_best * 4 <= completed.max(4)
+            !mf.is_trivial_counter(root_runs)
+                && mf.best_picks() < 8
+                && mf.runs_at_best * 4 <= completed.max(4)
         });
-        let has_fresh_feature = self.earliest.keys().any(|f| {
-            let picks = self.feature_picks.get(f).copied().unwrap_or(0);
+        let has_rare_feature = self.earliest.keys().any(|f| {
             let organic = self.organic_point_runs.get(&f.point).copied().unwrap_or(1);
-            picks < 8 && organic * 4 <= completed.max(4)
+            organic * 4 <= completed.max(4)
         });
         let pick_max = match (has_features, has_max) {
             (false, true) => true,
-            (true, true) => match (has_fresh_max, has_fresh_feature) {
+            (true, true) => match (has_fresh_max, has_rare_feature) {
                 (true, false) => !self.chance(4),
-                (true, true) => self.chance(2),
+                (true, true) => self.chance(8),
                 (false, true) => self.chance(16),
                 (false, false) => self.chance(4),
             },
@@ -1644,8 +1674,11 @@ impl<'a> Search<'a> {
                 .max_frontier
                 .iter()
                 .map(|(&hash, mf)| {
-                    let noisy = completed >= 16 && mf.improvements * 3 > completed;
-                    let noise_factor = if noisy { 0.05 } else { 1.0 };
+                    let noise_factor = if mf.is_trivial_counter(root_runs) {
+                        0.05
+                    } else {
+                        1.0
+                    };
                     let rarity = (completed as f64 + 1.0) / (mf.runs_at_best as f64 + 0.5);
                     let wins = self.max_wins.get(&hash).copied().unwrap_or(0.0);
                     let min_picks = mf
@@ -1693,7 +1726,7 @@ impl<'a> Search<'a> {
                     let cost = (expected / mean_ms).clamp(0.1, 10.0);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let runway =
-                        (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.005, 1.0);
+                        (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let picks = f64::from(pt.picks);
                     let decay = (1.0 + picks) * (1.0 + picks);
                     (idx, progress * runway / decay / cost)
@@ -1790,7 +1823,7 @@ impl<'a> Search<'a> {
                 };
                 let cost = (expected / mean_ms).clamp(0.1, 10.0);
                 let span = entry.end_ns.saturating_sub(self.root_ns).max(1) as f64;
-                let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.005, 1.0);
+                let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.05, 1.0);
                 let decay = (1.0 + picks) * (1.0 + picks);
                 (*f, first * rarity * runway * (1.0 + wins) / decay / cost)
             })
@@ -2061,7 +2094,11 @@ impl<'a> Search<'a> {
         } = result;
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
+        let is_root = job.parent.is_none();
         self.completed_runs += 1;
+        if is_root {
+            self.root_runs += 1;
+        }
         let fork_at = job.lineage.last().map_or(0, |s| s.from_ns);
         if let Some(p) = job.parent {
             for (&pt, &pt_ns) in &self.corpus[p].points {
@@ -2123,14 +2160,15 @@ impl<'a> Search<'a> {
                     new_max_record = true;
                 }
                 Some(mf) => {
-                    if val == mf.best_value() {
+                    let old_best = mf.best_value();
+                    if val == old_best {
                         mf.runs_at_best += 1;
                     }
                     let (admits, strict) = mf.classifies(val, at_ns);
                     if admits {
-                        let noisy = self.completed_runs >= 16
-                            && (mf.improvements + u64::from(strict)) * 3 > self.completed_runs;
-                        max_updates.push((hash, val, at_ns, node, strict, strict && !noisy));
+                        let trivial = mf.is_trivial_counter(self.root_runs.max(1));
+                        let milestone = MaxFrontier::is_milestone(old_best, val);
+                        max_updates.push((hash, val, at_ns, node, strict, milestone && !trivial));
                         if strict {
                             new_max_record = true;
                         }
@@ -2227,7 +2265,7 @@ impl<'a> Search<'a> {
             }
             for &(hash, val, at_ns, node, _, _) in &max_updates {
                 match self.max_frontier.get_mut(&hash) {
-                    Some(mf) => mf.insert(val, id, at_ns, node),
+                    Some(mf) => mf.insert(val, id, at_ns, node, is_root),
                     None => {
                         self.max_frontier.insert(
                             hash,
@@ -2240,6 +2278,7 @@ impl<'a> Search<'a> {
                                     picks: 0,
                                 }],
                                 improvements: 1,
+                                root_improvements: u64::from(is_root),
                                 runs_at_best: 1,
                             },
                         );
