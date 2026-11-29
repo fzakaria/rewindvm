@@ -631,6 +631,11 @@ impl NetSwitch {
         self.control.enabled()
     }
 
+    /// Number of nodes currently marked crashed on this switch.
+    pub fn crashed_count(&self) -> usize {
+        self.crashed.len()
+    }
+
     /// Virtual IPv4 address of the switch-resident coordinator / host gateway.
     pub fn control_ip(&self) -> Option<[u8; 4]> {
         self.control.ip()

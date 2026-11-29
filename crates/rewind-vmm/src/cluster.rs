@@ -3198,6 +3198,10 @@ pub struct BranchConfig {
     /// guests have already drawn them, after the branch's seed applies.
     #[serde(default)]
     pub force_buggify: Vec<(u64, bool)>,
+    /// Immediate cluster faults applied at the branch moment (partition, heal,
+    /// pause, clog, crash, clock step) after the switch is reconfigured.
+    #[serde(default)]
+    pub faults: Vec<FaultKind>,
 }
 
 impl Default for BranchConfig {
@@ -3212,6 +3216,7 @@ impl Default for BranchConfig {
             link_overrides: Vec::new(),
             disk_faults: None,
             force_buggify: Vec::new(),
+            faults: Vec::new(),
         }
     }
 }
@@ -6055,6 +6060,25 @@ impl Cluster {
         self.push_buggify()?;
         for &(hash, active) in &b.force_buggify {
             self.force_buggify_site(hash, active)?;
+        }
+        if !b.faults.is_empty() {
+            let mut net_events = Vec::new();
+            let at_ns = self.cluster_ns;
+            let max_crashed = b.nemesis.as_ref().map(|n| n.max_crashed);
+            for kind in &b.faults {
+                if matches!(kind, FaultKind::Crash { .. })
+                    && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                {
+                    continue;
+                }
+                let actions = self
+                    .switch
+                    .apply_immediate_fault(at_ns, kind, &mut net_events);
+                for action in actions {
+                    self.apply_fault_action(action, at_ns, &mut net_events)?;
+                }
+            }
+            self.cluster_step += 1;
         }
         Ok(())
     }

@@ -1186,12 +1186,17 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                     .lineage
                     .iter()
                     .map(|s| {
-                        format!(
+                        let base = format!(
                             "{:.1}ms:{}:{}",
                             s.from_ns as f64 / 1_000_000.0,
                             s.seed,
                             s.schedule
-                        )
+                        );
+                        if s.faults.is_empty() {
+                            base
+                        } else {
+                            format!("{base}[{}f]", s.faults.len())
+                        }
                     })
                     .collect();
                 println!("  lineage: {}", path.join(" -> "));

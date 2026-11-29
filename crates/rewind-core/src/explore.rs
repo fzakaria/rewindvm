@@ -40,7 +40,7 @@ use rewind_vmm::cluster::{
 };
 use rewind_vmm::coverage::{Coverage, KIND_BUGGIFY, KIND_MAX, KIND_PROBE, RegionStats, STATE_ACTIVE};
 use rewind_vmm::disk::DiskFaultConfig;
-use rewind_vmm::net::{LinkOverride, NemesisConfig, NetSwitchConfig};
+use rewind_vmm::net::{ClogMode, FaultKind, LinkOverride, NemesisConfig, NetSwitchConfig};
 use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
 use serde::{Deserialize, Serialize};
 
@@ -55,9 +55,45 @@ use crate::run::Keyframes;
 const FRAME_MAGIC: [u8; 4] = *b"RWE2";
 const WORKER_ACTIVE_ENV: &str = "REWIND_EXPLORE_WORKER_ACTIVE";
 
+/// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
+/// Externally tagged so it round-trips cleanly through both bincode (worker
+/// IPC) and JSON (`ExploreReport`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchFault {
+    Partition { groups: Vec<Vec<usize>> },
+    Heal,
+    Pause { node: usize },
+    Resume { node: usize },
+    ClogNode { node: usize, until_ns: u64 },
+    UnclogAll,
+    Crash { node: usize },
+}
+
+impl BranchFault {
+    pub fn to_fault_kind(&self) -> FaultKind {
+        match self {
+            BranchFault::Partition { groups } => FaultKind::Partition {
+                groups: groups.clone(),
+            },
+            BranchFault::Heal => FaultKind::Heal,
+            BranchFault::Pause { node } => FaultKind::Pause { node: *node },
+            BranchFault::Resume { node } => FaultKind::Resume { node: *node },
+            BranchFault::ClogNode { node, until_ns } => FaultKind::ClogNode {
+                node: *node,
+                until_ns: *until_ns,
+                mode: ClogMode::All,
+            },
+            BranchFault::UnclogAll => FaultKind::UnclogAll,
+            BranchFault::Crash { node } => FaultKind::Crash { node: *node },
+        }
+    }
+}
+
 /// One step of a run's lineage: from cluster virtual time `from_ns` on, the
 /// cluster runs under this seed and schedule, with BUGGIFY and the nemesis
-/// on or off and these BUGGIFY sites forced. The first step is at the root.
+/// on or off, these BUGGIFY sites forced, and these immediate faults applied.
+/// The first step is at the root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineageStep {
     pub from_ns: u64,
@@ -72,6 +108,9 @@ pub struct LineageStep {
     /// would misalign.)
     #[serde(default)]
     pub force_buggify: Vec<(u64, bool)>,
+    /// Structured fault actions applied immediately at `from_ns`.
+    #[serde(default)]
+    pub faults: Vec<BranchFault>,
 }
 
 /// How one run ended.
@@ -1141,7 +1180,6 @@ struct MaxPoint {
     value: u64,
     entry: usize,
     at_ns: u64,
-    #[allow(dead_code)]
     node: u16,
     picks: u32,
 }
@@ -1231,24 +1269,43 @@ impl MaxFrontier {
     }
 }
 
+/// Mutation operators applied when forking a corpus entry at a frontier point.
+/// Only operators permitted by the cluster's `NemesisConfig` and BUGGIFY
+/// template are active; MOpt-style adaptive weights shift picks toward the
+/// operators discovering new coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MutOp {
+    Reseed,
+    Isolate,
+    Heal,
+    Pause,
+    Clog,
+    Crash,
+    FlipBuggify,
+}
+
 /// A run to make: its lineage and the entry it forks.
 struct Job {
     lineage: Vec<LineageStep>,
     parent: Option<usize>,
     /// The frontier target picked to fork at, which the run's news is credited to.
     target: Option<Target>,
+    /// The mutation operator that produced this fork.
+    op: Option<MutOp>,
 }
 
-/// How many children one worker runs in a row from the same `(parent, at_ns)`
-/// fork moment before asking the scheduler for a new frontier point. Runs
-/// 2..N hit that worker's in-RAM checkpoint at `at_ns` instead of replaying
-/// from the root, unless a brand-new point appears and preempts the burst.
+/// Default fork burst length at one `(parent, at_ns)` fork moment before
+/// picking a new frontier point; adaptive energy scales around this for fresh
+/// or deep entries. Runs 2..N hit that worker's in-RAM checkpoint at `at_ns`
+/// instead of replaying from the root, unless a brand-new point appears and
+/// preempts the burst.
 const FORK_BURST: usize = 6;
 
 /// Worker-local state for an in-progress fork burst at one `(parent, at_ns)`.
 struct Burst {
     parent: usize,
     at_ns: u64,
+    focus_node: u16,
     target: Target,
     remaining: usize,
     epoch: u64,
@@ -1259,6 +1316,7 @@ struct Burst {
 struct Search<'a> {
     cfg: &'a SearchConfig,
     root_ns: u64,
+    node_count: usize,
     rng: u64,
     salt: u64,
     started: Instant,
@@ -1294,6 +1352,13 @@ struct Search<'a> {
     feature_picks: HashMap<Feature, u32>,
     feature_wins: HashMap<Feature, f64>,
     max_wins: HashMap<u64, f64>,
+    /// MOpt-style adaptive mutation operator stats (attempts and wins with
+    /// periodic sliding-window decay).
+    op_attempts: HashMap<MutOp, f64>,
+    op_wins: HashMap<MutOp, f64>,
+    /// Per-worker LRU of `(parent, at_ns)` checkpoints hot in each worker's
+    /// RAM (`KEPT_FORKS` capacity), used to discount replay cost on cache hits.
+    worker_cache: Vec<Vec<(usize, u64)>>,
     names: BTreeMap<u64, String>,
     outcomes: Vec<BranchOutcome>,
     growth: Vec<GrowthPoint>,
@@ -1302,10 +1367,16 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn new(cfg: &'a SearchConfig, root_ns: u64, first_wave: usize) -> Search<'a> {
+    fn new(
+        cfg: &'a SearchConfig,
+        root_ns: u64,
+        first_wave: usize,
+        node_count: usize,
+    ) -> Search<'a> {
         Search {
             cfg,
             root_ns,
+            node_count,
             rng: cfg.base_seed ^ 0x5257_4755_4944_4544,
             salt: 0,
             started: Instant::now(),
@@ -1324,12 +1395,63 @@ impl<'a> Search<'a> {
             feature_picks: HashMap::new(),
             feature_wins: HashMap::new(),
             max_wins: HashMap::new(),
+            op_attempts: HashMap::new(),
+            op_wins: HashMap::new(),
+            worker_cache: (0..first_wave.max(1)).map(|_| Vec::new()).collect(),
             names: BTreeMap::new(),
             outcomes: Vec::new(),
             growth: Vec::new(),
             sancov: RegionStats::default(),
             failed: false,
         }
+    }
+
+    fn worker_has_cached(&self, wid: usize, parent: usize, at_ns: u64) -> bool {
+        self.worker_cache
+            .get(wid)
+            .is_some_and(|c| c.contains(&(parent, at_ns)))
+    }
+
+    fn note_worker_cache(&mut self, wid: usize, parent: usize, at_ns: u64) {
+        if self.worker_cache.len() <= wid {
+            self.worker_cache.resize_with(wid + 1, Vec::new);
+        }
+        let cache = &mut self.worker_cache[wid];
+        if let Some(pos) = cache.iter().position(|&k| k == (parent, at_ns)) {
+            cache.remove(pos);
+        }
+        cache.push((parent, at_ns));
+        if cache.len() > KEPT_FORKS {
+            cache.remove(0);
+        }
+    }
+
+    /// Adaptive fork burst size for `(target, parent)`: fresh or deeper
+    /// frontier entries earn more in-RAM forks before switching, while heavily
+    /// explored entries shrink so stale frontiers clear quickly.
+    fn burst_energy(&self, target: Target, parent: usize, base_burst: usize) -> usize {
+        if base_burst <= 1 {
+            return base_burst;
+        }
+        let depth = self.corpus[parent].report.lineage.len().saturating_sub(1);
+        let picks = match target {
+            Target::Feature(f) => self.feature_picks.get(&f).copied().unwrap_or(0),
+            Target::Max { hash, value } => self
+                .max_frontier
+                .get(&hash)
+                .and_then(|mf| mf.skyline.iter().find(|p| p.value == value))
+                .map_or(0, |p| p.picks),
+        };
+        let mut energy = base_burst;
+        if picks <= 2 {
+            energy += 2;
+        } else if picks > 12 {
+            energy = energy.saturating_sub(2).max(3);
+        }
+        if depth >= 2 {
+            energy += 2;
+        }
+        energy.clamp(3, 10)
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -1363,6 +1485,7 @@ impl<'a> Search<'a> {
             buggify: self.cfg.template.buggify_enabled,
             nemesis: self.cfg.template.nemesis.is_some(),
             force_buggify: Vec::new(),
+            faults: Vec::new(),
         }
     }
 
@@ -1378,13 +1501,18 @@ impl<'a> Search<'a> {
     #[cfg(test)]
     fn next_job(&mut self) -> Option<Job> {
         let mut none = None;
-        self.next_job_in_burst(&mut none, 1)
+        self.next_job_in_burst(0, &mut none, 1)
     }
 
-    /// Returns the next run for one worker, continuing its active fork burst
+    /// Returns the next run for worker `wid`, continuing its active fork burst
     /// (so runs 2..N reuse its cached checkpoint at `at_ns`) unless the burst
     /// finished or a brand-new point preempted it.
-    fn next_job_in_burst(&mut self, burst: &mut Option<Burst>, burst_len: usize) -> Option<Job> {
+    fn next_job_in_burst(
+        &mut self,
+        wid: usize,
+        burst: &mut Option<Burst>,
+        burst_len: usize,
+    ) -> Option<Job> {
         if self.out_of_budget() {
             return None;
         }
@@ -1402,9 +1530,12 @@ impl<'a> Search<'a> {
                         }
                     }
                 }
-                self.corpus[b.parent].report.picks += 1;
-                let mut job = self.fork_from(b.parent, b.at_ns);
-                job.target = Some(b.target);
+                let (parent, at_ns, focus_node, target) =
+                    (b.parent, b.at_ns, b.focus_node, b.target);
+                self.corpus[parent].report.picks += 1;
+                self.note_worker_cache(wid, parent, at_ns);
+                let mut job = self.fork_from(parent, at_ns, focus_node);
+                job.target = Some(target);
                 return Some(job);
             }
             *burst = None;
@@ -1436,34 +1567,37 @@ impl<'a> Search<'a> {
                 lineage: vec![step],
                 parent: None,
                 target: None,
+                op: None,
             });
         }
-        let (target, parent, at) = self.pick_target();
-        if burst_len > 1 {
+        let (target, parent, at, focus_node) = self.pick_target(wid);
+        let energy = self.burst_energy(target, parent, burst_len);
+        if energy > 1 {
             *burst = Some(Burst {
                 parent,
                 at_ns: at,
+                focus_node,
                 target,
-                remaining: burst_len - 1,
+                remaining: energy - 1,
                 epoch: self.novel_point_epoch,
             });
         }
-        let mut job = self.fork_from(parent, at);
+        self.note_worker_cache(wid, parent, at);
+        let mut job = self.fork_from(parent, at, focus_node);
         job.target = Some(target);
         Some(job)
     }
 
-    /// Picks a frontier target to fork at: either a continuous max-probe
-    /// frontier (`Target::Max`) or a discrete probe/edge feature
-    /// (`Target::Feature`).
+    /// Picks a frontier target to fork at for worker `wid`: either a
+    /// continuous max-probe frontier (`Target::Max`) or a discrete probe/edge
+    /// feature (`Target::Feature`), returning `(target, entry, at_ns,
+    /// focus_node)`.
     ///
-    /// When both probes and sancov edges exist, probes and edges are sampled
-    /// from separate pools (75% probes, 25% edges) so thousands of edges
-    /// never drown out developer probes. When continuous max-probes have a
-    /// fresh, rare frontier, a third of picks climb those frontiers (falling
-    /// back to 1 in 16 once saturated or noisy) so continuous quantities like
-    /// lag or streak climb smoothly without starving discrete probes.
-    fn pick_target(&mut self) -> (Target, usize, u64) {
+    /// Entries whose checkpoint at `(entry, t)` is already hot in worker
+    /// `wid`'s RAM cache have their cost discounted to the tail fraction
+    /// `(end_ns - t) / (end_ns - root_ns)`, naturally raising checkpoint cache
+    /// reuse across bursts.
+    fn pick_target(&mut self, wid: usize) -> (Target, usize, u64, u16) {
         let root_ns = self.root_ns;
         let full_ms = |e: &Entry| -> f64 {
             let w = e.wall_ms.max(1) as f64;
@@ -1548,7 +1682,15 @@ impl<'a> Search<'a> {
                 .map(|(idx, pt)| {
                     let progress = ((pt.value as f64 + 1.0) / (best + 1.0)).powi(2);
                     let entry = &self.corpus[pt.entry];
-                    let cost = (full_ms(entry) / mean_ms).clamp(0.1, 10.0);
+                    let base = full_ms(entry);
+                    let expected = if self.worker_has_cached(wid, pt.entry, pt.at_ns) {
+                        let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
+                        let tail = entry.end_ns.saturating_sub(pt.at_ns).max(1) as f64;
+                        base * (tail / span).clamp(0.15, 1.0)
+                    } else {
+                        base
+                    };
+                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let runway =
                         (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.005, 1.0);
@@ -1567,11 +1709,11 @@ impl<'a> Search<'a> {
                 }
                 pt_at -= w;
             }
-            let (entry, t, value) = {
+            let (entry, t, value, focus_node) = {
                 let mf = self.max_frontier.get_mut(&chosen_hash).expect("chosen max");
                 let pt = &mut mf.skyline[chosen_idx];
                 pt.picks += 1;
-                (pt.entry, pt.at_ns, pt.value)
+                (pt.entry, pt.at_ns, pt.value, pt.node)
             };
             self.corpus[entry].report.picks += 1;
             let end = self.corpus[entry].end_ns.max(t);
@@ -1587,6 +1729,7 @@ impl<'a> Search<'a> {
                 },
                 entry,
                 at,
+                focus_node,
             );
         }
         let mut lowest: HashMap<(u16, Point), u8> = HashMap::new();
@@ -1637,7 +1780,15 @@ impl<'a> Search<'a> {
                 let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
                 let (entry_idx, t) = self.earliest[f];
                 let entry = &self.corpus[entry_idx];
-                let cost = (full_ms(entry) / mean_ms).clamp(0.1, 10.0);
+                let base = full_ms(entry);
+                let expected = if self.worker_has_cached(wid, entry_idx, t) {
+                    let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
+                    let tail = entry.end_ns.saturating_sub(t).max(1) as f64;
+                    base * (tail / span).clamp(0.15, 1.0)
+                } else {
+                    base
+                };
+                let cost = (expected / mean_ms).clamp(0.1, 10.0);
                 let span = entry.end_ns.saturating_sub(self.root_ns).max(1) as f64;
                 let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.005, 1.0);
                 let decay = (1.0 + picks) * (1.0 + picks);
@@ -1663,17 +1814,96 @@ impl<'a> Search<'a> {
         } else {
             t
         };
-        (Target::Feature(chosen), entry, at)
+        (Target::Feature(chosen), entry, at, chosen.node)
+    }
+
+    /// Eligible mutation operators permitted by this search's fault model.
+    fn enabled_ops(&self, nemesis_on: bool, buggify_on: bool) -> Vec<MutOp> {
+        let mut ops = vec![MutOp::Reseed];
+        if nemesis_on
+            && let Some(nem) = &self.cfg.template.nemesis
+            && !nem.eligible_nodes.is_empty()
+        {
+            if nem.partition_prob_ppm > 0 && nem.eligible_nodes.len() >= 2 {
+                ops.push(MutOp::Isolate);
+            }
+            if nem.heal_prob_ppm > 0 || nem.pause_prob_ppm > 0 || nem.clog_prob_ppm > 0 {
+                ops.push(MutOp::Heal);
+            }
+            if nem.pause_prob_ppm > 0 {
+                ops.push(MutOp::Pause);
+            }
+            if nem.clog_prob_ppm > 0 {
+                ops.push(MutOp::Clog);
+            }
+            if nem.crash_prob_ppm > 0 && nem.max_crashed > 0 {
+                ops.push(MutOp::Crash);
+            }
+        }
+        if buggify_on {
+            ops.push(MutOp::FlipBuggify);
+        }
+        ops
+    }
+
+    /// MOpt-style adaptive operator choice: samples among enabled operators by
+    /// their smoothed recent win rate, keeping a floor on `Reseed` and every
+    /// enabled fault operator so no phase transition is ever starved.
+    fn pick_mut_op(&mut self, nemesis_on: bool, buggify_on: bool) -> MutOp {
+        let ops = self.enabled_ops(nemesis_on, buggify_on);
+        if ops.len() == 1 {
+            return ops[0];
+        }
+        let weights: Vec<(MutOp, f64)> = ops
+            .into_iter()
+            .map(|op| {
+                let attempts = self.op_attempts.get(&op).copied().unwrap_or(0.0);
+                let wins = self.op_wins.get(&op).copied().unwrap_or(0.0);
+                let rate = (wins + 1.0) / (attempts + 4.0);
+                let floor = if op == MutOp::Reseed { 0.30 } else { 0.05 };
+                (op, rate.max(floor))
+            })
+            .collect();
+        let total: f64 = weights.iter().map(|(_, w)| w).sum();
+        let mut at = (self.next_u64() as f64 / u64::MAX as f64) * total;
+        let mut chosen = weights[weights.len() - 1].0;
+        for (op, w) in &weights {
+            if at < *w {
+                chosen = *op;
+                break;
+            }
+            at -= w;
+        }
+        chosen
+    }
+
+    /// Picks a target eligible node for a fault mutation, half the time
+    /// targeting `focus_node` (if eligible) and half the time targeting a
+    /// different eligible peer (so e.g. isolating the current leader lets the
+    /// focus follower win election).
+    fn pick_fault_victim(&mut self, eligible: &[usize], focus_node: u16) -> usize {
+        let focus = focus_node as usize;
+        let focus_eligible = eligible.contains(&focus);
+        if focus_eligible && (eligible.len() == 1 || self.chance(2)) {
+            return focus;
+        }
+        if focus_eligible && eligible.len() > 1 {
+            let idx = (self.next_u64() % (eligible.len() - 1) as u64) as usize;
+            return eligible
+                .iter()
+                .copied()
+                .filter(|&n| n != focus)
+                .nth(idx)
+                .unwrap_or(eligible[0]);
+        }
+        eligible[(self.next_u64() % eligible.len() as u64) as usize]
     }
 
     /// A child of entry `parent` forked at virtual time `at`, with a fresh
-    /// seed and schedule (which resets drawn BUGGIFY sites so the child draws
-    /// fresh active/inactive states after the fork). Half of children preserve
-    /// the parent's active BUGGIFY sites (so a fault condition that produced
-    /// the milestone can keep progressing) while the other half redraw cleanly
-    /// (so faults can heal or new combinations can activate). Rarely turns
-    /// BUGGIFY off for a single quiet step, and never turns the nemesis off.
-    fn fork_from(&mut self, parent: usize, at: u64) -> Job {
+    /// seed and schedule (resetting drawn BUGGIFY sites) plus an MOpt-selected
+    /// mutation operator: pure reseed, BUGGIFY site toggle, or a structured
+    /// cluster fault permitted by the spec's `NemesisConfig`.
+    fn fork_from(&mut self, parent: usize, at: u64, focus_node: u16) -> Job {
         let mut lineage = self.corpus[parent].report.lineage.clone();
         let last = lineage
             .last()
@@ -1683,7 +1913,8 @@ impl<'a> Search<'a> {
             // A sibling: the parent's last step again, reseeded.
             lineage.pop();
         }
-        let mut step = self.fresh_step(at.max(last.from_ns));
+        let step_at = at.max(last.from_ns);
+        let mut step = self.fresh_step(step_at);
         step.buggify = self.cfg.template.buggify_enabled;
         step.nemesis = last.nemesis;
         if self.cfg.template.buggify_enabled && self.chance(10) {
@@ -1692,7 +1923,7 @@ impl<'a> Search<'a> {
         if self.cfg.template.nemesis.is_some() && !step.nemesis && self.chance(4) {
             step.nemesis = true;
         }
-        if step.buggify {
+        let present: Vec<(u64, bool)> = if step.buggify {
             let fork_at = step.from_ns;
             let mut present_map: BTreeMap<u64, bool> = BTreeMap::new();
             for s in &self.corpus[parent].drawn_buggify {
@@ -1700,13 +1931,22 @@ impl<'a> Search<'a> {
                     *present_map.entry(s.hash).or_insert(false) |= s.active;
                 }
             }
-            let present: Vec<(u64, bool)> = present_map.into_iter().collect();
+            present_map.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let op = self.pick_mut_op(step.nemesis, step.buggify && !present.is_empty());
+        if step.buggify {
             let active: Vec<u64> = present
                 .iter()
                 .filter(|(_, is_active)| *is_active)
                 .map(|(hash, _)| *hash)
                 .collect();
-            if !active.is_empty() && self.chance(2) {
+            if op == MutOp::FlipBuggify && !present.is_empty() {
+                let idx = (self.next_u64() % present.len() as u64) as usize;
+                let (hash, is_active) = present[idx];
+                step.force_buggify.push((hash, !is_active));
+            } else if !active.is_empty() && self.chance(2) {
                 // Keep at most two active sites live in the parent at `fork_at`
                 // so a fault chain can continue without ratcheting every site
                 // permanently on across deeper lineages.
@@ -1722,11 +1962,80 @@ impl<'a> Search<'a> {
                 step.force_buggify.push((hash, !is_active));
             }
         }
+        if step.nemesis
+            && let Some(nem) = self.cfg.template.nemesis.clone()
+        {
+            let eligible = &nem.eligible_nodes;
+            let total_nodes = self
+                .node_count
+                .max(eligible.iter().copied().max().map_or(0, |m| m + 1));
+            match op {
+                MutOp::Isolate if eligible.len() >= 2 => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    let non_eligible: Vec<usize> = (0..total_nodes)
+                        .filter(|n| !eligible.contains(n))
+                        .collect();
+                    // Half the time isolate `victim` from everyone; half the
+                    // time keep non-eligible nodes (e.g. clients) on `victim`'s
+                    // side of the partition so clients can hit a stale leader.
+                    let (g1, g2) = if !non_eligible.is_empty() && self.chance(2) {
+                        let mut with_clients = vec![victim];
+                        with_clients.extend(non_eligible);
+                        let peers: Vec<usize> =
+                            eligible.iter().copied().filter(|&n| n != victim).collect();
+                        (with_clients, peers)
+                    } else {
+                        let others: Vec<usize> =
+                            (0..total_nodes).filter(|&n| n != victim).collect();
+                        (vec![victim], others)
+                    };
+                    step.faults
+                        .push(BranchFault::Partition { groups: vec![g1, g2] });
+                }
+                MutOp::Heal => {
+                    step.faults.push(BranchFault::Heal);
+                    if nem.clog_prob_ppm > 0 {
+                        step.faults.push(BranchFault::UnclogAll);
+                    }
+                    if nem.pause_prob_ppm > 0 {
+                        for &n in eligible {
+                            step.faults.push(BranchFault::Resume { node: n });
+                        }
+                    }
+                }
+                MutOp::Pause if !eligible.is_empty() => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    // Resume any other paused eligible node first so we stay
+                    // within `max_crashed`.
+                    for &n in eligible {
+                        if n != victim {
+                            step.faults.push(BranchFault::Resume { node: n });
+                        }
+                    }
+                    step.faults.push(BranchFault::Pause { node: victim });
+                }
+                MutOp::Clog if !eligible.is_empty() => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    let ticks = 1 + (self.next_u64() % 4);
+                    let until_ns = step_at.saturating_add(nem.tick_ns.max(1).saturating_mul(ticks));
+                    step.faults.push(BranchFault::ClogNode {
+                        node: victim,
+                        until_ns,
+                    });
+                }
+                MutOp::Crash if !eligible.is_empty() => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    step.faults.push(BranchFault::Crash { node: victim });
+                }
+                _ => {}
+            }
+        }
         lineage.push(step);
         Job {
             lineage,
             parent: Some(parent),
             target: None,
+            op: Some(op),
         }
     }
 
@@ -1874,6 +2183,20 @@ impl<'a> Search<'a> {
             }
             None => {}
         }
+        if let Some(op) = job.op {
+            *self.op_attempts.entry(op).or_insert(0.0) += 1.0;
+            if !novelty.points.is_empty() || new_max_record {
+                *self.op_wins.entry(op).or_insert(0.0) += 1.0;
+            }
+            if self.completed_runs.is_multiple_of(64) {
+                for v in self.op_attempts.values_mut() {
+                    *v *= 0.85;
+                }
+                for v in self.op_wins.values_mut() {
+                    *v *= 0.85;
+                }
+            }
+        }
         // Only admit an `only_earlier` run (zero new features) when it
         // meaningfully speeds up reaching a rare point, avoiding corpus bloat
         // from timing jitter on busy probes.
@@ -1999,6 +2322,7 @@ impl<'a> Search<'a> {
 /// once and run lineages from it.
 pub struct ExplorePool {
     workers: Vec<WorkerHandle>,
+    node_count: usize,
 }
 
 impl std::fmt::Debug for ExplorePool {
@@ -2046,7 +2370,10 @@ impl ExplorePool {
                 .collect()
         });
         let workers: Result<Vec<WorkerHandle>> = results.into_iter().collect();
-        Ok(Self { workers: workers? })
+        Ok(Self {
+            workers: workers?,
+            node_count: base_config.nodes.len(),
+        })
     }
 
     /// Number of live warm worker processes in this pool.
@@ -2100,6 +2427,7 @@ impl ExplorePool {
                             buggify: b.buggify_enabled,
                             nemesis: b.nemesis.is_some(),
                             force_buggify: b.force_buggify.clone(),
+                            faults: Vec::new(),
                         }];
                         let res = worker
                             .run(&[(root_ns, b.clone())], None, false, timeout_ms)
@@ -2148,7 +2476,12 @@ impl ExplorePool {
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
         let first_wave = self.workers.len();
-        let search = Mutex::new(Search::new(cfg, self.root_ns(), first_wave));
+        let search = Mutex::new(Search::new(
+            cfg,
+            self.root_ns(),
+            first_wave,
+            self.node_count,
+        ));
         let timeout_ms = cfg.wall_timeout.map(|d| d.as_millis() as u64);
         let sample_ns = match cfg.mode {
             ExploreMode::Guided => cfg.sample_ns,
@@ -2157,7 +2490,7 @@ impl ExplorePool {
         let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
         let mut first_err: Option<anyhow::Error> = None;
         std::thread::scope(|s| {
-            for worker in &mut self.workers {
+            for (wid, worker) in self.workers.iter_mut().enumerate() {
                 let tx = tx.clone();
                 let search = &search;
                 s.spawn(move || {
@@ -2165,7 +2498,8 @@ impl ExplorePool {
                     loop {
                         let (job, steps, sancov_seen) = {
                             let mut st = search.lock().expect("explore search lock");
-                            let Some(job) = st.next_job_in_burst(&mut burst, FORK_BURST) else {
+                            let Some(job) = st.next_job_in_burst(wid, &mut burst, FORK_BURST)
+                            else {
                                 break;
                             };
                             let steps = st.steps(&job.lineage);
@@ -2293,6 +2627,7 @@ fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchCon
         b.nemesis = None;
     }
     b.force_buggify = step.force_buggify.clone();
+    b.faults = step.faults.iter().map(BranchFault::to_fault_kind).collect();
     b
 }
 
@@ -2448,6 +2783,7 @@ pub fn explore_cluster_spec(
         link_overrides: opts.link_overrides.clone(),
         disk_faults: opts.disk_faults,
         force_buggify: Vec::new(),
+        faults: Vec::new(),
     };
 
     let mut known_probes = BTreeSet::new();
@@ -2607,6 +2943,7 @@ mod tests {
                 buggify: true,
                 nemesis: false,
                 force_buggify: Vec::new(),
+                faults: Vec::new(),
             }],
             "cluster scheduler made no progress".into(),
         );
@@ -2620,6 +2957,13 @@ mod tests {
             buggify: true,
             nemesis: true,
             force_buggify: vec![(42, true)],
+            faults: vec![
+                BranchFault::Partition {
+                    groups: vec![vec![0], vec![1, 2]],
+                },
+                BranchFault::Heal,
+                BranchFault::Pause { node: 1 },
+            ],
         }];
         for run in [
             RunResult {
@@ -2702,7 +3046,7 @@ mod tests {
     #[test]
     fn guided_search_keeps_novel_runs_and_forks_them() {
         let cfg = config(ExploreMode::Guided);
-        let mut s = Search::new(&cfg, 50, 1);
+        let mut s = Search::new(&cfg, 50, 1, 1);
         let first = s.next_job().expect("a first job");
         assert_eq!(first.parent, None);
         assert_eq!(
@@ -2714,6 +3058,7 @@ mod tests {
                 buggify: true,
                 nemesis: false,
                 force_buggify: Vec::new(),
+                faults: Vec::new(),
             }]
         );
         let out = s.take(first, result(&[(feature(1), 60), (feature(2), 900)], 1_000));
@@ -2740,7 +3085,7 @@ mod tests {
     #[test]
     fn cheap_entries_are_picked_more() {
         let cfg = config(ExploreMode::Guided);
-        let mut s = Search::new(&cfg, 0, 0);
+        let mut s = Search::new(&cfg, 0, 0, 1);
         for (probe, wall_ms) in [(1u16, 100u64), (2, 1_000)] {
             let job = s.next_job().expect("a job");
             let mut r = result(&[(feature(probe), 5)], 10);
@@ -2749,17 +3094,119 @@ mod tests {
         }
         let mut picks = [0u32; 2];
         for _ in 0..11_000 {
-            picks[s.pick_target().1] += 1;
+            picks[s.pick_target(0).1] += 1;
             s.feature_picks.clear();
         }
         assert!(picks[0] > picks[1] * 8, "{picks:?}");
+    }
+
+    /// Structured fault mutations stay strictly inside `NemesisConfig`'s
+    /// enabled fault types and eligible nodes, and MOpt adaptive weights shift
+    /// picks toward the operator discovering new coverage.
+    #[test]
+    fn fault_mutations_respect_nemesis_and_adapt_weights() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 1_000;
+        cfg.template.buggify_enabled = false;
+        cfg.template.nemesis = Some(NemesisConfig {
+            tick_ns: 50_000_000,
+            partition_prob_ppm: 30_000,
+            heal_prob_ppm: 450_000,
+            crash_prob_ppm: 0,
+            restart_prob_ppm: 0,
+            max_crashed: 1,
+            eligible_nodes: vec![0, 1, 2],
+            clog_prob_ppm: 0,
+            pause_prob_ppm: 20_000,
+        });
+        let mut s = Search::new(&cfg, 50, 1, 4);
+        let first = s.next_job().expect("root");
+        s.take(first, result(&[(feature(1), 100)], 1_000));
+
+        let mut saw_partition = false;
+        let mut saw_heal = false;
+        let mut saw_pause = false;
+        for _ in 0..200 {
+            let job = s.next_job().expect("fork");
+            let step = job.lineage.last().expect("step");
+            for f in &step.faults {
+                match f {
+                    BranchFault::Partition { groups } => {
+                        saw_partition = true;
+                        assert_eq!(groups.len(), 2);
+                        assert_eq!(groups[0].len() + groups[1].len(), 4);
+                    }
+                    BranchFault::Heal => saw_heal = true,
+                    BranchFault::Pause { node } | BranchFault::Resume { node } => {
+                        if matches!(f, BranchFault::Pause { .. }) {
+                            saw_pause = true;
+                        }
+                        assert!([0, 1, 2].contains(node), "protected node {node}");
+                    }
+                    BranchFault::Crash { .. } => panic!("crash_prob_ppm is 0"),
+                    BranchFault::ClogNode { .. } | BranchFault::UnclogAll => {
+                        panic!("clog_prob_ppm is 0")
+                    }
+                }
+            }
+            // Credit `MutOp::Isolate` with wins to verify MOpt adaptation.
+            let r = if job.op == Some(MutOp::Isolate) {
+                let id = (s.completed_runs as u16).saturating_add(10);
+                result(&[(feature(id), 200)], 1_000)
+            } else {
+                result(&[(feature(1), 100)], 1_000)
+            };
+            s.take(job, r);
+        }
+        assert!(saw_partition && saw_heal && saw_pause);
+        // After Isolate consistently wins, MOpt picks Isolate more often than
+        // Heal or Pause.
+        let mut counts: HashMap<MutOp, usize> = HashMap::new();
+        for _ in 0..600 {
+            let op = s.pick_mut_op(true, false);
+            *counts.entry(op).or_insert(0) += 1;
+        }
+        assert!(
+            counts.get(&MutOp::Isolate).copied().unwrap_or(0)
+                > counts.get(&MutOp::Heal).copied().unwrap_or(0) * 2,
+            "{counts:?}"
+        );
+    }
+
+    /// A worker whose RAM cache already holds `(entry, t)` gets a cost
+    /// discount for that entry and picks it more often than an identical cold
+    /// entry.
+    #[test]
+    fn worker_affinity_prefers_cached_checkpoints() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 0, 2, 1);
+        for probe in [1u16, 2] {
+            let job = s.next_job().expect("root");
+            let mut r = result(&[(feature(probe), 800)], 1_000);
+            r.outcome.wall_ms = 500;
+            s.take(job, r);
+        }
+        s.note_worker_cache(0, 0, 800);
+        let mut w0 = [0u32; 2];
+        let mut w1 = [0u32; 2];
+        for _ in 0..4_000 {
+            w0[s.pick_target(0).1] += 1;
+            s.feature_picks.clear();
+            w1[s.pick_target(1).1] += 1;
+            s.feature_picks.clear();
+        }
+        assert!(w0[0] > w0[1] * 3, "cached worker 0: {w0:?}");
+        assert!(
+            (w1[0] as i64 - w1[1] as i64).abs() < 600,
+            "cold worker 1 should be balanced: {w1:?}"
+        );
     }
 
     /// A flat sweep numbers seeds and schedules as before, from the root.
     #[test]
     fn flat_search_branches_only_the_root() {
         let cfg = config(ExploreMode::Flat);
-        let mut s = Search::new(&cfg, 50, 1);
+        let mut s = Search::new(&cfg, 50, 1, 1);
         for i in 1..=5u64 {
             let job = s.next_job().expect("a job");
             assert_eq!(job.parent, None);
@@ -2781,7 +3228,7 @@ mod tests {
     #[test]
     fn an_errored_run_is_reported_and_the_search_goes_on() {
         let cfg = config(ExploreMode::Flat);
-        let mut s = Search::new(&cfg, 0, 1);
+        let mut s = Search::new(&cfg, 0, 1, 1);
         let job = s.next_job().expect("a job");
         let lineage = job.lineage.clone();
         let out = s.take_error(job, "cluster scheduler made no progress".into());
@@ -2795,12 +3242,12 @@ mod tests {
     fn search_stops_at_budget_and_failure() {
         let mut cfg = config(ExploreMode::Flat);
         cfg.max_branches = 3;
-        let mut s = Search::new(&cfg, 0, 1);
+        let mut s = Search::new(&cfg, 0, 1, 1);
         let jobs: Vec<Job> = std::iter::from_fn(|| s.next_job()).collect();
         assert_eq!(jobs.len(), 3);
 
         let cfg = config(ExploreMode::Flat);
-        let mut s = Search::new(&cfg, 0, 1);
+        let mut s = Search::new(&cfg, 0, 1, 1);
         let job = s.next_job().expect("a job");
         let mut failing = result(&[], 10);
         failing.outcome.passed = false;
@@ -3105,7 +3552,7 @@ mod tests {
                 stop_on_failure: true,
                 wall_timeout: None,
             };
-            let mut s = Search::new(&cfg, ROOT_NS, WORKERS);
+            let mut s = Search::new(&cfg, ROOT_NS, WORKERS, 1);
             let mut bursts: Vec<Option<Burst>> = (0..WORKERS).map(|_| None).collect();
             // Runs under way: (end_clock, order, worker_id).
             let mut running: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
@@ -3120,7 +3567,7 @@ mod tests {
                 let was_hit = bursts[wid]
                     .as_ref()
                     .is_some_and(|b| b.remaining > 0 && b.epoch == s.novel_point_epoch);
-                if let Some(job) = s.next_job_in_burst(&mut bursts[wid], FORK_BURST) {
+                if let Some(job) = s.next_job_in_burst(wid, &mut bursts[wid], FORK_BURST) {
                     let mut r = maze.run(&job.lineage);
                     if was_hit {
                         let fork_at = job.lineage.last().map_or(ROOT_NS, |st| st.from_ns);
