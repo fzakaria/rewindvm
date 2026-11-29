@@ -476,3 +476,20 @@ fn a_lineage_branched_in_place_repeats_exactly() {
     let second = lineage();
     assert_eq!(first, second);
 }
+
+/// A program built with the C SDK names every site it has in its
+/// `rewind_sites` section, so the host can list them without running it.
+#[test]
+fn the_binary_names_its_sites() {
+    let root = TempDir::new("root");
+    build_program(&root.0, &std::env::var("CC").unwrap_or_else(|_| "cc".into()), &[]);
+    let elf = fs::read(root.0.join("cov_probes")).expect("reading the program");
+    let sites = rewind_core::coverage::sites_in_elf(&elf).expect("an ELF");
+    let mut expect: Vec<(u8, String)> = ["loop", "phase-a", "phase-b", "phase-c", "seven"]
+        .iter()
+        .map(|n| (coverage::KIND_PROBE, n.to_string()))
+        .chain((0..16).map(|i| (coverage::KIND_BUGGIFY, format!("site-{i}"))))
+        .collect();
+    expect.sort();
+    assert_eq!(sites, expect);
+}

@@ -214,6 +214,11 @@ pub(crate) struct ClusterExploreArgs {
     /// Virtual-time root checkpoint before branching (ms).
     #[arg(long = "warm-ms", default_value_t = 50)]
     pub(crate) warm_ms: u64,
+    /// A guest program (host path) built with the C or Rust SDK, whose
+    /// `rewind_sites` section names its probes, so the report lists the
+    /// ones no run reached (repeatable).
+    #[arg(long = "sites-from", value_name = "BINARY")]
+    pub(crate) sites_from: Vec<PathBuf>,
     /// Base RNG seed for deterministic branch generation.
     #[arg(long, default_value_t = 0)]
     pub(crate) seed: u64,
@@ -1070,6 +1075,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         run_all: args.all,
         record_failure: args.record_failure,
         wall_timeout: args.timeout.map(Duration::from_secs),
+        sites_from: args.sites_from.clone(),
     };
 
     let print_progress = !args.json;
@@ -1141,6 +1147,9 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         }
         if !report.probes.is_empty() {
             println!("  probes: {}", report.probes.join(", "));
+        }
+        if !report.unreached_probes.is_empty() {
+            println!("  never reached: {}", report.unreached_probes.join(", "));
         }
         if let Some(ref fail) = report.first_failure {
             let reason = fail
