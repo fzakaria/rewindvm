@@ -759,12 +759,8 @@ pub struct SearchResult {
 
 struct Entry {
     report: CorpusEntry,
-    /// The virtual time of its last step, and of its run's end.
-    start_ns: u64,
+    /// The virtual time its run ended at.
     end_ns: u64,
-    /// When its run first saw the earliest of its new features.
-    novel_ns: u64,
-    new: Vec<Feature>,
     buggify_sites: Vec<DrawnSite>,
     /// The host time its run took, about what a child of it costs: a child
     /// replays the entry's run to its fork and runs on from there.
@@ -775,6 +771,8 @@ struct Entry {
 struct Job {
     lineage: Vec<LineageStep>,
     parent: Option<usize>,
+    /// The feature picked to fork at, which the run's news is credited to.
+    feature: Option<Feature>,
 }
 
 /// The state every worker thread shares: the virgin map, the corpus, and
@@ -789,9 +787,18 @@ struct Search<'a> {
     /// Runs of the first wave, which branch the root.
     first_wave: usize,
     virgin: Virgin,
-    /// How many runs set each feature.
-    hits: HashMap<Feature, u32>,
     corpus: Vec<Entry>,
+    /// For each feature, the corpus entry whose run reached it earliest,
+    /// and when: where a child forks to try again from it. A run reaching
+    /// a feature earlier than any run before joins the corpus, as one
+    /// reaching a feature no run had does, since an earlier start leaves
+    /// more of a run to go further in.
+    earliest: BTreeMap<Feature, (usize, u64)>,
+    /// How often each feature was picked to fork at, and how much its
+    /// children found: 1 for each that set a feature no run had, a fifth
+    /// for each that only reached one earlier.
+    feature_picks: HashMap<Feature, u32>,
+    feature_wins: HashMap<Feature, f64>,
     names: BTreeMap<u64, String>,
     outcomes: Vec<BranchOutcome>,
     growth: Vec<GrowthPoint>,
@@ -810,8 +817,10 @@ impl<'a> Search<'a> {
             dispatched: 0,
             first_wave,
             virgin: Virgin::default(),
-            hits: HashMap::new(),
             corpus: Vec::new(),
+            earliest: BTreeMap::new(),
+            feature_picks: HashMap::new(),
+            feature_wins: HashMap::new(),
             names: BTreeMap::new(),
             outcomes: Vec::new(),
             growth: Vec::new(),
@@ -876,60 +885,82 @@ impl<'a> Search<'a> {
             return Some(Job {
                 lineage: vec![step],
                 parent: None,
+                feature: None,
             });
         }
-        let parent = self.pick();
-        Some(self.fork(parent))
+        let (feature, parent, at) = self.pick_feature();
+        let mut job = self.fork_from(parent, at);
+        job.feature = Some(feature);
+        Some(job)
     }
 
-    /// An entry, by weight: the rarer the features it found, the more; the
-    /// more often picked already, the less; and the longer its run took,
-    /// the less, as AFL favours the cheap entries (a run that sat out
-    /// timeouts is often new, and every child of it sits them out again).
-    fn pick(&mut self) -> usize {
+    /// A feature to fork at, by weight, the entry that reached it earliest,
+    /// and when to fork it: half the time right where the entry reached it,
+    /// so the child keeps that progress and tries again from it, half
+    /// anywhere after.
+    ///
+    /// A probe's first bucket counts most, its other buckets a tenth as
+    /// much, an edge a twentieth. Each counts by how often forking at it
+    /// found something new, `(1 + wins) / (1 + picks)`, so the features
+    /// whose children keep finding news (the frontier) get the runs and
+    /// exhausted ones fade. And each counts the less the longer its entry's
+    /// run took, as AFL favours its cheap entries: a run that sat out
+    /// timeouts is often new, and every child of it sits them out again.
+    fn pick_feature(&mut self) -> (Feature, usize, u64) {
         let mean_ms = self.corpus.iter().map(|e| e.wall_ms.max(1) as f64).sum::<f64>()
             / self.corpus.len().max(1) as f64;
-        let weights: Vec<f64> = self
-            .corpus
-            .iter()
-            .map(|e| {
-                let rarity: f64 = e
-                    .new
-                    .iter()
-                    .map(|f| 1.0 / f64::from(self.hits.get(f).copied().unwrap_or(1).max(1)))
-                    .sum();
-                let cost = (e.wall_ms.max(1) as f64 / mean_ms).clamp(0.1, 10.0);
-                (1.0 + rarity) / (1.0 + f64::from(e.report.picks)) / cost
+        let mut lowest: HashMap<(u16, Point), u8> = HashMap::new();
+        for f in self.earliest.keys() {
+            let b = lowest.entry((f.node, f.point)).or_insert(f.bucket);
+            *b = (*b).min(f.bucket);
+        }
+        let weights: Vec<(Feature, f64)> = self
+            .earliest
+            .keys()
+            .map(|f| {
+                let kind = match f.point {
+                    Point::Probe(_) => 1.0,
+                    Point::Edge { .. } => 0.05,
+                };
+                let first = if lowest[&(f.node, f.point)] == f.bucket {
+                    1.0
+                } else {
+                    0.1
+                };
+                let picks = f64::from(self.feature_picks.get(f).copied().unwrap_or(0));
+                let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
+                let entry = &self.corpus[self.earliest[f].0];
+                let cost = (entry.wall_ms.max(1) as f64 / mean_ms).clamp(0.1, 10.0);
+                (*f, kind * first * (1.0 + wins) / (1.0 + picks) / cost)
             })
             .collect();
-        let total: f64 = weights.iter().sum();
+        let total: f64 = weights.iter().map(|(_, w)| w).sum();
         let mut at = (self.next_u64() as f64 / u64::MAX as f64) * total;
-        for (i, w) in weights.iter().enumerate() {
+        let mut chosen = weights[weights.len() - 1].0;
+        for (f, w) in &weights {
             if at < *w {
-                return i;
+                chosen = *f;
+                break;
             }
             at -= w;
         }
-        weights.len() - 1
+        *self.feature_picks.entry(chosen).or_insert(0) += 1;
+        let (entry, t) = self.earliest[&chosen];
+        self.corpus[entry].report.picks += 1;
+        let end = self.corpus[entry].end_ns.max(t);
+        let at = if self.chance(2) { t } else { self.uniform(t, end) };
+        (chosen, entry, at)
     }
 
-    /// A child of entry `parent`: forked at a virtual time along its run,
-    /// near where it found something new half the time, with a fresh seed
-    /// and schedule and, now and then, BUGGIFY, the nemesis or one drawn
-    /// BUGGIFY site flipped.
-    fn fork(&mut self, parent: usize) -> Job {
-        self.corpus[parent].report.picks += 1;
-        let (start, end, novel) = {
-            let e = &self.corpus[parent];
-            (e.start_ns, e.end_ns.max(e.start_ns), e.novel_ns.clamp(e.start_ns, e.end_ns.max(e.start_ns)))
-        };
-        let at = if self.chance(2) {
-            self.uniform(start, novel)
-        } else {
-            self.uniform(start, end)
-        };
+    /// A child of entry `parent` forked at virtual time `at`, with a fresh
+    /// seed and schedule and, now and then, BUGGIFY, the nemesis or one
+    /// drawn BUGGIFY site flipped.
+    fn fork_from(&mut self, parent: usize, at: u64) -> Job {
         let mut lineage = self.corpus[parent].report.lineage.clone();
-        let last = lineage.last().cloned().expect("a corpus entry has a lineage");
+        let last = lineage
+            .last()
+            .cloned()
+            .expect("a corpus entry has a lineage");
         if at <= last.from_ns {
             // A sibling: the parent's last step again, reseeded.
             lineage.pop();
@@ -959,6 +990,7 @@ impl<'a> Search<'a> {
         Job {
             lineage,
             parent: Some(parent),
+            feature: None,
         }
     }
 
@@ -989,9 +1021,6 @@ impl<'a> Search<'a> {
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
         let features: Vec<Feature> = coverage.features.iter().map(|(f, _)| *f).collect();
-        for f in &features {
-            *self.hits.entry(*f).or_insert(0) += 1;
-        }
         for (hash, name) in coverage.names {
             self.names.entry(hash).or_insert(name);
         }
@@ -1002,7 +1031,24 @@ impl<'a> Search<'a> {
         outcome.lineage = job.lineage.clone();
         outcome.new_features = novelty.features.len();
         outcome.at_ms = at_ms;
-        if !novelty.is_empty() {
+        // The features this run reached earlier than any run before.
+        let earlier: Vec<(Feature, u64)> = coverage
+            .features
+            .iter()
+            .filter(|(f, t)| self.earliest.get(f).is_none_or(|&(_, best)| *t < best))
+            .copied()
+            .collect();
+        if let Some(f) = job.feature {
+            let win = if !novelty.is_empty() {
+                1.0
+            } else if !earlier.is_empty() {
+                0.2
+            } else {
+                0.0
+            };
+            *self.feature_wins.entry(f).or_insert(0.0) += win;
+        }
+        if !novelty.is_empty() || !earlier.is_empty() {
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
             for &(node, point) in &novelty.points {
@@ -1018,15 +1064,11 @@ impl<'a> Search<'a> {
                     Point::Edge { module, index } => new_edges.push((node, module, index)),
                 }
             }
-            let first_seen: HashMap<Feature, u64> = coverage.features.iter().copied().collect();
-            let novel_ns = novelty
-                .features
-                .iter()
-                .filter_map(|f| first_seen.get(f).copied())
-                .min()
-                .unwrap_or(outcome.cluster_ns);
             let id = self.corpus.len();
             outcome.corpus_entry = Some(id);
+            for &(f, t) in &earlier {
+                self.earliest.insert(f, (id, t));
+            }
             self.corpus.push(Entry {
                 report: CorpusEntry {
                     id,
@@ -1039,10 +1081,7 @@ impl<'a> Search<'a> {
                     new_edges,
                     picks: 0,
                 },
-                start_ns: job.lineage.last().map_or(self.root_ns, |s| s.from_ns),
                 end_ns: outcome.cluster_ns,
-                novel_ns,
-                new: novelty.features,
                 buggify_sites: coverage.buggify_sites,
                 wall_ms: outcome.wall_ms,
             });
@@ -1721,17 +1760,19 @@ mod tests {
             let job = s.next_job().expect("a job");
             assert_eq!(job.parent, Some(0));
             let last = job.lineage.last().expect("a step");
-            assert!((50..=1_000).contains(&last.from_ns), "{last:?}");
+            // At or after where the parent first found something new.
+            assert!((60..=1_000).contains(&last.from_ns), "{last:?}");
             assert_ne!(last.seed, 10);
             let again = s.take(job, result(&[(feature(1), 60)], 1_000));
             assert_eq!(again.corpus_entry, None);
         }
         assert_eq!(s.corpus.len(), 1);
         assert_eq!(s.corpus[0].report.picks, 20);
-        assert_eq!(s.corpus[0].novel_ns, 60);
+        assert_eq!(s.earliest[&feature(1)], (0, 60));
+        assert_eq!(s.earliest[&feature(2)], (0, 900));
     }
 
-    /// Of two entries that found as rare a feature, the one whose run took a
+    /// Of two features of the same kind, the one whose entry's run took a
     /// tenth the time is picked about ten times as often.
     #[test]
     fn cheap_entries_are_picked_more() {
@@ -1745,10 +1786,8 @@ mod tests {
         }
         let mut picks = [0u32; 2];
         for _ in 0..11_000 {
-            picks[s.pick()] += 1;
-            for e in &mut s.corpus {
-                e.report.picks = 0;
-            }
+            picks[s.pick_feature().1] += 1;
+            s.feature_picks.clear();
         }
         assert!(picks[0] > picks[1] * 8, "{picks:?}");
     }
@@ -1800,5 +1839,198 @@ mod tests {
         failing.outcome.passed = false;
         s.take(job, failing);
         assert!(s.next_job().is_none());
+    }
+
+    /// The probe maze (examples/cluster/probe_maze) as the search sees it,
+    /// without VMs, so a search's design can be measured in milliseconds.
+    ///
+    /// Each round the client asks both replicas; they draw their delays when
+    /// the request reaches them, 1 ms after it was sent, from the kernel RNG
+    /// the lineage step covering that moment seeded; the reply comes 1 ms
+    /// after the delay, the client probes "round", and "streak-k" when
+    /// replica 2 has now won k rounds running, sleeps 5 ms and goes on. A
+    /// run fails at a streak of `depth`. Coverage is sampled every
+    /// `sample_ns`, as `run_sampled` does, and a run costs its virtual time
+    /// from the root, as replaying its lineage from the root checkpoint does.
+    mod sim {
+        use super::*;
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        const MS: u64 = 1_000_000;
+        const ROOT_NS: u64 = 5 * MS;
+        const ROUNDS: u64 = 40;
+        /// How long the cluster runs a node before the next slice.
+        const SLICE_NS: u64 = MS / 2;
+
+        fn mix(mut z: u64) -> u64 {
+            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        /// The draw the step covering `t` makes for round `round`.
+        fn draw(lineage: &[LineageStep], t: u64, round: u64) -> u64 {
+            let step = lineage
+                .iter()
+                .rev()
+                .find(|s| s.from_ns <= t)
+                .unwrap_or(&lineage[0]);
+            mix(mix(step.seed ^ step.schedule.rotate_left(32)) ^ round)
+        }
+
+        struct Maze {
+            depth: u64,
+        }
+
+        impl Maze {
+            fn features(counts: &BTreeMap<u64, u64>) -> Vec<Feature> {
+                counts
+                    .iter()
+                    .map(|(&k, &c)| Feature {
+                        node: 0,
+                        point: Point::Probe(k),
+                        bucket: crate::coverage::bucket(c),
+                    })
+                    .collect()
+            }
+
+            fn run(&self, lineage: &[LineageStep]) -> RunResult {
+                // Probe 0 is "round", probe k "streak-k". A probe's count
+                // entering a bucket is logged with the time the slice it
+                // happened in began, as the coverage region's event log
+                // has it.
+                let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut first_seen: HashMap<Feature, u64> = HashMap::new();
+                let sample = |t: u64| t / SLICE_NS * SLICE_NS;
+                let mut hit = |counts: &mut BTreeMap<u64, u64>, k: u64, t: u64| {
+                    let c = counts.entry(k).or_insert(0);
+                    *c += 1;
+                    let f = Feature {
+                        node: 0,
+                        point: Point::Probe(k),
+                        bucket: crate::coverage::bucket(*c),
+                    };
+                    first_seen.entry(f).or_insert(sample(t));
+                };
+                let mut t = ROOT_NS;
+                let mut streak = 0;
+                let mut failed = false;
+                for round in 0..ROUNDS {
+                    let at_server = t + MS;
+                    let d = draw(lineage, at_server, round);
+                    let probe_at = at_server + (d >> 1) % (2 * MS) + MS;
+                    hit(&mut counts, 0, probe_at);
+                    if d & 1 == 1 {
+                        streak += 1;
+                        hit(&mut counts, streak, probe_at);
+                    } else {
+                        streak = 0;
+                    }
+                    t = probe_at;
+                    if streak >= self.depth {
+                        failed = true;
+                        break;
+                    }
+                    t += 5 * MS;
+                }
+                let features: Vec<(Feature, u64)> = Self::features(&counts)
+                    .into_iter()
+                    .map(|f| (f, first_seen.get(&f).copied().unwrap_or(t)))
+                    .collect();
+                let mut r = result(&features, t);
+                r.outcome.wall_ms = (t - ROOT_NS) / MS;
+                if failed {
+                    r.outcome.passed = false;
+                    r.outcome.failure_reasons = vec!["streak".into()];
+                }
+                r
+            }
+        }
+
+        /// Runs a search on `workers` simulated workers, each run taking its
+        /// cost in virtual milliseconds, until the first failure or
+        /// `max_runs`: the runs it took and the virtual milliseconds spent.
+        fn search(
+            maze: &Maze,
+            mode: ExploreMode,
+            seed: u64,
+            max_runs: usize,
+        ) -> (Option<usize>, u64) {
+            const WORKERS: usize = 4;
+            let cfg = SearchConfig {
+                mode,
+                max_branches: max_runs,
+                time_budget: None,
+                base_seed: seed,
+                template: BranchConfig::default(),
+                sample_ns: Some(20 * MS),
+                stop_on_failure: true,
+                wall_timeout: None,
+            };
+            let mut s = Search::new(&cfg, ROOT_NS, WORKERS);
+            // Runs under way: by when they end, the order they started in.
+            let mut running: BinaryHeap<Reverse<(u64, u64)>> = BinaryHeap::new();
+            let mut jobs: HashMap<u64, (Job, RunResult)> = HashMap::new();
+            let mut order = 0u64;
+            let mut start = |s: &mut Search,
+                             running: &mut BinaryHeap<Reverse<(u64, u64)>>,
+                             jobs: &mut HashMap<u64, (Job, RunResult)>,
+                             clock: u64| {
+                if let Some(job) = s.next_job() {
+                    let r = maze.run(&job.lineage);
+                    order += 1;
+                    running.push(Reverse((clock + r.outcome.wall_ms.max(1), order)));
+                    jobs.insert(order, (job, r));
+                }
+            };
+            for _ in 0..WORKERS {
+                start(&mut s, &mut running, &mut jobs, 0);
+            }
+            let mut runs = 0;
+            while let Some(Reverse((clock, id))) = running.pop() {
+                runs += 1;
+                let (job, r) = jobs.remove(&id).expect("a run under way");
+                if s.take(job, r).failed() {
+                    return (Some(runs), clock);
+                }
+                start(&mut s, &mut running, &mut jobs, clock);
+            }
+            (None, 0)
+        }
+
+        /// The runs each of 8 seeds took to fail the maze at `depth`, or
+        /// None where it had not in 20,000, sorted.
+        fn runs_to_fail(depth: u64, mode: ExploreMode) -> Vec<Option<usize>> {
+            let maze = Maze { depth };
+            let mut runs: Vec<Option<usize>> =
+                (1..=8).map(|seed| search(&maze, mode, seed, 20_000).0).collect();
+            runs.sort_unstable_by_key(|r| r.unwrap_or(usize::MAX));
+            runs
+        }
+
+        /// Guided search climbs the maze a streak level at a time where
+        /// flat search needs the whole streak in one run: at depth 16 flat
+        /// takes thousands of runs and guided about a hundred, and at
+        /// depth 20, where flat would take about 100,000 (one run in
+        /// 2^21 / 22), guided takes a few hundred.
+        /// `cargo nextest run -E 'test(guided_climbs)' --no-capture` prints
+        /// the runs.
+        #[test]
+        fn guided_climbs_the_maze_flat_cannot() {
+            let flat16 = runs_to_fail(16, ExploreMode::Flat);
+            let guided16 = runs_to_fail(16, ExploreMode::Guided);
+            let guided20 = runs_to_fail(20, ExploreMode::Guided);
+            eprintln!("depth 16 flat   {flat16:?}");
+            eprintln!("depth 16 guided {guided16:?}");
+            eprintln!("depth 20 guided {guided20:?}");
+            let median = |runs: &[Option<usize>]| runs[runs.len() / 2].expect("most seeds fail it");
+            assert!(
+                median(&guided16) * 10 < median(&flat16),
+                "guided {guided16:?} against flat {flat16:?}"
+            );
+            assert!(median(&guided20) < 500, "{guided20:?}");
+        }
     }
 }
