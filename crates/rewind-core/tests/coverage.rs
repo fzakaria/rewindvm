@@ -869,3 +869,144 @@ fn the_binary_names_its_sites() {
     expect.sort();
     assert_eq!(sites, expect);
 }
+
+/// Finding #1358: rebooting after 3 hits of probe "loop" seeds the probe's
+/// hit count into boot 2's `/dev/rewind-cov`, so boot 2's 5 additional hits
+/// produce cumulative count 8 (no double-counting) and log exact interior
+/// bucket crossings (bucket 4..=7 on boot 2's 1st hit, bucket 8..=15 on boot
+/// 2's 5th hit).
+#[test]
+fn reboot_seeds_probe_sites_for_exact_interior_bucket_timestamps() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root-seed-reboot");
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("home-seed-reboot");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let mut c = boot(&home, &guest, cpu, &root.0, &["paced", "5", "40"]);
+
+    // Run boot 1 in 10ms slices until "loop" has been hit exactly 3 times.
+    let mut reached_three = false;
+    for step in 1..=200u64 {
+        let out = c
+            .run(&mut Noop, Some(step * 10_000_000), None)
+            .expect("boot 1 slice");
+        assert_eq!(out.stop, ClusterStop::Paused);
+        if node_coverage(&c).probes().get("loop") == Some(&3) {
+            reached_three = true;
+            break;
+        }
+    }
+    assert!(reached_three, "boot 1 never reached 3 hits of probe 'loop'");
+
+    // Crash and restart node 0 into boot 2.
+    let restart_ns = c.cluster_ns();
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Crash { node: 0 }, &mut Noop)
+        .expect("crash node 0");
+    c.apply_fault_now(&rewind_vmm::net::FaultKind::Restart { node: 0 }, &mut Noop)
+        .expect("restart node 0");
+    assert_eq!(c.node_boot_count(0), 2);
+
+    // Boot 2 runs `paced 5 40` from the start (5 more hits -> cumulative 8).
+    let out = run_to_end(&mut c);
+    let cov = node_coverage(&c);
+    assert_eq!(
+        cov.probes().get("loop"),
+        Some(&8),
+        "expected 3 + 5 = 8 cumulative hits without double-counting"
+    );
+
+    let loop_hash = coverage::name_hash(b"loop");
+    let crossings = cov.first_crossings();
+    let t1 = *crossings
+        .get(&(loop_hash, coverage::bucket(1)))
+        .expect("bucket 1 crossing");
+    let t2 = *crossings
+        .get(&(loop_hash, coverage::bucket(2)))
+        .expect("bucket 2 crossing");
+    let t3 = *crossings
+        .get(&(loop_hash, coverage::bucket(3)))
+        .expect("bucket 3 crossing");
+    let t4 = *crossings
+        .get(&(loop_hash, coverage::bucket(4)))
+        .expect("bucket 4..=7 crossing");
+    let t8 = *crossings
+        .get(&(loop_hash, coverage::bucket(8)))
+        .expect("bucket 8..=15 interior crossing must be logged");
+
+    assert!(t1 <= t2 && t2 <= t3 && t3 <= restart_ns, "{crossings:?}");
+    assert!(
+        t4 >= restart_ns,
+        "bucket 4..=7 must be logged in boot 2 (restart_ns={restart_ns}, t4={t4})"
+    );
+    // 4 sleeps of 40ms separate boot 2's 1st hit (cum 4) and 5th hit (cum 8).
+    // `HDR_NOW_NS` is stamped with each slice's horizon (`<= out.cluster_ns + slice_ns`).
+    assert!(
+        t8 >= t4 + 120_000_000 && t8 <= out.cluster_ns + 2_000_000,
+        "bucket 8..=15 timestamp {t8} out of expected range [{}..={}]",
+        t4 + 120_000_000,
+        out.cluster_ns + 2_000_000
+    );
+}
+
+/// Finding #1363: a pre-populated abandoned `MODULE_CLAIMING` slot in
+/// `/dev/rewind-cov` must not hang a subsequent C sancov binary; it recovers
+/// the slot under the byte-1 POSIX lock and maps its counters cleanly.
+#[test]
+fn c_sancov_recovers_abandoned_module_claim_slot() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let ld = repo().join("sdk/c/rewind-cov.ld");
+    let ld_arg = format!("-Wl,-T,{}", ld.display());
+    let flags = [
+        "-fsanitize-coverage=inline-8bit-counters,pc-table",
+        "-fno-sanitize-link-runtime",
+    ];
+    let root = TempDir::new("root-abandoned-mod");
+    build_program(&root.0, "clang", &[flags[0], flags[1], &ld_arg]);
+    let home_dir = TempDir::new("home-abandoned-mod");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+
+    let mut c = boot(&home, &guest, cpu, &root.0, &["probe", "10"]);
+    let boot_cp = c.checkpoint().expect("checkpoint before guest starts");
+    run_to_end(&mut c);
+    let cov1 = node_coverage(&c);
+    let (&module_key, _) = cov1
+        .edges
+        .iter()
+        .next()
+        .expect("instrumented binary registers a sancov module");
+
+    // Rewind to pre-start and inject an abandoned MODULE_CLAIMING entry for
+    // `module_key` in slot 0.
+    c.rewind(boot_cp).expect("rewind to boot");
+    {
+        let m = c.node_machine_mut(0).expect("local node 0 machine");
+        m.write_coverage_region(coverage::MODULES_OFFSET, &module_key.to_le_bytes())
+            .expect("write abandoned MOD_KEY");
+        m.write_coverage_region(
+            coverage::MODULES_OFFSET + coverage::MOD_STATE,
+            &coverage::MODULE_CLAIMING.to_le_bytes(),
+        )
+        .expect("write abandoned MODULE_CLAIMING");
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let out = c
+        .run(&mut Noop, None, Some(deadline))
+        .expect("run with abandoned module slot");
+    assert_eq!(
+        out.stop,
+        ClusterStop::Completed,
+        "guest must recover abandoned MODULE_CLAIMING slot instead of hanging"
+    );
+    let cov2 = node_coverage(&c);
+    assert!(cov2.edges.contains_key(&module_key));
+    assert!(cov2.edges_reached() > 10);
+}

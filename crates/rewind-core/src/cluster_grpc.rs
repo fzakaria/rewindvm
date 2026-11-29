@@ -1092,6 +1092,8 @@ fn handle_worker_op(
                 max_virtual_ms_override: None,
                 nemesis_enabled,
                 buggify_enabled,
+                jitter_ns: None,
+                link_overrides: Vec::new(),
                 keyframes: if take_kf {
                     Keyframes::Take
                 } else {
@@ -1858,6 +1860,8 @@ fn handle_worker_op(
                 buggify_enabled: env_bool("REWIND_BUGGIFY")
                     .or(p.buggify)
                     .unwrap_or(false),
+                jitter_ns: None,
+                link_overrides: Vec::new(),
                 keyframes: kf_mode,
                 echo: p.echo,
                 wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),

@@ -43,9 +43,12 @@
  * Outside Rewind there is no /dev/rewind-cov, and the counters stay the
  * binary's own.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -73,43 +76,90 @@ REWIND_NO_COVERAGE static uint64_t rewind_cov_module_key(uint64_t len, unsigned 
 }
 
 /*
- * The module entry of `key`, claimed, with a run of `len` counters taken,
- * if new; waits for another process that is claiming it. NULL when the
- * table is full.
+ * Serializes module table claims across processes using a POSIX byte-range
+ * lock on byte 1 of /dev/rewind-cov (distinct from byte 0 site locks). The
+ * kernel releases the lock automatically if a claimant dies mid-claim.
  */
-REWIND_NO_COVERAGE static unsigned char *rewind_cov_module(unsigned char *cov, uint64_t key,
-							     uint32_t len)
+REWIND_NO_COVERAGE static int rewind_cov_module_lock(int fd, short type)
 {
+	struct flock fl;
+
+	memset(&fl, 0, sizeof fl);
+	fl.l_type = type;
+	fl.l_whence = SEEK_SET;
+	fl.l_start = 1;
+	fl.l_len = 1;
+	int cmd = type == F_UNLCK ? F_SETLK : F_SETLKW;
+
+	while (fcntl(fd, cmd, &fl) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
+	return 0;
+}
+
+REWIND_NO_COVERAGE static void rewind_cov_finish_claim(unsigned char *cov, unsigned char *e,
+						       uint32_t len)
+{
+	uint32_t off = __atomic_fetch_add(rewind_cov_u32(cov, REWIND_COV_COUNTERS_USED), len,
+					  __ATOMIC_RELAXED);
+	uint32_t state = REWIND_MODULE_READY;
+
+	if (off > REWIND_COV_COUNTERS_LEN || len > REWIND_COV_COUNTERS_LEN - off) {
+		state = REWIND_MODULE_NO_ROOM;
+		__atomic_fetch_add(rewind_cov_u32(cov, REWIND_COV_MODULES_FULL), 1,
+				   __ATOMIC_RELAXED);
+	}
+	__atomic_store_n(rewind_cov_u32(e, REWIND_MOD_OFFSET), off, __ATOMIC_RELAXED);
+	__atomic_store_n(rewind_cov_u32(e, REWIND_MOD_LEN), len, __ATOMIC_RELAXED);
+	__atomic_store_n(rewind_cov_u32(e, REWIND_MOD_STATE), state, __ATOMIC_RELEASE);
+}
+
+/*
+ * The module entry of `key`, claimed, with a run of `len` counters taken,
+ * if new; if a prior claimant died after writing `key` and before setting
+ * READY/NO_ROOM, recovers the slot under the kernel-auto-released byte-1
+ * lock without spinning. NULL when locking fails or the table is full.
+ */
+REWIND_NO_COVERAGE static unsigned char *rewind_cov_module(unsigned char *cov, int fd, uint64_t key,
+							   uint32_t len)
+{
+	static int local_lock;
+
+	while (__atomic_exchange_n(&local_lock, 1, __ATOMIC_ACQUIRE))
+		sched_yield();
+	if (rewind_cov_module_lock(fd, F_WRLCK) < 0) {
+		__atomic_store_n(&local_lock, 0, __ATOMIC_RELEASE);
+		return NULL;
+	}
+
+	unsigned char *found = NULL;
+
 	for (unsigned i = 0; i < REWIND_COV_MODULES; i++) {
 		unsigned char *e = cov + REWIND_COV_MODULES_OFFSET + i * REWIND_COV_MODULE_SIZE;
 		uint64_t *slot = rewind_cov_u64(e, REWIND_MOD_KEY);
 		uint64_t have = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 
-		if (have == 0 && __atomic_compare_exchange_n(slot, &have, key, 0, __ATOMIC_ACQ_REL,
-							     __ATOMIC_ACQUIRE)) {
-			uint32_t off = __atomic_fetch_add(
-				rewind_cov_u32(cov, REWIND_COV_COUNTERS_USED), len, __ATOMIC_RELAXED);
-			uint32_t state = REWIND_MODULE_READY;
-
-			if (off > REWIND_COV_COUNTERS_LEN || len > REWIND_COV_COUNTERS_LEN - off) {
-				state = REWIND_MODULE_NO_ROOM;
-				__atomic_fetch_add(rewind_cov_u32(cov, REWIND_COV_MODULES_FULL), 1,
-						   __ATOMIC_RELAXED);
-			}
-			__atomic_store_n(rewind_cov_u32(e, REWIND_MOD_OFFSET), off, __ATOMIC_RELAXED);
-			__atomic_store_n(rewind_cov_u32(e, REWIND_MOD_LEN), len, __ATOMIC_RELAXED);
-			__atomic_store_n(rewind_cov_u32(e, REWIND_MOD_STATE), state, __ATOMIC_RELEASE);
-			return e;
+		if (have == 0) {
+			__atomic_store_n(slot, key, __ATOMIC_RELAXED);
+			rewind_cov_finish_claim(cov, e, len);
+			found = e;
+			break;
 		}
 		if (have == key) {
-			while (__atomic_load_n(rewind_cov_u32(e, REWIND_MOD_STATE), __ATOMIC_ACQUIRE) ==
-			       REWIND_MODULE_CLAIMING)
-				sched_yield();
-			return e;
+			if (__atomic_load_n(rewind_cov_u32(e, REWIND_MOD_STATE), __ATOMIC_ACQUIRE) ==
+			    REWIND_MODULE_CLAIMING)
+				rewind_cov_finish_claim(cov, e, len);
+			found = e;
+			break;
 		}
 	}
-	__atomic_fetch_add(rewind_cov_u32(cov, REWIND_COV_MODULES_FULL), 1, __ATOMIC_RELAXED);
-	return NULL;
+	if (!found)
+		__atomic_fetch_add(rewind_cov_u32(cov, REWIND_COV_MODULES_FULL), 1,
+				   __ATOMIC_RELAXED);
+	(void)rewind_cov_module_lock(fd, F_UNLCK);
+	__atomic_store_n(&local_lock, 0, __ATOMIC_RELEASE);
+	return found;
 }
 
 /* Maps a run of the counter space over the bytes [start, stop) of a counter section. */
@@ -138,9 +188,11 @@ REWIND_NO_COVERAGE static void rewind_cov_map_section(uint8_t *start, uint8_t *s
 	if (first < last) {
 		lost = (uint64_t)(first - (uintptr_t)start) + (uint64_t)((uintptr_t)stop - last);
 		uint32_t len = (uint32_t)(last - first);
-		unsigned char *e =
-			rewind_cov_module(cov, rewind_cov_module_key(len, sections - 1), len);
 		int fd = open(REWIND_COV_DEVICE, O_RDWR | O_CLOEXEC);
+		unsigned char *e = fd >= 0 ? rewind_cov_module(
+						     cov, fd,
+						     rewind_cov_module_key(len, sections - 1), len) :
+					     NULL;
 		uint32_t have = e ? __atomic_load_n(rewind_cov_u32(e, REWIND_MOD_LEN), __ATOMIC_RELAXED)
 				  : 0;
 

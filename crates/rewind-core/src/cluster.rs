@@ -91,6 +91,8 @@ pub struct ClusterRunOptions {
     pub max_virtual_ms_override: Option<u64>,
     pub nemesis_enabled: bool,
     pub buggify_enabled: bool,
+    pub jitter_ns: Option<u64>,
+    pub link_overrides: Vec<LinkOverride>,
     pub keyframes: Keyframes,
     pub echo: bool,
     pub wall_timeout: Option<Duration>,
@@ -115,6 +117,8 @@ impl Default for ClusterRunOptions {
             max_virtual_ms_override: None,
             nemesis_enabled: false,
             buggify_enabled: false,
+            jitter_ns: None,
+            link_overrides: Vec::new(),
             keyframes: Keyframes::Take,
             echo: false,
             wall_timeout: None,
@@ -1147,11 +1151,11 @@ pub fn prepare_cluster(
         .unwrap_or(0);
     // When schedule != 0 and no explicit jitter was set, introduce mild deterministic
     // jitter (25% of base latency) so schedule exploration reorders packets too!
-    let effective_jitter_ns = if opts.schedule != 0 && jitter_ns == 0 {
+    let effective_jitter_ns = opts.jitter_ns.unwrap_or(if opts.schedule != 0 && jitter_ns == 0 {
         latency_ns / 4
     } else {
         jitter_ns
-    };
+    });
 
     let mut links = Vec::new();
     for l in &spec_file.network.links {
@@ -1175,6 +1179,20 @@ pub fn prepare_cluster(
             drop_ppm: l.drop_ppm,
             duplicate_ppm: None,
         });
+    }
+    for l in &opts.link_overrides {
+        if l.from >= spec_file.nodes.len() || l.to >= spec_file.nodes.len() {
+            bail!(
+                "link override ({} -> {}) references out-of-range node index",
+                l.from,
+                l.to
+            );
+        }
+        if let Some(existing) = links.iter_mut().find(|e| e.from == l.from && e.to == l.to) {
+            *existing = l.clone();
+        } else {
+            links.push(l.clone());
+        }
     }
 
     let mut faults = Vec::new();

@@ -2,9 +2,9 @@
 //! built directly into the cluster's L2 virtual Ethernet switch.
 //!
 //! Exposes a zero-dependency, single-request HTTP/1.1 control plane over TCP
-//! port 80 (plus ARP and ICMP Echo) so guest workloads in any language —
-//! including non-root processes, `curl`, Python, Go, Java, Node, and browser
-//! JS — can coordinate with the host test script without touching character
+//! port 80 (plus ARP and ICMP Echo) so guest workloads in any language
+//! (including non-root processes, `curl`, Python, Go, Java, Node, and browser
+//! JS) can coordinate with the host test script without touching character
 //! devices:
 //!
 //! - `GET  /meta`            → JSON metadata for the calling node & cluster peers
@@ -224,12 +224,10 @@ impl ControlPlane {
         self.state.buggify_enabled
     }
 
-    #[cfg(test)]
     pub(crate) fn legacy_buggify_sites(&self) -> &BTreeMap<String, bool> {
         &self.state.legacy_buggify_sites
     }
 
-    #[cfg(test)]
     pub(crate) fn legacy_probes(&self) -> &BTreeMap<String, u64> {
         &self.state.legacy_probes
     }
@@ -1291,7 +1289,7 @@ fn json_escape(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[allow(
@@ -1411,7 +1409,7 @@ mod tests {
         assert_eq!(bar_out.signals.len(), 1);
         assert!(bar_out.signals[0].barrier);
         assert_eq!(bar_out.signals[0].name, "ready");
-        // Only TCP ACK so far — HTTP response is held open!
+        // Only TCP ACK so far: HTTP response is held open!
         let (ack_payload, ack_flags, _) = tcp_payload_from_frame(&bar_out.frames[0].2);
         assert!(ack_payload.is_empty());
         assert_eq!(ack_flags, TCP_ACK);
@@ -1460,7 +1458,7 @@ mod tests {
         assert!(String::from_utf8_lossy(body_b).ends_with("\r\n\r\nbranch-B"));
     }
 
-    fn http_roundtrip(
+    pub(crate) fn http_roundtrip(
         cp: &mut ControlPlane,
         ctrl_ip: [u8; 4],
         guest_mac: [u8; 6],

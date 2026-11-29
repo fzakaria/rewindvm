@@ -155,6 +155,26 @@ mod sys {
     pub const MAP_FIXED: c_int = 0x10;
     #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
     pub const SC_PAGESIZE: c_int = 30;
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    pub const SEEK_SET: i16 = 0;
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    pub const F_WRLCK: i16 = 1;
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    pub const F_UNLCK: i16 = 2;
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    pub const F_SETLK: c_int = 6;
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    pub const F_SETLKW: c_int = 7;
+
+    #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+    #[repr(C)]
+    pub struct Flock {
+        pub l_type: i16,
+        pub l_whence: i16,
+        pub l_start: i64,
+        pub l_len: i64,
+        pub l_pid: i32,
+    }
 
     unsafe extern "C" {
         pub fn mmap(
@@ -167,6 +187,8 @@ mod sys {
         ) -> *mut c_void;
         #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
         pub fn sysconf(name: c_int) -> c_long;
+        #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
+        pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
     pub fn failed(p: *mut c_void) -> bool {
@@ -478,41 +500,89 @@ mod sancov {
         if key == 0 { 1 } else { key }
     }
 
-    /// The offset of module `key`'s entry, claimed, with a run of `len`
-    /// counters taken, if new; waits for another process that is claiming
-    /// it. None when the table is full.
-    fn module(r: Region, key: u64, len: u32) -> Option<usize> {
+    /// Serializes module table claims across processes with a POSIX write lock
+    /// on byte 1 of `/dev/rewind-cov` (distinct from byte 0 site locks). The
+    /// kernel releases the lock automatically if a claimant dies mid-claim.
+    fn module_lock(fd: std::ffi::c_int, l_type: i16) -> bool {
+        let fl = sys::Flock {
+            l_type,
+            l_whence: sys::SEEK_SET,
+            l_start: 1,
+            l_len: 1,
+            l_pid: 0,
+        };
+        let cmd = if l_type == sys::F_UNLCK {
+            sys::F_SETLK
+        } else {
+            sys::F_SETLKW
+        };
+        loop {
+            // SAFETY: `fl` is a valid `struct flock` for `F_SETLK`/`F_SETLKW`.
+            let rc = unsafe { sys::fcntl(fd, cmd, &fl) };
+            if rc == 0 {
+                return true;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
+    fn finish_claim(r: Region, e: usize, len: u32) {
+        let off = r.u32(COUNTERS_USED).fetch_add(len, Ordering::Relaxed);
+        let fits = (off as usize) <= COUNTERS_LEN && len as usize <= COUNTERS_LEN - off as usize;
+        if !fits {
+            r.u32(MODULES_FULL).fetch_add(1, Ordering::Relaxed);
+        }
+        r.u32(e + MOD_OFFSET).store(off, Ordering::Relaxed);
+        r.u32(e + MOD_LEN).store(len, Ordering::Relaxed);
+        r.u32(e + MOD_STATE).store(
+            if fits { MODULE_READY } else { MODULE_NO_ROOM },
+            Ordering::Release,
+        );
+    }
+
+    /// The offset of module `key`'s entry, claimed with a run of `len`
+    /// counters if new. Serialized by an intra-process mutex plus a
+    /// kernel-auto-released POSIX byte-1 write lock on `fd`; if a prior
+    /// claimant died leaving `MODULE_CLAIMING`, recovers the slot cleanly
+    /// without spinning.
+    pub(super) fn module(
+        r: Region,
+        fd: std::ffi::c_int,
+        key: u64,
+        len: u32,
+    ) -> Option<usize> {
+        use std::sync::Mutex;
+        static MODULE_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = MODULE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !module_lock(fd, sys::F_WRLCK) {
+            return None;
+        }
+        let mut found = None;
         for i in 0..MODULES {
             let e = MODULES_OFFSET + i * MODULE_SIZE;
             let slot = r.u64(e);
             let have = slot.load(Ordering::Acquire);
-            if have == 0
-                && slot
-                    .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                let off = r.u32(COUNTERS_USED).fetch_add(len, Ordering::Relaxed);
-                let fits = (off as usize) <= COUNTERS_LEN && len as usize <= COUNTERS_LEN - off as usize;
-                if !fits {
-                    r.u32(MODULES_FULL).fetch_add(1, Ordering::Relaxed);
-                }
-                r.u32(e + MOD_OFFSET).store(off, Ordering::Relaxed);
-                r.u32(e + MOD_LEN).store(len, Ordering::Relaxed);
-                r.u32(e + MOD_STATE).store(
-                    if fits { MODULE_READY } else { MODULE_NO_ROOM },
-                    Ordering::Release,
-                );
-                return Some(e);
+            if have == 0 {
+                slot.store(key, Ordering::Relaxed);
+                finish_claim(r, e, len);
+                found = Some(e);
+                break;
             }
-            if slot.load(Ordering::Acquire) == key {
-                while r.u32(e + MOD_STATE).load(Ordering::Acquire) == MODULE_CLAIMING {
-                    std::thread::yield_now();
+            if have == key {
+                if r.u32(e + MOD_STATE).load(Ordering::Acquire) == MODULE_CLAIMING {
+                    finish_claim(r, e, len);
                 }
-                return Some(e);
+                found = Some(e);
+                break;
             }
         }
-        r.u32(MODULES_FULL).fetch_add(1, Ordering::Relaxed);
-        None
+        if found.is_none() {
+            r.u32(MODULES_FULL).fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = module_lock(fd, sys::F_UNLCK);
+        found
     }
 
     /// Maps a run of the counter space over the bytes `[start, stop)` of
@@ -547,34 +617,35 @@ mod sancov {
         if first < last {
             lost = ((first - start) + (stop - last)) as u64;
             let len = (last - first) as u32;
-            let mapped = module(r, module_key(u64::from(len), n), len).is_some_and(|e| {
-                if r.u32(e + MOD_STATE).load(Ordering::Acquire) != MODULE_READY
-                    || r.u32(e + MOD_LEN).load(Ordering::Relaxed) != len
-                {
-                    return false;
-                }
-                let Ok(file) = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(DEVICE)
-                else {
-                    return false;
-                };
-                let off = r.u32(e + MOD_OFFSET).load(Ordering::Relaxed) as usize;
-                // SAFETY: the pages hold only the counters, which the
-                // compiler reads and writes through this address alone.
-                let p = unsafe {
-                    sys::mmap(
-                        first as *mut _,
-                        len as usize,
-                        sys::PROT_READ | sys::PROT_WRITE,
-                        sys::MAP_SHARED | sys::MAP_FIXED,
-                        file.as_raw_fd(),
-                        (COUNTERS_OFFSET + off) as i64,
-                    )
-                };
-                !sys::failed(p)
-            });
+            let mapped = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(DEVICE)
+                .ok()
+                .is_some_and(|file| {
+                    let fd = file.as_raw_fd();
+                    module(r, fd, module_key(u64::from(len), n), len).is_some_and(|e| {
+                        if r.u32(e + MOD_STATE).load(Ordering::Acquire) != MODULE_READY
+                            || r.u32(e + MOD_LEN).load(Ordering::Relaxed) != len
+                        {
+                            return false;
+                        }
+                        let off = r.u32(e + MOD_OFFSET).load(Ordering::Relaxed) as usize;
+                        // SAFETY: the pages hold only the counters, which the
+                        // compiler reads and writes through this address alone.
+                        let p = unsafe {
+                            sys::mmap(
+                                first as *mut _,
+                                len as usize,
+                                sys::PROT_READ | sys::PROT_WRITE,
+                                sys::MAP_SHARED | sys::MAP_FIXED,
+                                fd,
+                                (COUNTERS_OFFSET + off) as i64,
+                            )
+                        };
+                        !sys::failed(p)
+                    })
+                });
             if !mapped {
                 lost = (stop - start) as u64;
             }
@@ -614,5 +685,62 @@ mod tests {
         crate::probe!("unit-test-probe");
         assert!(!crate::buggify!("unit-test-site"));
         assert!(!crate::buggify!("unit-test-site-p", 1.0));
+    }
+
+    /// Finding #1363: a pre-populated `MODULE_CLAIMING` slot left behind by a
+    /// dead claimant must be recovered cleanly under the byte-1 POSIX lock
+    /// instead of spinning forever.
+    #[cfg(all(feature = "sancov", target_os = "linux"))]
+    #[test]
+    fn abandoned_module_claim_is_recovered_without_hanging() {
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!(
+            "rewind-sdk-modclaim-{}.bin",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create temp coverage file");
+        file.set_len(CONTROL_LEN as u64).expect("size temp file");
+        let p = unsafe {
+            sys::mmap(
+                std::ptr::null_mut(),
+                CONTROL_LEN,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert!(!sys::failed(p), "mmap temp file failed");
+        let r = Region(p.cast());
+        r.u32(0).store(MAGIC, Ordering::Release);
+        r.u32(4).store(VERSION, Ordering::Release);
+
+        // Pre-populate slot 0 as an abandoned MODULE_CLAIMING entry.
+        let key = 0x1234_5678_9abc_def0;
+        r.u64(MODULES_OFFSET).store(key, Ordering::Release);
+        r.u32(MODULES_OFFSET + MOD_STATE)
+            .store(MODULE_CLAIMING, Ordering::Release);
+
+        let e = sancov::module(r, file.as_raw_fd(), key, 4096)
+            .expect("must recover abandoned slot without hanging");
+        assert_eq!(e, MODULES_OFFSET);
+        assert_eq!(r.u32(e + MOD_STATE).load(Ordering::Acquire), MODULE_READY);
+        assert_eq!(r.u32(e + MOD_LEN).load(Ordering::Acquire), 4096);
+        assert_eq!(r.u32(e + MOD_OFFSET).load(Ordering::Acquire), 0);
+        assert_eq!(r.u32(COUNTERS_USED).load(Ordering::Acquire), 4096);
+
+        // Second lookup reuses the READY entry without allocating again.
+        let e2 = sancov::module(r, file.as_raw_fd(), key, 4096).expect("reuse slot");
+        assert_eq!(e2, MODULES_OFFSET);
+        assert_eq!(r.u32(COUNTERS_USED).load(Ordering::Acquire), 4096);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

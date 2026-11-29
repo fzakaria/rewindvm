@@ -726,6 +726,23 @@ impl NetSwitch {
         }
     }
 
+    /// BUGGIFY site states drawn through the legacy HTTP `/buggify/<name>`
+    /// coordinator endpoint.
+    pub fn legacy_buggify_sites(&self) -> &BTreeMap<String, bool> {
+        self.control.legacy_buggify_sites()
+    }
+
+    /// Probe counts recorded through the legacy HTTP `/probe/<name>`
+    /// coordinator endpoint.
+    pub fn legacy_probes(&self) -> &BTreeMap<String, u64> {
+        self.control.legacy_probes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn control_mut(&mut self) -> &mut crate::control::ControlPlane {
+        &mut self.control
+    }
+
     fn clog_until(&self, src: usize, dst: usize) -> u64 {
         let mut until = 0u64;
         if let Some(&u) = self.clogged_links.get(&(src, dst)) {

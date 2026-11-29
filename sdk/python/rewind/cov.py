@@ -248,22 +248,35 @@ def _get() -> Optional[_Region]:
     with _init_lock:
         if not _tried:
             try:
-                fd = os.open(DEVICE, os.O_RDWR | os.O_CLOEXEC)
-            except OSError:
-                fd = -1
-            if fd >= 0:
-                m = mmap.mmap(
-                    fd, CONTROL_LEN, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
-                )
-                if (
-                    _U32.unpack_from(m, 0)[0] == MAGIC
-                    and _U32.unpack_from(m, 4)[0] == VERSION
-                ):
-                    _region = _Region(m, fd)
-                else:
-                    m.close()
-                    os.close(fd)
-            _tried = True
+                try:
+                    fd = os.open(DEVICE, os.O_RDWR | os.O_CLOEXEC)
+                except OSError:
+                    fd = -1
+                if fd >= 0:
+                    m = None
+                    try:
+                        m = mmap.mmap(
+                            fd,
+                            CONTROL_LEN,
+                            mmap.MAP_SHARED,
+                            mmap.PROT_READ | mmap.PROT_WRITE,
+                        )
+                        if (
+                            _U32.unpack_from(m, 0)[0] == MAGIC
+                            and _U32.unpack_from(m, 4)[0] == VERSION
+                        ):
+                            _region = _Region(m, fd)
+                            m = None
+                            fd = -1
+                    except (OSError, ValueError):
+                        pass
+                    finally:
+                        if m is not None:
+                            m.close()
+                        if fd >= 0:
+                            os.close(fd)
+            finally:
+                _tried = True
     return _region
 
 

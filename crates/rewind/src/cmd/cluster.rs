@@ -1011,6 +1011,8 @@ fn build_options(
         max_virtual_ms_override: common.max_virtual_ms,
         nemesis_enabled: common.nemesis,
         buggify_enabled: common.buggify,
+        jitter_ns: None,
+        link_overrides: Vec::new(),
         keyframes,
         echo,
         wall_timeout: common.timeout.map(Duration::from_secs),

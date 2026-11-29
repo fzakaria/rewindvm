@@ -631,6 +631,85 @@ pub fn drawn_buggify_state_offsets(region: &[u8]) -> Vec<usize> {
     out
 }
 
+/// Seeds carried probe sites from `carry` into a freshly booted coverage
+/// `region` so subsequent guest increments cross cumulative AFL hit-count
+/// buckets at their exact slice timestamps.
+///
+/// For each site with `KIND_PROBE` and `hits > 0` that fits in `region`'s site
+/// table, writes the entry with `SITE_KIND = KIND_PROBE`,
+/// `SITE_STATE = STATE_UNDRAWN`, `SITE_CALLS = 0`, and `SITE_HITS = site.hits`,
+/// then sets `site.hits = 0` in `carry` so a later [`Coverage::absorb`] does
+/// not double-count those hits while still keeping `carry`'s events, edges,
+/// BUGGIFY sites, and any overflow probe sites that did not fit.
+///
+/// Returns `true` if at least one site was seeded into `region`.
+pub fn seed_probe_sites(region: &mut [u8], carry: &mut Coverage) -> bool {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return false;
+    }
+    let mut seeded = false;
+    for site in carry.sites.values_mut() {
+        if site.kind & KIND_PROBE == 0 || site.hits == 0 || site.hash == 0 {
+            continue;
+        }
+        let start = first_site(site.hash);
+        let mut target = None;
+        for i in 0..SITES {
+            let off = SITES_OFFSET + ((start + i) % SITES) * SITE_SIZE;
+            let have = u64_at(region, off + SITE_HASH);
+            if have == 0 || have == site.hash {
+                target = Some((off, have == 0));
+                break;
+            }
+        }
+        let Some((off, is_new)) = target else {
+            // Table full: keep `site.hits` in `carry` so `absorb` still counts it.
+            continue;
+        };
+        if is_new {
+            region[off + SITE_HASH..off + SITE_HASH + 8]
+                .copy_from_slice(&site.hash.to_le_bytes());
+            let (name_off, name_len) = match &site.name {
+                Some(name) if !name.is_empty() => {
+                    let raw = name.as_bytes();
+                    let len = raw.len().min(0xffff);
+                    let used = u32_at(region, HDR_NAMES_USED) as usize;
+                    if used <= NAMES_LEN && len <= NAMES_LEN - used {
+                        region[NAMES_OFFSET + used..NAMES_OFFSET + used + len]
+                            .copy_from_slice(&raw[..len]);
+                        region[HDR_NAMES_USED..HDR_NAMES_USED + 4]
+                            .copy_from_slice(&((used + len) as u32).to_le_bytes());
+                        (used as u32, len as u16)
+                    } else {
+                        (NO_NAME, len as u16)
+                    }
+                }
+                _ => (NO_NAME, 0u16),
+            };
+            region[off + SITE_NAME_OFF..off + SITE_NAME_OFF + 4]
+                .copy_from_slice(&name_off.to_le_bytes());
+            region[off + SITE_NAME_LEN..off + SITE_NAME_LEN + 2]
+                .copy_from_slice(&name_len.to_le_bytes());
+            region[off + SITE_KIND] = KIND_PROBE;
+            region[off + SITE_STATE] = STATE_UNDRAWN;
+            region[off + SITE_CALLS..off + SITE_CALLS + 8].copy_from_slice(&0u64.to_le_bytes());
+            region[off + SITE_HITS..off + SITE_HITS + 8]
+                .copy_from_slice(&site.hits.to_le_bytes());
+        } else {
+            region[off + SITE_KIND] |= KIND_PROBE;
+            let prev = u64_at(region, off + SITE_HITS);
+            region[off + SITE_HITS..off + SITE_HITS + 8]
+                .copy_from_slice(&prev.saturating_add(site.hits).to_le_bytes());
+        }
+        site.hits = 0;
+        seeded = true;
+    }
+    seeded
+}
+
 /// Every backend's machine keeps its devices in `dev`, so one impl serves
 /// them all.
 #[cfg(any(
@@ -773,6 +852,17 @@ mod tests {
             let off = self.site(name, KIND_PROBE);
             let hits = u64_at(&self.0, off + SITE_HITS) + 1;
             self.0[off + SITE_HITS..off + SITE_HITS + 8].copy_from_slice(&hits.to_le_bytes());
+        }
+
+        fn probe_at(&mut self, name: &str, time_ns: u64) {
+            let off = self.site(name, KIND_PROBE);
+            let was = u64_at(&self.0, off + SITE_HITS);
+            let hits = was + 1;
+            self.0[off + SITE_HITS..off + SITE_HITS + 8].copy_from_slice(&hits.to_le_bytes());
+            let b = bucket(hits);
+            if b != bucket(was) {
+                self.event(name_hash(name.as_bytes()), b, time_ns);
+            }
         }
 
         fn set_u32(&mut self, off: usize, v: u32) {
@@ -1035,5 +1125,87 @@ mod tests {
         assert_eq!(crossings.get(&(h, bucket(2))), Some(&200));
         assert_eq!(crossings.get(&(h, bucket(3))), Some(&500));
         assert_eq!(crossings.get(&(h, bucket(4))), Some(&700));
+    }
+
+    /// Finding #1358: seeding boot 1's probe sites into boot 2's coverage
+    /// region makes boot 2's guest increments cross interior cumulative
+    /// buckets (3 hits in boot 1 + 5 hits in boot 2 = 8 hits) at their exact
+    /// slice timestamps without double-counting hits or leaking BUGGIFY state.
+    #[test]
+    fn seed_probe_sites_preserves_exact_interior_bucket_timestamps_across_reboot() {
+        let h = name_hash(b"p");
+        let mut boot1 = Guest::booted();
+        boot1.probe_at("p", 100);
+        boot1.probe_at("p", 200);
+        boot1.probe_at("p", 300);
+        // Also draw a BUGGIFY site on boot 1 and record an edge counter.
+        let b_off = boot1.site("b-site", KIND_BUGGIFY);
+        boot1.0[b_off + SITE_STATE] = STATE_ACTIVE;
+        let m_off = boot1.module(0x77, 4096);
+        boot1.0[m_off] = 5;
+
+        let mut carry = Coverage::parse(&boot1.0).expect("valid boot1");
+        let mut boot2 = Guest::booted();
+        assert!(seed_probe_sites(&mut boot2.0, &mut carry));
+
+        // Carry's seeded probe hits are zeroed so absorb never double-counts,
+        // while its events, edges, and BUGGIFY site remain intact.
+        assert_eq!(carry.sites[&h].hits, 0);
+        assert_eq!(carry.events.len(), 3);
+        assert_eq!(carry.edges[&0x77][0], 5);
+        assert_eq!(carry.buggify_sites().get("b-site"), Some(&true));
+
+        // Boot 2's live region has only the seeded probe, not boot 1's BUGGIFY site.
+        let live_before = Coverage::parse(&boot2.0).expect("valid boot2");
+        assert_eq!(live_before.probes(), BTreeMap::from([("p".to_string(), 3)]));
+        assert_eq!(live_before.buggify_sites(), BTreeMap::new());
+
+        // Boot 2 supplies 5 more hits at distinct timestamps: hit 1 enters
+        // bucket 4..=7 (bit 8) at 1000, hit 5 enters bucket 8..=15 (bit 16) at 1400.
+        for (idx, ts) in [1000u64, 1100, 1200, 1300, 1400].into_iter().enumerate() {
+            boot2.probe_at("p", ts);
+            let live_now = Coverage::parse(&boot2.0).expect("valid boot2");
+            assert_eq!(live_now.probes()["p"], 3 + idx as u64 + 1);
+        }
+
+        let mut total = Coverage::parse(&boot2.0).expect("valid boot2");
+        total.absorb(&carry);
+        assert_eq!(total.probes(), BTreeMap::from([("p".to_string(), 8)]));
+        assert_eq!(total.edges[&0x77][0], 5);
+        let crossings = total.first_crossings();
+        assert_eq!(crossings.get(&(h, bucket(1))), Some(&100));
+        assert_eq!(crossings.get(&(h, bucket(2))), Some(&200));
+        assert_eq!(crossings.get(&(h, bucket(3))), Some(&300));
+        assert_eq!(crossings.get(&(h, bucket(4))), Some(&1000));
+        assert_eq!(crossings.get(&(h, bucket(8))), Some(&1400));
+    }
+
+    #[test]
+    fn seed_probe_sites_keeps_overflow_hits_in_carry_when_table_full() {
+        let mut boot2 = Guest::booted();
+        for i in 0..SITES {
+            boot2.site(&format!("pre-{i}"), KIND_PROBE);
+        }
+        let h = name_hash(b"overflow-probe");
+        let mut carry = Coverage::default();
+        carry.sites.insert(
+            h,
+            Site {
+                hash: h,
+                name: Some("overflow-probe".into()),
+                kind: KIND_PROBE,
+                state: STATE_UNDRAWN,
+                calls: 0,
+                hits: 7,
+            },
+        );
+        assert!(!seed_probe_sites(&mut boot2.0, &mut carry));
+        assert_eq!(
+            carry.sites[&h].hits, 7,
+            "unseeded overflow probe hits must stay in carry for absorb"
+        );
+        let mut merged = Coverage::parse(&boot2.0).expect("valid boot2");
+        merged.absorb(&carry);
+        assert_eq!(merged.probes().get("overflow-probe"), Some(&7));
     }
 }

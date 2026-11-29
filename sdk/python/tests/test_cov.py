@@ -5,6 +5,7 @@ against the layout crates/rewind-vmm/src/coverage.rs reads.
 Run with ``python3 -m unittest discover -s sdk/python/tests``.
 """
 
+import errno
 import mmap
 import os
 import struct
@@ -13,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -160,6 +162,28 @@ class CovTest(unittest.TestCase):
         finally:
             stop.set()
             t.join(timeout=2.0)
+
+    def test_mmap_failure_closes_fd_and_latches_tried(self) -> None:
+        self.reset()
+        self.addCleanup(self.reset)
+        with (
+            mock.patch.object(cov.os, "open", return_value=42) as mock_open,
+            mock.patch.object(
+                cov.mmap,
+                "mmap",
+                side_effect=OSError(errno.ENOMEM, "cannot allocate memory"),
+            ) as mock_mmap,
+            mock.patch.object(cov.os, "close") as mock_close,
+        ):
+            cov.probe("retry-probe")
+            cov.probe("retry-probe")
+            self.assertFalse(cov.buggify("retry-buggify", p=1.0))
+
+        self.assertEqual(mock_open.call_count, 1)
+        self.assertEqual(mock_mmap.call_count, 1)
+        mock_close.assert_called_once_with(42)
+        self.assertTrue(cov._tried)
+        self.assertIsNone(cov._region)
 
 
 if __name__ == "__main__":

@@ -62,6 +62,19 @@ int main(int argc, char **argv)
 		pause_ms(100);
 		REWIND_PROBE("phase-c");
 		say("phases", 3);
+	} else if (strcmp(mode, "paced") == 0) {
+		long gap_ms = argc > 3 ? strtol(argv[3], NULL, 10) : 40;
+
+		for (unsigned long i = 0; i < n; i++) {
+			REWIND_PROBE("loop");
+			if (i + 1 < n)
+				pause_ms(gap_ms);
+		}
+		say("paced", n);
+	} else if (strcmp(mode, "warmup-fail") == 0) {
+		REWIND_ALWAYS(0, "warmup-invariant", "before-root");
+		pause_ms(120);
+		say("warmup", 1);
 	} else if (strcmp(mode, "buggify") == 0) {
 		unsigned long fired = 0;
 

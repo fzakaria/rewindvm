@@ -1,16 +1,14 @@
 //! What a client saw, and the check that it is something a single copy of
 //! each key could have shown it.
 //!
-//! Every put writes a value no other put writes, so a read names the put it
-//! saw. A read is wrong if it saw a put that real time says was overwritten
-//! before the read began: a put A acknowledged before a put B of the same
-//! key was sent, and B acknowledged before the read was sent, means the
-//! read must not return A (or nothing). A put with no answer may have taken
-//! effect at any time after it was sent, so it never makes a read wrong,
-//! and a read with no answer says nothing. A read also may not return a
-//! value no put wrote, or one whose put was sent after the read was
-//! answered.
+//! Every put writes a value no other put writes, so each read names the put
+//! it observed (or `None` for the initial state). We run the exact
+//! Gibbons-Korach unique-write single-register linearizability checker per
+//! key: each observed or acknowledged write forms a cluster with its reads,
+//! real-time order induces a directed precedence graph between clusters, and
+//! a history is linearizable if and only if that graph is acyclic.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,12 +43,17 @@ pub enum Violation {
         put: Record,
     },
     /// The read returned `seen` (a put, or None for nothing) although
-    /// `newer` was acknowledged before the read was sent and after `seen`
-    /// was.
+    /// `newer` took effect before the read was sent and after `seen` did.
     Stale {
         get: Record,
         seen: Option<Record>,
         newer: Record,
+    },
+    /// Precedence cycle among values of `key`: no total order of writes and
+    /// reads is consistent with real-time order.
+    Cycle {
+        key: u8,
+        ops: Vec<Record>,
     },
 }
 
@@ -74,11 +77,26 @@ impl fmt::Display for Violation {
                 "stale read of key {}: {get:?} saw {seen:?}, but {newer:?} was acknowledged before the read was sent",
                 get.key
             ),
+            Violation::Cycle { key, ops } => write!(
+                f,
+                "non-linearizable precedence cycle on key {key}: {ops:?}"
+            ),
         }
     }
 }
 
-/// The first wrong read in `history`, in the order the reads were sent.
+struct WriteCluster {
+    put: Record,
+    reads: Vec<Record>,
+    /// Latest time the write could have taken effect: the minimum of its own
+    /// acknowledgement (if any) and every completed read that observed it.
+    zone_end: u64,
+    /// Earliest time this value's entire cluster (write + all reads of it)
+    /// could have finished: `max(put.sent_us, max_{r in reads} r.sent_us)`.
+    must_live_until: u64,
+}
+
+/// Checks exact unique-write single-register linearizability per key.
 pub fn check(history: &[Record]) -> Result<(), Box<Violation>> {
     let mut gets: Vec<&Record> = history
         .iter()
@@ -86,38 +104,28 @@ pub fn check(history: &[Record]) -> Result<(), Box<Violation>> {
         .collect();
     gets.sort_by_key(|r| (r.sent_us, r.client));
 
-    // A write took effect no later than its own acknowledgement OR the
-    // completion of any read that returned its value.
-    let effective_by = |put: &Record| -> Option<u64> {
-        let Kind::Put { value } = put.kind else {
-            return None;
-        };
-        let mut bound = put.answered_us;
-        for g in &gets {
-            if g.key == put.key
-                && g.kind == (Kind::Get { read: Some(value) })
-                && let Some(ans) = g.answered_us
-            {
-                bound = Some(bound.map_or(ans, |b| b.min(ans)));
-            }
+    let mut puts_by_key_val: HashMap<(u8, u64), &Record> = HashMap::new();
+    let mut puts_by_key: BTreeMap<u8, Vec<&Record>> = BTreeMap::new();
+    for r in history {
+        if let Kind::Put { value } = r.kind {
+            puts_by_key_val.insert((r.key, value), r);
+            puts_by_key.entry(r.key).or_default().push(r);
         }
-        bound
-    };
+    }
 
+    // 1. Validate every completed Get references a real Put sent before the
+    // read completed, and group reads by key and observed value.
+    let mut init_reads_by_key: BTreeMap<u8, Vec<Record>> = BTreeMap::new();
+    let mut reads_by_key_val: HashMap<(u8, u64), Vec<Record>> = HashMap::new();
     for &get in &gets {
         let Kind::Get { read } = get.kind else {
             unreachable!("filtered to gets")
         };
         let answered = get.answered_us.expect("only answered reads are recorded");
-        let puts = || {
-            history
-                .iter()
-                .filter(move |r| r.key == get.key && matches!(r.kind, Kind::Put { .. }))
-        };
-        let seen = match read {
-            None => None,
+        match read {
+            None => init_reads_by_key.entry(get.key).or_default().push(*get),
             Some(v) => {
-                let Some(put) = puts().find(|r| r.kind == Kind::Put { value: v }) else {
+                let Some(&put) = puts_by_key_val.get(&(get.key, v)) else {
                     return Err(Box::new(Violation::NeverWritten { get: *get }));
                 };
                 if put.sent_us > answered {
@@ -126,30 +134,140 @@ pub fn check(history: &[Record]) -> Result<(), Box<Violation>> {
                         put: *put,
                     }));
                 }
-                Some(put)
+                reads_by_key_val.entry((get.key, v)).or_default().push(*get);
             }
-        };
-        let overwritten_by = |newer: &Record| {
-            let Some(eff) = effective_by(newer) else {
-                return false;
-            };
-            if eff >= get.sent_us {
-                return false;
-            }
-            match seen {
-                None => true,
-                Some(s) => s != newer && effective_by(s).is_some_and(|a| a < newer.sent_us),
-            }
-        };
-        if let Some(newer) = puts().find(|p| overwritten_by(p)) {
-            return Err(Box::new(Violation::Stale {
-                get: *get,
-                seen: seen.copied(),
-                newer: *newer,
-            }));
         }
     }
+
+    // 2. For each key, build Gibbons-Korach read-from clusters and verify the
+    // induced precedence graph is acyclic.
+    for (key, key_puts) in puts_by_key {
+        let mut clusters: Vec<WriteCluster> = Vec::new();
+        for put in key_puts {
+            let Kind::Put { value } = put.kind else {
+                unreachable!()
+            };
+            let reads = reads_by_key_val.remove(&(key, value)).unwrap_or_default();
+            if put.answered_us.is_none() && reads.is_empty() {
+                // Unacknowledged and never observed: may have never taken effect.
+                continue;
+            }
+            let mut zone_end = put.answered_us;
+            let mut must_live_until = put.sent_us;
+            for r in &reads {
+                let ans = r.answered_us.expect("only answered reads are recorded");
+                zone_end = Some(zone_end.map_or(ans, |b| b.min(ans)));
+                must_live_until = must_live_until.max(r.sent_us);
+            }
+            clusters.push(WriteCluster {
+                put: *put,
+                reads,
+                zone_end: zone_end.expect("included put is either acked or read"),
+                must_live_until,
+            });
+        }
+
+        // Check cycles through the initial value `Init` (which must precede
+        // every write): an edge `u -> Init` exists iff `zone_end(u) < r.sent_us`
+        // for some completed read `r` returning `None`.
+        if let Some(init_reads) = init_reads_by_key.get(&key) {
+            for &get in init_reads {
+                if let Some(newer) = clusters.iter().find(|u| u.zone_end < get.sent_us) {
+                    return Err(Box::new(Violation::Stale {
+                        get,
+                        seen: None,
+                        newer: newer.put,
+                    }));
+                }
+            }
+        }
+
+        // Build directed edges among write clusters: `u -> v` iff
+        // `zone_end(u) < must_live_until(v)`.
+        let n = clusters.len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (u, cu) in clusters.iter().enumerate() {
+            for (v, cv) in clusters.iter().enumerate() {
+                if u != v && cu.zone_end < cv.must_live_until {
+                    adj[u].push(v);
+                }
+            }
+        }
+
+        if let Some(cycle) = find_cycle(&adj) {
+            return Err(Box::new(classify_cycle(key, &clusters, &cycle)));
+        }
+    }
+
     Ok(())
+}
+
+/// Returns the vertex indices of a directed cycle in `adj`, if one exists.
+fn find_cycle(adj: &[Vec<usize>]) -> Option<Vec<usize>> {
+    // 0 = unvisited, 1 = on recursion stack, 2 = finished.
+    let mut color = vec![0u8; adj.len()];
+    let mut stack = Vec::new();
+    let mut iter_pos = vec![0usize; adj.len()];
+
+    for start in 0..adj.len() {
+        if color[start] != 0 {
+            continue;
+        }
+        color[start] = 1;
+        stack.push(start);
+        while let Some(&u) = stack.last() {
+            if iter_pos[u] < adj[u].len() {
+                let v = adj[u][iter_pos[u]];
+                iter_pos[u] += 1;
+                if color[v] == 0 {
+                    color[v] = 1;
+                    stack.push(v);
+                } else if color[v] == 1 {
+                    let pos = stack.iter().position(|&x| x == v).expect("v on stack");
+                    return Some(stack[pos..].to_vec());
+                }
+            } else {
+                color[u] = 2;
+                stack.pop();
+            }
+        }
+    }
+    None
+}
+
+fn classify_cycle(key: u8, clusters: &[WriteCluster], cycle: &[usize]) -> Violation {
+    // Report a classic direct stale read (`seen -> newer -> seen` where `seen`
+    // took effect before `newer` was sent and a read of `seen` started after
+    // `newer` took effect) as `Violation::Stale` for concise diagnostics.
+    if cycle.len() == 2 {
+        let (a, b) = (cycle[0], cycle[1]);
+        for (seen_i, newer_i) in [(a, b), (b, a)] {
+            let seen = &clusters[seen_i];
+            let newer = &clusters[newer_i];
+            if seen.zone_end < newer.put.sent_us
+                && let Some(&get) = seen.reads.iter().find(|r| r.sent_us > newer.zone_end)
+            {
+                return Violation::Stale {
+                    get,
+                    seen: Some(seen.put),
+                    newer: newer.put,
+                };
+            }
+        }
+    }
+    let mut ops = Vec::new();
+    for (idx, &u) in cycle.iter().enumerate() {
+        let v = cycle[(idx + 1) % cycle.len()];
+        ops.push(clusters[u].put);
+        if let Some(&witness_get) = clusters[v]
+            .reads
+            .iter()
+            .find(|r| r.sent_us > clusters[u].zone_end)
+        {
+            ops.push(witness_get);
+        }
+    }
+    Violation::Cycle { key, ops }
 }
 
 #[cfg(test)]
@@ -309,5 +427,68 @@ mod tests {
                 newer: h[2],
             }))
         );
+    }
+
+    /// Finding #1361: two overlapping writes both finish before two successive
+    /// reads return A and then B. Whichever write took effect last must supply
+    /// both reads; the Gibbons-Korach cycle check rejects this.
+    #[test]
+    fn overlapping_writes_with_contradictory_reads_are_rejected() {
+        let h = [
+            put(1, 0, Some(25)),
+            put(2, 20, Some(30)),
+            get(Some(1), 40, 50),
+            get(Some(2), 60, 70),
+        ];
+        assert!(
+            matches!(check(&h), Err(v) if matches!(*v, Violation::Cycle { key: 0, .. })),
+            "expected Cycle violation, got {:?}",
+            check(&h)
+        );
+    }
+
+    /// Overlapping writes finishing before two concurrent reads that disagree
+    /// on the final value are also non-linearizable.
+    #[test]
+    fn overlapping_writes_with_concurrent_contradictory_reads_are_rejected() {
+        let h = [
+            put(1, 0, Some(25)),
+            put(2, 20, Some(30)),
+            get(Some(1), 40, 60),
+            get(Some(2), 45, 55),
+        ];
+        assert!(check(&h).is_err());
+    }
+
+    /// Three overlapping writes whose reads induce a 3-cycle A -> B -> C -> A
+    /// must be rejected even though no pair directly conflicts.
+    #[test]
+    fn three_way_precedence_cycle_is_rejected() {
+        let h = [
+            put(1, 0, Some(20)),
+            put(2, 10, Some(30)),
+            put(3, 25, Some(40)),
+            // Forces 1 -> 2 (zone_end(1)=20 < 25) and 2 -> 3 (zone_end(2)=30 < 35)
+            // and 3 -> 1 (zone_end(3)=40 < 50).
+            get(Some(2), 25, 35),
+            get(Some(3), 35, 45),
+            get(Some(1), 50, 60),
+        ];
+        assert!(check(&h).is_err());
+    }
+
+    /// Valid overlapping writes with concurrent reads must be accepted with
+    /// zero false positives.
+    #[test]
+    fn valid_overlapping_writes_and_concurrent_reads_are_accepted() {
+        // Linearization: Get(None)@5, Put(1)@15, Get(1)@22, Put(2)@28, Get(2)@45.
+        let h = [
+            get(None, 0, 20),
+            put(1, 10, Some(25)),
+            put(2, 20, Some(50)),
+            get(Some(1), 22, 30),
+            get(Some(2), 45, 60),
+        ];
+        assert_eq!(check(&h), Ok(()));
     }
 }

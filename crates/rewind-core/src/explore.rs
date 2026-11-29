@@ -32,13 +32,13 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rewind_trace::cluster::ClusterSpecFile;
+use rewind_trace::cluster::{ClusterSpecFile, ClusterVerdict};
 use rewind_trace::verdict::Verdict;
 use rewind_vmm::cluster::{
     BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
 };
-use rewind_vmm::coverage::{KIND_BUGGIFY, KIND_PROBE, RegionStats, STATE_ACTIVE};
+use rewind_vmm::coverage::{Coverage, KIND_BUGGIFY, KIND_PROBE, RegionStats, STATE_ACTIVE};
 use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{LinkOverride, NemesisConfig, NetSwitchConfig};
 use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
@@ -142,13 +142,15 @@ impl BranchOutcome {
     }
 }
 
-/// A BUGGIFY site a run drew, as its last step left it, and when it was
-/// first seen drawn.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A BUGGIFY site live in some node's coverage region over the half-open
+/// cluster-time interval `[first_ns, until_ns)`. Sites still live at run end
+/// have `until_ns == u64::MAX`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DrawnSite {
     hash: u64,
     active: bool,
     first_ns: u64,
+    until_ns: u64,
 }
 
 /// What a worker reports of one run besides how it ended.
@@ -237,29 +239,104 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<Option
     Ok(Some(msg))
 }
 
-struct NoopObserver;
-impl rewind_vmm::cluster::ClusterObserver for NoopObserver {}
+/// Active lifetime of one BUGGIFY site inside one live node boot (`vm_gen`).
+#[derive(Clone, Copy, Debug)]
+struct LiveBuggifySite {
+    vm_gen: u64,
+    active: bool,
+    first_ns: u64,
+    last_confirmed_ns: u64,
+}
 
-/// The features a run has set so far, each with when it was first seen.
+/// The features a run has set so far, each with when it was first seen, plus
+/// per-boot live lifetimes of drawn BUGGIFY sites so forks never target a site
+/// that only existed on a dead boot (#1359).
 #[derive(Clone, Default)]
 struct Sampler {
     first_seen: HashMap<Feature, u64>,
-    /// BUGGIFY sites by hash, with when each was first seen drawn.
-    sites_seen: HashMap<u64, u64>,
+    /// Currently live BUGGIFY sites keyed by `(node_idx, hash)`.
+    live_buggify: HashMap<(usize, u64), LiveBuggifySite>,
+    /// Closed live intervals from earlier boots that crashed or rebooted.
+    closed_buggify: Vec<DrawnSite>,
 }
 
 impl Sampler {
+    fn record_live_buggify(&mut self, now: u64, vm_gens: &[u64], live: &[Option<Coverage>]) {
+        let mut ended = Vec::new();
+        for (&(node_idx, hash), state) in &mut self.live_buggify {
+            let still_live = vm_gens.get(node_idx) == Some(&state.vm_gen)
+                && live
+                    .get(node_idx)
+                    .and_then(Option::as_ref)
+                    .and_then(|c| c.sites.get(&hash))
+                    .is_some_and(|s| s.kind & KIND_BUGGIFY != 0);
+            if still_live {
+                let site = &live[node_idx].as_ref().expect("checked").sites[&hash];
+                state.active = site.state == STATE_ACTIVE;
+                state.last_confirmed_ns = now;
+            } else {
+                ended.push((node_idx, hash));
+            }
+        }
+        for key in ended {
+            if let Some(state) = self.live_buggify.remove(&key) {
+                self.closed_buggify.push(DrawnSite {
+                    hash: key.1,
+                    active: state.active,
+                    first_ns: state.first_ns,
+                    until_ns: state.last_confirmed_ns.saturating_add(1),
+                });
+            }
+        }
+        for (node_idx, cov) in live.iter().enumerate() {
+            let Some(cov) = cov else {
+                continue;
+            };
+            let vm_gen = vm_gens.get(node_idx).copied().unwrap_or(0);
+            for site in cov.sites.values() {
+                if site.kind & KIND_BUGGIFY != 0 {
+                    self.live_buggify
+                        .entry((node_idx, site.hash))
+                        .or_insert(LiveBuggifySite {
+                            vm_gen,
+                            active: site.state == STATE_ACTIVE,
+                            first_ns: now,
+                            last_confirmed_ns: now,
+                        });
+                }
+            }
+        }
+    }
+
+    fn finish_live_buggify(
+        mut self,
+        now: u64,
+        vm_gens: &[u64],
+        live: &[Option<Coverage>],
+    ) -> Vec<DrawnSite> {
+        self.record_live_buggify(now, vm_gens, live);
+        let mut out = self.closed_buggify;
+        for ((_, hash), state) in self.live_buggify {
+            out.push(DrawnSite {
+                hash,
+                active: state.active,
+                first_ns: state.first_ns,
+                until_ns: u64::MAX,
+            });
+        }
+        out.sort_unstable_by_key(|s| (s.hash, s.first_ns, s.until_ns, s.active));
+        out
+    }
+
     fn sample(&mut self, cluster: &Cluster) -> Result<()> {
         let now = cluster.cluster_ns();
         let coverage = cluster.coverage()?;
         for f in cluster_features(&coverage) {
             self.first_seen.entry(f).or_insert(now);
         }
-        for site in coverage.iter().flatten().flat_map(|c| c.sites.values()) {
-            if site.kind & KIND_BUGGIFY != 0 {
-                self.sites_seen.entry(site.hash).or_insert(now);
-            }
-        }
+        let live = cluster.live_coverage()?;
+        let vm_gens = cluster.node_vm_gens();
+        self.record_live_buggify(now, &vm_gens, &live);
         Ok(())
     }
 
@@ -272,6 +349,8 @@ impl Sampler {
     fn finish(self, cluster: &Cluster) -> Result<RunCoverage> {
         let now = cluster.cluster_ns();
         let coverage = cluster.coverage()?;
+        let live = cluster.live_coverage()?;
+        let vm_gens = cluster.node_vm_gens();
         let crossings: Vec<BTreeMap<(u64, u8), u64>> = coverage
             .iter()
             .map(|c| c.as_ref().map(|c| c.first_crossings()).unwrap_or_default())
@@ -316,7 +395,6 @@ impl Sampler {
             .collect();
         features.sort_unstable();
         let mut names = BTreeMap::new();
-        let mut drawn = BTreeMap::new();
         let mut stats = RegionStats::default();
         for cov in coverage.iter().flatten() {
             for site in cov.sites.values() {
@@ -325,24 +403,15 @@ impl Sampler {
                 {
                     names.entry(site.hash).or_insert_with(|| name.clone());
                 }
-                if site.kind & KIND_BUGGIFY != 0 {
-                    *drawn.entry(site.hash).or_insert(false) |= site.state == STATE_ACTIVE;
-                }
             }
             stats.add(&cov.stats);
         }
+        let buggify_sites = self.finish_live_buggify(now, &vm_gens, &live);
         Ok(RunCoverage {
             features,
             point_first_ns: point_first.into_iter().collect(),
             names: names.into_iter().collect(),
-            buggify_sites: drawn
-                .into_iter()
-                .map(|(hash, active)| DrawnSite {
-                    hash,
-                    active,
-                    first_ns: self.sites_seen.get(&hash).copied().unwrap_or(now),
-                })
-                .collect(),
+            buggify_sites,
             stats,
         })
     }
@@ -426,6 +495,10 @@ struct WarmCluster {
     /// Monotonic VM generation per node at `self.root` so `keep_fork` skips
     /// fork-checkpoint caching whenever any node has rebooted since the root.
     root_vm_gens: Vec<u64>,
+    /// Pre-root exit statuses and failed SDK assertions recorded while warming
+    /// up to `self.root`, cloned into every root rewind so warm-up failures
+    /// stay visible in branch verdicts (#1365).
+    root_observer: InMemoryJudgeObserver,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
     /// Checkpoints at the moments runs forked their parents, the most
@@ -545,7 +618,7 @@ impl WarmCluster {
             }
             None => (
                 self.cluster.rewind(self.root)?,
-                InMemoryJudgeObserver::new(self.node_meta.len()),
+                self.root_observer.clone(),
                 Sampler::default(),
                 &steps[..],
             ),
@@ -638,6 +711,50 @@ impl WarmCluster {
 }
 
 impl WarmCluster {
+    /// Boots a cluster up to `root_until_ns`, recording warm-up assertions and
+    /// exit marks in `root_observer`, and takes the shared in-RAM root
+    /// checkpoint (#1365).
+    fn boot(config: ClusterConfig, root_until_ns: u64) -> Result<(WarmCluster, u64)> {
+        let stop_when = config.stop_when;
+        let node_meta: Vec<(String, NodeRole)> = config
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), n.role))
+            .collect();
+        let boot_started = Instant::now();
+        let mut cluster = Cluster::boot(config, DirtyLog::On)?;
+        let mut root_observer = InMemoryJudgeObserver::new(node_meta.len());
+        if root_until_ns > 0 {
+            let out = cluster.run(&mut root_observer, Some(root_until_ns), None)?;
+            if out.stop != ClusterStop::Paused {
+                bail!(
+                    "the cluster ended ({:?}) at {:.1} ms of virtual time, before the warm root \
+                     at {} ms: branches would start after the run; give a smaller --warm-ms",
+                    out.stop,
+                    out.cluster_ns as f64 / 1e6,
+                    root_until_ns / 1_000_000
+                );
+            }
+        }
+        let root = cluster.checkpoint()?;
+        let root_ns = cluster.cluster_ns();
+        let root_vm_gens = cluster.node_vm_gens();
+        Ok((
+            WarmCluster {
+                cluster,
+                root,
+                root_ns,
+                root_vm_gens,
+                root_observer,
+                node_meta,
+                stop_when,
+                forks: ForkCache::default(),
+                sancov_sampling: SancovSampling::default(),
+            },
+            boot_started.elapsed().as_millis() as u64,
+        ))
+    }
+
     /// Checkpoints the cluster where it is, the moment a run's last step
     /// forks its parent, under `key`, and lets the least recently used
     /// checkpoint go past [`KEPT_FORKS`].
@@ -699,41 +816,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             // oversubscribe cores.
             parallel: false,
         };
-        let node_meta = config
-            .nodes
-            .iter()
-            .map(|n| (n.name.clone(), n.role))
-            .collect();
-        let boot_started = Instant::now();
-        let mut cluster = Cluster::boot(config, DirtyLog::On)?;
-        if root_until_ns > 0 {
-            let out = cluster.run(&mut NoopObserver, Some(root_until_ns), None)?;
-            if out.stop != ClusterStop::Paused {
-                bail!(
-                    "the cluster ended ({:?}) at {:.1} ms of virtual time, before the warm root \
-                     at {} ms: branches would start after the run; give a smaller --warm-ms",
-                    out.stop,
-                    out.cluster_ns as f64 / 1e6,
-                    root_until_ns / 1_000_000
-                );
-            }
-        }
-        let root = cluster.checkpoint()?;
-        let root_ns = cluster.cluster_ns();
-        let root_vm_gens = cluster.node_vm_gens();
-        Ok((
-            WarmCluster {
-                cluster,
-                root,
-                root_ns,
-                root_vm_gens,
-                node_meta,
-                stop_when,
-                forks: ForkCache::default(),
-                sancov_sampling: SancovSampling::default(),
-            },
-            boot_started.elapsed().as_millis() as u64,
-        ))
+        WarmCluster::boot(config, root_until_ns)
     })();
     let (mut warm, boot_ms) = match warm {
         Ok(w) => w,
@@ -1341,21 +1424,22 @@ impl<'a> Search<'a> {
         }
         if step.buggify {
             let fork_at = step.from_ns;
-            let present: Vec<DrawnSite> = self.corpus[parent]
-                .drawn_buggify
-                .iter()
-                .filter(|s| s.first_ns <= fork_at)
-                .cloned()
-                .collect();
+            let mut present_map: BTreeMap<u64, bool> = BTreeMap::new();
+            for s in &self.corpus[parent].drawn_buggify {
+                if s.first_ns <= fork_at && fork_at < s.until_ns {
+                    *present_map.entry(s.hash).or_insert(false) |= s.active;
+                }
+            }
+            let present: Vec<(u64, bool)> = present_map.into_iter().collect();
             let active: Vec<u64> = present
                 .iter()
-                .filter(|s| s.active)
-                .map(|s| s.hash)
+                .filter(|(_, is_active)| *is_active)
+                .map(|(hash, _)| *hash)
                 .collect();
             if !active.is_empty() && self.chance(2) {
-                // Keep at most two active sites already drawn by the parent at
-                // or before `fork_at` so a fault chain can continue without
-                // ratcheting every site permanently on across deeper lineages.
+                // Keep at most two active sites live in the parent at `fork_at`
+                // so a fault chain can continue without ratcheting every site
+                // permanently on across deeper lineages.
                 let keep = active.len().min(2);
                 let start = (self.next_u64() % active.len() as u64) as usize;
                 for i in 0..keep {
@@ -1364,8 +1448,8 @@ impl<'a> Search<'a> {
                 }
             } else if !present.is_empty() && self.chance(4) {
                 let idx = (self.next_u64() % present.len() as u64) as usize;
-                let site = &present[idx];
-                step.force_buggify.push((site.hash, !site.active));
+                let (hash, is_active) = present[idx];
+                step.force_buggify.push((hash, !is_active));
             }
         }
         lineage.push(step);
@@ -1848,6 +1932,45 @@ pub struct ExploreReport {
     pub outcomes: Vec<BranchOutcome>,
 }
 
+/// Builds `ClusterRunOptions` for `--record-failure` when a single-run
+/// recording can faithfully represent the failing branch, or `None` when the
+/// failure relied on overrides that `ClusterManifest` does not carry
+/// (multi-step lineage, per-site forced BUGGIFY, or branch-injected disk
+/// faults).
+fn failure_record_options(
+    fail: &BranchOutcome,
+    opts: &ExploreSpecOptions,
+    base_run_opts: &ClusterRunOptions,
+    root_until_ns: u64,
+) -> Option<ClusterRunOptions> {
+    if !opts.record_failure || fail.lineage.len() != 1 {
+        return None;
+    }
+    let step = &fail.lineage[0];
+    if !step.force_buggify.is_empty()
+        || opts.disk_faults.as_ref().is_some_and(DiskFaultConfig::is_active)
+    {
+        return None;
+    }
+    let mut rec_opts = base_run_opts.clone();
+    rec_opts.seed = step.seed;
+    rec_opts.schedule = step.schedule;
+    rec_opts.nemesis_enabled = step.nemesis;
+    rec_opts.buggify_enabled = step.buggify;
+    rec_opts.jitter_ns = opts.jitter_ns;
+    rec_opts.link_overrides = opts.link_overrides.clone();
+    rec_opts.fault_window_from_ns = root_until_ns;
+    rec_opts.keyframes = Keyframes::Take;
+    Some(rec_opts)
+}
+
+/// Publishes a recorded run's ID only when the recording actually failed, so
+/// `--record-failure` never reports a passing or unfinished run as a failure
+/// (#1362).
+fn select_recorded_run_id(verdict: &ClusterVerdict, id: &str) -> Option<String> {
+    verdict.failed().then(|| id.to_string())
+}
+
 /// Warm multi-process exploration of a [`ClusterSpecFile`], flat or
 /// coverage-guided.
 pub fn explore_cluster_spec(
@@ -1974,20 +2097,17 @@ pub fn explore_cluster_spec(
     let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
     let first_error = found.outcomes.iter().find(|o| o.error.is_some()).cloned();
 
-    // A recording boots under one seed and schedule with faults from the
-    // root on: a run like a branch of the root, not the branch itself, which
-    // only its lineage reproduces (under explore's workers). A deeper
-    // lineage has no one seed and schedule to give it, so it is only
-    // reported.
-    let recorded_run_id = match &first_failure {
-        Some(fail) if opts.record_failure && fail.lineage.len() == 1 => {
-            let mut rec_opts = run_opts.clone();
-            rec_opts.seed = fail.seed;
-            rec_opts.schedule = fail.schedule;
-            rec_opts.nemesis_enabled = opts.nemesis_enabled;
-            rec_opts.buggify_enabled = opts.buggify_enabled;
-            rec_opts.fault_window_from_ns = root_until_ns;
-            rec_opts.keyframes = Keyframes::Take;
+    // A single-run recording boots under one seed and schedule with faults from
+    // `root_until_ns` on. Skip when the failure depended on a deeper lineage,
+    // per-site forced BUGGIFY states, or branch-injected disk faults (none of
+    // which a single-run `ClusterManifest` carries), propagate the failing
+    // step's exact flags and network overrides, and only publish `recorded_run_id`
+    // when the recorded run itself fails (#1362).
+    let recorded_run_id = match first_failure
+        .as_ref()
+        .and_then(|fail| failure_record_options(fail, opts, &run_opts, root_until_ns))
+    {
+        Some(rec_opts) => {
             let prep = crate::cluster::prepare_cluster(
                 home,
                 guest,
@@ -1997,9 +2117,9 @@ pub fn explore_cluster_spec(
                 &rec_opts,
             )?;
             let run = ClusterRun::record(home, &prep, Keyframes::Take, false, opts.wall_timeout)?;
-            Some(run.manifest.id.as_str().to_string())
+            select_recorded_run_id(&run.manifest.verdict, run.manifest.id.as_str())
         }
-        _ => None,
+        None => None,
     };
 
     Ok(ExploreReport {
@@ -2368,11 +2488,13 @@ mod tests {
                 hash: 0x1111,
                 active: true,
                 first_ns: 10,
+                until_ns: u64::MAX,
             },
             DrawnSite {
                 hash: 0x2222,
                 active: true,
                 first_ns: 80,
+                until_ns: u64::MAX,
             },
         ];
         s.take(j0, r0);
@@ -2384,6 +2506,7 @@ mod tests {
             hash: 0x3333,
             active: true,
             first_ns: 5,
+            until_ns: u64::MAX,
         }];
         s.take(j1, r1);
 
@@ -2677,5 +2800,391 @@ mod tests {
             vec![200, 100, 300],
             "LRU checkpoint 200 must remain tracked after failed release"
         );
+    }
+
+    /// Finding #1359: a BUGGIFY site drawn on boot 1 before a crash at t=30ms
+    /// has its live interval capped before boot 2, so `fork_from` can select it
+    /// at t=20ms (boot 1) but never selects it at t=40ms (boot 2).
+    #[test]
+    fn dead_boot_buggify_site_is_not_selected_after_crash_and_reboot() {
+        let site_b1 = 0xaaaa_u64;
+        let site_b2 = 0xbbbb_u64;
+        let cov_with = |hashes: &[u64]| -> Coverage {
+            let mut c = Coverage::default();
+            for &h in hashes {
+                c.sites.insert(
+                    h,
+                    rewind_vmm::coverage::Site {
+                        hash: h,
+                        name: None,
+                        kind: KIND_BUGGIFY,
+                        state: STATE_ACTIVE,
+                        calls: 1,
+                        hits: 0,
+                    },
+                );
+            }
+            c
+        };
+
+        let mut sampler = Sampler::default();
+        // Boot 1 (vm_gen = 1): site_b1 live at 10ms and 20ms.
+        sampler.record_live_buggify(10_000_000, &[1], &[Some(cov_with(&[site_b1]))]);
+        sampler.record_live_buggify(20_000_000, &[1], &[Some(cov_with(&[site_b1]))]);
+        // Crash at 30ms: node 0 has no live VM.
+        sampler.record_live_buggify(30_000_000, &[1], &[None]);
+        // Boot 2 (vm_gen = 2): fresh region at 40ms with no BUGGIFY sites yet.
+        sampler.record_live_buggify(40_000_000, &[2], &[Some(cov_with(&[]))]);
+        // Boot 2 draws site_b2 at 50ms and stays live through run end at 60ms.
+        sampler.record_live_buggify(50_000_000, &[2], &[Some(cov_with(&[site_b2]))]);
+        let drawn =
+            sampler.finish_live_buggify(60_000_000, &[2], &[Some(cov_with(&[site_b2]))]);
+
+        assert_eq!(
+            drawn,
+            vec![
+                DrawnSite {
+                    hash: site_b1,
+                    active: true,
+                    first_ns: 10_000_000,
+                    until_ns: 20_000_001,
+                },
+                DrawnSite {
+                    hash: site_b2,
+                    active: true,
+                    first_ns: 50_000_000,
+                    until_ns: u64::MAX,
+                },
+            ]
+        );
+
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 0, 1);
+        let j0 = s.next_job().expect("j0");
+        let mut r0 = result(&[(feature(1), 20_000_000)], 60_000_000);
+        r0.coverage.buggify_sites = drawn;
+        s.take(j0, r0);
+
+        // Forking at t=20ms (boot 1) can select site_b1 and never site_b2.
+        let mut saw_b1_at_20 = false;
+        for _ in 0..200 {
+            let child = s.fork_from(0, 20_000_000);
+            for &(h, _) in &child.lineage.last().unwrap().force_buggify {
+                assert_eq!(h, site_b1);
+                saw_b1_at_20 = true;
+            }
+        }
+        assert!(saw_b1_at_20, "expected boot 1 site to be eligible at t=20ms");
+
+        // Forking at t=40ms (boot 2, before site_b2) must NEVER force any site.
+        for _ in 0..200 {
+            let child = s.fork_from(0, 40_000_000);
+            assert!(
+                child.lineage.last().unwrap().force_buggify.is_empty(),
+                "dead boot 1 site must never be forced at t=40ms: {:?}",
+                child.lineage.last().unwrap().force_buggify
+            );
+        }
+
+        // Forking at t=55ms (boot 2, after site_b2) selects only site_b2.
+        let mut saw_b2_at_55 = false;
+        for _ in 0..200 {
+            let child = s.fork_from(0, 55_000_000);
+            for &(h, _) in &child.lineage.last().unwrap().force_buggify {
+                assert_eq!(h, site_b2);
+                saw_b2_at_55 = true;
+            }
+        }
+        assert!(saw_b2_at_55, "expected boot 2 site to be eligible at t=55ms");
+    }
+
+    /// Finding #1362: `--record-failure` skips lineages or branch overrides
+    /// that single-run recording cannot represent, propagates the failing
+    /// step's flags and network overrides, and omits `recorded_run_id` when
+    /// the recorded run does not fail.
+    #[test]
+    fn record_failure_checks_overrides_and_recorded_verdict() {
+        let base_opts = ExploreSpecOptions {
+            mode: ExploreMode::Guided,
+            warm_ms: 50,
+            branches: 10,
+            time_budget: None,
+            sample_ms: 10,
+            seed: 1,
+            jobs: 1,
+            epoch: None,
+            cpu: CpuModel::Host,
+            clock: ClockSource::Exits,
+            mem_mib_override: None,
+            cores_override: None,
+            max_virtual_ms_override: None,
+            nemesis_enabled: true,
+            buggify_enabled: true,
+            jitter_ns: Some(250_000),
+            link_overrides: vec![LinkOverride {
+                from: 0,
+                to: 1,
+                latency_ns: Some(5_000_000),
+                jitter_ns: None,
+                drop_ppm: Some(10_000),
+                duplicate_ppm: None,
+            }],
+            disk_faults: None,
+            run_all: false,
+            record_failure: true,
+            wall_timeout: None,
+            sites_from: Vec::new(),
+        };
+        let run_opts = ClusterRunOptions::default();
+
+        // 1-step guided sibling that disabled buggify: eligible, and rec_opts
+        // must carry step.buggify=false, step.nemesis=true, jitter_ns, and link_overrides.
+        let mut fail = result(&[], 100_000_000).outcome;
+        fail.passed = false;
+        fail.lineage = vec![LineageStep {
+            from_ns: 50_000_000,
+            seed: 42,
+            schedule: 7,
+            buggify: false,
+            nemesis: true,
+            force_buggify: Vec::new(),
+        }];
+        let rec = failure_record_options(&fail, &base_opts, &run_opts, 50_000_000)
+            .expect("clean 1-step failure is eligible");
+        assert_eq!(rec.seed, 42);
+        assert_eq!(rec.schedule, 7);
+        assert!(!rec.buggify_enabled);
+        assert!(rec.nemesis_enabled);
+        assert_eq!(rec.jitter_ns, Some(250_000));
+        assert_eq!(rec.link_overrides.len(), 1);
+        assert_eq!(rec.fault_window_from_ns, 50_000_000);
+
+        // Forced BUGGIFY site on the 1-step sibling: not eligible.
+        let mut forced = fail.clone();
+        forced.lineage[0].force_buggify.push((0x1234, true));
+        assert!(failure_record_options(&forced, &base_opts, &run_opts, 50_000_000).is_none());
+
+        // Multi-step lineage: not eligible.
+        let mut deep = fail.clone();
+        deep.lineage.push(fail.lineage[0].clone());
+        assert!(failure_record_options(&deep, &base_opts, &run_opts, 50_000_000).is_none());
+
+        // Active disk faults: not eligible (ClusterManifest has no disk_faults).
+        let mut with_disk_faults = base_opts.clone();
+        with_disk_faults.disk_faults = Some(DiskFaultConfig {
+            io_error_ppm: 50_000,
+            ..DiskFaultConfig::default()
+        });
+        assert!(
+            failure_record_options(&fail, &with_disk_faults, &run_opts, 50_000_000).is_none()
+        );
+
+        // Passing or unfinished recorded runs must never be published as `recorded_run_id`.
+        assert_eq!(select_recorded_run_id(&ClusterVerdict::Passed, "run-1"), None);
+        assert_eq!(
+            select_recorded_run_id(&ClusterVerdict::Unfinished, "run-1"),
+            None
+        );
+        assert_eq!(
+            select_recorded_run_id(
+                &ClusterVerdict::Failed {
+                    reasons: vec!["boom".into()]
+                },
+                "run-1"
+            ),
+            Some("run-1".to_string())
+        );
+    }
+
+    /// Finding #1365: warm-up failed assertions and exit marks recorded into
+    /// `root_observer` must survive cloning onto every root rewind and fail
+    /// the branch verdict even if the branch exits cleanly afterward.
+    #[test]
+    fn warmup_observer_preserves_pre_root_assertions_and_exits() {
+        use rewind_vmm::cluster::ClusterObserver;
+
+        const REC_MARK: u16 = 10;
+        let mk_mark_record = |pid: u32, tid: u32, text: &[u8]| -> Vec<u8> {
+            let len = (28 + text.len()) as u32;
+            let mut rec = Vec::with_capacity(len as usize);
+            rec.extend_from_slice(&len.to_le_bytes());
+            rec.extend_from_slice(&REC_MARK.to_le_bytes());
+            rec.extend_from_slice(&0u16.to_le_bytes()); // flags
+            rec.extend_from_slice(&pid.to_le_bytes());
+            rec.extend_from_slice(&tid.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes()); // aux
+            rec.extend_from_slice(&1_000u64.to_le_bytes()); // ns
+            rec.extend_from_slice(text);
+            rec
+        };
+
+        let mut root_observer = InMemoryJudgeObserver::new(2);
+        // Simulate a failed SDK assertion on service node 0 during warm-up.
+        let rec = mk_mark_record(10, 10, b"rewind-sdk 1 always fail warmup-invariant bad=1");
+        root_observer.node_record(0, 5, &rec);
+
+        // Simulate service node 0 exiting with non-zero status during warm-up.
+        let exit_rec = mk_mark_record(
+            rewind_init::INIT_PID,
+            rewind_init::INIT_PID,
+            b"rewind-exit 7",
+        );
+        root_observer.node_record(0, 6, &exit_rec);
+
+        // Two independent branches clone `root_observer` and drain assertions
+        // with `std::mem::take` just like `WarmCluster::run`.
+        for _ in 0..2 {
+            let mut branch_obs = root_observer.clone();
+            let assertions = std::mem::take(&mut branch_obs.failed_assertions[0]);
+            assert_eq!(assertions.len(), 1);
+            assert_eq!(branch_obs.statuses[0], Some(7));
+            let verdict = judge_cluster_node_with_assertions(
+                NodeRole::Service,
+                StopWhen::Driver,
+                ClusterStop::Completed,
+                branch_obs.statuses[0],
+                false,
+                assertions,
+            );
+            assert!(
+                matches!(verdict, Verdict::Failed { .. }),
+                "branch verdict must fail on warm-up assertion: {verdict:?}"
+            );
+        }
+    }
+
+    /// Finding #1365 (real KVM): an assertion failure emitted during warm-up
+    /// before `root_until_ns` must stay visible in every branch run by
+    /// `WarmCluster`, even when the guest exits 0 after the checkpoint.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_cluster_preserves_warmup_assertion_in_kvm_branches() {
+        let Ok(kvm) = rewind_vmm::kvm::open() else {
+            return;
+        };
+        let Ok(guest) = Guest::from_env() else {
+            return;
+        };
+        let cpu = rewind_vmm::cpu::default_model(&kvm).expect("default cpu model");
+        let seq = std::process::id();
+        let dir = std::env::temp_dir().join(format!("rewind-warmup-assert-{seq}"));
+        let root_dir = dir.join("root");
+        let home_dir = dir.join("home");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&root_dir).expect("create root dir");
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        let status = Command::new(&cc)
+            .args(["-static", "-O2", "-o"])
+            .arg(root_dir.join("cov_probes"))
+            .arg("-I")
+            .arg(repo.join("sdk/c"))
+            .arg(repo.join("crates/rewind-core/tests/guest/cov_probes.c"))
+            .status()
+            .expect("compile cov_probes");
+        assert!(status.success(), "{cc} failed compiling cov_probes");
+
+        let home = Home::at(home_dir).expect("create home");
+        let spec = ClusterSpecFile {
+            name: "warmup-assert-test".into(),
+            mem_mib: Some(128),
+            cores: Some(1),
+            stop_when: Some("driver".into()),
+            max_virtual_ms: Some(10_000),
+            slice_us: None,
+            packages: Vec::new(),
+            network: rewind_trace::cluster::NetworkSpecFile {
+                subnet: Some("10.0.0.0/24".into()),
+                latency_ms: None,
+                latency_us: Some(1_000),
+                jitter_ms: None,
+                jitter_us: None,
+                drop_ppm: None,
+                duplicate_ppm: None,
+                links: Vec::new(),
+            },
+            faults: Vec::new(),
+            nemesis: None,
+            nodes: vec![rewind_trace::cluster::NodeSpecFile {
+                name: "n1".into(),
+                ip: Some("10.0.0.1".into()),
+                root: Some(root_dir.clone()),
+                packages: Vec::new(),
+                cwd: None,
+                command: vec!["/cov_probes".into(), "warmup-fail".into()],
+                env: Vec::new(),
+                uid: None,
+                gid: None,
+                mem_mib: Some(128),
+                cores: Some(1),
+                clock_skew_ms: 0,
+                clock_drift_ppm: 0,
+                role: Some("driver".into()),
+                zone: None,
+                rack: None,
+                dc: None,
+                display: false,
+                display_width: None,
+                display_height: None,
+                disk_mib: None,
+                disk_image: None,
+                disk_mount: None,
+                nested_kvm: false,
+                files: Vec::new(),
+            }],
+        };
+        let src = serde_json::to_string(&spec).expect("encode spec");
+        let opts = ClusterRunOptions {
+            seed: 7,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Skip,
+            ..ClusterRunOptions::default()
+        };
+        let mut prep = crate::cluster::prepare_cluster(
+            &home,
+            &guest,
+            &spec,
+            Path::new("."),
+            &src,
+            &opts,
+        )
+        .expect("prepare");
+        prep.cluster_config.parallel = false;
+
+        // Warm up past the assertion (emitted immediately) while the guest is
+        // still inside its 120ms sleep.
+        let (mut warm, _) =
+            WarmCluster::boot(prep.cluster_config, 50_000_000).expect("warm boot");
+        assert!(
+            !warm.root_observer.failed_assertions[0].is_empty(),
+            "root_observer must capture pre-root failed assertion"
+        );
+
+        for seed in [11u64, 12] {
+            let b = BranchConfig {
+                seed,
+                schedule: seed,
+                ..BranchConfig::default()
+            };
+            let raw = vec![(warm.root_ns, serde_json::to_string(&b).unwrap())];
+            let res = warm.run(&raw, None, false, Some(30_000)).expect("branch run");
+            assert!(
+                !res.outcome.passed,
+                "branch with seed {seed} must fail due to warm-up assertion"
+            );
+            assert!(
+                res.outcome
+                    .failure_reasons
+                    .iter()
+                    .any(|r| r.contains("warmup-invariant")),
+                "missing warmup-invariant in {:?}",
+                res.outcome.failure_reasons
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

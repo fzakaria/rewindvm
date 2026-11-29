@@ -3556,15 +3556,21 @@ impl LiveNode {
         }
     }
 
+    /// The node's coverage for its current live boot only, without absorbing
+    /// carried coverage from earlier crashed boots.
+    fn live_coverage(&self) -> Result<Option<Coverage>> {
+        Ok(self
+            .read_coverage_region()?
+            .and_then(|bytes| Coverage::parse(&bytes)))
+    }
+
     /// The node's coverage over all its boots: its region now, with what
     /// earlier boots counted before a crash took their RAM. Slice horizons are
     /// stamped into `HDR_NOW_NS` in cluster virtual time directly before each
     /// slice so later clock steps or drift changes never rewrite historical
     /// event timestamps.
     fn coverage(&self) -> Result<Option<Coverage>> {
-        let now = self
-            .read_coverage_region()?
-            .and_then(|bytes| Coverage::parse(&bytes));
+        let now = self.live_coverage()?;
         Ok(match (now, &self.coverage_carry) {
             (Some(mut now), Some(carry)) => {
                 now.absorb(carry);
@@ -4020,6 +4026,33 @@ impl LiveNode {
         self.reset_io_next = self.boot_count > 1;
         self.last_stop = None;
         self.pending_rx.clear();
+        // Seed carried probe sites into the freshly booted VM's coverage
+        // region so subsequent guest increments cross cumulative AFL buckets
+        // at their exact slice timestamps (#1358). Stage into a clone first
+        // and commit `self.coverage_carry` only after the region write succeeds.
+        if let Some(carry) = self.coverage_carry.as_deref()
+            && let Some(mut region) = self.read_coverage_region()?
+        {
+            let mut next_carry = carry.clone();
+            if crate::coverage::seed_probe_sites(&mut region, &mut next_carry) {
+                let names_used = u32::from_le_bytes(
+                    region[crate::coverage::HDR_NAMES_USED..crate::coverage::HDR_NAMES_USED + 4]
+                        .try_into()
+                        .expect("four bytes"),
+                ) as usize;
+                let sites_end = (crate::coverage::NAMES_OFFSET + names_used)
+                    .min(crate::coverage::EVENTS_OFFSET);
+                self.write_coverage_region(
+                    crate::coverage::HDR_NAMES_USED,
+                    &region[crate::coverage::HDR_NAMES_USED..crate::coverage::HDR_NAMES_USED + 4],
+                )?;
+                self.write_coverage_region(
+                    crate::coverage::SITES_OFFSET,
+                    &region[crate::coverage::SITES_OFFSET..sites_end],
+                )?;
+                self.coverage_carry = Some(Box::new(next_carry));
+            }
+        }
         Ok(())
     }
 
@@ -7057,8 +7090,14 @@ impl Cluster {
         self.nodes.iter().map(LiveNode::coverage).collect()
     }
 
+    /// Every node's coverage for its current live boot only (excluding carried
+    /// coverage from earlier crashed boots).
+    pub fn live_coverage(&self) -> Result<Vec<Option<Coverage>>> {
+        self.nodes.iter().map(LiveNode::live_coverage).collect()
+    }
+
     /// The BUGGIFY sites the nodes drew, by name, with whether each is
-    /// active (on any node).
+    /// active (on any node), including sites drawn via legacy HTTP `/buggify/`.
     pub fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
         let mut sites = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
@@ -7066,16 +7105,24 @@ impl Cluster {
                 *sites.entry(name).or_insert(false) |= active;
             }
         }
+        for (name, &active) in self.switch.legacy_buggify_sites() {
+            *sites.entry(name.clone()).or_insert(false) |= active;
+        }
         Ok(sites)
     }
 
     /// The probes the nodes hit, by name, with their hits summed over the
-    /// nodes.
+    /// nodes, including probes reported via legacy HTTP `/probe/`.
     pub fn probes(&self) -> Result<BTreeMap<String, u64>> {
         let mut probes = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
             for (name, hits) in cov.probes() {
                 *probes.entry(name).or_insert(0) += hits;
+            }
+        }
+        for (name, &hits) in self.switch.legacy_probes() {
+            if hits > 0 {
+                *probes.entry(name.clone()).or_insert(0) += hits;
             }
         }
         Ok(probes)
@@ -8808,6 +8855,117 @@ mod tests {
         assert_eq!(
             buf, [0xBB; 512],
             "failed rewind must not have rewound disk sector 0 back to 0xAA"
+        );
+    }
+
+    /// Finding #1360: legacy HTTP `/probe/<name>` and `/buggify/<name>` calls
+    /// handled by `ControlPlane` must appear in `Cluster::probes()` and
+    /// `Cluster::buggify_sites()`, merged with region coverage. Also verifies
+    /// `Cluster::live_coverage()` excludes carried coverage from dead boots
+    /// (#1359).
+    #[test]
+    fn legacy_http_probes_and_buggify_appear_in_cluster_queries() {
+        let ctrl_ip = [10, 0, 0, 254];
+        let guest_ip = [10, 0, 0, 1];
+        let guest_mac = crate::net::mac_for_node(0);
+        let mut cluster = dummy_local_cluster(None);
+        let net_cfg = NetSwitchConfig {
+            node_count: 1,
+            latency_ns: 1_000_000,
+            jitter_ns: 0,
+            seed: 12345,
+            control_ip: Some(ctrl_ip),
+            control_nodes: vec![crate::control::ControlNodeMeta {
+                name: "n0".into(),
+                ip: "10.0.0.1".into(),
+                zone: None,
+                rack: None,
+                dc: None,
+            }],
+            buggify_enabled: true,
+            ..NetSwitchConfig::default()
+        };
+        cluster.switch = NetSwitch::new(net_cfg);
+
+        // Also seed carried coverage on node 0 (dead boot) to confirm
+        // `probes()` / `buggify_sites()` merge region + legacy while
+        // `live_coverage()` returns None for a node with no live VM.
+        let mut carry = Coverage::default();
+        let h_foo = crate::coverage::name_hash(b"foo");
+        carry.sites.insert(
+            h_foo,
+            crate::coverage::Site {
+                hash: h_foo,
+                name: Some("foo".into()),
+                kind: crate::coverage::KIND_PROBE,
+                state: crate::coverage::STATE_UNDRAWN,
+                calls: 0,
+                hits: 2,
+            },
+        );
+        let h_dead_b = crate::coverage::name_hash(b"dead-boot-site");
+        carry.sites.insert(
+            h_dead_b,
+            crate::coverage::Site {
+                hash: h_dead_b,
+                name: Some("dead-boot-site".into()),
+                kind: crate::coverage::KIND_BUGGIFY,
+                state: crate::coverage::STATE_ACTIVE,
+                calls: 1,
+                hits: 0,
+            },
+        );
+        cluster.nodes[0].coverage_carry = Some(Box::new(carry));
+
+        let resp_probe = crate::control::tests::http_roundtrip(
+            cluster.switch.control_mut(),
+            ctrl_ip,
+            guest_mac,
+            guest_ip,
+            42000,
+            10_000,
+            b"POST /probe/foo HTTP/1.1\r\nHost: rewind\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(resp_probe.contains(r#""count":1"#), "{resp_probe}");
+
+        let resp_probe_only_http = crate::control::tests::http_roundtrip(
+            cluster.switch.control_mut(),
+            ctrl_ip,
+            guest_mac,
+            guest_ip,
+            42001,
+            20_000,
+            b"GET /probe/http-only HTTP/1.1\r\nHost: rewind\r\n\r\n",
+        );
+        assert!(
+            resp_probe_only_http.contains(r#""count":1"#),
+            "{resp_probe_only_http}"
+        );
+
+        let resp_buggify = crate::control::tests::http_roundtrip(
+            cluster.switch.control_mut(),
+            ctrl_ip,
+            guest_mac,
+            guest_ip,
+            42002,
+            30_000,
+            b"GET /buggify/bar?p=1.0 HTTP/1.1\r\nHost: rewind\r\n\r\n",
+        );
+        let bar_activated = resp_buggify.contains(r#""activated":true"#);
+
+        let probes = cluster.probes().expect("probes");
+        assert_eq!(probes.get("foo"), Some(&3));
+        assert_eq!(probes.get("http-only"), Some(&1));
+
+        let buggify = cluster.buggify_sites().expect("buggify_sites");
+        assert_eq!(buggify.get("bar"), Some(&bar_activated));
+        assert_eq!(buggify.get("dead-boot-site"), Some(&true));
+
+        let live = cluster.live_coverage().expect("live_coverage");
+        assert_eq!(
+            live,
+            vec![None],
+            "live_coverage must exclude carried dead-boot coverage"
         );
     }
 }
