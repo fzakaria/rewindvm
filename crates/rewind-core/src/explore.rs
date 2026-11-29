@@ -38,7 +38,7 @@ use rewind_vmm::cluster::{
     BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
 };
-use rewind_vmm::coverage::{KIND_BUGGIFY, KIND_PROBE, RegionStats, STATE_ACTIVE, STATE_UNDRAWN};
+use rewind_vmm::coverage::{KIND_BUGGIFY, KIND_PROBE, RegionStats, STATE_ACTIVE};
 use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{LinkOverride, NemesisConfig, NetSwitchConfig};
 use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
@@ -251,7 +251,7 @@ impl Sampler {
             self.first_seen.entry(f).or_insert(now);
         }
         for site in coverage.iter().flatten().flat_map(|c| c.sites.values()) {
-            if site.kind & KIND_BUGGIFY != 0 && site.state != STATE_UNDRAWN {
+            if site.kind & KIND_BUGGIFY != 0 {
                 self.sites_seen.entry(site.hash).or_insert(now);
             }
         }
@@ -292,7 +292,7 @@ impl Sampler {
                 {
                     names.entry(site.hash).or_insert_with(|| name.clone());
                 }
-                if site.kind & KIND_BUGGIFY != 0 && site.state != STATE_UNDRAWN {
+                if site.kind & KIND_BUGGIFY != 0 {
                     *drawn.entry(site.hash).or_insert(false) |= site.state == STATE_ACTIVE;
                 }
             }
@@ -356,6 +356,10 @@ struct WarmCluster {
     /// this worker forked it starts from there instead of replaying the
     /// parent from the root.
     forks: Vec<Fork>,
+    /// Whether any guest registered sancov edge counters. Probes log their
+    /// own exact crossing times in the coverage region, so when no guest uses
+    /// sancov we skip periodic mid-run sampling pauses altogether.
+    has_sancov: Option<bool>,
 }
 
 /// How many fork moments a worker keeps checkpoints of. Each holds the
@@ -418,6 +422,11 @@ impl WarmCluster {
                 &steps[..],
             ),
         };
+        let effective_sample_ns = if self.has_sancov == Some(false) {
+            None
+        } else {
+            sample_ns
+        };
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut outcome = None;
         for (i, (at_ns, branch)) in todo.iter().enumerate() {
@@ -426,7 +435,7 @@ impl WarmCluster {
                     &mut self.cluster,
                     &mut observer,
                     &mut sampler,
-                    sample_ns,
+                    effective_sample_ns,
                     Some(*at_ns),
                     deadline,
                 )?;
@@ -449,7 +458,7 @@ impl WarmCluster {
                 &mut self.cluster,
                 &mut observer,
                 &mut sampler,
-                sample_ns,
+                effective_sample_ns,
                 None,
                 deadline,
             )?,
@@ -475,6 +484,11 @@ impl WarmCluster {
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
         let coverage = sampler.finish(&self.cluster)?;
+        if self.has_sancov.is_none()
+            && (coverage.stats.sancov_modules > 0 || !coverage.features.is_empty())
+        {
+            self.has_sancov = Some(coverage.stats.sancov_modules > 0);
+        }
         let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
         Ok(RunResult {
             outcome: BranchOutcome {
@@ -560,7 +574,11 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             // oversubscribe cores.
             parallel: false,
         };
-        let node_meta = config.nodes.iter().map(|n| (n.name.clone(), n.role)).collect();
+        let node_meta = config
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), n.role))
+            .collect();
         let boot_started = Instant::now();
         let mut cluster = Cluster::boot(config, DirtyLog::On)?;
         if root_until_ns > 0 {
@@ -585,6 +603,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 node_meta,
                 stop_when,
                 forks: Vec::new(),
+                has_sancov: None,
             },
             boot_started.elapsed().as_millis() as u64,
         ))
@@ -674,8 +693,8 @@ impl WorkerHandle {
                 .take()
                 .context("capturing explore worker stdout")?,
         );
-        let network_json =
-            serde_json::to_string(&base_config.network).context("encoding explore network config")?;
+        let network_json = serde_json::to_string(&base_config.network)
+            .context("encoding explore network config")?;
         write_frame(
             &mut stdin,
             &ExploreReq::Init {
@@ -839,7 +858,13 @@ struct Entry {
     report: CorpusEntry,
     /// The virtual time its run ended at.
     end_ns: u64,
-    buggify_sites: Vec<DrawnSite>,
+    /// Earliest virtual time this entry reached each point (across any node),
+    /// so children can tell inherited points from organically discovered ones.
+    points: HashMap<Point, u64>,
+    /// BUGGIFY site hashes that were active in this entry, so half of its
+    /// children can preserve the fault conditions that reached it while the
+    /// other half redraw cleanly.
+    active_buggify: Vec<u64>,
     /// The host time its run took, about what a child of it costs: a child
     /// replays the entry's run to its fork and runs on from there.
     wall_ms: u64,
@@ -853,6 +878,21 @@ struct Job {
     feature: Option<Feature>,
 }
 
+/// How many children one worker runs in a row from the same `(parent, at_ns)`
+/// fork moment before asking the scheduler for a new frontier point. Runs
+/// 2..N hit that worker's in-RAM checkpoint at `at_ns` instead of replaying
+/// from the root, unless a brand-new point appears and preempts the burst.
+const FORK_BURST: usize = 6;
+
+/// Worker-local state for an in-progress fork burst at one `(parent, at_ns)`.
+struct Burst {
+    parent: usize,
+    at_ns: u64,
+    feature: Feature,
+    remaining: usize,
+    epoch: u64,
+}
+
 /// The state every worker thread shares: the virgin map, the corpus, and
 /// what to run next.
 struct Search<'a> {
@@ -862,21 +902,35 @@ struct Search<'a> {
     salt: u64,
     started: Instant,
     dispatched: usize,
+    completed_runs: u64,
     /// Runs of the first wave, which branch the root.
     first_wave: usize,
     virgin: Virgin,
     corpus: Vec<Entry>,
     /// For each feature, the corpus entry whose run reached it earliest,
-    /// and when: where a child forks to try again from it. A run reaching
-    /// a feature earlier than any run before joins the corpus, as one
-    /// reaching a feature no run had does, since an earlier start leaves
-    /// more of a run to go further in.
+    /// and when: where a child forks to try again from it.
     earliest: BTreeMap<Feature, (usize, u64)>,
-    /// How often each feature was picked to fork at, and how much its
-    /// children found: 1 for each that set a feature no run had, a fifth
-    /// for each that only reached one earlier.
+    /// Organic discovery counts per point (excluding runs whose parent
+    /// already reached that point before the fork) and inherited run counts,
+    /// giving an empirical discovery probability `organic / eligible` that
+    /// focuses the search on genuinely rare frontier states without
+    /// penalising a rare milestone for being forked repeatedly.
+    organic_point_runs: HashMap<Point, u64>,
+    inherited_point_runs: HashMap<Point, u64>,
+    feature_runs: HashMap<Feature, u64>,
+    /// Incremented whenever any run reaches a point no run had seen before,
+    /// so workers preempt older bursts and jump to the new frontier.
+    novel_point_epoch: u64,
+    /// Runs completed since the last cluster-wide brand-new point was found:
+    /// low while climbing a productive frontier (stay focused on forks),
+    /// higher during a plateau (mix in more fresh roots to reach new basins).
+    runs_since_new_point: u64,
+    /// How often each feature was picked to fork at, and how many children
+    /// forked from it reached a probe or edge no run had reached before.
     feature_picks: HashMap<Feature, u32>,
     feature_wins: HashMap<Feature, f64>,
+    /// Every BUGGIFY site hash seen on any node across the search.
+    known_buggify: BTreeSet<u64>,
     names: BTreeMap<u64, String>,
     outcomes: Vec<BranchOutcome>,
     growth: Vec<GrowthPoint>,
@@ -893,12 +947,19 @@ impl<'a> Search<'a> {
             salt: 0,
             started: Instant::now(),
             dispatched: 0,
+            completed_runs: 0,
             first_wave,
             virgin: Virgin::default(),
             corpus: Vec::new(),
             earliest: BTreeMap::new(),
+            organic_point_runs: HashMap::new(),
+            inherited_point_runs: HashMap::new(),
+            feature_runs: HashMap::new(),
+            novel_point_epoch: 0,
+            runs_since_new_point: 0,
             feature_picks: HashMap::new(),
             feature_wins: HashMap::new(),
+            known_buggify: BTreeSet::new(),
             names: BTreeMap::new(),
             outcomes: Vec::new(),
             growth: Vec::new(),
@@ -950,15 +1011,52 @@ impl<'a> Search<'a> {
                 .is_some_and(|b| self.started.elapsed() >= b)
     }
 
+    #[cfg(test)]
     fn next_job(&mut self) -> Option<Job> {
+        let mut none = None;
+        self.next_job_in_burst(&mut none, 1)
+    }
+
+    /// Returns the next run for one worker, continuing its active fork burst
+    /// (so runs 2..N reuse its cached checkpoint at `at_ns`) unless the burst
+    /// finished or a brand-new point preempted it.
+    fn next_job_in_burst(&mut self, burst: &mut Option<Burst>, burst_len: usize) -> Option<Job> {
         if self.out_of_budget() {
             return None;
         }
+        if let Some(b) = burst.as_mut() {
+            if b.remaining > 0 && b.epoch == self.novel_point_epoch {
+                b.remaining -= 1;
+                self.dispatched += 1;
+                *self.feature_picks.entry(b.feature).or_insert(0) += 1;
+                self.corpus[b.parent].report.picks += 1;
+                let mut job = self.fork_from(b.parent, b.at_ns);
+                job.feature = Some(b.feature);
+                return Some(job);
+            }
+            *burst = None;
+        }
         self.dispatched += 1;
-        if self.cfg.mode == ExploreMode::Flat
+        // Adaptive exploration-exploitation: while climbing a productive
+        // frontier, spend ~98% of runs forking it; during a coverage plateau,
+        // mix in fresh root runs (~25% of runs) to reach new rare basins, then
+        // immediately snap back to pure climbing when a new point appears.
+        let want_fresh_root = if self.corpus.len() > 1 && burst_len > 1 {
+            if self.runs_since_new_point >= 24 {
+                !self.chance(3)
+            } else if self.runs_since_new_point >= 12 {
+                self.chance(2)
+            } else {
+                self.chance(8)
+            }
+        } else {
+            false
+        };
+        let fresh_root = self.cfg.mode == ExploreMode::Flat
             || self.dispatched <= self.first_wave
             || self.corpus.is_empty()
-        {
+            || want_fresh_root;
+        if fresh_root {
             let step = self.fresh_step(self.root_ns);
             return Some(Job {
                 lineage: vec![step],
@@ -967,49 +1065,103 @@ impl<'a> Search<'a> {
             });
         }
         let (feature, parent, at) = self.pick_feature();
+        if burst_len > 1 {
+            *burst = Some(Burst {
+                parent,
+                at_ns: at,
+                feature,
+                remaining: burst_len - 1,
+                epoch: self.novel_point_epoch,
+            });
+        }
         let mut job = self.fork_from(parent, at);
         job.feature = Some(feature);
         Some(job)
     }
 
-    /// A feature to fork at, by weight, the entry that reached it earliest,
-    /// and when to fork it: half the time right where the entry reached it,
-    /// so the child keeps that progress and tries again from it, half
-    /// anywhere after.
+    /// A feature to fork at, by rarity and unexploitedness, the entry that
+    /// reached it earliest, and when to fork it: three times in four right
+    /// where the entry reached it (after the slice that hit it, so the child
+    /// keeps that progress and reuses the worker's cached checkpoint across
+    /// the burst), and otherwise anywhere after.
     ///
-    /// A probe's first bucket counts most, its other buckets a tenth as
-    /// much, an edge a twentieth. Each counts by how often forking at it
-    /// found something new, `(1 + wins) / (1 + picks)`, so the features
-    /// whose children keep finding news (the frontier) get the runs and
-    /// exhausted ones fade. And each counts the less the longer its entry's
-    /// run took, as AFL favours its cheap entries: a run that sat out
-    /// timeouts is often new, and every child of it sits them out again.
+    /// When both probes and sancov edges exist, probes and edges are sampled
+    /// from separate pools (75% probes, 25% edges) so thousands of edges
+    /// never drown out developer probes. Within the chosen pool, each
+    /// feature is weighted by the inverse square of its organic discovery
+    /// rate `((eligible + 1) / (organic + 0.5))^2`, decayed by `(1 + picks)`
+    /// and boosted by `(1 + wins)`, and divided by relative run cost.
     fn pick_feature(&mut self) -> (Feature, usize, u64) {
-        let mean_ms = self.corpus.iter().map(|e| e.wall_ms.max(1) as f64).sum::<f64>()
-            / self.corpus.len().max(1) as f64;
+        let root_ns = self.root_ns;
+        let full_ms = |e: &Entry| -> f64 {
+            let w = e.wall_ms.max(1) as f64;
+            if e.report.parent.is_none() {
+                return w;
+            }
+            let from = e.report.lineage.last().map_or(0, |s| s.from_ns);
+            let span = e.end_ns.saturating_sub(root_ns).max(1) as f64;
+            let rem = e.end_ns.saturating_sub(from).max(1) as f64;
+            // Scale a checkpoint-cached tail's wall time up to a full run's
+            // equivalent so late-forked entries don't get a 10x bias for
+            // having almost no runway left.
+            w * (span / rem).min(10.0)
+        };
+        let mean_ms =
+            self.corpus.iter().map(full_ms).sum::<f64>() / self.corpus.len().max(1) as f64;
         let mut lowest: HashMap<(u16, Point), u8> = HashMap::new();
+        let mut has_probes = false;
+        let mut has_edges = false;
         for f in self.earliest.keys() {
             let b = lowest.entry((f.node, f.point)).or_insert(f.bucket);
             *b = (*b).min(f.bucket);
+            match f.point {
+                Point::Probe(_) => has_probes = true,
+                Point::Edge { .. } => has_edges = true,
+            }
+        }
+        let want_edge = match (has_probes, has_edges) {
+            (true, true) => self.chance(4),
+            (false, true) => true,
+            _ => false,
+        };
+        let completed = self.completed_runs.max(1);
+        let mut point_picks: HashMap<Point, u32> = HashMap::new();
+        for (f, &p) in &self.feature_picks {
+            *point_picks.entry(f.point).or_insert(0) += p;
         }
         let weights: Vec<(Feature, f64)> = self
             .earliest
             .keys()
+            .filter(|f| matches!(f.point, Point::Edge { .. }) == want_edge)
             .map(|f| {
-                let kind = match f.point {
-                    Point::Probe(_) => 1.0,
-                    Point::Edge { .. } => 0.05,
-                };
-                let first = if lowest[&(f.node, f.point)] == f.bucket {
-                    1.0
+                let is_first = lowest[&(f.node, f.point)] == f.bucket;
+                let (first, rarity) = if is_first {
+                    let inherited = self
+                        .inherited_point_runs
+                        .get(&f.point)
+                        .copied()
+                        .unwrap_or(0);
+                    let organic = self.organic_point_runs.get(&f.point).copied().unwrap_or(1);
+                    let eligible = completed.saturating_sub(inherited).max(organic);
+                    let p_hat = (organic as f64 + 0.5) / (eligible as f64 + 1.0);
+                    (1.0, 1.0 / p_hat)
                 } else {
-                    0.1
+                    let hits = self.feature_runs.get(f).copied().unwrap_or(1).max(1) as f64;
+                    let p_hat = (hits + 0.5) / (completed as f64 + 1.0);
+                    (0.01, (1.0 / p_hat).sqrt())
                 };
-                let picks = f64::from(self.feature_picks.get(f).copied().unwrap_or(0));
+                // Collapse picks across symmetric nodes and buckets of the
+                // same point so a dead-end probe across 3 replicas doesn't
+                // receive 3x+ the bursts before decaying.
+                let picks = f64::from(point_picks.get(&f.point).copied().unwrap_or(0));
                 let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
-                let entry = &self.corpus[self.earliest[f].0];
-                let cost = (entry.wall_ms.max(1) as f64 / mean_ms).clamp(0.1, 10.0);
-                (*f, kind * first * (1.0 + wins) / (1.0 + picks) / cost)
+                let (entry_idx, t) = self.earliest[f];
+                let entry = &self.corpus[entry_idx];
+                let cost = (full_ms(entry) / mean_ms).clamp(0.1, 10.0);
+                let span = entry.end_ns.saturating_sub(self.root_ns).max(1) as f64;
+                let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.005, 1.0);
+                let decay = (1.0 + picks) * (1.0 + picks);
+                (*f, first * rarity * runway * (1.0 + wins) / decay / cost)
             })
             .collect();
         let total: f64 = weights.iter().map(|(_, w)| w).sum();
@@ -1026,13 +1178,21 @@ impl<'a> Search<'a> {
         let (entry, t) = self.earliest[&chosen];
         self.corpus[entry].report.picks += 1;
         let end = self.corpus[entry].end_ns.max(t);
-        let at = if self.chance(2) { t } else { self.uniform(t, end) };
+        let at = if self.chance(4) {
+            self.uniform(t, t + (end - t) / 2)
+        } else {
+            t
+        };
         (chosen, entry, at)
     }
 
     /// A child of entry `parent` forked at virtual time `at`, with a fresh
-    /// seed and schedule and, now and then, BUGGIFY, the nemesis or one
-    /// drawn BUGGIFY site flipped.
+    /// seed and schedule (which resets drawn BUGGIFY sites so the child draws
+    /// fresh active/inactive states after the fork). Half of children preserve
+    /// the parent's active BUGGIFY sites (so a fault condition that produced
+    /// the milestone can keep progressing) while the other half redraw cleanly
+    /// (so faults can heal or new combinations can activate). Rarely turns
+    /// BUGGIFY off for a single quiet step, and never turns the nemesis off.
     fn fork_from(&mut self, parent: usize, at: u64) -> Job {
         let mut lineage = self.corpus[parent].report.lineage.clone();
         let last = lineage
@@ -1044,25 +1204,32 @@ impl<'a> Search<'a> {
             lineage.pop();
         }
         let mut step = self.fresh_step(at.max(last.from_ns));
-        step.buggify = last.buggify;
+        step.buggify = self.cfg.template.buggify_enabled;
         step.nemesis = last.nemesis;
-        if self.cfg.template.buggify_enabled && self.chance(4) {
-            step.buggify = !step.buggify;
+        if self.cfg.template.buggify_enabled && self.chance(10) {
+            step.buggify = false;
         }
-        if self.cfg.template.nemesis.is_some() && self.chance(4) {
-            step.nemesis = !step.nemesis;
+        if self.cfg.template.nemesis.is_some() && !step.nemesis && self.chance(4) {
+            step.nemesis = true;
         }
-        // Only a site the parent had drawn by the fork has a table entry to
-        // force there.
-        let sites: Vec<DrawnSite> = self.corpus[parent]
-            .buggify_sites
-            .iter()
-            .filter(|s| s.first_ns <= step.from_ns)
-            .cloned()
-            .collect();
-        if step.buggify && !sites.is_empty() && self.chance(4) {
-            let site = &sites[(self.next_u64() % sites.len() as u64) as usize];
-            step.force_buggify.push((site.hash, !site.active));
+        if step.buggify {
+            let active = self.corpus[parent].active_buggify.clone();
+            if !active.is_empty() && self.chance(2) {
+                // Keep at most two active sites from the parent so a fault
+                // chain can continue without ratcheting every site permanently
+                // on across deeper lineages.
+                let keep = active.len().min(2);
+                let start = (self.next_u64() % active.len() as u64) as usize;
+                for i in 0..keep {
+                    step.force_buggify
+                        .push((active[(start + i) % active.len()], true));
+                }
+            } else if !self.known_buggify.is_empty() && self.chance(4) {
+                let idx = (self.next_u64() % self.known_buggify.len() as u64) as usize;
+                if let Some(&hash) = self.known_buggify.iter().nth(idx) {
+                    step.force_buggify.push((hash, true));
+                }
+            }
         }
         lineage.push(step);
         Job {
@@ -1086,11 +1253,15 @@ impl<'a> Search<'a> {
     }
 
     fn steps(&self, lineage: &[LineageStep]) -> Vec<(u64, BranchConfig)> {
-        lineage.iter().map(|s| (s.from_ns, self.branch(s))).collect()
+        lineage
+            .iter()
+            .map(|s| (s.from_ns, self.branch(s)))
+            .collect()
     }
 
     /// Takes a finished run in: its features into the virgin map, and the
-    /// run into the corpus if it set any new one.
+    /// run into the corpus if it set any new one or reached a rare feature
+    /// meaningfully earlier.
     fn take(&mut self, job: Job, result: RunResult) -> BranchOutcome {
         let RunResult {
             mut outcome,
@@ -1098,6 +1269,42 @@ impl<'a> Search<'a> {
         } = result;
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
+        self.completed_runs += 1;
+        let fork_at = job.lineage.last().map_or(0, |s| s.from_ns);
+        if let Some(p) = job.parent {
+            for (&pt, &pt_ns) in &self.corpus[p].points {
+                if pt_ns <= fork_at {
+                    *self.inherited_point_runs.entry(pt).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut organic_points = BTreeSet::new();
+        let mut run_points: HashMap<Point, u64> = HashMap::new();
+        for &(f, t) in &coverage.features {
+            *self.feature_runs.entry(f).or_insert(0) += 1;
+            let entry_t = run_points.entry(f.point).or_insert(t);
+            *entry_t = (*entry_t).min(t);
+            let inherited = job.parent.is_some_and(|p| {
+                self.corpus[p]
+                    .points
+                    .get(&f.point)
+                    .is_some_and(|&pt| pt <= fork_at)
+            });
+            if !inherited {
+                organic_points.insert(f.point);
+            }
+        }
+        let mut brand_new_point = false;
+        for pt in organic_points {
+            let count = self.organic_point_runs.entry(pt).or_insert(0);
+            if *count == 0 {
+                brand_new_point = true;
+            }
+            *count += 1;
+        }
+        for site in &coverage.buggify_sites {
+            self.known_buggify.insert(site.hash);
+        }
         let features: Vec<Feature> = coverage.features.iter().map(|(f, _)| *f).collect();
         for (hash, name) in coverage.names {
             self.names.entry(hash).or_insert(name);
@@ -1106,27 +1313,38 @@ impl<'a> Search<'a> {
             self.sancov = coverage.stats;
         }
         let novelty = self.virgin.add(&features);
+        if brand_new_point {
+            self.novel_point_epoch += 1;
+            self.runs_since_new_point = 0;
+        } else {
+            self.runs_since_new_point += 1;
+        }
         outcome.lineage = job.lineage.clone();
         outcome.new_features = novelty.features.len();
         outcome.at_ms = at_ms;
-        // The features this run reached earlier than any run before.
+        // Features unseen before, or reached meaningfully earlier (at least
+        // 5% sooner) than any previous run.
         let earlier: Vec<(Feature, u64)> = coverage
             .features
             .iter()
-            .filter(|(f, t)| self.earliest.get(f).is_none_or(|&(_, best)| *t < best))
+            .filter(|&&(f, t)| match self.earliest.get(&f) {
+                None => true,
+                Some(&(_, best)) => t < best.saturating_sub(best / 20),
+            })
             .copied()
             .collect();
         if let Some(f) = job.feature {
-            let win = if !novelty.is_empty() {
-                1.0
-            } else if !earlier.is_empty() {
-                0.2
-            } else {
-                0.0
-            };
+            let win = if !novelty.points.is_empty() { 1.0 } else { 0.0 };
             *self.feature_wins.entry(f).or_insert(0.0) += win;
         }
-        if !novelty.is_empty() || !earlier.is_empty() {
+        // Only admit an `only_earlier` run (zero new features) when it
+        // meaningfully speeds up reaching a rare point, avoiding corpus bloat
+        // from timing jitter on busy probes.
+        let rare_earlier = earlier.iter().any(|&(f, _)| {
+            self.earliest.contains_key(&f)
+                && self.organic_point_runs.get(&f.point).copied().unwrap_or(1) <= 8
+        });
+        if !novelty.is_empty() || rare_earlier {
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
             for &(node, point) in &novelty.points {
@@ -1147,6 +1365,12 @@ impl<'a> Search<'a> {
             for &(f, t) in &earlier {
                 self.earliest.insert(f, (id, t));
             }
+            let active_buggify: Vec<u64> = coverage
+                .buggify_sites
+                .iter()
+                .filter(|s| s.active)
+                .map(|s| s.hash)
+                .collect();
             self.corpus.push(Entry {
                 report: CorpusEntry {
                     id,
@@ -1160,7 +1384,8 @@ impl<'a> Search<'a> {
                     picks: 0,
                 },
                 end_ns: outcome.cluster_ns,
-                buggify_sites: coverage.buggify_sites,
+                points: run_points,
+                active_buggify,
                 wall_ms: outcome.wall_ms,
             });
             self.growth.push(GrowthPoint {
@@ -1194,7 +1419,12 @@ impl<'a> Search<'a> {
             growth: self.growth,
             features: self.virgin.features(),
             points: self.virgin.points(),
-            probes: self.names.into_values().collect::<BTreeSet<_>>().into_iter().collect(),
+            probes: self
+                .names
+                .into_values()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             sancov: self.sancov,
         }
     }
@@ -1366,10 +1596,11 @@ impl ExplorePool {
                 let tx = tx.clone();
                 let search = &search;
                 s.spawn(move || {
+                    let mut burst: Option<Burst> = None;
                     loop {
                         let (job, steps) = {
                             let mut st = search.lock().expect("explore search lock");
-                            let Some(job) = st.next_job() else {
+                            let Some(job) = st.next_job_in_burst(&mut burst, FORK_BURST) else {
                                 break;
                             };
                             let steps = st.steps(&job.lineage);
@@ -1507,14 +1738,8 @@ pub fn explore_cluster_spec(
         wall_timeout: opts.wall_timeout,
         ..ClusterRunOptions::default()
     };
-    let template = PreparedClusterTemplate::prepare(
-        home,
-        guest,
-        spec,
-        spec_dir,
-        spec_source,
-        &run_opts,
-    )?;
+    let template =
+        PreparedClusterTemplate::prepare(home, guest, spec, spec_dir, spec_source, &run_opts)?;
     let root_until_ns = opts.warm_ms.saturating_mul(1_000_000);
     let base_cfg = template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
     let branch_nemesis: Option<NemesisConfig> = if opts.nemesis_enabled {
@@ -1879,7 +2104,11 @@ mod tests {
             let job = s.next_job().expect("a job");
             assert_eq!(job.parent, None);
             assert_eq!(
-                (job.lineage.len(), job.lineage[0].seed, job.lineage[0].schedule),
+                (
+                    job.lineage.len(),
+                    job.lineage[0].seed,
+                    job.lineage[0].schedule
+                ),
                 (1, 9 + i, i)
             );
             s.take(job, result(&[(feature(i as u16), 60)], 1_000));
@@ -1960,6 +2189,11 @@ mod tests {
 
         struct Maze {
             depth: u64,
+            /// Probes that have nothing to do with the streak, as a real
+            /// program has: noise probe i is hit in a round with chance
+            /// 1 / (2 + i), so its count, and the bucket it lands in,
+            /// varies from run to run.
+            noise: u64,
         }
 
         impl Maze {
@@ -2000,6 +2234,11 @@ mod tests {
                     let d = draw(lineage, at_server, round);
                     let probe_at = at_server + (d >> 1) % (2 * MS) + MS;
                     hit(&mut counts, 0, probe_at);
+                    for i in 0..self.noise {
+                        if mix(d ^ (i + 1)).is_multiple_of(2 + i) {
+                            hit(&mut counts, 1000 + i, probe_at);
+                        }
+                    }
                     if d & 1 == 1 {
                         streak += 1;
                         hit(&mut counts, streak, probe_at);
@@ -2027,8 +2266,8 @@ mod tests {
             }
         }
 
-        /// Runs a search on `workers` simulated workers, each run taking its
-        /// cost in virtual milliseconds, until the first failure or
+        /// Runs a search on `workers` simulated workers using the same burst
+        /// scheduler as `ExplorePool::search`, until the first failure or
         /// `max_runs`: the runs it took and the virtual milliseconds spent.
         fn search(
             maze: &Maze,
@@ -2048,42 +2287,53 @@ mod tests {
                 wall_timeout: None,
             };
             let mut s = Search::new(&cfg, ROOT_NS, WORKERS);
-            // Runs under way: by when they end, the order they started in.
-            let mut running: BinaryHeap<Reverse<(u64, u64)>> = BinaryHeap::new();
+            let mut bursts: Vec<Option<Burst>> = (0..WORKERS).map(|_| None).collect();
+            // Runs under way: (end_clock, order, worker_id).
+            let mut running: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
             let mut jobs: HashMap<u64, (Job, RunResult)> = HashMap::new();
             let mut order = 0u64;
             let mut start = |s: &mut Search,
-                             running: &mut BinaryHeap<Reverse<(u64, u64)>>,
+                             bursts: &mut [Option<Burst>],
+                             running: &mut BinaryHeap<Reverse<(u64, u64, usize)>>,
                              jobs: &mut HashMap<u64, (Job, RunResult)>,
+                             wid: usize,
                              clock: u64| {
-                if let Some(job) = s.next_job() {
-                    let r = maze.run(&job.lineage);
+                let was_hit = bursts[wid]
+                    .as_ref()
+                    .is_some_and(|b| b.remaining > 0 && b.epoch == s.novel_point_epoch);
+                if let Some(job) = s.next_job_in_burst(&mut bursts[wid], FORK_BURST) {
+                    let mut r = maze.run(&job.lineage);
+                    if was_hit {
+                        let fork_at = job.lineage.last().map_or(ROOT_NS, |st| st.from_ns);
+                        r.outcome.wall_ms = r.outcome.cluster_ns.saturating_sub(fork_at) / MS;
+                    }
                     order += 1;
-                    running.push(Reverse((clock + r.outcome.wall_ms.max(1), order)));
+                    running.push(Reverse((clock + r.outcome.wall_ms.max(1), order, wid)));
                     jobs.insert(order, (job, r));
                 }
             };
-            for _ in 0..WORKERS {
-                start(&mut s, &mut running, &mut jobs, 0);
+            for wid in 0..WORKERS {
+                start(&mut s, &mut bursts, &mut running, &mut jobs, wid, 0);
             }
             let mut runs = 0;
-            while let Some(Reverse((clock, id))) = running.pop() {
+            while let Some(Reverse((clock, id, wid))) = running.pop() {
                 runs += 1;
                 let (job, r) = jobs.remove(&id).expect("a run under way");
                 if s.take(job, r).failed() {
                     return (Some(runs), clock);
                 }
-                start(&mut s, &mut running, &mut jobs, clock);
+                start(&mut s, &mut bursts, &mut running, &mut jobs, wid, clock);
             }
             (None, 0)
         }
 
         /// The runs each of 8 seeds took to fail the maze at `depth`, or
         /// None where it had not in 20,000, sorted.
-        fn runs_to_fail(depth: u64, mode: ExploreMode) -> Vec<Option<usize>> {
-            let maze = Maze { depth };
-            let mut runs: Vec<Option<usize>> =
-                (1..=8).map(|seed| search(&maze, mode, seed, 20_000).0).collect();
+        fn runs_to_fail(depth: u64, noise: u64, mode: ExploreMode) -> Vec<Option<usize>> {
+            let maze = Maze { depth, noise };
+            let mut runs: Vec<Option<usize>> = (1..=8)
+                .map(|seed| search(&maze, mode, seed, 20_000).0)
+                .collect();
             runs.sort_unstable_by_key(|r| r.unwrap_or(usize::MAX));
             runs
         }
@@ -2092,23 +2342,28 @@ mod tests {
         /// flat search needs the whole streak in one run: at depth 16 flat
         /// takes thousands of runs and guided about a hundred, and at
         /// depth 20, where flat would take about 100,000 (one run in
-        /// 2^21 / 22), guided takes a few hundred.
+        /// 2^21 / 22), guided takes a few hundred even with 100 noise probes.
         /// `cargo nextest run -E 'test(guided_climbs)' --no-capture` prints
         /// the runs.
         #[test]
         fn guided_climbs_the_maze_flat_cannot() {
-            let flat16 = runs_to_fail(16, ExploreMode::Flat);
-            let guided16 = runs_to_fail(16, ExploreMode::Guided);
-            let guided20 = runs_to_fail(20, ExploreMode::Guided);
+            let flat16 = runs_to_fail(16, 0, ExploreMode::Flat);
+            let guided16 = runs_to_fail(16, 0, ExploreMode::Guided);
+            let guided20 = runs_to_fail(20, 0, ExploreMode::Guided);
             eprintln!("depth 16 flat   {flat16:?}");
             eprintln!("depth 16 guided {guided16:?}");
             eprintln!("depth 20 guided {guided20:?}");
+            let noisy20 = runs_to_fail(20, 20, ExploreMode::Guided);
+            let noisy100 = runs_to_fail(20, 100, ExploreMode::Guided);
+            eprintln!("depth 20 guided,  20 noise probes {noisy20:?}");
+            eprintln!("depth 20 guided, 100 noise probes {noisy100:?}");
             let median = |runs: &[Option<usize>]| runs[runs.len() / 2].expect("most seeds fail it");
             assert!(
                 median(&guided16) * 10 < median(&flat16),
                 "guided {guided16:?} against flat {flat16:?}"
             );
             assert!(median(&guided20) < 500, "{guided20:?}");
+            assert!(median(&noisy100) < 500, "{noisy100:?}");
         }
     }
 }
