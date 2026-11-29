@@ -148,6 +148,7 @@
               null;
           site = import ./nix/site.nix { inherit pkgs web; };
           examples = import ./nix/examples.nix { inherit pkgs; };
+          quorum = import ./nix/quorum.nix { inherit pkgs; };
           cassandra6 = import ./nix/cassandra6.nix { inherit pkgs; };
           benchInputs = if isLinux then import ./nix/bench { inherit pkgs; } else null;
           license =
@@ -259,6 +260,12 @@
           # the programs and data tools/bench.py measures every build
           # against (nix/bench)
           bench-inputs = p.benchInputs;
+
+          # a replicated key-value store with bugs planted in it, with its
+          # edges counted in Rewind's coverage region, and without, for
+          # tools/explore_bench.py (nix/quorum.nix)
+          quorum = p.quorum.quorum;
+          quorum-plain = p.quorum.quorum-plain;
         }
         // nixpkgs.lib.optionalAttrs p.isX86Linux {
           # the desktop app's release asset: a build for any distribution,
