@@ -18,9 +18,13 @@ no ``/dev/rewind-cov``, ``probe`` does nothing and ``buggify`` is false.
 Counting is a read and a write of the region with nothing between them that
 makes an exit, which is where a guest switches tasks, so another process's
 count does not come between them. Claiming a site's table entry, once per
-site and process, takes an exclusive flock on the device as well, since the
-interpreter can make a system call (to allocate) in the middle of it; a lock
-keeps this process's threads apart.
+site and process, takes an exclusive POSIX record lock (lockf) on the device
+as well, which a forked child does not share, since the interpreter can make
+a system call (to allocate) in the middle of it; a lock keeps this process's
+threads apart. The C and Rust SDKs claim entries with compare-and-swap
+instead and take no lock, so a Python process and one of theirs claiming the
+same empty entry in the same instant could clash; a guest switches tasks only
+at exits, so that takes an exit inside the claim.
 
 Pure Python standard library, for guests with nothing else installed.
 """
@@ -100,7 +104,7 @@ def _draw(seed: int, h: int, call: int) -> int:
 class _Region:
     def __init__(self, m: mmap.mmap, fd: int = -1) -> None:
         self.m = m
-        # The device, held open for flock while claiming sites; -1 when the
+        # The device, held open for lockf while claiming sites; -1 when the
         # region is not the device's (tests).
         self.fd = fd
         self.lock = threading.Lock()
@@ -133,12 +137,12 @@ class _Region:
         h = name_hash(name)
         start = h % SITES
         if self.fd >= 0:
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            fcntl.lockf(self.fd, fcntl.LOCK_EX)
         try:
             found = self._claim(h, start, name, kind)
         finally:
             if self.fd >= 0:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
+                fcntl.lockf(self.fd, fcntl.LOCK_UN)
         if found < 0:
             self.set_u32(SITES_FULL, self.u32(SITES_FULL) + 1)
         self.sites[name] = (h, found)
@@ -222,7 +226,8 @@ def buggify(name: str, p: Optional[float] = None) -> bool:
     False unless the exploring host turned BUGGIFY on. Then the site is
     active in this branch or not, a draw of the branch's seed and the
     site's name, and an active site fires on `p` (0 to 1) of its calls, or
-    on the host's default share (a quarter) when `p` is None.
+    on the host's default share (a quarter) when `p` is None or negative,
+    as in the C SDK.
     """
     r = _get()
     if r is None:
@@ -243,5 +248,8 @@ def buggify(name: str, p: Optional[float] = None) -> bool:
             return False
         call = r.u64(e + SITE_CALLS) + 1
         r.set_u64(e + SITE_CALLS, call)
-        ppm = r.u32(BUGGIFY_FIRE_PPM) if p is None else int(max(0.0, min(1.0, p)) * 1_000_000 + 0.5)
+        if p is None or p < 0:
+            ppm = r.u32(BUGGIFY_FIRE_PPM)
+        else:
+            ppm = int(min(1.0, p) * 1_000_000 + 0.5)
         return _draw(seed, h, call) % 1_000_000 < ppm

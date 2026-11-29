@@ -464,8 +464,14 @@ static inline int rewind_buggify_at(unsigned char **cached, const char *name, ui
  * (NUL-terminated, after a byte of the kind), so a host can list every site
  * a program has, the ones no run reached included, from the binary alone.
  */
+#if defined(__APPLE__)
+/* Mach-O names a section by its segment as well. */
+#define REWIND_SITES_SECTION "__DATA,rewind_sites"
+#else
+#define REWIND_SITES_SECTION "rewind_sites"
+#endif
 #define REWIND_SITE_RECORD(kind, id)                                                   \
-	__attribute__((section("rewind_sites"), used, aligned(1))) static const char      \
+	__attribute__((section(REWIND_SITES_SECTION), used, aligned(1))) static const char \
 		rewind_site_record_[] = kind id
 
 /* Counts a hit of the probe named `id`, a string literal. No exit. */

@@ -60,6 +60,12 @@ pub const fn name_hash(name: &str) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+/// `p` (0 to 1) of the calls in parts per million, or None (the host's
+/// default chance) for a negative `p`, as the C SDK takes it.
+pub fn chance_ppm(p: f64) -> Option<u32> {
+    (p >= 0.0).then(|| (p.min(1.0) * 1_000_000.0 + 0.5) as u32)
+}
+
 /// A site's record in the binary's `rewind_sites` section: its kind, its
 /// name and a NUL, so a host can list every site a program has from the
 /// binary alone.
@@ -323,32 +329,41 @@ fn store_name(r: Region, e: usize, name: &str) {
 #[macro_export]
 macro_rules! probe {
     ($id:literal $(,)?) => {{
-        #[unsafe(link_section = "rewind_sites")]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
         #[used]
         static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_PROBE, $id);
         static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_PROBE);
+        // Referenced, so a linker that drops unreferenced sections keeps it.
+        ::core::hint::black_box(&RECORD);
         SITE.probe()
     }};
 }
 
 /// `buggify!("id")` or `buggify!("id", p)`: whether the BUGGIFY site named
 /// `id` fires here, with the host's default chance or on `p` (0 to 1) of
-/// its calls. False unless the exploring host turned BUGGIFY on. No exit.
+/// its calls (the default for a negative `p`). False unless the exploring host turned BUGGIFY on. No exit.
 #[macro_export]
 macro_rules! buggify {
     ($id:literal $(,)?) => {{
-        #[unsafe(link_section = "rewind_sites")]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
         #[used]
         static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
         static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
+        // Referenced, so a linker that drops unreferenced sections keeps it.
+        ::core::hint::black_box(&RECORD);
         SITE.buggify(::std::option::Option::None)
     }};
     ($id:literal, $p:expr $(,)?) => {{
-        #[unsafe(link_section = "rewind_sites")]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
         #[used]
         static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
         static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
-        SITE.buggify(::std::option::Option::Some((($p) * 1_000_000.0 + 0.5) as u32))
+        // Referenced, so a linker that drops unreferenced sections keeps it.
+        ::core::hint::black_box(&RECORD);
+        SITE.buggify($crate::cov::chance_ppm($p))
     }};
 }
 

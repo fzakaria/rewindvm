@@ -519,9 +519,11 @@ struct SessionCheckpoint {
 }
 
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
-/// 4: as the cluster keyframe's version 4 (no BUGGIFY draws or probe counts
-/// in the switch's control plane, a node's coverage carried across boots).
+/// 3: the snapshot's bincode. 4: the same, then each keyframe's nodes'
+/// coverage carried from earlier boots, as a cluster keyframe file's version
+/// 4 has it. A 3 still decodes, with nothing carried.
 const SAVED_SNAP_VERSION: u32 = 4;
+const SAVED_SNAP_VERSION_BEFORE_COVERAGE: u32 = 3;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -554,6 +556,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
     let mut out = SAVED_SNAP_MAGIC.to_vec();
     out.extend_from_slice(&SAVED_SNAP_VERSION.to_le_bytes());
     out.extend_from_slice(&bincode::serialize(snap)?);
+    let carries: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::keyframe_carries)
+        .collect();
+    out.extend_from_slice(&bincode::serialize(&carries)?);
     Ok(out)
 }
 
@@ -567,10 +575,22 @@ fn decode_saved_snapshot(bytes: &[u8]) -> Result<SavedClusterSnapshot> {
             .try_into()
             .expect("four bytes"),
     );
-    if version != SAVED_SNAP_VERSION {
+    if version != SAVED_SNAP_VERSION && version != SAVED_SNAP_VERSION_BEFORE_COVERAGE {
         bail!("unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})");
     }
-    Ok(bincode::deserialize(&bytes[hdr..])?)
+    let mut rest = &bytes[hdr..];
+    let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
+    if version == SAVED_SNAP_VERSION {
+        let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+            bincode::deserialize_from(&mut rest)?;
+        if carries.len() != snap.keyframes.len() {
+            bail!("cluster snapshot carries coverage for {} keyframes, has {}", carries.len(), snap.keyframes.len());
+        }
+        for (kf, c) in snap.keyframes.iter_mut().zip(carries) {
+            crate::cluster::restore_carries(kf, c)?;
+        }
+    }
+    Ok(snap)
 }
 
 /// Per-node live snapshot returned by `status` / `advance`.

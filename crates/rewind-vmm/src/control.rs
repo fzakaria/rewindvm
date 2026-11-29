@@ -119,6 +119,16 @@ pub struct ControlPlaneState {
     conns: BTreeMap<ControlConnKey, ControlConn>,
     #[serde(default)]
     buggify_enabled: bool,
+    /// What the HTTP BUGGIFY and probe endpoints kept, now in the nodes'
+    /// coverage regions. Always empty; kept so cluster keyframes and saved
+    /// snapshots written before the regions existed, whose bincode has
+    /// these maps here, still decode.
+    #[serde(default)]
+    legacy_buggify_sites: BTreeMap<String, bool>,
+    #[serde(default)]
+    legacy_buggify_calls: BTreeMap<String, u64>,
+    #[serde(default)]
+    legacy_probes: BTreeMap<String, u64>,
 }
 
 /// Output produced by handling one guest frame or one host barrier release.

@@ -26,6 +26,7 @@ use rewind_trace::schedule::StallMax;
 use rewind_trace::stop::Stop as TraceStop;
 use rewind_trace::verdict::{FailedAssertion, Reason, Verdict};
 use rewind_trace::{Event, EventKind, Trace, TraceWriter};
+use rewind_vmm::coverage::Coverage;
 use rewind_vmm::cluster::{
     Cluster, ClusterConfig, ClusterKeyframe, ClusterNodeConfig, ClusterObserver, ClusterStop,
     DEFAULT_SLICE_NS, NodeRole, StopWhen,
@@ -56,10 +57,11 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 
 /// Magic header for `.ckf` cluster keyframe files.
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
-/// The layout of the bincode after the header. 4: the switch's control plane
-/// keeps no BUGGIFY draws or probe counts, and a node carries its earlier
-/// boots' coverage.
+/// The layout after the header. 3: the keyframe's bincode. 4: the same, then
+/// each node's coverage carried from its earlier boots, also bincode. A 3
+/// still decodes, with nothing carried.
 const CKF_VERSION: u32 = 4;
+const CKF_VERSION_BEFORE_COVERAGE: u32 = 3;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -131,7 +133,32 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     let mut out = CKF_MAGIC.to_vec();
     out.extend_from_slice(&CKF_VERSION.to_le_bytes());
     out.extend_from_slice(&bincode::serialize(ckf)?);
+    out.extend_from_slice(&bincode::serialize(&keyframe_carries(ckf))?);
     Ok(out)
+}
+
+/// Each node's coverage carried from its earlier boots, which a keyframe's
+/// own bincode leaves out (see [`ClusterNodeKeyframe::coverage_carry`]).
+pub(crate) fn keyframe_carries(ckf: &ClusterKeyframe) -> Vec<Option<Box<Coverage>>> {
+    ckf.nodes.iter().map(|n| n.coverage_carry.clone()).collect()
+}
+
+/// Puts `carries` back into `ckf`'s nodes.
+pub(crate) fn restore_carries(
+    ckf: &mut ClusterKeyframe,
+    carries: Vec<Option<Box<Coverage>>>,
+) -> Result<()> {
+    if carries.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe carries coverage for {} nodes, has {}",
+            carries.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (node, carry) in ckf.nodes.iter_mut().zip(carries) {
+        node.coverage_carry = carry;
+    }
+    Ok(())
 }
 
 /// Decodes a [`ClusterKeyframe`] from `.ckf` bytes.
@@ -145,10 +172,15 @@ pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
             .try_into()
             .expect("four bytes"),
     );
-    if version != CKF_VERSION {
+    if version != CKF_VERSION && version != CKF_VERSION_BEFORE_COVERAGE {
         bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})");
     }
-    Ok(bincode::deserialize(&bytes[header_len..])?)
+    let mut rest = &bytes[header_len..];
+    let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
+    if version == CKF_VERSION {
+        restore_carries(&mut ckf, bincode::deserialize_from(&mut rest)?)?;
+    }
+    Ok(ckf)
 }
 
 /// Prepared, deterministic cluster ready to boot and execute.
@@ -3586,5 +3618,62 @@ mod pcap_tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod keyframe_file_tests {
+    use super::*;
+    use rewind_vmm::cluster::ClusterNodeKeyframe;
+    use rewind_vmm::net::{NetSwitch, NetSwitchConfig};
+
+    fn keyframe(carry: Option<Box<Coverage>>) -> ClusterKeyframe {
+        ClusterKeyframe {
+            cluster_step: 7,
+            cluster_ns: 9,
+            parent: None,
+            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
+            nodes: vec![ClusterNodeKeyframe {
+                keyframe: None,
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 9,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count: 2,
+                step_base: 3,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: None,
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: None,
+                pending_rx: Vec::new(),
+                coverage_carry: carry,
+            }],
+        }
+    }
+
+    /// A node's coverage carried from earlier boots survives the file.
+    #[test]
+    fn a_keyframe_file_keeps_the_coverage_carry() {
+        let mut carry = Coverage::default();
+        carry.map[3] = 5;
+        let bytes = encode_keyframe(&keyframe(Some(Box::new(carry.clone())))).expect("encoding");
+        let back = decode_keyframe(&bytes).expect("decoding");
+        assert_eq!(back.nodes[0].coverage_carry.as_deref(), Some(&carry));
+        assert_eq!(back.nodes[0].boot_count, 2);
+    }
+
+    /// A file written before coverage regions, version 3, is the keyframe's
+    /// bincode alone, and still decodes, carrying nothing.
+    #[test]
+    fn a_keyframe_file_from_before_coverage_still_decodes() {
+        let mut v3 = CKF_MAGIC.to_vec();
+        v3.extend_from_slice(&3u32.to_le_bytes());
+        v3.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
+        let back = decode_keyframe(&v3).expect("decoding a version 3 file");
+        assert_eq!((back.cluster_step, back.nodes[0].step_base), (7, 3));
+        assert_eq!(back.nodes[0].coverage_carry, None);
     }
 }

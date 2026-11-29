@@ -38,7 +38,7 @@ use rewind_vmm::cluster::{
     BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
 };
-use rewind_vmm::coverage::{KIND_BUGGIFY, RegionStats, STATE_ACTIVE, STATE_UNDRAWN};
+use rewind_vmm::coverage::{KIND_BUGGIFY, KIND_PROBE, RegionStats, STATE_ACTIVE, STATE_UNDRAWN};
 use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{LinkOverride, NemesisConfig, NetSwitchConfig};
 use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
@@ -67,8 +67,10 @@ pub struct LineageStep {
     pub buggify: bool,
     #[serde(default)]
     pub nemesis: bool,
-    /// BUGGIFY sites, by name hash, forced on or off.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// BUGGIFY sites, by name hash, forced on or off. (Every field is
+    /// always written: the worker IPC is bincode, which a skipped field
+    /// would misalign.)
+    #[serde(default)]
     pub force_buggify: Vec<(u64, bool)>,
 }
 
@@ -104,7 +106,7 @@ pub struct BranchOutcome {
     pub at_ms: u64,
     /// Why the run could not be run to its end, if Rewind itself failed
     /// (the guest neither passed nor failed); its lineage reproduces it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -271,7 +273,10 @@ impl Sampler {
         let mut stats = RegionStats::default();
         for cov in coverage.iter().flatten() {
             for site in cov.sites.values() {
-                if let Some(name) = &site.name {
+                // Only a probe counts in the map, so only a probe names a slot.
+                if site.kind & KIND_PROBE != 0
+                    && let Some(name) = &site.name
+                {
                     names.entry(site.hash).or_insert_with(|| name.clone());
                 }
                 if site.kind & KIND_BUGGIFY != 0 && site.state != STATE_UNDRAWN {
@@ -1423,7 +1428,7 @@ pub fn explore_cluster_spec(
         known_probes.extend(
             sites
                 .into_iter()
-                .filter(|(kind, _)| *kind & rewind_vmm::coverage::KIND_PROBE != 0)
+                .filter(|(kind, _)| *kind & KIND_PROBE != 0)
                 .map(|(_, name)| name),
         );
     }
@@ -1562,6 +1567,54 @@ mod tests {
                 boot_ms: 120,
             })
         ));
+    }
+
+    /// The worker's results cross the pipe as bincode, which has no field
+    /// names: every field must be written, empty or not, for the frame to
+    /// read back.
+    #[test]
+    fn run_results_round_trip_through_the_worker_pipe() {
+        let mut errored = BranchOutcome::errored(
+            vec![LineageStep {
+                from_ns: 5,
+                seed: 1,
+                schedule: 2,
+                buggify: true,
+                nemesis: false,
+                force_buggify: Vec::new(),
+            }],
+            "cluster scheduler made no progress".into(),
+        );
+        errored.at_ms = 7;
+        let mut forced = result(&[(feature(3), 9)], 10);
+        forced.outcome.lineage = vec![LineageStep {
+            from_ns: 1,
+            seed: 2,
+            schedule: 3,
+            buggify: true,
+            nemesis: true,
+            force_buggify: vec![(42, true)],
+        }];
+        for run in [
+            RunResult {
+                outcome: errored,
+                coverage: RunCoverage::default(),
+            },
+            forced,
+        ] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &ExploreResp::Run(Box::new(Ok(run.clone()))))
+                .expect("writing a frame");
+            let Some(ExploreResp::Run(back)) =
+                read_frame::<_, ExploreResp>(&mut buf.as_slice()).expect("reading a frame")
+            else {
+                panic!("not a run frame");
+            };
+            let back = (*back).expect("a run");
+            assert_eq!(back.outcome.lineage, run.outcome.lineage);
+            assert_eq!(back.outcome.error, run.outcome.error);
+            assert_eq!(back.coverage.features, run.coverage.features);
+        }
     }
 
     fn config(mode: ExploreMode) -> SearchConfig {
