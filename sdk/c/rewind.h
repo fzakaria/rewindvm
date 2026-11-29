@@ -286,6 +286,23 @@ static inline uint64_t rewind_hash(const char *name)
 	return h ? h : 1;
 }
 
+/*
+ * The counter map slot of a probe of hash `hash`: the top 16 bits of the
+ * hash through murmur3's finalizer (FNV-1a's own top bits barely depend on
+ * a name's last byte).
+ */
+static inline uint32_t rewind_probe_slot(uint64_t hash)
+{
+	uint64_t z = hash;
+
+	z ^= z >> 33;
+	z *= 0xff51afd7ed558ccdull;
+	z ^= z >> 33;
+	z *= 0xc4ceb9fe1a85ec53ull;
+	z ^= z >> 33;
+	return (uint32_t)(z >> 48);
+}
+
 /* A BUGGIFY draw: splitmix64 of the seed, the site and the call. */
 static inline uint64_t rewind_draw(uint64_t seed, uint64_t hash, uint64_t call)
 {
@@ -391,7 +408,7 @@ static inline void rewind_probe_at(unsigned char **cached, const char *name, uin
 
 	if (e)
 		__atomic_fetch_add(rewind_cov_u64(e, REWIND_SITE_HITS), 1, __ATOMIC_RELAXED);
-	unsigned char *counter = cov + REWIND_COV_MAP_OFFSET + (hash >> 48);
+	unsigned char *counter = cov + REWIND_COV_MAP_OFFSET + rewind_probe_slot(hash);
 	unsigned char c = __atomic_load_n(counter, __ATOMIC_RELAXED);
 
 	if (c != 0xff)
