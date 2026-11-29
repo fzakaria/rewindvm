@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 /// The UDP port every replica listens on.
 pub const PORT: u16 = 7000;
 
-/// The keys a client writes and reads.
-pub const KEYS: u8 = 3;
+/// The keys a client reads: the hot keys the writer puts all the time, and
+/// one cold key it puts once, first, as a setting a store keeps for good.
+pub const KEYS: u8 = 4;
+pub const HOT_KEYS: u8 = 3;
+pub const COLD_KEY: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
@@ -44,6 +47,18 @@ pub enum Msg {
         from: usize,
         ok: bool,
         index: u64,
+        sent_us: u64,
+    },
+    /// A leader's snapshot, for a follower so far behind that the leader no
+    /// longer has the entries it needs: the state as of `index`, of
+    /// `snapshot_term`.
+    InstallSnapshot {
+        term: u64,
+        leader: usize,
+        index: u64,
+        snapshot_term: u64,
+        kv: Vec<(u8, u64)>,
+        sessions: Vec<(u32, u64)>,
         sent_us: u64,
     },
     /// A client's operation; `seq` grows by one per operation of a client,

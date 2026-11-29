@@ -79,7 +79,7 @@ impl fmt::Display for Violation {
 }
 
 /// The first wrong read in `history`, in the order the reads were sent.
-pub fn check(history: &[Record]) -> Result<(), Violation> {
+pub fn check(history: &[Record]) -> Result<(), Box<Violation>> {
     let mut gets: Vec<&Record> = history
         .iter()
         .filter(|r| matches!(r.kind, Kind::Get { .. }))
@@ -99,13 +99,13 @@ pub fn check(history: &[Record]) -> Result<(), Violation> {
             None => None,
             Some(v) => {
                 let Some(put) = puts().find(|r| r.kind == Kind::Put { value: v }) else {
-                    return Err(Violation::NeverWritten { get: *get });
+                    return Err(Box::new(Violation::NeverWritten { get: *get }));
                 };
                 if put.sent_us > answered {
-                    return Err(Violation::FromTheFuture {
+                    return Err(Box::new(Violation::FromTheFuture {
                         get: *get,
                         put: *put,
-                    });
+                    }));
                 }
                 Some(put)
             }
@@ -123,11 +123,11 @@ pub fn check(history: &[Record]) -> Result<(), Violation> {
             }
         };
         if let Some(newer) = puts().find(|p| overwritten_by(p)) {
-            return Err(Violation::Stale {
+            return Err(Box::new(Violation::Stale {
                 get: *get,
                 seen: seen.copied(),
                 newer: *newer,
-            });
+            }));
         }
     }
     Ok(())
@@ -176,11 +176,11 @@ mod tests {
         ];
         assert_eq!(
             check(&h),
-            Err(Violation::Stale {
+            Err(Box::new(Violation::Stale {
                 get: h[2],
                 seen: Some(h[0]),
                 newer: h[1],
-            })
+            }))
         );
     }
 
@@ -189,11 +189,11 @@ mod tests {
         let h = [put(1, 0, Some(10)), get(None, 40, 50)];
         assert_eq!(
             check(&h),
-            Err(Violation::Stale {
+            Err(Box::new(Violation::Stale {
                 get: h[1],
                 seen: None,
                 newer: h[0],
-            })
+            }))
         );
     }
 
@@ -231,7 +231,10 @@ mod tests {
     #[test]
     fn a_value_no_put_wrote_is_wrong() {
         let h = [put(1, 0, Some(10)), get(Some(7), 40, 50)];
-        assert_eq!(check(&h), Err(Violation::NeverWritten { get: h[1] }));
+        assert_eq!(
+            check(&h),
+            Err(Box::new(Violation::NeverWritten { get: h[1] }))
+        );
     }
 
     #[test]
@@ -239,10 +242,10 @@ mod tests {
         let h = [get(Some(1), 0, 10), put(1, 20, Some(30))];
         assert_eq!(
             check(&h),
-            Err(Violation::FromTheFuture {
+            Err(Box::new(Violation::FromTheFuture {
                 get: h[0],
                 put: h[1],
-            })
+            }))
         );
     }
 

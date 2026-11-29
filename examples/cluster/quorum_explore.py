@@ -16,6 +16,13 @@ mistake in the replicas:
 - `stale-vote`: a candidate counts a vote granted in an earlier term.
 - `truncate`: a follower truncates its log to the end of every append, even
   a stale one.
+- `delta-snapshot`: a replica's snapshots keep only the keys changed since
+  its previous one, and a leader sends one to a follower too far behind
+  for its log as if it were the whole state. The follower loses the cold key
+  the writer put once, first; the bug shows when that follower later leads
+  and the reader reads the key. Reaching it takes a chain: a replica cut off
+  long enough to fall behind the leader's log, its catch-up from a
+  snapshot, and its election.
 
 `--build sancov` (the default) runs the build that counts every edge of the
 program in the coverage region, `--build plain` the one with only its probes.
@@ -41,15 +48,15 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
-BUGS = ["none", "lease", "stale-vote", "truncate"]
+BUGS = ["none", "lease", "stale-vote", "truncate", "delta-snapshot"]
 REPLICAS = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
 CLIENT_IP = "10.0.0.10"
-OPS = 40
+OPS = 200
 NETWORK = {"subnet": "10.0.0.0/24", "latency_us": 500, "jitter_us": 300}
 NEMESIS = {
     "tick_ms": 50,
     "partition_prob_ppm": 30_000,
-    "heal_prob_ppm": 300_000,
+    "heal_prob_ppm": 600_000,
     "pause_prob_ppm": 20_000,
     "max_crashed": 1,
     "protect_nodes": ["client"],

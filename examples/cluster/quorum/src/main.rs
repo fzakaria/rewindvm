@@ -7,6 +7,7 @@
 
 mod client;
 mod history;
+mod log;
 mod msg;
 mod rng;
 mod server;
@@ -16,7 +17,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: quorum server --id N --bug none|lease|stale-vote|truncate --peers IP,IP,IP\n       \
+        "usage: quorum server --id N --bug none|lease|stale-vote|truncate|delta-snapshot --peers IP,IP,IP\n       \
          quorum client --ops N --peers IP,IP,IP"
     );
     ExitCode::from(2)

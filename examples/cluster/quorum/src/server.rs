@@ -1,6 +1,9 @@
 //! A replica: Raft's leader election and log replication over UDP, a
-//! key-value map applied from the committed log, and reads a leader serves
-//! from its map while a majority has followed it recently (a lease).
+//! key-value map applied from the committed log, reads a leader serves
+//! from its map while a majority has followed it recently (a lease), and
+//! log compaction: every replica snapshots its state every
+//! [`COMPACT_EVERY`] entries and drops the entries before its second-latest
+//! snapshot, and a leader sends a follower behind that its snapshot instead.
 //!
 //! With `Bug::None` it is meant to be correct under partitions, pauses,
 //! delays, duplicates and reordering (but not crashes: nothing is kept on
@@ -21,6 +24,7 @@ use rewind_sdk::{buggify, probe};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+use crate::log::Log;
 use crate::msg::{Cmd, Entry, Msg, Op, Outcome, PORT};
 use crate::rng::Rng;
 
@@ -32,6 +36,9 @@ const ELECTION_MAX_MS: u64 = 150;
 /// been elected in the meantime.
 const LEASE: Duration = Duration::from_millis(60);
 const BATCH: usize = 16;
+/// Entries between snapshots; a replica keeps one to two times this many
+/// entries in its log.
+const COMPACT_EVERY: u64 = 32;
 
 /// The mistake planted in a replica.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +55,11 @@ pub enum Bug {
     /// even one older than what it already has, losing entries a majority
     /// had acknowledged.
     Truncate,
+    /// A replica keeps, with each snapshot, only the keys that changed
+    /// since its previous one (as an incremental snapshot would), and a
+    /// leader sends that to a follower as if it were the whole state, so a
+    /// follower that catches up from it loses the keys nobody wrote lately.
+    DeltaSnapshot,
 }
 
 impl Bug {
@@ -57,6 +69,7 @@ impl Bug {
             "lease" => Bug::Lease,
             "stale-vote" => Bug::StaleVote,
             "truncate" => Bug::Truncate,
+            "delta-snapshot" => Bug::DeltaSnapshot,
             _ => return None,
         })
     }
@@ -73,6 +86,17 @@ enum Role {
     Follower,
     Candidate,
     Leader,
+}
+
+/// A replica's state as of a log index.
+#[derive(Clone, Debug, Default)]
+struct Snapshot {
+    index: u64,
+    term: u64,
+    kv: BTreeMap<u8, u64>,
+    sessions: HashMap<u32, u64>,
+    /// The keys whose values differ from the snapshot before this one's.
+    changed: BTreeMap<u8, u64>,
 }
 
 /// A client's read, waiting for the leader's lease.
@@ -95,7 +119,13 @@ struct Node {
     voted_for: Option<usize>,
     role: Role,
     leader: Option<usize>,
-    log: Vec<Entry>,
+    log: Log,
+    /// The state at the log's base.
+    base: Snapshot,
+    /// The latest snapshot, past the base: the base when the next is taken.
+    pending: Option<Snapshot>,
+    /// Whether this replica's state came from a leader's snapshot.
+    from_snapshot: bool,
     commit: u64,
     applied: u64,
     kv: BTreeMap<u8, u64>,
@@ -166,7 +196,10 @@ impl Node {
             voted_for: None,
             role: Role::Follower,
             leader: None,
-            log: Vec::new(),
+            log: Log::default(),
+            base: Snapshot::default(),
+            pending: None,
+            from_snapshot: false,
             commit: 0,
             applied: 0,
             kv: BTreeMap::new(),
@@ -192,19 +225,11 @@ impl Node {
     }
 
     fn last_index(&self) -> u64 {
-        self.log.len() as u64
-    }
-
-    fn term_at(&self, index: u64) -> u64 {
-        if index == 0 {
-            0
-        } else {
-            self.log[index as usize - 1].term
-        }
+        self.log.last_index()
     }
 
     fn last_term(&self) -> u64 {
-        self.term_at(self.last_index())
+        self.log.last_term()
     }
 
     fn us(&self, at: Instant) -> u64 {
@@ -347,6 +372,9 @@ impl Node {
 
     fn become_leader(&mut self, now: Instant) {
         probe!("became-leader");
+        if self.from_snapshot {
+            probe!("leader-elected-from-a-snapshot");
+        }
         self.role = Role::Leader;
         self.leader = Some(self.id);
         let n = self.peers.len();
@@ -367,6 +395,15 @@ impl Node {
     fn broadcast(&mut self, now: Instant) {
         for p in 0..self.peers.len() {
             if p != self.id {
+                let behind = self.last_index().saturating_sub(self.matched[p]);
+                if behind > BATCH as u64 {
+                    probe!("follower-more-than-a-batch-behind");
+                }
+                // It needs a snapshot if this leader compacts again before
+                // it catches up.
+                if behind > (self.last_index() - self.log.base()) / 2 {
+                    probe!("follower-behind-half-the-log");
+                }
                 self.send_append(p, now);
             }
         }
@@ -374,18 +411,24 @@ impl Node {
 
     fn send_append(&mut self, to: usize, now: Instant) {
         let prev = self.next[to] - 1;
+        if prev < self.log.base() {
+            self.send_snapshot(to, now);
+            return;
+        }
         let batch = if buggify!("append-one-entry", 0.5) {
             1
         } else {
             BATCH
         };
-        let end = (prev as usize + batch).min(self.log.len());
         let msg = Msg::Append {
             term: self.term,
             leader: self.id,
             prev_index: prev,
-            prev_term: self.term_at(prev),
-            entries: self.log[prev as usize..end].to_vec(),
+            prev_term: self
+                .log
+                .term_at(prev)
+                .expect("prev is at the base or after"),
+            entries: self.log.slice(prev, prev + batch as u64),
             commit: self.commit,
             sent_us: self.us(now),
         };
@@ -395,6 +438,25 @@ impl Node {
             let delay = self.rng.ms(2, 30);
             self.send_later(to, &msg, delay);
         }
+    }
+
+    /// Sends a follower too far behind for the log the state at its base.
+    fn send_snapshot(&mut self, to: usize, now: Instant) {
+        probe!("follower-needs-a-snapshot");
+        let kv = match self.bug {
+            Bug::DeltaSnapshot => &self.base.changed,
+            _ => &self.base.kv,
+        };
+        let msg = Msg::InstallSnapshot {
+            term: self.term,
+            leader: self.id,
+            index: self.base.index,
+            snapshot_term: self.base.term,
+            kv: kv.iter().map(|(k, v)| (*k, *v)).collect(),
+            sessions: self.base.sessions.iter().map(|(c, s)| (*c, *s)).collect(),
+            sent_us: self.us(now),
+        };
+        self.send(to, &msg);
     }
 
     fn on_msg(&mut self, msg: Msg, from: SocketAddr) {
@@ -432,6 +494,27 @@ impl Node {
                 index,
                 sent_us,
             } => self.on_appended(term, from, ok, index, sent_us, now),
+            Msg::InstallSnapshot {
+                term,
+                leader,
+                index,
+                snapshot_term,
+                kv,
+                sessions,
+                sent_us,
+            } => self.on_install_snapshot(
+                term,
+                leader,
+                Snapshot {
+                    index,
+                    term: snapshot_term,
+                    changed: kv.iter().copied().collect(),
+                    kv: kv.into_iter().collect(),
+                    sessions: sessions.into_iter().collect(),
+                },
+                sent_us,
+                now,
+            ),
             Msg::Request { client, seq, op } => self.on_request(from, client, seq, op, now),
             Msg::Reply { .. } => {}
         }
@@ -506,18 +589,10 @@ impl Node {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_append(
-        &mut self,
-        term: u64,
-        leader: usize,
-        prev_index: u64,
-        prev_term: u64,
-        entries: Vec<Entry>,
-        commit: u64,
-        sent_us: u64,
-        now: Instant,
-    ) {
+    /// Takes a message from `leader` in `term`: answers one from an old
+    /// term with this replica's and returns false, or follows the leader
+    /// and returns true.
+    fn accept_leader(&mut self, term: u64, leader: usize, sent_us: u64, now: Instant) -> bool {
         if term < self.term {
             probe!("append-from-old-term");
             let msg = Msg::Appended {
@@ -528,7 +603,7 @@ impl Node {
                 sent_us,
             };
             self.send(leader, &msg);
-            return;
+            return false;
         }
         if self.role == Role::Leader && term == self.term {
             // Two leaders in one term: impossible unless a vote counted
@@ -543,8 +618,47 @@ impl Node {
         }
         self.heard_leader_at = Some(now);
         self.election_at = now + self.rng.ms(ELECTION_MIN_MS, ELECTION_MAX_MS);
+        true
+    }
 
-        if prev_index > self.last_index() || self.term_at(prev_index) != prev_term {
+    #[allow(clippy::too_many_arguments)]
+    fn on_append(
+        &mut self,
+        term: u64,
+        leader: usize,
+        mut prev_index: u64,
+        mut prev_term: u64,
+        mut entries: Vec<Entry>,
+        commit: u64,
+        sent_us: u64,
+        now: Instant,
+    ) {
+        if !self.accept_leader(term, leader, sent_us, now) {
+            return;
+        }
+        let matched = prev_index + entries.len() as u64;
+        if prev_index < self.log.base() {
+            // Entries this replica's snapshot holds are committed, so
+            // agree with the leader's: skip them.
+            let skip = (self.log.base() - prev_index) as usize;
+            if skip >= entries.len() {
+                self.send(
+                    leader,
+                    &Msg::Appended {
+                        term: self.term,
+                        from: self.id,
+                        ok: true,
+                        index: matched,
+                        sent_us,
+                    },
+                );
+                return;
+            }
+            entries.drain(..skip);
+            prev_index = self.log.base();
+            prev_term = self.log.term_at(prev_index).expect("the base is held");
+        }
+        if self.log.term_at(prev_index) != Some(prev_term) {
             probe!("append-mismatch");
             let msg = Msg::Appended {
                 term: self.term,
@@ -556,22 +670,23 @@ impl Node {
             self.send(leader, &msg);
             return;
         }
-        let matched = prev_index + entries.len() as u64;
         match self.bug {
             Bug::Truncate => {
                 if self.last_index() > matched {
                     probe!("log-shortened");
                 }
-                self.log.truncate(prev_index as usize);
-                self.log.extend(entries);
+                self.log.truncate_after(prev_index);
+                for e in entries {
+                    self.log.push(e);
+                }
             }
             _ => {
                 for (i, e) in entries.into_iter().enumerate() {
                     let index = prev_index + 1 + i as u64;
                     if index <= self.last_index() {
-                        if self.term_at(index) != e.term {
+                        if self.log.term_at(index) != Some(e.term) {
                             probe!("log-conflict-truncated");
-                            self.log.truncate(index as usize - 1);
+                            self.log.truncate_after(index - 1);
                             self.log.push(e);
                         }
                     } else {
@@ -588,6 +703,43 @@ impl Node {
             from: self.id,
             ok: true,
             index: matched,
+            sent_us,
+        };
+        self.send(leader, &msg);
+        self.apply(now);
+    }
+
+    /// Installs a leader's snapshot past what this replica has committed.
+    fn on_install_snapshot(
+        &mut self,
+        term: u64,
+        leader: usize,
+        snap: Snapshot,
+        sent_us: u64,
+        now: Instant,
+    ) {
+        if !self.accept_leader(term, leader, sent_us, now) {
+            return;
+        }
+        let index = snap.index;
+        if index > self.commit {
+            probe!("snapshot-installed");
+            if self.log.reset_to_snapshot(index, snap.term) {
+                probe!("snapshot-kept-the-log-after-it");
+            }
+            self.kv = snap.kv.clone();
+            self.sessions = snap.sessions.clone();
+            self.commit = index;
+            self.applied = index;
+            self.base = snap;
+            self.pending = None;
+            self.from_snapshot = true;
+        }
+        let msg = Msg::Appended {
+            term: self.term,
+            from: self.id,
+            ok: true,
+            index,
             sent_us,
         };
         self.send(leader, &msg);
@@ -661,7 +813,7 @@ impl Node {
 
     fn advance_commit(&mut self, now: Instant) {
         for index in (self.commit + 1..=self.last_index()).rev() {
-            if self.term_at(index) != self.term {
+            if self.log.term_at(index) != Some(self.term) {
                 break;
             }
             let replicas = self.matched.iter().filter(|m| **m >= index).count();
@@ -678,7 +830,7 @@ impl Node {
         let upto = self.commit.min(self.last_index());
         while self.applied < upto {
             self.applied += 1;
-            let entry = self.log[self.applied as usize - 1].clone();
+            let entry = self.log.entry(self.applied).clone();
             let mut applied_put = None;
             if let Cmd::Put {
                 client,
@@ -703,9 +855,50 @@ impl Node {
                 };
                 self.reply(to, client, seq, outcome);
             }
+            if self.applied.is_multiple_of(COMPACT_EVERY) {
+                self.snapshot();
+            }
         }
         if self.role == Role::Leader {
             self.serve_reads(now);
+        }
+    }
+
+    /// Snapshots the state as of the entry just applied; the snapshot
+    /// before it becomes the log's base, and the entries up to it go.
+    fn snapshot(&mut self) {
+        let before = &self.pending.as_ref().unwrap_or(&self.base).kv;
+        let changed = self
+            .kv
+            .iter()
+            .filter(|(k, v)| before.get(k) != Some(v))
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let snap = Snapshot {
+            index: self.applied,
+            term: self
+                .log
+                .term_at(self.applied)
+                .expect("the applied entry is held"),
+            kv: self.kv.clone(),
+            sessions: self.sessions.clone(),
+            changed,
+        };
+        // A log a planted truncation cut short may no longer hold the older
+        // snapshot's entry; it then stays uncompacted.
+        if let Some(older) = self
+            .pending
+            .replace(snap)
+            .filter(|older| older.index <= self.log.last_index())
+        {
+            self.log.compact_to(older.index);
+            self.base = older;
+            probe!("log-compacted");
+            if self.role == Role::Leader
+                && (0..self.peers.len()).any(|p| p != self.id && self.matched[p] < self.log.base())
+            {
+                probe!("compacted-past-a-follower");
+            }
         }
     }
 

@@ -13,7 +13,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::history::{self, Kind, Record};
-use crate::msg::{KEYS, Msg, Op, Outcome};
+use crate::msg::{COLD_KEY, HOT_KEYS, KEYS, Msg, Op, Outcome};
 use crate::rng::Rng;
 
 const TIMEOUT: Duration = Duration::from_millis(75);
@@ -99,22 +99,30 @@ impl Worker<'_> {
     }
 
     async fn work(&mut self, ops: usize) {
-        for _ in 0..ops {
+        for n in 0..ops {
             if self.start.elapsed() > WORKLOAD_LIMIT {
                 probe!("workload-out-of-time");
                 break;
             }
-            let key = self.rng.below(0, u64::from(KEYS)) as u8;
             // Worker 0 mostly writes and worker 1 mostly reads, as a
-            // writer and a reader of one store would.
+            // writer and a reader of one store would. The writer puts the
+            // cold key once, first, and the hot keys after; both read any.
             let put_ppm = if self.id == 0 { 800_000 } else { 200_000 };
-            let op = if self.rng.u64() % 1_000_000 < put_ppm {
+            let value = u64::from(self.id + 1) * 1_000_000 + self.seq + 1;
+            let op = if self.id == 0 && n == 0 {
                 Op::Put {
-                    key,
-                    value: u64::from(self.id + 1) * 1_000_000 + self.seq + 1,
+                    key: COLD_KEY,
+                    value,
+                }
+            } else if self.rng.u64() % 1_000_000 < put_ppm {
+                Op::Put {
+                    key: self.rng.below(0, u64::from(HOT_KEYS)) as u8,
+                    value,
                 }
             } else {
-                Op::Get { key }
+                Op::Get {
+                    key: self.rng.below(0, u64::from(KEYS)) as u8,
+                }
             };
             self.call(op, ATTEMPTS).await;
             let think = if buggify!("client-think") {
@@ -213,10 +221,10 @@ impl Worker<'_> {
                 seq: s,
                 outcome,
             }) = Msg::decode(&buf[..n])
+                && client == self.id
+                && s == seq
             {
-                if client == self.id && s == seq {
-                    return Some(outcome);
-                }
+                return Some(outcome);
             }
         }
     }
