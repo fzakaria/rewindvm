@@ -1681,6 +1681,144 @@ Three earlier designs did not work, and why is worth keeping.
   nearly every step turns out to be needed. The window's last step already
   gives two runs that differ by one perturbation, at no cost.
 
+### Coverage
+
+A cluster search needs to know when a run did something no run did before,
+and the SDK's lines cannot tell it cheaply: every line is an exit, and an
+exit is a step, so counting a hot path's hits would add steps and move every
+perturbation after them. Hashing the machine's memory, the first signal
+`rewind cluster explore` tried, told too much: two runs that differ in a
+clock, a counter or an allocator's address hash differently, so nearly every
+state was new and deduplicating by it pruned nothing.
+
+So every cluster node has a coverage region: 128 KiB at the top of its RAM,
+below the framebuffer when there is one, which the monitor keeps out of the
+kernel's memory map (an e820 reserved range on x86-64, a gap in the device
+tree's `/memory` on arm64) and names in the shared page. The guest kernel
+makes it `/dev/rewind-cov`, which every process maps shared. It holds a
+header, a table of 1024 named sites, a heap of their names, and AFL's 64 KiB
+map of saturating byte counters (`crates/rewind-vmm/src/coverage.rs`). A
+store into it is a store: no exit, no step. The region is RAM like the rest,
+so a keyframe, a checkpoint, a rewind and a fork carry it with no code of
+their own, and two runs of one input leave the same bytes in it; the monitor
+reads it in place, between steps, without asking the guest.
+
+- **Probes.** `probe(name)` adds one to the site's hit count and to the map's
+  counter its slot names: the top 16 bits of the name's FNV-1a hash, mixed
+  through murmur3's finalizer first, since FNV-1a's own top bits barely
+  depend on a name's last byte and `streak-1` to `streak-9` shared three
+  slots before the mix. 100,000 probes in a
+  loop take exactly the steps one probe does. The one exit probing costs a
+  process is the file event of opening `/dev/rewind-cov`, once.
+- **BUGGIFY.** The monitor writes BUGGIFY's switch, seed and chances into the
+  header at boot, at every branch and when a fault turns it on or off. A
+  call draws the site's activation from the seed and the name's hash the
+  first time, and each fire from the seed, the hash and the call's number,
+  in the guest. Before, each call was an HTTP request to the switch's
+  control endpoint, dozens of exits. The monitor can also force a drawn
+  site on or off by writing its entry, which a search uses as a mutation.
+- **Edges.** A program built with clang's or rustc's inline 8-bit sanitizer
+  counters counts every edge in the same map: `sdk/c/rewind-cov.c` maps the
+  map's pages over the binary's counter section at start-up, shared and
+  fixed, so the compiler's increments land in the region, as AFL's shared
+  map. The section must not share its pages with other data, which
+  `sdk/c/rewind-cov.ld` arranges; without it the shim maps only whole pages
+  and the header says how many counters it could not.
+
+A crash takes a node's RAM and its region with it, so the cluster keeps the
+coverage the node's earlier boots counted, adds it to the next boot's, and
+checkpoints and keyframes carry it.
+
+`rewind cluster explore` buckets each node's counters as AFL does (1, 2, 3,
+4 to 7, 8 to 15, 16 to 31, 32 to 127, 128 or more) into (node, slot, bucket)
+features, and keeps one virgin map of the features every run of every
+worker has set. Each worker process boots the cluster once, takes an
+in-memory checkpoint at the warm root, and runs a lineage at a time: back to
+the root, then for each step run to its virtual time and branch there in
+place, with a new seed and schedule, BUGGIFY or the nemesis on or off, and
+BUGGIFY sites forced. A lineage is a run's whole reproduction, and running
+one takes no checkpoint but the root's. It reads the coverage every 20
+virtual milliseconds as it runs, to learn when each feature first appeared.
+
+The flat mode branches the root with a new seed each run. The guided mode
+starts the same way, keeps every run that set a feature no run had as a
+corpus entry, and after the first wave forks an entry for each run: at a
+virtual time along it after its own fork, half the time before where it
+first found something new, with a fresh seed and schedule and, one time in
+four each, BUGGIFY or the nemesis flipped or one site it drew forced the
+other way. An entry is picked by the rarity of the features it found, the
+sum over them of one over how many runs set each, divided by one more than
+the times it was picked. A run that fails stops the search, and its lineage
+is in the report. The report also has coverage over time and, for each
+entry, the probes and edges it was the first to reach. The C and Rust SDKs
+also keep every site's kind and name in the binary's `rewind_sites`
+section, and `--sites-from BINARY` reads it, so the report names the probes
+a program has that no run reached.
+
+The multiverse mode this replaced expanded the root level by level at fixed
+virtual-time depths and kept the states whose memory and step hashed
+differently. Materializing a frontier node also took an in-memory
+checkpoint per level that nothing freed, so a long search's memory grew with
+every node it materialized.
+
+`examples/cluster/probe_maze.py` is a bug behind a chain of races: two
+replicas answer each of a client's 40 rounds after delays their kernels'
+RNG draws, and the client fails if the second answers first 12 rounds
+running, which one run in about 270 does. The client probes each streak
+length it reaches. `tools/explore_bench.py` ran each mode for at most 300
+seconds with 4 workers on the 7840U laptop, in an 8-vCPU hotbed workspace
+VM, from a root 5 ms in, until the first failure, the multiverse mode as of
+82d908c with levels at 50, 100 and 200 ms:
+
+| Seed | Guided          | Multiverse       | Flat                     |
+| ---- | --------------- | ---------------- | ------------------------ |
+| 1    | 19.2 s, 75 runs | 57.4 s, 368 runs | 143.5 s, 560 runs        |
+| 2    | 14.9 s, 58 runs | 105.6 s, 759 runs | none in 300 s, 1181 runs |
+| 3    | 35.3 s, 136 runs | 22.7 s, 90 runs  | 56.7 s, 223 runs         |
+
+Each cell is the time to the first failure and the runs the search had made
+when it stopped, the few under way on other workers included. The modes'
+budgets start at their first run; the multiverse mode's, which has none of
+its own, at its process's start, boot included, a few seconds sooner.
+
+The guided search found the bug first on two seeds of three and in the
+fewest runs on two, through lineages of three to five steps that
+forked the runs with the longest streaks. Before probes were mixed into
+their slots (see above), every streak length but a few shared a slot, and
+the guided search did no better than the flat one: the signal is only as
+good as the probes are apart. The multiverse mode ran 4 to 7 runs a second
+against guided's 3.8 and flat's 3.9, since its leaves rewind to a frontier's
+in-memory checkpoint where a lineage replays from the root, and it read no
+coverage; on seed 3 its tree happened to fork the right run early.
+
+`examples/cluster/foundationdb_explore.py` runs unmodified FoundationDB
+8.0.1, three fdbservers and a read-your-writes client with probes and 4
+BUGGIFY sites, under the nemesis, from a root after the database is
+configured, 3.1 s in. With 3 workers for 900 seconds on a 12-CPU cloud host,
+in an 8-vCPU workspace VM:
+
+| Mode       | Runs                  | Runs a second | Features | Slots |
+| ---------- | --------------------- | ------------- | -------- | ----- |
+| Guided     | 242                   | 0.27          | 38       | 17    |
+| Flat       | 500                   | 0.55          | 45       | 19    |
+| Multiverse | stopped at its 1st level | n/a        | n/a      | n/a   |
+
+No run lost an acknowledged write. Here the flat sweep reached more in the
+same time. FoundationDB's new behaviour comes in runs that sit out the
+client's timeouts while a partition or a crash lasts, which take several
+times as long as the rest, and a guided child replays its parent's run to
+its fork from the root, so a fork of a slow run costs about what the run
+did. Weighing entries by their runs' time, as AFL favours its fastest,
+raised guided from 108 runs and 31 features to the row above; reading no
+coverage until a run's end made 159 runs and 40 features, so sampling is
+not the cost. Keeping a lineage's checkpoints, so a fork resumes where its
+parent passed instead of from the root, is what would close it; it needs
+the in-memory checkpoints a worker takes to be freed, which they are not
+yet. Five runs, in the flat sweep and the guided one, stopped on
+`cluster scheduler made no progress`, which the search reports as errors
+with their lineages and goes on past; the multiverse mode of 82d908c stops
+the whole search on the first, which it reached before its first level.
+
 ## Where the time went
 
 `rewind time` and the app's Time tab read where a run's time went from its
