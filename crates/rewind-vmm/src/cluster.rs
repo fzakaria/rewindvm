@@ -869,7 +869,7 @@ enum WorkerResp {
     ResultBool(Result<bool>),
     #[cfg(not(target_os = "macos"))]
     Machine(Option<Box<(Machine, Vec<Option<DiskCheckpoint>>)>>),
-    Crashed(u64),
+    Crashed(Result<u64>),
 }
 
 /// Dedicated OS thread owning one cluster node's [`Machine`] for its entire
@@ -1389,25 +1389,29 @@ fn worker_loop(
                 WorkerResp::Machine(taken)
             }
             WorkerReq::Crash => {
-                if let Ok(mut g) = shared_intr.lock() {
-                    *g = None;
-                }
-                if let Some(d) = &disk
-                    && let Ok(mut g) = d.lock()
-                {
-                    g.on_power_loss();
-                }
-                let steps = match machine.take() {
-                    Some(m) => {
-                        let s = m.step();
-                        if m.has_checkpoints() && parked_machine.is_none() {
-                            parked_machine = Some(m);
-                        }
-                        s
+                let res = (|| -> Result<u64> {
+                    if let Some(d) = &disk {
+                        let mut g = d
+                            .lock()
+                            .map_err(|_| anyhow!("virtual disk lock poisoned during crash"))?;
+                        g.on_power_loss()?;
                     }
-                    None => 0,
-                };
-                WorkerResp::Crashed(steps)
+                    if let Ok(mut g) = shared_intr.lock() {
+                        *g = None;
+                    }
+                    let steps = match machine.take() {
+                        Some(m) => {
+                            let s = m.step();
+                            if m.has_checkpoints() && parked_machine.is_none() {
+                                parked_machine = Some(m);
+                            }
+                            s
+                        }
+                        None => 0,
+                    };
+                    Ok(steps)
+                })();
+                WorkerResp::Crashed(res)
             }
             WorkerReq::DropMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
@@ -1555,7 +1559,7 @@ mod proc_worker {
         Unit,
         ResultUnit(std::result::Result<(), String>),
         ResultBool(std::result::Result<bool, String>),
-        Crashed(u64),
+        Crashed(std::result::Result<u64, String>),
     }
 
     const FRAME_MAGIC: [u8; 4] = *b"RWW1";
@@ -1693,7 +1697,9 @@ mod proc_worker {
                                     WireResp::ResultBool(r) => {
                                         WorkerResp::ResultBool(r.map_err(|e| anyhow!(e)))
                                     }
-                                    WireResp::Crashed(s) => WorkerResp::Crashed(s),
+                                    WireResp::Crashed(r) => {
+                                        WorkerResp::Crashed(r.map_err(|e| anyhow!(e)))
+                                    }
                                 };
                                 if resp_tx.send(resp).is_err() {
                                     break;
@@ -2305,25 +2311,29 @@ mod proc_worker {
                 }
                 WireReq::RamHash => WireResp::RamHash(machine.as_ref().map(Machine::ram_hash)),
                 WireReq::Crash => {
-                    if let Ok(mut g) = shared_intr.lock() {
-                        *g = None;
-                    }
-                    if let Some(d) = &disk
-                        && let Ok(mut g) = d.lock()
-                    {
-                        g.on_power_loss();
-                    }
-                    let steps = match machine.take() {
-                        Some(m) => {
-                            let s = m.step();
-                            if m.has_checkpoints() && parked_machine.is_none() {
-                                parked_machine = Some(m);
-                            }
-                            s
+                    let res = (|| -> Result<u64> {
+                        if let Some(d) = &disk {
+                            let mut g = d
+                                .lock()
+                                .map_err(|_| anyhow!("virtual disk lock poisoned during crash"))?;
+                            g.on_power_loss()?;
                         }
-                        None => 0,
-                    };
-                    WireResp::Crashed(steps)
+                        if let Ok(mut g) = shared_intr.lock() {
+                            *g = None;
+                        }
+                        let steps = match machine.take() {
+                            Some(m) => {
+                                let s = m.step();
+                                if m.has_checkpoints() && parked_machine.is_none() {
+                                    parked_machine = Some(m);
+                                }
+                                s
+                            }
+                            None => 0,
+                        };
+                        Ok(steps)
+                    })();
+                    WireResp::Crashed(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::DropMachine => {
                     if let Ok(mut g) = shared_intr.lock() {
@@ -2371,10 +2381,10 @@ mod proc_worker {
         #[test]
         fn write_and_read_frame_roundtrip() {
             let mut buf = Vec::new();
-            write_frame(&mut buf, &WireResp::Crashed(42)).unwrap();
+            write_frame(&mut buf, &WireResp::Crashed(Ok(42))).unwrap();
             let mut slice = buf.as_slice();
             match read_frame::<_, WireResp>(&mut slice).unwrap() {
-                Some(WireResp::Crashed(42)) => {}
+                Some(WireResp::Crashed(Ok(42))) => {}
                 _ => panic!("unexpected frame variant"),
             }
         }
@@ -2817,10 +2827,11 @@ impl LiveNode {
     fn crash(&mut self) -> Result<()> {
         let steps = match &mut self.backend {
             NodeBackend::Local(opt) => {
-                if let Some(d) = &self.disk
-                    && let Ok(mut g) = d.lock()
-                {
-                    g.on_power_loss();
+                if let Some(d) = &self.disk {
+                    let mut g = d
+                        .lock()
+                        .map_err(|_| anyhow!("virtual disk lock poisoned on {}", self.cfg.name))?;
+                    g.on_power_loss()?;
                 }
                 match opt.take() {
                     Some(m) => {
@@ -2836,7 +2847,7 @@ impl LiveNode {
             NodeBackend::Worker(w) => {
                 w.send(WorkerReq::Crash)?;
                 match w.recv()? {
-                    WorkerResp::Crashed(s) => s,
+                    WorkerResp::Crashed(res) => res?,
                     _ => bail!("unexpected response to Crash from node {}", self.cfg.name),
                 }
             }

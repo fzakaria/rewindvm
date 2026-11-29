@@ -23,13 +23,13 @@
 //!   via [`crate::snapshot::Pages`] (streamed in 1 MiB batches) instead of
 //!   embedding raw disk bytes inline.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -682,6 +682,89 @@ impl FreeSlotBitmap {
         Some(slot)
     }
 
+    fn remove(&mut self, slot_bytes: u64) -> bool {
+        let idx = (slot_bytes / BLOCK_SIZE as u64) as usize;
+        let l1_idx = idx / FREE_LEAF_BITS;
+        let bit = idx % FREE_LEAF_BITS;
+        let Some(Some(leaf_arc)) = self.l1.get_mut(l1_idx) else {
+            return false;
+        };
+        let mask = 1u64 << (bit % 64);
+        if (leaf_arc[bit / 64] & mask) == 0 {
+            return false;
+        }
+        let leaf = Arc::make_mut(leaf_arc);
+        leaf[bit / 64] &= !mask;
+        if leaf.iter().all(|&w| w == 0) {
+            self.l1[l1_idx] = None;
+            while self.l1.last().is_some_and(Option::is_none) {
+                self.l1.pop();
+            }
+        }
+        true
+    }
+
+    /// Returns the 64-bit mask of slots in `(l1_idx, word_idx)` that are NOT
+    /// referenced by a checkpoint pinned at `limit_bytes` with `self` as its
+    /// free bitmap (i.e., either already free in the checkpoint OR `>= limit_bytes`).
+    #[inline]
+    fn word_or_ones_above(&self, l1_idx: usize, word_idx: usize, limit_bytes: u64) -> u64 {
+        let first_slot_idx = l1_idx * FREE_LEAF_BITS + word_idx * 64;
+        let limit_idx = (limit_bytes / BLOCK_SIZE as u64) as usize;
+        if first_slot_idx >= limit_idx {
+            return u64::MAX;
+        }
+        let mut free_bits = self
+            .l1
+            .get(l1_idx)
+            .and_then(Option::as_ref)
+            .map_or(0, |leaf| leaf[word_idx]);
+        let rem = limit_idx - first_slot_idx;
+        if rem < 64 {
+            free_bits |= !((1u64 << rem) - 1);
+        }
+        free_bits
+    }
+
+    /// Finds any free slot in `self` that is unreferenced by every live
+    /// checkpoint in `pins` (either `>= pin.len` or already free in `pin.free`),
+    /// using word-parallel bitwise ANDs (#1214).
+    fn find_reusable_with_pins(&self, pins: &HashMap<u64, (u64, FreeSlotBitmap)>) -> Option<u64> {
+        for (l1_idx, opt) in self.l1.iter().enumerate() {
+            let Some(leaf) = opt.as_ref() else {
+                continue;
+            };
+            for (word_idx, &word) in leaf.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                let mut avail = word;
+                for (pin_len, pin_free) in pins.values() {
+                    avail &= pin_free.word_or_ones_above(l1_idx, word_idx, *pin_len);
+                    if avail == 0 {
+                        break;
+                    }
+                }
+                if avail != 0 {
+                    let bit = avail.trailing_zeros() as usize;
+                    let idx = l1_idx * FREE_LEAF_BITS + word_idx * 64 + bit;
+                    return Some((idx as u64) * BLOCK_SIZE as u64);
+                }
+            }
+        }
+        None
+    }
+
+    fn pop_reusable_with_pins(
+        &mut self,
+        pins: &HashMap<u64, (u64, FreeSlotBitmap)>,
+    ) -> Option<u64> {
+        let slot = self.find_reusable_with_pins(pins)?;
+        let removed = self.remove(slot);
+        debug_assert!(removed);
+        Some(slot)
+    }
+
     fn truncate_at(&mut self, max_len_bytes: u64) {
         let limit_idx = (max_len_bytes / BLOCK_SIZE as u64) as usize;
         let keep_l1 = limit_idx.div_ceil(FREE_LEAF_BITS);
@@ -746,19 +829,21 @@ impl FreeSlotBitmap {
 struct BackingFile {
     owner_id: u64,
     file: File,
-    pins: Mutex<BTreeMap<u64, usize>>,
+    pins: Mutex<HashMap<u64, (u64, FreeSlotBitmap)>>,
+    next_pin_id: AtomicU64,
+    pin_count: AtomicUsize,
     max_pin: AtomicU64,
 }
 
 #[derive(Debug)]
 struct PinGuard {
     backing: Arc<BackingFile>,
-    len: u64,
+    id: u64,
 }
 
 impl Drop for PinGuard {
     fn drop(&mut self) {
-        self.backing.release_pin(self.len);
+        self.backing.release_pin(self.id);
     }
 }
 
@@ -768,40 +853,44 @@ impl BackingFile {
         Ok(Arc::new(Self {
             owner_id,
             file,
-            pins: Mutex::new(BTreeMap::new()),
+            pins: Mutex::new(HashMap::new()),
+            next_pin_id: AtomicU64::new(1),
+            pin_count: AtomicUsize::new(0),
             max_pin: AtomicU64::new(0),
         }))
     }
 
-    fn add_pin(self: &Arc<Self>, len: u64) -> Arc<PinGuard> {
+    fn add_pin(self: &Arc<Self>, len: u64, free_bitmap: FreeSlotBitmap) -> Arc<PinGuard> {
+        let id = self.next_pin_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut pins) = self.pins.lock() {
-            *pins.entry(len).or_insert(0) += 1;
-            let max = pins.keys().next_back().copied().unwrap_or(0);
+            pins.insert(id, (len, free_bitmap));
+            let max = pins.values().map(|(l, _)| *l).max().unwrap_or(0);
             self.max_pin.store(max, Ordering::Release);
+            self.pin_count.store(pins.len(), Ordering::Release);
         }
         Arc::new(PinGuard {
             backing: Arc::clone(self),
-            len,
+            id,
         })
     }
 
-    fn release_pin(&self, len: u64) {
+    fn release_pin(&self, id: u64) {
         if let Ok(mut pins) = self.pins.lock() {
-            if let Some(cnt) = pins.get_mut(&len) {
-                if *cnt <= 1 {
-                    pins.remove(&len);
-                } else {
-                    *cnt -= 1;
-                }
-            }
-            let max = pins.keys().next_back().copied().unwrap_or(0);
+            pins.remove(&id);
+            let max = pins.values().map(|(l, _)| *l).max().unwrap_or(0);
             self.max_pin.store(max, Ordering::Release);
+            self.pin_count.store(pins.len(), Ordering::Release);
         }
     }
 
     #[inline]
     fn max_live_pin(&self) -> u64 {
         self.max_pin.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn has_live_pins(&self) -> bool {
+        self.pin_count.load(Ordering::Acquire) > 0
     }
 }
 
@@ -1152,11 +1241,57 @@ impl VirtualDisk {
         self.base.as_ref().map(|b| b.hash)
     }
 
+    fn has_reusable_slot(&self) -> bool {
+        if self.free_bitmap.l1.is_empty() {
+            return false;
+        }
+        let pinned = self.backing.max_live_pin();
+        if self.free_bitmap.has_reusable(pinned) {
+            return true;
+        }
+        if !self.backing.has_live_pins() {
+            return false;
+        }
+        self.backing
+            .pins
+            .lock()
+            .ok()
+            .is_some_and(|pins| self.free_bitmap.find_reusable_with_pins(&pins).is_some())
+    }
+
+    /// Shrinks `self.log_len` and physically truncates the backing file over
+    /// any contiguous free tail above `max_live_pin()` so rolling checkpoints
+    /// never pin already-free tail space (#1214).
+    fn reclaim_free_tail(&mut self) {
+        let min_len = self.backing.max_live_pin();
+        let orig_len = self.log_len;
+        while self.log_len > min_len {
+            let last_slot = self.log_len - BLOCK_SIZE as u64;
+            if self.free_bitmap.remove(last_slot) {
+                self.log_len = last_slot;
+            } else {
+                break;
+            }
+        }
+        if self.log_len < orig_len {
+            let _ = self.backing.file.set_len(self.log_len);
+        }
+    }
+
     #[inline]
     fn alloc_slot(&mut self) -> u64 {
         let pinned = self.backing.max_live_pin();
         if let Some(slot) = self.free_bitmap.pop_ge(pinned) {
             debug_assert!(slot >= pinned);
+            return slot;
+        }
+        // Also reuse slots `< pinned` that were ALREADY free in every live
+        // checkpoint so rolling checkpoints never grow host disk (#1214).
+        if !self.free_bitmap.l1.is_empty()
+            && self.backing.has_live_pins()
+            && let Ok(pins) = self.backing.pins.lock()
+            && let Some(slot) = self.free_bitmap.pop_reusable_with_pins(&pins)
+        {
             return slot;
         }
         let slot = self.log_len;
@@ -1320,29 +1455,6 @@ impl VirtualDisk {
                 self.read_committed_sectors(blk_idx, sub, take, out)
             }
         }
-    }
-
-    /// Commits `data` to durable storage for `blk_idx` via pure copy-on-write:
-    /// always writes to a fresh unused slot before swapping the committed entry
-    /// and recycling the previous slot, so a short or failed host write never
-    /// tears previously acknowledged data.
-    fn commit_block_bytes(&mut self, blk_idx: u64, data: &[u8; BLOCK_SIZE]) -> Result<()> {
-        if is_all_zero(data) {
-            let entry = if self.base.is_some() {
-                BlockEntry::ExplicitZero
-            } else {
-                BlockEntry::Unmapped
-            };
-            if let BlockEntry::Slot(old) = self.committed.set(blk_idx, entry) {
-                self.recycle_slot(old);
-            }
-            return Ok(());
-        }
-        let slot = self.write_new_slot(data)?;
-        if let BlockEntry::Slot(old) = self.committed.set(blk_idx, BlockEntry::Slot(slot)) {
-            self.recycle_slot(old);
-        }
-        Ok(())
     }
 
     /// Reads `out.len()` bytes starting at 512-byte `sector`. `out.len()` must
@@ -1552,7 +1664,7 @@ impl VirtualDisk {
         // stage every contiguous non-zero run past `self.log_len` in coalesced
         // `pwrite` syscalls, and only advance `self.log_len` + publish mappings
         // once all runs succeed.
-        if !self.free_bitmap.has_reusable(self.backing.max_live_pin()) {
+        if !self.has_reusable_slot() {
             let mut staged: Vec<(u64, Option<u64>)> = Vec::with_capacity(num_blocks);
             let mut next_log_len = self.log_len;
             let mut i = 0usize;
@@ -1969,16 +2081,18 @@ impl VirtualDisk {
     ///   deterministically tears or out-of-order commits a subset of volatile
     ///   sectors before discarding the rest.
     ///
-    /// Returns the number of volatile sectors dropped without persisting.
-    pub fn on_power_loss(&mut self) -> u64 {
+    /// Returns the number of volatile sectors dropped without persisting, or an
+    /// error if host backing storage fails while staging torn/partial-flush
+    /// crash persistence (preserving pre-crash state untouched for retry, #1215).
+    pub fn on_power_loss(&mut self) -> Result<u64> {
         let torn_ppm = self.faults.torn_write_on_crash_ppm.min(1_000_000);
         let partial_ppm = self.faults.partial_flush_on_crash_ppm.min(1_000_000);
-        let dirty = Arc::try_unwrap(std::mem::take(&mut self.dirty))
-            .unwrap_or_else(|a| (*a).clone());
         let total_dirty = self.dirty_sector_count;
-        self.dirty_sector_count = 0;
 
         if torn_ppm == 0 && partial_ppm == 0 {
+            let dirty = Arc::try_unwrap(std::mem::take(&mut self.dirty))
+                .unwrap_or_else(|a| (*a).clone());
+            self.dirty_sector_count = 0;
             for (_, db) in dirty {
                 if let Some(slot) = db.slot() {
                     self.recycle_slot(slot);
@@ -1986,50 +2100,62 @@ impl VirtualDisk {
             }
             self.stats.dirty_dropped_on_crash += total_dirty;
             self.stats.power_losses += 1;
-            return total_dirty;
+            return Ok(total_dirty);
         }
 
+        // Stage all host backing reads and replacement slot writes BEFORE
+        // mutating `committed`, `dirty`, `stats`, or `rng_state` so a host
+        // storage error (`EFBIG`/`ENOSPC`/`EIO`) never silently turns a
+        // deterministic persisted sector into a dropped sector (#1215).
+        let dirty_entries: Vec<(u64, DirtyBlock)> =
+            self.dirty.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut next_rng = self.rng_state;
+        let mut staged_commits: Vec<(u64, BlockEntry)> = Vec::new();
+        let mut allocated_slots: Vec<u64> = Vec::new();
+        let mut total_torn = 0u64;
+        let mut total_partial = 0u64;
         let mut dropped = 0u64;
-        for (blk_idx, db) in dirty {
-            let mask = match db {
-                DirtyBlock::Full { .. } | DirtyBlock::FullZero => 0xFF,
-                DirtyBlock::Partial { mask, .. } => mask,
-            };
-            let mut actions: [(u8, usize); 8] = [(0, 0); 8]; // 0=drop, 1=partial, 2=torn(split)
-            let mut blk_torn = 0u64;
-            let mut blk_partial = 0u64;
-            let mut blk_dropped = 0u64;
-            for (sub, action) in actions.iter_mut().enumerate() {
-                if (mask & (1u8 << sub)) == 0 {
-                    continue;
-                }
-                let roll_torn = if torn_ppm > 0 {
-                    (splitmix64_next(&mut self.rng_state) % 1_000_000) as u32
-                } else {
-                    u32::MAX
-                };
-                if roll_torn < torn_ppm {
-                    let split =
-                        1 + (splitmix64_next(&mut self.rng_state) as usize % (SECTOR_SIZE - 1));
-                    *action = (2, split);
-                    blk_torn += 1;
-                    continue;
-                }
-                let roll_partial = if partial_ppm > 0 {
-                    (splitmix64_next(&mut self.rng_state) % 1_000_000) as u32
-                } else {
-                    u32::MAX
-                };
-                if roll_partial < partial_ppm {
-                    *action = (1, 0);
-                    blk_partial += 1;
-                } else {
-                    blk_dropped += 1;
-                }
-            }
 
-            if blk_torn > 0 || blk_partial > 0 {
-                let persisted = (|| -> Result<()> {
+        let stage_res: Result<()> = (|| {
+            for &(blk_idx, db) in &dirty_entries {
+                let mask = match db {
+                    DirtyBlock::Full { .. } | DirtyBlock::FullZero => 0xFF,
+                    DirtyBlock::Partial { mask, .. } => mask,
+                };
+                let mut actions: [(u8, usize); 8] = [(0, 0); 8]; // 0=drop, 1=partial, 2=torn(split)
+                let mut blk_torn = 0u64;
+                let mut blk_partial = 0u64;
+                let mut blk_dropped = 0u64;
+                for (sub, action) in actions.iter_mut().enumerate() {
+                    if (mask & (1u8 << sub)) == 0 {
+                        continue;
+                    }
+                    let roll_torn = if torn_ppm > 0 {
+                        (splitmix64_next(&mut next_rng) % 1_000_000) as u32
+                    } else {
+                        u32::MAX
+                    };
+                    if roll_torn < torn_ppm {
+                        let split =
+                            1 + (splitmix64_next(&mut next_rng) as usize % (SECTOR_SIZE - 1));
+                        *action = (2, split);
+                        blk_torn += 1;
+                        continue;
+                    }
+                    let roll_partial = if partial_ppm > 0 {
+                        (splitmix64_next(&mut next_rng) % 1_000_000) as u32
+                    } else {
+                        u32::MAX
+                    };
+                    if roll_partial < partial_ppm {
+                        *action = (1, 0);
+                        blk_partial += 1;
+                    } else {
+                        blk_dropped += 1;
+                    }
+                }
+
+                if blk_torn > 0 || blk_partial > 0 {
                     let mut cblk = [0u8; BLOCK_SIZE];
                     let mut dblk = [0u8; BLOCK_SIZE];
                     match db {
@@ -2048,26 +2174,56 @@ impl VirtualDisk {
                             _ => {}
                         }
                     }
-                    self.commit_block_bytes(blk_idx, &cblk)
-                })();
-                if persisted.is_ok() {
-                    self.stats.torn_sectors_on_crash += blk_torn;
-                    self.stats.partial_flushed_on_crash += blk_partial;
+                    let entry = if is_all_zero(&cblk) {
+                        if self.base.is_some() {
+                            BlockEntry::ExplicitZero
+                        } else {
+                            BlockEntry::Unmapped
+                        }
+                    } else {
+                        let slot = self.write_new_slot(&cblk)?;
+                        allocated_slots.push(slot);
+                        BlockEntry::Slot(slot)
+                    };
+                    staged_commits.push((blk_idx, entry));
+                    total_torn += blk_torn;
+                    total_partial += blk_partial;
                     dropped += blk_dropped;
                 } else {
-                    dropped += blk_torn + blk_partial + blk_dropped;
+                    dropped += blk_dropped;
                 }
-            } else {
-                dropped += blk_dropped;
             }
+            Ok(())
+        })();
 
+        if let Err(e) = stage_res {
+            for slot in allocated_slots.into_iter().rev() {
+                self.release_unused_slot(slot);
+            }
+            self.truncate_backing_tail();
+            return Err(e);
+        }
+
+        // All host I/O succeeded; commit atomically.
+        for (blk_idx, entry) in staged_commits {
+            if let BlockEntry::Slot(old) = self.committed.set(blk_idx, entry) {
+                self.recycle_slot(old);
+            }
+        }
+        let dirty = Arc::try_unwrap(std::mem::take(&mut self.dirty))
+            .unwrap_or_else(|a| (*a).clone());
+        self.dirty_sector_count = 0;
+        for (_, db) in dirty {
             if let Some(slot) = db.slot() {
                 self.recycle_slot(slot);
             }
         }
+        self.rng_state = next_rng;
+        self.stats.torn_sectors_on_crash += total_torn;
+        self.stats.partial_flushed_on_crash += total_partial;
         self.stats.dirty_dropped_on_crash += dropped;
         self.stats.power_losses += 1;
-        dropped
+        Ok(dropped)
     }
 
     /// Injects byte-level corruption directly into durable storage at `offset`,
@@ -2216,7 +2372,8 @@ impl VirtualDisk {
     /// the backing-file generation via [`Arc`], pinning the current backing
     /// length until dropped.
     pub fn checkpoint(&mut self) -> DiskCheckpoint {
-        let pin = self.backing.add_pin(self.log_len);
+        self.reclaim_free_tail();
+        let pin = self.backing.add_pin(self.log_len, self.free_bitmap.clone());
         DiskCheckpoint {
             capacity_bytes: self.capacity_bytes,
             base: self.base.clone(),
@@ -2283,6 +2440,7 @@ impl VirtualDisk {
             self.free_bitmap.insert(s);
             s += BLOCK_SIZE as u64;
         }
+        self.reclaim_free_tail();
     }
 
     /// Captures a compact, content-addressed [`DiskSnapshot`] by streaming
@@ -3430,7 +3588,7 @@ mod tests {
         assert_eq!(&buf[1024..1536], &c);
 
         // Sudden power loss drops only sector 1.
-        assert_eq!(disk.on_power_loss(), 1);
+        assert_eq!(disk.on_power_loss().unwrap(), 1);
         assert!(disk.read_sectors(0, &mut buf));
         assert_eq!(&buf[0..512], &a);
         assert_eq!(&buf[512..1024], &[0u8; 512]);
@@ -3464,7 +3622,7 @@ mod tests {
         assert_eq!(&out[1024..], &[0x11u8; 3072]);
 
         // Power loss on restored disk drops the volatile overwrite of sector 9.
-        assert_eq!(restored.on_power_loss(), 1);
+        assert_eq!(restored.on_power_loss().unwrap(), 1);
         assert!(restored.read_sectors(8, &mut out));
         assert_eq!(out, durable);
     }
@@ -3647,8 +3805,8 @@ mod tests {
         assert!(d1.write_sectors(0, &dirty, false));
         assert!(d2.write_sectors(0, &dirty, false));
 
-        let drop1 = d1.on_power_loss();
-        let drop2 = d2.on_power_loss();
+        let drop1 = d1.on_power_loss().unwrap();
+        let drop2 = d2.on_power_loss().unwrap();
         assert_eq!(drop1, drop2);
 
         let mut out1 = [0u8; SECTOR_SIZE * 32];
@@ -3986,7 +4144,7 @@ mod tests {
         assert_eq!(&out[..SECTOR_SIZE], &[0x11u8; SECTOR_SIZE]);
         assert_eq!(&out[SECTOR_SIZE..SECTOR_SIZE * 2], &[0x22u8; SECTOR_SIZE]);
         // Block 1 was zero-shadowed; let's verify power loss restores 0x11 on block 0.
-        assert_eq!(imported.on_power_loss(), 1);
+        assert_eq!(imported.on_power_loss().unwrap(), 1);
         assert!(imported.read_sectors(0, &mut out));
         assert_eq!(out, [0x11u8; BLOCK_SIZE]);
 
@@ -4077,7 +4235,7 @@ mod tests {
         assert_eq!(out[514], 0x11);
 
         // After power loss: sector 0 reverts to committed (0x11) PLUS bytes 510..514 = DE AD BE EF!
-        assert_eq!(disk.on_power_loss(), 1);
+        assert_eq!(disk.on_power_loss().unwrap(), 1);
         assert!(disk.read_sectors(0, &mut out));
         assert_eq!(&out[510..514], &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(out[0], 0x11);
@@ -4293,7 +4451,7 @@ mod tests {
                         torn_write_on_crash_ppm: 300_000,
                         ..Default::default()
                     });
-                    disk.on_power_loss();
+                    disk.on_power_loss().unwrap();
                     disk.set_faults(saved_faults);
                     disk.assert_invariants();
 
@@ -4329,7 +4487,7 @@ mod tests {
                 }
                 // Clean power loss: visible reverts exactly to committed.
                 63..=70 => {
-                    disk.on_power_loss();
+                    disk.on_power_loss().unwrap();
                     visible_model.copy_from_slice(&committed_model);
                 }
                 // Checkpoint (retain up to 6 live checkpoints, dropping randomly to stress pins).
@@ -4409,7 +4567,7 @@ mod tests {
                     let mut got_vis = vec![0u8; DISK_BYTES];
                     assert!(imported.read_sectors(0, &mut got_vis));
                     assert_eq!(got_vis, visible_model, "step {step}: transfer visible mismatch");
-                    imported.on_power_loss();
+                    imported.on_power_loss().unwrap();
                     imported.assert_invariants();
                     let mut got_com = vec![0u8; DISK_BYTES];
                     assert!(imported.read_sectors(0, &mut got_com));
@@ -4675,6 +4833,113 @@ mod tests {
             VirtualDisk::from_snapshot(&missing_path, &pages, Some(&dir)).is_err(),
             "DiskSnapshot with base_image_hash and no base_image must fail"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_checkpoints_do_not_grow_backing_file() {
+        // 1. Tail-empty rolling checkpoints (repro for #1214): 64 cycles of
+        // writing 1 MiB, zeroing 1 MiB, dropping old checkpoint, taking new one.
+        let mut disk = VirtualDisk::new(1);
+        let one_mib = vec![0xA5u8; 1024 * 1024];
+        let zeros = vec![0u8; 1024 * 1024];
+        let mut cp = Some(disk.checkpoint());
+        for _ in 0..64 {
+            assert!(disk.write_sectors(0, &one_mib, true));
+            assert!(disk.write_sectors(0, &zeros, true));
+            drop(cp.take());
+            cp = Some(disk.checkpoint());
+            assert_eq!(disk.backing_file_bytes(), 0);
+            assert_eq!(disk.backing.file.metadata().unwrap().len(), 0);
+            disk.assert_invariants();
+        }
+        drop(cp);
+
+        // 2. Fragmented rolling checkpoints: keep the final 4 KiB block pinned
+        // at the tail while repeatedly overwriting and zeroing blocks 0..255
+        // and replacing the checkpoint. Backing size must remain bounded (#1214).
+        let mut frag = VirtualDisk::new(1);
+        let tail_sec = 255 * SECTORS_PER_BLOCK;
+        let front_bytes = vec![0x3Cu8; 255 * BLOCK_SIZE];
+        let front_zeros = vec![0u8; 255 * BLOCK_SIZE];
+        assert!(frag.write_sectors(0, &front_bytes, true));
+        assert!(frag.write_sectors(tail_sec, &[0x7Eu8; BLOCK_SIZE], true));
+        assert!(frag.write_sectors(0, &front_zeros, true));
+        let mut frag_cp = Some(frag.checkpoint());
+        for cycle in 0u8..16 {
+            let pat = vec![cycle.wrapping_add(1); 255 * BLOCK_SIZE];
+            assert!(frag.write_sectors(0, &pat, true));
+            assert!(frag.write_sectors(0, &front_zeros, true));
+            drop(frag_cp.take());
+            frag_cp = Some(frag.checkpoint());
+            assert!(
+                frag.backing_file_bytes() <= 2 * 1024 * 1024,
+                "cycle {cycle}: fragmented rolling checkpoint leaked backing space ({} bytes)",
+                frag.backing_file_bytes()
+            );
+            frag.assert_invariants();
+        }
+        let mut tail_out = [0u8; BLOCK_SIZE];
+        assert!(frag.read_sectors(tail_sec, &mut tail_out));
+        assert_eq!(tail_out, [0x7Eu8; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn on_power_loss_propagates_host_io_error_without_mutating_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-crash-ioerr-{}-{}",
+            std::process::id(),
+            NEXT_DISK_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut disk = VirtualDisk::new(1);
+        disk.rng_state = 7;
+        disk.set_faults(DiskFaultConfig {
+            partial_flush_on_crash_ppm: 1_000_000,
+            ..DiskFaultConfig::default()
+        });
+        assert!(disk.write_sectors(0, &[0x64u8; SECTOR_SIZE], false));
+        let pre_stats = disk.stats();
+        let pre_rng = disk.rng_state;
+
+        // Swap the backing fd with a read-only copy so `on_power_loss` reads
+        // the dirty block cleanly and fails on the persistence `pwrite` (#1215).
+        let ro_path = dir.join("ro-backing.bin");
+        let mut snap_bytes = vec![0u8; disk.log_len as usize];
+        disk.backing.file.read_exact_at(&mut snap_bytes, 0).unwrap();
+        fs::write(&ro_path, &snap_bytes).unwrap();
+        let ro_file = File::open(&ro_path).unwrap();
+        let orig_backing = Arc::clone(&disk.backing);
+        disk.backing = Arc::new(BackingFile {
+            owner_id: orig_backing.owner_id,
+            file: ro_file,
+            pins: Mutex::new(HashMap::new()),
+            next_pin_id: AtomicU64::new(1),
+            pin_count: AtomicUsize::new(0),
+            max_pin: AtomicU64::new(0),
+        });
+
+        assert!(
+            disk.on_power_loss().is_err(),
+            "host write failure during crash persistence must return Err (#1215)"
+        );
+        assert_eq!(disk.stats(), pre_stats);
+        assert_eq!(disk.rng_state, pre_rng);
+        let mut sec = [0u8; SECTOR_SIZE];
+        assert!(disk.read_sectors(0, &mut sec));
+        assert_eq!(sec, [0x64u8; SECTOR_SIZE]);
+        disk.assert_invariants();
+
+        // Restoring the writable backing allows retry to persist `0x64` deterministically.
+        disk.backing = orig_backing;
+        assert_eq!(disk.on_power_loss().unwrap(), 0);
+        assert_eq!(disk.stats().partial_flushed_on_crash, 1);
+        assert_eq!(disk.stats().dirty_dropped_on_crash, 0);
+        assert!(disk.read_sectors(0, &mut sec));
+        assert_eq!(sec, [0x64u8; SECTOR_SIZE]);
+        disk.assert_invariants();
 
         let _ = fs::remove_dir_all(&dir);
     }
