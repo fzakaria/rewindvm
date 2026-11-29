@@ -4,6 +4,9 @@ same wall-clock budget and worker count.
 
     python3 tools/explore_bench.py --workload maze --budget-s 300 --seeds 1,2,3 \\
         --baseline-rev 82d908c --out target/explore-bench/maze.json
+    python3 tools/explore_bench.py --workload quorum --bug lease --build sancov \\
+        --nemesis --buggify --modes guided,flat --budget-s 300 --seeds 1,2,3 \\
+        --out target/explore-bench/quorum-lease.json
 
 Each (workload, seed) runs:
 
@@ -23,7 +26,8 @@ cannot read them.
 The guest kernel and initramfs come from `nix build .#kernel .#initrd`, this
 build from `cargo build --release`, and the baseline from a git worktree of
 `--baseline-rev` built into its own target directory. The maze's spec comes
-from `examples/cluster/probe_maze.py`.
+from `examples/cluster/probe_maze.py`, quorum's (`--bug`, `--build`) from
+`examples/cluster/quorum_explore.py`, which builds it with nix.
 """
 
 import argparse
@@ -79,19 +83,34 @@ def baseline_build(rev: str, work: Path) -> Path:
     return target / "release" / "rewind"
 
 
-def write_spec(workload: str, out: Path) -> Path:
-    path = out / f"{workload}.json"
-    script = {
-        "maze": "examples/cluster/probe_maze.py",
-    }[workload]
-    run([sys.executable, str(REPO / script), "--write-spec", str(path)])
+def write_spec(args, out: Path) -> Path:
+    if args.workload == "maze":
+        path = out / "maze.json"
+        cmd = ["examples/cluster/probe_maze.py"]
+    else:
+        path = out / f"quorum-{args.bug}-{args.build}.json"
+        cmd = [
+            "examples/cluster/quorum_explore.py",
+            "--bug",
+            args.bug,
+            "--build",
+            args.build,
+        ]
+    run([sys.executable, str(REPO / cmd[0]), *cmd[1:], "--write-spec", str(path)])
     return path
 
 
 def explore(
-    binary: Path, spec: Path, args: list, env: dict, timeout_s: int, home: Path
+    binary: Path,
+    spec: Path,
+    args: list,
+    env: dict,
+    timeout_s: int,
+    home: Path,
+    report_path: Path,
 ):
-    """Runs one search; returns its report, or None when `timeout` stopped it."""
+    """Runs one search; returns its report, or None when `timeout` stopped
+    it, and keeps the whole report at `report_path`."""
     env = {**os.environ, **env, "REWIND_HOME": str(home)}
     cmd = [
         "timeout",
@@ -113,6 +132,8 @@ def explore(
     if p.returncode not in (0, 1):
         sys.stderr.write(p.stderr[-4000:])
         raise SystemExit(f"explore exited {p.returncode}")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(p.stdout, encoding="utf-8")
     return json.loads(p.stdout), wall_s
 
 
@@ -130,10 +151,14 @@ def summary(mode: str, seed: int, report, wall_s: float) -> dict:
         # The baseline's report has no time of first failure; it stops at its
         # first failure, so its whole search is the time to it.
         first_ms = report["elapsed_ms"]
+    virtual_ms = sorted(o["cluster_ns"] / 1e6 for o in report.get("outcomes", []))
     return {
         "mode": mode,
         "seed": seed,
         "branches": report["total_branches"],
+        "median_run_virtual_ms": (
+            round(virtual_ms[len(virtual_ms) // 2]) if virtual_ms else None
+        ),
         "elapsed_ms": report["elapsed_ms"],
         "branches_per_sec": round(report["branches_per_sec"], 2),
         "features": report.get("features"),
@@ -151,7 +176,19 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--workload", choices=["maze"], required=True)
+    p.add_argument("--workload", choices=["maze", "quorum"], required=True)
+    p.add_argument(
+        "--bug",
+        choices=["none", "lease", "stale-vote", "truncate"],
+        default="lease",
+        help="the bug planted in quorum's replicas",
+    )
+    p.add_argument(
+        "--build",
+        choices=["sancov", "plain"],
+        default="sancov",
+        help="quorum with its edges counted, or with only its probes",
+    )
     p.add_argument("--budget-s", type=int, default=300)
     p.add_argument("--seeds", default="1")
     p.add_argument("--jobs", type=int, default=4)
@@ -186,11 +223,13 @@ def main() -> None:
         if args.baseline_rev and "multiverse" in modes
         else None
     )
-    spec = write_spec(args.workload, args.work)
+    spec = write_spec(args, args.work)
 
     common = ["-j", str(args.jobs), "--warm-ms", str(args.warm_ms)]
     if args.nemesis:
         common.append("--nemesis")
+    # Each search's whole report, next to the summary.
+    reports = args.out.with_suffix("")
     results = []
     for seed in [int(s) for s in args.seeds.split(",")]:
         for mode in modes:
@@ -212,14 +251,26 @@ def main() -> None:
                     extra += ["--sample-ms", str(args.sample_ms)]
                 # The budget stops new runs; the ones under way finish.
                 report, wall = explore(
-                    binary, spec, common + extra, env, args.budget_s + 300, home
+                    binary,
+                    spec,
+                    common + extra,
+                    env,
+                    args.budget_s + 300,
+                    home,
+                    reports / f"{mode}-{seed}.json",
                 )
             elif baseline is not None:
                 extra = ["--branches", "1000000", "--seed", str(seed)]
                 for d in args.depth_ms.split(","):
                     extra += ["--depth-ms", d]
                 report, wall = explore(
-                    baseline, spec, common + extra, env, args.budget_s, home
+                    baseline,
+                    spec,
+                    common + extra,
+                    env,
+                    args.budget_s,
+                    home,
+                    reports / f"{mode}-{seed}.json",
                 )
             else:
                 continue
@@ -232,6 +283,8 @@ def main() -> None:
         json.dumps(
             {
                 "workload": args.workload,
+                "bug": args.bug if args.workload == "quorum" else None,
+                "build": args.build if args.workload == "quorum" else None,
                 "budget_s": args.budget_s,
                 "jobs": args.jobs,
                 "warm_ms": args.warm_ms,
