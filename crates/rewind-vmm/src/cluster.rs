@@ -723,15 +723,17 @@ fn worker_stage_restore_in_place(
 fn worker_commit_staged_restore_in_place(
     machine: &mut Option<Machine>,
     staged: Option<StagedWorkerInPlace>,
+    rollback_out: &mut Option<crate::checkpoint::InPlaceRollback>,
 ) -> Result<(NodeMeta, usize)> {
     let m = machine
         .as_mut()
         .context("worker has no live machine to commit in-place restore")?;
     let (staged_restore, idle, net_rx_pending) =
         staged.context("worker has no staged in-place restore to commit")?;
-    let rewritten = m.apply_staged_restore_in_place(staged_restore)?;
+    let (rewritten, rb) = m.apply_staged_restore_in_place(staged_restore)?;
     m.set_cluster_mode(true);
     m.set_idle(idle, net_rx_pending);
+    *rollback_out = Some(rb);
     Ok((NodeMeta::from_machine(m), rewritten))
 }
 
@@ -779,6 +781,8 @@ enum WorkerReq {
     },
     CommitStagedRestoreInPlace,
     DiscardStagedRestoreInPlace,
+    RollbackInPlace,
+    ClearInPlaceRollback,
     RunSlice {
         horizon_local: u64,
         max_steps: u64,
@@ -948,6 +952,7 @@ fn worker_loop(
     let mut disk_checkpoints: Vec<Option<DiskCheckpoint>> = Vec::new();
     let mut staged_disk: Option<StagedWorkerDisk> = None;
     let mut staged_in_place: Option<StagedWorkerInPlace> = None;
+    let mut in_place_rollback: Option<crate::checkpoint::InPlaceRollback> = None;
     let mut staged_full: Option<(Machine, bool, bool)> = None;
     let mut store_cache = WorkerStoreCache::default();
 
@@ -1070,6 +1075,7 @@ fn worker_loop(
                 idle,
                 net_rx_pending,
             } => {
+                in_place_rollback = None;
                 let res = worker_stage_restore_in_place(
                     &mut machine,
                     &mut store_cache,
@@ -1091,12 +1097,28 @@ fn worker_loop(
                 }
             }
             WorkerReq::CommitStagedRestoreInPlace => {
-                let res =
-                    worker_commit_staged_restore_in_place(&mut machine, staged_in_place.take());
+                let res = worker_commit_staged_restore_in_place(
+                    &mut machine,
+                    staged_in_place.take(),
+                    &mut in_place_rollback,
+                );
                 WorkerResp::RestoredInPlace(res)
             }
             WorkerReq::DiscardStagedRestoreInPlace => {
                 staged_in_place = None;
+                in_place_rollback = None;
+                WorkerResp::Unit
+            }
+            WorkerReq::RollbackInPlace => {
+                if let Some(rb) = in_place_rollback.take()
+                    && let Some(m) = machine.as_mut()
+                {
+                    m.rollback_in_place(rb);
+                }
+                WorkerResp::Unit
+            }
+            WorkerReq::ClearInPlaceRollback => {
+                in_place_rollback = None;
                 WorkerResp::Unit
             }
             WorkerReq::RunSlice {
@@ -1449,6 +1471,8 @@ mod proc_worker {
         },
         CommitStagedRestoreInPlace,
         DiscardStagedRestoreInPlace,
+        RollbackInPlace,
+        ClearInPlaceRollback,
         RunSlice {
             horizon_local: u64,
             max_steps: u64,
@@ -1735,6 +1759,8 @@ mod proc_worker {
                 },
                 WorkerReq::CommitStagedRestoreInPlace => WireReq::CommitStagedRestoreInPlace,
                 WorkerReq::DiscardStagedRestoreInPlace => WireReq::DiscardStagedRestoreInPlace,
+                WorkerReq::RollbackInPlace => WireReq::RollbackInPlace,
+                WorkerReq::ClearInPlaceRollback => WireReq::ClearInPlaceRollback,
                 WorkerReq::RunSlice {
                     horizon_local,
                     max_steps,
@@ -1881,6 +1907,7 @@ mod proc_worker {
         let mut disk_checkpoints: Vec<Option<DiskCheckpoint>> = Vec::new();
         let mut staged_disk: Option<StagedWorkerDisk> = None;
         let mut staged_in_place: Option<StagedWorkerInPlace> = None;
+        let mut in_place_rollback: Option<crate::checkpoint::InPlaceRollback> = None;
         let mut store_cache = WorkerStoreCache::default();
 
         while let Ok(req) = req_rx.recv() {
@@ -1967,6 +1994,7 @@ mod proc_worker {
                     idle,
                     net_rx_pending,
                 } => {
+                    in_place_rollback = None;
                     let res = worker_stage_restore_in_place(
                         &mut machine,
                         &mut store_cache,
@@ -1988,12 +2016,28 @@ mod proc_worker {
                     }
                 }
                 WireReq::CommitStagedRestoreInPlace => {
-                    let res =
-                        worker_commit_staged_restore_in_place(&mut machine, staged_in_place.take());
+                    let res = worker_commit_staged_restore_in_place(
+                        &mut machine,
+                        staged_in_place.take(),
+                        &mut in_place_rollback,
+                    );
                     WireResp::RestoredInPlace(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::DiscardStagedRestoreInPlace => {
                     staged_in_place = None;
+                    in_place_rollback = None;
+                    WireResp::Unit
+                }
+                WireReq::RollbackInPlace => {
+                    if let Some(rb) = in_place_rollback.take()
+                        && let Some(m) = machine.as_mut()
+                    {
+                        m.rollback_in_place(rb);
+                    }
+                    WireResp::Unit
+                }
+                WireReq::ClearInPlaceRollback => {
+                    in_place_rollback = None;
                     WireResp::Unit
                 }
                 WireReq::RunSlice {
@@ -3284,7 +3328,7 @@ pub struct Cluster {
     /// execution round and every applied fault).
     cluster_step: u64,
     min_skew_ns: i64,
-    checkpoints: Vec<ClusterCheckpoint>,
+    checkpoints: Vec<Option<ClusterCheckpoint>>,
 }
 
 impl std::fmt::Debug for Cluster {
@@ -3469,11 +3513,9 @@ impl Cluster {
                 let worker = NodeWorker::spawn(idx, node_cfg.name.clone())?;
                 if last_nk.keyframe.is_some() {
                     let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-                    let mut m_cfg = if last_nk.disk.is_some() {
-                        strip_disk_config(&node_cfg.config)
-                    } else {
-                        node_cfg.config.clone()
-                    };
+                    // Always strip boot-time disk config so the snapshot's
+                    // `last_nk.disk` is authoritative (even when `None`, #1159).
+                    let mut m_cfg = strip_disk_config(&node_cfg.config);
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(node_cfg.base_seed, last_nk.boot_count);
                     }
@@ -3566,11 +3608,9 @@ impl Cluster {
                 return Ok(None);
             }
             let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-            let mut m_cfg = if last_nk.disk.is_some() {
-                strip_disk_config(&node_cfg.config)
-            } else {
-                node_cfg.config.clone()
-            };
+            // Always strip boot-time disk config so the snapshot's
+            // `last_nk.disk` is authoritative (even when `None`, #1159).
+            let mut m_cfg = strip_disk_config(&node_cfg.config);
             if last_nk.boot_count > 1 {
                 m_cfg.seed = reboot_seed(node_cfg.base_seed, last_nk.boot_count);
             }
@@ -3729,12 +3769,12 @@ impl Cluster {
             });
         }
         let id = ClusterCheckpointId(self.checkpoints.len());
-        self.checkpoints.push(ClusterCheckpoint {
+        self.checkpoints.push(Some(ClusterCheckpoint {
             switch: self.switch.snapshot(),
             cluster_ns: self.cluster_ns,
             cluster_step: self.cluster_step,
             nodes: node_states,
-        });
+        }));
         Ok(id)
     }
 
@@ -3762,8 +3802,8 @@ impl Cluster {
         id: ClusterCheckpointId,
         branch: Option<&BranchConfig>,
     ) -> Result<RewindStats> {
-        let Some(cp) = self.checkpoints.get(id.0) else {
-            bail!("unknown cluster checkpoint {:?}", id);
+        let Some(Some(cp)) = self.checkpoints.get(id.0) else {
+            bail!("unknown or invalidated cluster checkpoint {:?}", id);
         };
         let cp_cluster_ns = cp.cluster_ns;
         let cp_cluster_step = cp.cluster_step;
@@ -3991,18 +4031,14 @@ impl Cluster {
 
         let mut stats = RestoreStats::default();
 
-        // Phase 1a: Stage every fallible disk restore BEFORE mutating any node's
-        // guest RAM, CPU state, cluster clock, or virtual switch.
+        // Phase 1a: Stage every fallible disk restore (including `Clear` for
+        // diskless targets so an intervening restore's disk is detached, #1160)
+        // BEFORE mutating any node's guest RAM, CPU state, cluster clock, or
+        // virtual switch.
         let mut staged_disks: Vec<Option<(bool, Option<StagedWorkerDisk>)>> =
             (0..self.nodes.len()).map(|_| None).collect();
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             let last_nk = &last.nodes[idx];
-            let needs_disk = last_nk.disk.is_some()
-                || node.cfg.config.disk_mib.is_some()
-                || node.cfg.config.disk_image.is_some();
-            if !needs_disk {
-                continue;
-            }
             match node.stage_disk_restore(last_nk.disk.clone(), pages) {
                 Ok(local_staged) => {
                     staged_disks[idx] = Some((true, local_staged));
@@ -4077,11 +4113,9 @@ impl Cluster {
                         );
                         bail!("missing keyframe chain for cluster node {name}");
                     }
-                    let mut m_cfg = if staged_disks[idx].is_some() {
-                        strip_disk_config(&self.nodes[idx].cfg.config)
-                    } else {
-                        self.nodes[idx].cfg.config.clone()
-                    };
+                    // Always strip boot-time disk config so the snapshot's
+                    // `last_nk.disk` is authoritative (even when `None`, #1159).
+                    let mut m_cfg = strip_disk_config(&self.nodes[idx].cfg.config);
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(self.nodes[idx].cfg.base_seed, last_nk.boot_count);
                     }
@@ -4292,9 +4326,43 @@ impl Cluster {
         // - On Linux KVM (many VMs/process), workers stage into `staged_full`
         //   without replacing `machine` until Phase 3 CommitStagedRestoreFull.
         #[cfg(target_os = "macos")]
+        struct MacosLocalBackup {
+            idx: usize,
+            kf: Keyframe,
+            pages: MemPages,
+            encoders: EncodersPair,
+            disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
+            cfg: Config,
+            state: crate::checkpoint::LocalMachineBackupState,
+            old_meta: Option<NodeMeta>,
+        }
+        #[cfg(target_os = "macos")]
+        let restore_macos_local_backups =
+            |nodes: &mut [LiveNode], backups: Vec<MacosLocalBackup>, dirty_log: DirtyLog| {
+                for b in backups {
+                    if let Ok(mut restored_old) =
+                        Machine::restore(&b.cfg, &[b.kf], &b.pages, &[], dirty_log)
+                    {
+                        restored_old.restore_local_backup_state(b.state);
+                        restored_old.set_encoders(b.encoders.0, b.encoders.1);
+                        if let Some(d) = b.disk {
+                            restored_old.set_disk(d);
+                        }
+                        nodes[b.idx].meta =
+                            b.old_meta.or_else(|| Some(NodeMeta::from_machine(&restored_old)));
+                        if let NodeBackend::Local(opt) = &mut nodes[b.idx].backend {
+                            *opt = Some(Box::new(restored_old));
+                        }
+                    }
+                }
+            };
+
+        #[cfg(target_os = "macos")]
         let mut replacement_workers: Vec<(usize, NodeWorker, NodeMeta)> = Vec::new();
         #[cfg(target_os = "macos")]
         let mut crashed_full_metas: Vec<(usize, NodeMeta)> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let mut macos_local_backups: Vec<MacosLocalBackup> = Vec::new();
         #[cfg(not(target_os = "macos"))]
         let mut linux_staged_full: Vec<usize> = Vec::new();
         let mut full_local_machines: Vec<(usize, Machine, NodeMeta)> = Vec::new();
@@ -4346,34 +4414,35 @@ impl Cluster {
                     {
                         Ok(meta) => {
                             // Attach target disk onto the replacement worker now so
-                            // swapping in Phase 3 is atomic and disk-complete.
+                            // swapping in Phase 3 is atomic and disk-complete. Never
+                            // propagate `?` out of this loop so remaining pending
+                            // workers are ALWAYS drained (#1155).
                             let last_nk = &last.nodes[idx];
-                            let disk_res: Result<()> = if let Some(ds) = &last_nk.disk {
-                                let disk_pages = match build_disk_page_source(ds, pages) {
-                                    Ok(ps) => ps,
-                                    Err(e) => Err(e)?,
-                                };
-                                w.send(WorkerReq::StageRestoreDisk {
-                                    snap: Some(Box::new(ds.clone())),
-                                    pages: disk_pages,
-                                    spill_dir: self.nodes[idx].cfg.config.disk_dir.clone(),
-                                })?;
-                                match w.recv()? {
-                                    WorkerResp::ResultUnit(r) => r?,
-                                    _ => bail!(
-                                        "unexpected response to StageRestoreDisk from replacement node {name}"
-                                    ),
+                            let disk_res: Result<()> = (|| {
+                                if let Some(ds) = &last_nk.disk {
+                                    let disk_pages = build_disk_page_source(ds, pages)?;
+                                    w.send(WorkerReq::StageRestoreDisk {
+                                        snap: Some(Box::new(ds.clone())),
+                                        pages: disk_pages,
+                                        spill_dir: self.nodes[idx].cfg.config.disk_dir.clone(),
+                                    })?;
+                                    match w.recv()? {
+                                        WorkerResp::ResultUnit(r) => r?,
+                                        _ => bail!(
+                                            "unexpected response to StageRestoreDisk from replacement node {name}"
+                                        ),
+                                    }
+                                    w.send(WorkerReq::CommitStagedDisk)?;
+                                    match w.recv()? {
+                                        WorkerResp::Unit => Ok(()),
+                                        _ => bail!(
+                                            "unexpected response to CommitStagedDisk from replacement node {name}"
+                                        ),
+                                    }
+                                } else {
+                                    Ok(())
                                 }
-                                w.send(WorkerReq::CommitStagedDisk)?;
-                                match w.recv()? {
-                                    WorkerResp::Unit => Ok(()),
-                                    _ => bail!(
-                                        "unexpected response to CommitStagedDisk from replacement node {name}"
-                                    ),
-                                }
-                            } else {
-                                Ok(())
-                            };
+                            })();
                             match disk_res {
                                 Ok(()) => {
                                     replacement_workers.push((idx, w, meta));
@@ -4478,52 +4547,135 @@ impl Cluster {
                     continue;
                 }
                 let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
-                let mut m_cfg = if staged_disks[idx].is_some() {
-                    strip_disk_config(&node.cfg.config)
-                } else {
-                    node.cfg.config.clone()
-                };
+                // Always strip boot-time disk config so the snapshot's
+                // `last_nk.disk` is authoritative (even when `None`, #1159).
+                let mut m_cfg = strip_disk_config(&node.cfg.config);
                 if last_nk.boot_count > 1 {
                     m_cfg.seed = reboot_seed(node.cfg.base_seed, last_nk.boot_count);
                 }
                 let trace = node_traces
                     .get(idx)
                     .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
-                // On macOS HVF (at most 1 VM per process), snapshot the live
-                // local VM non-destructively before dropping it so a failed
-                // restore can recreate the exact pre-call VM instead of losing it (#1125).
+
+                // On macOS HVF (at most 1 VM per process), pre-validate the
+                // target chain, pages, CPU state, and guest PV interface BEFORE
+                // dropping the live local VM, and keep a complete backup
+                // (including the pure-Rust checkpoint tree and origin) until
+                // Phase 3 commits so neither a local failure nor a sibling
+                // failure loses the VM or its checkpoints (#1125, #1152, #1153).
                 #[cfg(target_os = "macos")]
-                let macos_backup = if let Some(old_m) = opt.as_mut() {
+                let preloaded_pages: Option<MemPages> = {
+                    let pre_res: Result<MemPages> = (|| {
+                        let target_last = node_chain
+                            .last()
+                            .context("restoring from no keyframes")?;
+                        if node_chain[0].parent.is_some() {
+                            bail!("a keyframe chain must start with a full keyframe");
+                        }
+                        if let Some(old_m) = opt.as_ref() {
+                            old_m.validate_state(
+                                &target_last.cpu,
+                                &target_last.irqchips,
+                                &target_last.devices,
+                            )?;
+                        }
+                        let ram_len = (m_cfg.mem_bytes as usize)
+                            .next_multiple_of(crate::layout::PAGE_SIZE);
+                        let ram_pages = ram_len / crate::layout::PAGE_SIZE;
+                        let final_p = crate::snapshot::final_pages(&node_chain, ram_pages)?;
+                        let mut mem = MemPages::default();
+                        let mut scratch = vec![0u8; crate::layout::PAGE_SIZE];
+                        for &(_, h) in &final_p {
+                            if *h != crate::snapshot::ZERO_PAGE && !mem.pages.contains_key(h) {
+                                pages.get(h, &mut scratch)?;
+                                mem.pages.insert(*h, scratch.clone());
+                            }
+                        }
+                        if let Some(shared) = target_last.devices.shared {
+                            let base_off = shared
+                                .checked_sub(crate::layout::RAM_BASE)
+                                .and_then(|o| o.checked_add(crate::pv::SHARED_INTERFACE))
+                                .context("keyframe shared page address is outside guest RAM")?;
+                            let end_off = base_off
+                                .checked_add(4)
+                                .context("keyframe shared interface offset overflow")?;
+                            if end_off as usize > ram_len {
+                                bail!(
+                                    "keyframe shared interface offset {base_off:#x} exceeds guest RAM"
+                                );
+                            }
+                            let mut ver = [0u8; 4];
+                            for (i, byte) in ver.iter_mut().enumerate() {
+                                let off = base_off as usize + i;
+                                let page = (off / crate::layout::PAGE_SIZE) as u32;
+                                let in_page = off % crate::layout::PAGE_SIZE;
+                                *byte = match final_p.binary_search_by_key(&page, |(p, _)| *p) {
+                                    Ok(pos) => mem
+                                        .pages
+                                        .get(final_p[pos].1)
+                                        .map_or(0, |buf| buf[in_page]),
+                                    Err(_) => 0,
+                                };
+                            }
+                            crate::pv::check_interface(u32::from_le_bytes(ver))?;
+                        }
+                        Ok(mem)
+                    })();
+                    match pre_res {
+                        Ok(mem) => Some(mem),
+                        Err(e) => {
+                            first_err = Some(
+                                e.context(format!("restoring cluster node {}", node.cfg.name)),
+                            );
+                            break;
+                        }
+                    }
+                };
+                #[cfg(target_os = "macos")]
+                if let Some(old_m) = opt.as_mut() {
                     let mut backup_pages = MemPages::default();
                     let backup_kf = old_m.snapshot_non_destructive(&mut backup_pages).ok();
                     let backup_enc = old_m.encoders();
-                    let backup_idle = old_m.is_idle();
-                    let backup_rx = old_m.net_rx_pending();
                     let backup_disk = old_m.disk();
+                    let backup_state = old_m.take_local_backup_state();
                     let mut backup_cfg = strip_disk_config(&node.cfg.config);
                     if node.boot_count > 1 {
                         backup_cfg.seed = reboot_seed(node.cfg.base_seed, node.boot_count);
                     }
+                    let old_meta = node.meta.clone();
                     *opt = None;
                     node.parked_machine = None;
-                    backup_kf.map(|kf| {
-                        (
+                    if let Some(kf) = backup_kf {
+                        macos_local_backups.push(MacosLocalBackup {
+                            idx,
                             kf,
-                            backup_pages,
-                            backup_enc,
-                            backup_idle,
-                            backup_rx,
-                            backup_disk,
-                            backup_cfg,
-                        )
-                    })
+                            pages: backup_pages,
+                            encoders: backup_enc,
+                            disk: backup_disk,
+                            cfg: backup_cfg,
+                            state: backup_state,
+                            old_meta,
+                        });
+                    }
                 } else {
                     node.parked_machine = None;
-                    None
-                };
+                }
                 #[cfg(not(target_os = "macos"))]
                 let _ = opt;
-                match Machine::restore(&m_cfg, &node_chain, pages, &trace, self.dirty_log)
+
+                #[cfg(target_os = "macos")]
+                let restore_res = Machine::restore(
+                    &m_cfg,
+                    &node_chain,
+                    preloaded_pages.as_ref().expect("preloaded pages on macOS"),
+                    &trace,
+                    self.dirty_log,
+                );
+                #[cfg(not(target_os = "macos"))]
+                let restore_res =
+                    Machine::restore(&m_cfg, &node_chain, pages, &trace, self.dirty_log);
+
+                match restore_res
                     .with_context(|| format!("restoring cluster node {}", node.cfg.name))
                 {
                     Ok(mut m) => {
@@ -4533,33 +4685,6 @@ impl Cluster {
                         full_local_machines.push((idx, m, meta));
                     }
                     Err(e) => {
-                        #[cfg(target_os = "macos")]
-                        if let Some((
-                            backup_kf,
-                            backup_pages,
-                            (io_enc, sw_enc),
-                            backup_idle,
-                            backup_rx,
-                            backup_disk,
-                            backup_cfg,
-                        )) = macos_backup
-                            && let Ok(mut restored_old) = Machine::restore(
-                                &backup_cfg,
-                                &[backup_kf],
-                                &backup_pages,
-                                &[],
-                                self.dirty_log,
-                            )
-                        {
-                            restored_old.set_cluster_mode(true);
-                            restored_old.set_idle(backup_idle, backup_rx);
-                            restored_old.set_encoders(io_enc, sw_enc);
-                            if let Some(d) = backup_disk {
-                                restored_old.set_disk(d);
-                            }
-                            node.meta = Some(NodeMeta::from_machine(&restored_old));
-                            *opt = Some(Box::new(restored_old));
-                        }
                         first_err = Some(e);
                         break;
                     }
@@ -4590,6 +4715,8 @@ impl Cluster {
                 }
             }
             drop(full_local_machines);
+            #[cfg(target_os = "macos")]
+            restore_macos_local_backups(&mut self.nodes, macos_local_backups, self.dirty_log);
             discard_all_staged(
                 &mut self.nodes,
                 &mut staged_disks,
@@ -4599,11 +4726,16 @@ impl Cluster {
             return Err(err);
         }
 
-        // Phase 3: Every disk, O(dirty-pages) InPlace stage, and Full restore
-        // succeeded. Commit all staged restores and ALWAYS drain every
-        // dispatched worker reply unconditionally before returning any error (#1127).
+        // Phase 3a: Commit all fallible in-place restores first, retaining
+        // O(dirty-pages) rollback handles for every committed node so if ANY
+        // sibling fails commit, EVERY already-committed node reverts cleanly
+        // without leaving nodes diverged (#1127, #1151, #1152).
+        let old_metas: Vec<Option<NodeMeta>> = self.nodes.iter().map(|n| n.meta.clone()).collect();
         let mut commit_err: Option<anyhow::Error> = None;
         let mut commit_pending: Vec<usize> = Vec::new();
+        let mut committed_worker_in_place: Vec<usize> = Vec::new();
+        let mut committed_local_in_place: Vec<(usize, crate::checkpoint::InPlaceRollback)> =
+            Vec::new();
         for (idx, staged) in worker_staged_in_place.iter_mut().enumerate() {
             if *staged {
                 *staged = false;
@@ -4620,22 +4752,6 @@ impl Cluster {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let mut full_commit_pending: Vec<usize> = Vec::new();
-        #[cfg(not(target_os = "macos"))]
-        for idx in linux_staged_full {
-            let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
-                unreachable!("staged full entry is always a worker");
-            };
-            match w.send(WorkerReq::CommitStagedRestoreFull) {
-                Ok(()) => full_commit_pending.push(idx),
-                Err(e) => {
-                    if commit_err.is_none() {
-                        commit_err = Some(e);
-                    }
-                }
-            }
-        }
         for (idx, entry) in local_staged_in_place.iter_mut().enumerate() {
             if let Some((staged, idle, net_rx_pending)) = entry.take() {
                 let node = &mut self.nodes[idx];
@@ -4643,12 +4759,13 @@ impl Cluster {
                     unreachable!("local staged entry always has live machine");
                 };
                 match m.apply_staged_restore_in_place(staged) {
-                    Ok(rewritten) => {
+                    Ok((rewritten, rb)) => {
                         m.set_cluster_mode(true);
                         m.set_idle(idle, net_rx_pending);
                         node.meta = Some(NodeMeta::from_machine(m));
                         stats.in_place_nodes += 1;
                         stats.pages_rewritten += rewritten;
+                        committed_local_in_place.push((idx, rb));
                     }
                     Err(e) => {
                         if commit_err.is_none() {
@@ -4672,6 +4789,7 @@ impl Cluster {
                         node.meta = Some(meta);
                         stats.in_place_nodes += 1;
                         stats.pages_rewritten += rewritten;
+                        committed_worker_in_place.push(idx);
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -4687,36 +4805,27 @@ impl Cluster {
                 commit_err = Some(e);
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        for idx in full_commit_pending {
-            let node = &mut self.nodes[idx];
-            let NodeBackend::Worker(w) = &node.backend else {
-                unreachable!("full commit pending entry is always a worker");
-            };
-            let reply_res = match w.recv() {
-                Err(e) => Err(e),
-                Ok(WorkerResp::Meta(res)) => match res.with_context(|| {
-                    format!("committing full restore for node {}", node.cfg.name)
-                }) {
-                    Ok(meta) => {
-                        node.meta = Some(meta);
-                        stats.full_restore_nodes += 1;
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                },
-                Ok(_) => Err(anyhow!(
-                    "unexpected response to CommitStagedRestoreFull from node {}",
-                    node.cfg.name
-                )),
-            };
-            if let Err(e) = reply_res
-                && commit_err.is_none()
-            {
-                commit_err = Some(e);
-            }
-        }
         if let Some(err) = commit_err {
+            for (idx, rb) in committed_local_in_place {
+                if let NodeBackend::Local(Some(m)) = &mut self.nodes[idx].backend {
+                    m.rollback_in_place(rb);
+                }
+                self.nodes[idx].meta = old_metas[idx].clone();
+            }
+            let mut rollback_pending: Vec<usize> = Vec::new();
+            for idx in committed_worker_in_place {
+                if let NodeBackend::Worker(w) = &self.nodes[idx].backend
+                    && w.send(WorkerReq::RollbackInPlace).is_ok()
+                {
+                    rollback_pending.push(idx);
+                }
+                self.nodes[idx].meta = old_metas[idx].clone();
+            }
+            for idx in rollback_pending {
+                if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                    let _ = w.recv();
+                }
+            }
             #[cfg(target_os = "macos")]
             {
                 drop(replacement_workers);
@@ -4728,7 +4837,19 @@ impl Cluster {
                     }
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            {
+                for idx in linux_staged_full {
+                    if let NodeBackend::Worker(w) = &self.nodes[idx].backend
+                        && w.send(WorkerReq::DiscardStagedRestoreFull).is_ok()
+                    {
+                        let _ = w.recv();
+                    }
+                }
+            }
             drop(full_local_machines);
+            #[cfg(target_os = "macos")]
+            restore_macos_local_backups(&mut self.nodes, macos_local_backups, self.dirty_log);
             discard_all_staged(
                 &mut self.nodes,
                 &mut staged_disks,
@@ -4736,6 +4857,76 @@ impl Cluster {
                 &mut local_staged_in_place,
             );
             return Err(err);
+        }
+
+        // Phase 3b: All fallible commits succeeded. Release rollback buffers
+        // and perform the remaining infallible swaps.
+        drop(committed_local_in_place);
+        #[cfg(target_os = "macos")]
+        drop(macos_local_backups);
+        {
+            let mut clear_pending: Vec<usize> = Vec::new();
+            for idx in committed_worker_in_place {
+                if let NodeBackend::Worker(w) = &self.nodes[idx].backend
+                    && w.send(WorkerReq::ClearInPlaceRollback).is_ok()
+                {
+                    clear_pending.push(idx);
+                }
+            }
+            for idx in clear_pending {
+                if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                    let _ = w.recv();
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut full_commit_pending: Vec<usize> = Vec::new();
+            let mut full_err: Option<anyhow::Error> = None;
+            for idx in linux_staged_full {
+                let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
+                    unreachable!("staged full entry is always a worker");
+                };
+                match w.send(WorkerReq::CommitStagedRestoreFull) {
+                    Ok(()) => full_commit_pending.push(idx),
+                    Err(e) => {
+                        if full_err.is_none() {
+                            full_err = Some(e);
+                        }
+                    }
+                }
+            }
+            for idx in full_commit_pending {
+                let node = &mut self.nodes[idx];
+                let NodeBackend::Worker(w) = &node.backend else {
+                    unreachable!("full commit pending entry is always a worker");
+                };
+                let reply_res = match w.recv() {
+                    Err(e) => Err(e),
+                    Ok(WorkerResp::Meta(res)) => match res.with_context(|| {
+                        format!("committing full restore for node {}", node.cfg.name)
+                    }) {
+                        Ok(meta) => {
+                            node.meta = Some(meta);
+                            stats.full_restore_nodes += 1;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Ok(_) => Err(anyhow!(
+                        "unexpected response to CommitStagedRestoreFull from node {}",
+                        node.cfg.name
+                    )),
+                };
+                if let Err(e) = reply_res
+                    && full_err.is_none()
+                {
+                    full_err = Some(e);
+                }
+            }
+            if let Some(err) = full_err {
+                return Err(err);
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -4805,6 +4996,12 @@ impl Cluster {
         self.switch = NetSwitch::restore(self.config.network.clone(), last.switch.clone());
         self.cluster_ns = last.cluster_ns;
         self.cluster_step = last.cluster_step;
+        // Invalidate prior in-RAM checkpoints because restored machines have
+        // reset their checkpoint trees (#1163). Keep slots as `None` so old
+        // `ClusterCheckpointId`s never alias newly created checkpoints.
+        for slot in &mut self.checkpoints {
+            *slot = None;
+        }
         Ok(stats)
     }
 
@@ -4834,100 +5031,192 @@ impl Cluster {
 
         if let Some(store_path) = store_path {
             // Fast path: every worker hashes, compresses, and writes its own
-            // pages directly into the shared rewind-store in parallel.
+            // pages directly into the shared rewind-store in parallel. Drain
+            // EVERY dispatched worker reply unconditionally on error (#1164).
+            let mut first_err: Option<anyhow::Error> = None;
             let mut worker_indices = Vec::new();
             for (idx, node) in self.nodes.iter().enumerate() {
                 if let NodeBackend::Worker(w) = &node.backend {
                     let np = node_parents.get(idx).copied().flatten();
-                    w.send(WorkerReq::KeyframeDirect {
+                    match w.send(WorkerReq::KeyframeDirect {
                         parent: np,
                         store_path: store_path.clone(),
-                    })?;
-                    worker_indices.push(idx);
+                    }) {
+                        Ok(()) => worker_indices.push(idx),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
-            for (idx, node) in self.nodes.iter_mut().enumerate() {
-                if let NodeBackend::Local(Some(m)) = &mut node.backend {
-                    let np = node_parents.get(idx).copied().flatten();
-                    node_kfs_opt[idx] = Some(m.keyframe(pages, np)?);
-                    if let Some(meta) = node.meta.as_mut() {
-                        meta.can_restore_in_place = m.can_restore_in_place();
+            if first_err.is_none() {
+                for (idx, node) in self.nodes.iter_mut().enumerate() {
+                    if let NodeBackend::Local(Some(m)) = &mut node.backend {
+                        let np = node_parents.get(idx).copied().flatten();
+                        match m.keyframe(pages, np) {
+                            Ok(kf) => {
+                                node_kfs_opt[idx] = Some(kf);
+                                if let Some(meta) = node.meta.as_mut() {
+                                    meta.can_restore_in_place = m.can_restore_in_place();
+                                }
+                            }
+                            Err(e) => {
+                                first_err = Some(e);
+                                break;
+                            }
+                        }
                     }
                 }
             }
             for idx in worker_indices {
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                    match w.recv()? {
-                        WorkerResp::Keyframe(res) => {
-                            if let Some((kf, can_restore)) = (*res)? {
+                    let reply_res: Result<()> = match w.recv() {
+                        Err(e) => Err(e),
+                        Ok(WorkerResp::Keyframe(res)) => match *res {
+                            Ok(Some((kf, can_restore))) => {
                                 node_kfs_opt[idx] = Some(kf);
                                 if let Some(meta) = self.nodes[idx].meta.as_mut() {
                                     meta.can_restore_in_place = can_restore;
                                 }
+                                Ok(())
                             }
-                        }
-                        _ => bail!(
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        },
+                        Ok(_) => Err(anyhow!(
                             "unexpected response to KeyframeDirect from node {}",
                             self.nodes[idx].cfg.name
-                        ),
+                        )),
+                    };
+                    if let Err(e) = reply_res
+                        && first_err.is_none()
+                    {
+                        first_err = Some(e);
                     }
                 }
             }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         } else {
-            // In-memory Pages fallback (e.g. unit tests with MemPages).
+            // In-memory Pages fallback (e.g. unit tests with MemPages). Drain
+            // EVERY dispatched PrepareKeyframe and SetKeyframeOrigin reply
+            // unconditionally before returning any error (#1164).
+            let mut first_err: Option<anyhow::Error> = None;
             let mut worker_indices = Vec::new();
             for (idx, node) in self.nodes.iter().enumerate() {
                 if let NodeBackend::Worker(w) = &node.backend {
                     let np = node_parents.get(idx).copied().flatten();
-                    w.send(WorkerReq::PrepareKeyframe { parent: np })?;
-                    worker_indices.push(idx);
+                    match w.send(WorkerReq::PrepareKeyframe { parent: np }) {
+                        Ok(()) => worker_indices.push(idx),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
-            for (idx, node) in self.nodes.iter_mut().enumerate() {
-                if let NodeBackend::Local(Some(m)) = &mut node.backend {
-                    let np = node_parents.get(idx).copied().flatten();
-                    node_kfs_opt[idx] = Some(m.keyframe(pages, np)?);
-                    if let Some(meta) = node.meta.as_mut() {
-                        meta.can_restore_in_place = m.can_restore_in_place();
+            if first_err.is_none() {
+                for (idx, node) in self.nodes.iter_mut().enumerate() {
+                    if let NodeBackend::Local(Some(m)) = &mut node.backend {
+                        let np = node_parents.get(idx).copied().flatten();
+                        match m.keyframe(pages, np) {
+                            Ok(kf) => {
+                                node_kfs_opt[idx] = Some(kf);
+                                if let Some(meta) = node.meta.as_mut() {
+                                    meta.can_restore_in_place = m.can_restore_in_place();
+                                }
+                            }
+                            Err(e) => {
+                                first_err = Some(e);
+                                break;
+                            }
+                        }
                     }
                 }
             }
             let mut origin_acks = Vec::new();
             for idx in worker_indices {
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                    let prep = match w.recv()? {
-                        WorkerResp::PreparedKeyframe(res) => (*res)?,
-                        _ => bail!(
+                    let reply_res: Result<()> = match w.recv() {
+                        Err(e) => Err(e),
+                        Ok(WorkerResp::PreparedKeyframe(res)) => match *res {
+                            Ok(Some(p)) => {
+                                if first_err.is_some() {
+                                    Ok(())
+                                } else {
+                                    let is_full = p.parent.is_none();
+                                    match finish_keyframe(p, pages) {
+                                        Ok(kf) => {
+                                            let send_res = if is_full
+                                                && self.dirty_log == DirtyLog::On
+                                            {
+                                                match w.send(WorkerReq::SetKeyframeOrigin(
+                                                    kf.pages.clone(),
+                                                )) {
+                                                    Ok(()) => {
+                                                        origin_acks.push(idx);
+                                                        Ok(())
+                                                    }
+                                                    Err(e) => Err(e),
+                                                }
+                                            } else {
+                                                Ok(())
+                                            };
+                                            node_kfs_opt[idx] = Some(kf);
+                                            send_res
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            }
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        },
+                        Ok(_) => Err(anyhow!(
                             "unexpected response to PrepareKeyframe from node {}",
                             self.nodes[idx].cfg.name
-                        ),
+                        )),
                     };
-                    if let Some(p) = prep {
-                        let is_full = p.parent.is_none();
-                        let kf = finish_keyframe(p, pages)?;
-                        if is_full && self.dirty_log == DirtyLog::On {
-                            w.send(WorkerReq::SetKeyframeOrigin(kf.pages.clone()))?;
-                            origin_acks.push(idx);
-                        }
-                        node_kfs_opt[idx] = Some(kf);
+                    if let Err(e) = reply_res
+                        && first_err.is_none()
+                    {
+                        first_err = Some(e);
                     }
                 }
             }
             for idx in origin_acks {
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                    match w.recv()? {
-                        WorkerResp::ResultBool(res) => {
-                            let can_restore = res?;
-                            if let Some(meta) = self.nodes[idx].meta.as_mut() {
-                                meta.can_restore_in_place = can_restore;
+                    let ack_res: Result<()> = match w.recv() {
+                        Err(e) => Err(e),
+                        Ok(WorkerResp::ResultBool(res)) => match res {
+                            Ok(can_restore) => {
+                                if let Some(meta) = self.nodes[idx].meta.as_mut() {
+                                    meta.can_restore_in_place = can_restore;
+                                }
+                                Ok(())
                             }
-                        }
-                        _ => bail!(
+                            Err(e) => Err(e),
+                        },
+                        Ok(_) => Err(anyhow!(
                             "unexpected response to SetKeyframeOrigin from node {}",
                             self.nodes[idx].cfg.name
-                        ),
+                        )),
+                    };
+                    if let Err(e) = ack_res
+                        && first_err.is_none()
+                    {
+                        first_err = Some(e);
                     }
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
 

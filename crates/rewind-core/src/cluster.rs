@@ -385,6 +385,34 @@ pub(crate) fn convert_v3_keyframe(
     })
 }
 
+/// Single authoritative validator for the `(disk_image, disk_image_hash)` pair
+/// in a cluster node manifest, shared by GC and restore (#1134, #1161).
+///
+/// Older manifests that omit both fields are valid (`Ok(None)`). Any partial
+/// pair (only `disk_image` or only `disk_image_hash`) or malformed hex digest
+/// fails closed.
+pub(crate) fn validate_manifest_disk_image_pair<'a>(
+    node_label: &str,
+    disk_image: Option<&'a Path>,
+    disk_image_hash: Option<&'a str>,
+) -> Result<Option<(&'a Path, [u8; 32])>> {
+    match (disk_image, disk_image_hash) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => bail!(
+            "cluster node {node_label} manifest has `disk_image_hash` without `disk_image`"
+        ),
+        (Some(_), None) => bail!(
+            "cluster node {node_label} manifest has `disk_image` without `disk_image_hash`"
+        ),
+        (Some(img), Some(hex)) => {
+            let parsed = blake3::Hash::from_hex(hex).with_context(|| {
+                format!("invalid recorded disk_image_hash {hex:?} for node {node_label}")
+            })?;
+            Ok(Some((img, *parsed.as_bytes())))
+        }
+    }
+}
+
 /// Single authoritative extractor for image paths (`spec.image` and
 /// `disk_image`) named by a cluster manifest JSON blob (recorded `cluster.json`
 /// or embedded inside an exported snapshot). Fails closed if `nodes` is missing
@@ -392,6 +420,8 @@ pub(crate) fn convert_v3_keyframe(
 pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
     #[derive(serde::Deserialize)]
     struct MinNode {
+        #[serde(default)]
+        name: Option<String>,
         spec: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         disk_image: Option<PathBuf>,
@@ -404,7 +434,12 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
     }
     let manifest: MinManifest = serde_json::from_slice(bytes)?;
     let mut images = Vec::new();
-    for node in manifest.nodes {
+    for (idx, node) in manifest.nodes.into_iter().enumerate() {
+        let label = node
+            .name
+            .as_deref()
+            .map(|n| format!("{n:?}"))
+            .unwrap_or_else(|| format!("#{idx}"));
         let image_val = node
             .spec
             .get("image")
@@ -414,11 +449,12 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
         {
             images.push(img);
         }
-        if node.disk_image_hash.is_some() && node.disk_image.is_none() {
-            bail!("cluster node manifest has `disk_image_hash` without `disk_image`");
-        }
-        if let Some(disk_img) = node.disk_image {
-            images.push(disk_img);
+        if let Some((disk_img, _)) = validate_manifest_disk_image_pair(
+            &label,
+            node.disk_image.as_deref(),
+            node.disk_image_hash.as_deref(),
+        )? {
+            images.push(disk_img.to_path_buf());
         }
     }
     Ok(images)
@@ -1474,22 +1510,19 @@ fn verify_and_parse_disk_image_hash(
     disk_image: Option<&Path>,
     expected_hex: Option<&str>,
 ) -> Result<Option<[u8; 32]>> {
-    let (Some(img), Some(expected_hash)) = (disk_image, expected_hex) else {
+    let label = format!("{node_name:?}");
+    let Some((img, expected_bytes)) =
+        validate_manifest_disk_image_pair(&label, disk_image, expected_hex)?
+    else {
         return Ok(None);
     };
-    let parsed = blake3::Hash::from_hex(expected_hash).with_context(|| {
-        format!(
-            "invalid recorded disk_image_hash {expected_hash:?} for node {node_name:?}"
-        )
-    })?;
-    let expected_bytes = *parsed.as_bytes();
     let actual = rewind_vmm::disk::hash_file(img)?;
     if actual != expected_bytes {
         bail!(
             "node {:?} base disk image {} changed on disk (expected {}, got {})",
             node_name,
             img.display(),
-            expected_hash,
+            blake3::Hash::from(expected_bytes).to_hex(),
             blake3::Hash::from(actual).to_hex()
         );
     }

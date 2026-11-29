@@ -47,6 +47,61 @@ pub(crate) struct StagedInPlaceRestore {
     rewritten: usize,
 }
 
+/// O(dirty-pages) undo log returned by [`Machine::apply_staged_restore_in_place`]
+/// so a multi-node cluster restore can revert already-committed siblings if any
+/// sibling fails Phase 3 commit (#1151, #1154).
+pub(crate) struct InPlaceRollback {
+    zero_pages: Vec<Page>,
+    saved_zero_bytes: Vec<u8>,
+    read_pages: Vec<Page>,
+    saved_read_bytes: Vec<u8>,
+    old_origin: Origin,
+    old_checkpoints: Checkpoints,
+    old_cpu: CpuState,
+    old_irqchips: Vec<Vec<u8>>,
+    old_devices: DeviceState,
+    old_io: Option<rewind_trace::io_records::Encoder>,
+    old_switches: Option<rewind_trace::switches::Encoder>,
+    old_schedule: rewind_trace::schedule::Schedule,
+    old_idle: bool,
+    old_net_rx_pending: bool,
+    old_stop: Option<Stop>,
+    old_tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
+    old_tx_pending: Option<Vec<u8>>,
+    old_monitor_dirty: Vec<usize>,
+    old_record_buffer: Vec<u8>,
+    old_event_buffer: Vec<u8>,
+    old_event_pending: bool,
+    old_inspect: bool,
+    old_input_sent: bool,
+    old_timer_armed_at: Option<u64>,
+    old_cluster_mode: bool,
+}
+
+/// Pure-Rust checkpoint tree, origin, and transient device state preserved across
+/// a macOS local VM backup/recreate cycle when a full restore fails (#1152, #1153).
+#[cfg(target_os = "macos")]
+pub(crate) struct LocalMachineBackupState {
+    origin: Origin,
+    checkpoints: Checkpoints,
+    io: Option<rewind_trace::io_records::Encoder>,
+    switches: Option<rewind_trace::switches::Encoder>,
+    schedule: rewind_trace::schedule::Schedule,
+    idle: bool,
+    net_rx_pending: bool,
+    stop: Option<Stop>,
+    tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
+    tx_pending: Option<Vec<u8>>,
+    monitor_dirty_pages: Vec<usize>,
+    record_buffer: Vec<u8>,
+    event_buffer: Vec<u8>,
+    event_pending: bool,
+    inspect: bool,
+    input_sent: bool,
+    timer_armed_at: Option<u64>,
+    cluster_mode: bool,
+}
+
 /// The checkpoints' lines of parents and the pages each wrote, without
 /// the pages' contents: which pages a rewind writes back, and where each
 /// one's contents come from.
@@ -346,6 +401,9 @@ impl Machine {
     }
 
     fn rewind_count(&mut self, id: CheckpointId, pages: &dyn Pages) -> Result<usize> {
+        if id.0 >= self.checkpoints.taken.len() {
+            bail!("unknown or invalidated checkpoint id {}", id.0);
+        }
         self.complete_pending_exit()?;
         let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
         for physical in int3s {
@@ -574,6 +632,16 @@ impl Machine {
         if !read_work.is_empty() {
             crate::snapshot::read_pages(&mut staged_bytes, &read_work, pages)?;
         }
+        // Validate the guest PV interface version against the staged RAM view
+        // BEFORE Phase 3 commit so incompatible snapshots fail in Phase 1b (#1151).
+        if let Some(shared) = last.devices.shared {
+            self.validate_staged_shared_interface(
+                shared,
+                &read_pages_list,
+                &staged_bytes,
+                &zero_pages,
+            )?;
+        }
         let new_origin: Vec<(Page, [u8; 32])> = new.into_iter().map(|(i, h)| (i, *h)).collect();
         Ok(StagedInPlaceRestore {
             zero_pages,
@@ -588,25 +656,78 @@ impl Machine {
         })
     }
 
+    fn validate_staged_shared_interface(
+        &self,
+        shared: u64,
+        read_pages: &[Page],
+        staged_bytes: &[u8],
+        zero_pages: &[Page],
+    ) -> Result<()> {
+        let base_off = shared
+            .checked_sub(RAM_BASE)
+            .and_then(|o| o.checked_add(crate::pv::SHARED_INTERFACE))
+            .context("keyframe shared page address is outside guest RAM")?;
+        let ram = self.dev.ram.as_slice();
+        let end_off = base_off
+            .checked_add(4)
+            .context("keyframe shared interface offset overflow")?;
+        if end_off as usize > ram.len() {
+            bail!("keyframe shared interface offset {base_off:#x} exceeds guest RAM");
+        }
+        let mut ver = [0u8; 4];
+        for (i, byte) in ver.iter_mut().enumerate() {
+            let off = base_off as usize + i;
+            let page = (off / PAGE_SIZE) as Page;
+            let in_page = off % PAGE_SIZE;
+            if let Ok(slot) = read_pages.binary_search(&page) {
+                *byte = staged_bytes[slot * PAGE_SIZE + in_page];
+            } else if zero_pages.binary_search(&page).is_ok() {
+                *byte = 0;
+            } else {
+                *byte = ram[off];
+            }
+        }
+        crate::pv::check_interface(u32::from_le_bytes(ver))
+    }
+
     /// Commits a [`StagedInPlaceRestore`] prepared by
     /// [`Machine::stage_restore_in_place`] into live guest RAM and vCPU state,
-    /// rolling back overwritten RAM, `origin`, `checkpoints`, and CPU/device
-    /// state if `apply_state` or `resume_records` fails (#1126).
+    /// rolling back overwritten RAM, `origin`, `checkpoints`, CPU/device state,
+    /// and transient flags if `apply_state` or `resume_records` fails (#1126,
+    /// #1151, #1154). On success, returns `(pages_rewritten, InPlaceRollback)`
+    /// so a multi-node cluster restore can still revert this node if a sibling
+    /// fails commit.
     pub(crate) fn apply_staged_restore_in_place(
         &mut self,
         staged: StagedInPlaceRestore,
-    ) -> Result<usize> {
+    ) -> Result<(usize, InPlaceRollback)> {
         self.validate_state(&staged.cpu, &staged.irqchips, &staged.devices)?;
         self.complete_pending_exit()?;
         let (old_cpu, old_irqchips, old_devices) = self.state()?;
+        let old_io = self.dev.io.clone();
+        let old_switches = self.dev.switches.clone();
+        let old_schedule = self.dev.schedule.clone();
+        let old_idle = self.dev.idle;
+        let old_net_rx_pending = self.dev.net_rx_pending;
+        let old_stop = self.dev.stop;
+        let old_tx_queue = self.dev.tx_queue.clone();
+        let old_tx_pending = self.dev.tx_pending.clone();
         let old_monitor_dirty = self.dev.monitor_dirty_pages.clone();
+        let old_record_buffer = self.dev.record_buffer.clone();
+        let old_event_buffer = self.dev.event_buffer.clone();
+        let old_event_pending = self.dev.event_pending;
+        let old_inspect = self.dev.inspect;
+        let old_input_sent = self.dev.input_sent;
+        let old_timer_armed_at = self.dev.timer_armed_at;
+        let old_cluster_mode = self.dev.cluster_mode;
         let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
         for physical in int3s {
             self.remove_int3(physical)?;
         }
 
         // Snapshot only the O(dirty) pages about to be overwritten so a
-        // hypervisor failure in `apply_state` rolls back guest RAM cleanly (#1126).
+        // hypervisor failure in `apply_state` or a sibling failure in Phase 3
+        // rolls back guest RAM cleanly (#1126, #1151).
         let mut saved_zero_bytes = vec![0u8; staged.zero_pages.len() * PAGE_SIZE];
         let mut saved_read_bytes = vec![0u8; staged.read_pages.len() * PAGE_SIZE];
         {
@@ -644,28 +765,139 @@ impl Machine {
         let old_origin = std::mem::replace(&mut self.origin, Origin::Restored(staged.new_origin));
         let old_checkpoints = std::mem::take(&mut self.checkpoints);
 
+        let rollback = InPlaceRollback {
+            zero_pages: staged.zero_pages,
+            saved_zero_bytes,
+            read_pages: staged.read_pages,
+            saved_read_bytes,
+            old_origin,
+            old_checkpoints,
+            old_cpu,
+            old_irqchips,
+            old_devices,
+            old_io,
+            old_switches,
+            old_schedule,
+            old_idle,
+            old_net_rx_pending,
+            old_stop,
+            old_tx_queue,
+            old_tx_pending,
+            old_monitor_dirty,
+            old_record_buffer,
+            old_event_buffer,
+            old_event_pending,
+            old_inspect,
+            old_input_sent,
+            old_timer_armed_at,
+            old_cluster_mode,
+        };
+
         let apply_res = self
             .apply_state(&staged.cpu, &staged.irqchips, &staged.devices)
             .and_then(|()| self.resume_records(&staged.trace, staged.devices.step));
         if let Err(e) = apply_res {
-            let ram = self.dev.ram.as_mut_slice();
-            for (i, &page) in staged.zero_pages.iter().enumerate() {
-                let at = page as usize * PAGE_SIZE;
-                ram[at..at + PAGE_SIZE]
-                    .copy_from_slice(&saved_zero_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
-            }
-            for (i, &page) in staged.read_pages.iter().enumerate() {
-                let at = page as usize * PAGE_SIZE;
-                ram[at..at + PAGE_SIZE]
-                    .copy_from_slice(&saved_read_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
-            }
-            self.origin = old_origin;
-            self.checkpoints = old_checkpoints;
-            let _ = self.apply_state(&old_cpu, &old_irqchips, &old_devices);
-            self.dev.monitor_dirty_pages = old_monitor_dirty;
+            self.rollback_in_place(rollback);
             return Err(e);
         }
-        Ok(staged.rewritten)
+        Ok((staged.rewritten, rollback))
+    }
+
+    /// Reverts a committed [`StagedInPlaceRestore`] back to the exact pre-call
+    /// RAM, CPU, origin, checkpoint tree, and transient device flags (#1151, #1154).
+    pub(crate) fn rollback_in_place(&mut self, rb: InPlaceRollback) {
+        for &page in &rb.zero_pages {
+            self.dev.ram.mark_page(page as usize);
+        }
+        for &page in &rb.read_pages {
+            self.dev.ram.mark_page(page as usize);
+        }
+        let ram = self.dev.ram.as_mut_slice();
+        for (i, &page) in rb.zero_pages.iter().enumerate() {
+            let at = page as usize * PAGE_SIZE;
+            ram[at..at + PAGE_SIZE]
+                .copy_from_slice(&rb.saved_zero_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
+        }
+        for (i, &page) in rb.read_pages.iter().enumerate() {
+            let at = page as usize * PAGE_SIZE;
+            ram[at..at + PAGE_SIZE]
+                .copy_from_slice(&rb.saved_read_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
+        }
+        self.origin = rb.old_origin;
+        self.checkpoints = rb.old_checkpoints;
+        let _ = self.apply_state(&rb.old_cpu, &rb.old_irqchips, &rb.old_devices);
+        self.dev.io = rb.old_io;
+        self.dev.switches = rb.old_switches;
+        self.dev.schedule = rb.old_schedule;
+        self.dev.idle = rb.old_idle;
+        self.dev.net_rx_pending = rb.old_net_rx_pending;
+        self.dev.stop = rb.old_stop;
+        self.dev.tx_queue = rb.old_tx_queue;
+        self.dev.tx_pending = rb.old_tx_pending;
+        self.dev.monitor_dirty_pages = rb.old_monitor_dirty;
+        self.dev.record_buffer = rb.old_record_buffer;
+        self.dev.event_buffer = rb.old_event_buffer;
+        self.dev.event_pending = rb.old_event_pending;
+        self.dev.inspect = rb.old_inspect;
+        self.dev.input_sent = rb.old_input_sent;
+        self.dev.timer_armed_at = rb.old_timer_armed_at;
+        self.dev.cluster_mode = rb.old_cluster_mode;
+    }
+
+    /// Captures and extracts pure-Rust origin, checkpoint tree, and transient
+    /// device state before dropping a macOS local VM during full restore (#1152, #1153).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_local_backup_state(&mut self) -> LocalMachineBackupState {
+        if self.dirty_log == crate::DirtyLog::On
+            && let Ok(drained) = self.dirty_pages()
+        {
+            self.dev.monitor_dirty_pages.extend(drained);
+        }
+        LocalMachineBackupState {
+            origin: std::mem::replace(&mut self.origin, Origin::Boot),
+            checkpoints: std::mem::take(&mut self.checkpoints),
+            io: self.dev.io.clone(),
+            switches: self.dev.switches.clone(),
+            schedule: self.dev.schedule.clone(),
+            idle: self.dev.idle,
+            net_rx_pending: self.dev.net_rx_pending,
+            stop: self.dev.stop,
+            tx_queue: self.dev.tx_queue.clone(),
+            tx_pending: self.dev.tx_pending.clone(),
+            monitor_dirty_pages: self.dev.monitor_dirty_pages.clone(),
+            record_buffer: self.dev.record_buffer.clone(),
+            event_buffer: self.dev.event_buffer.clone(),
+            event_pending: self.dev.event_pending,
+            inspect: self.dev.inspect,
+            input_sent: self.dev.input_sent,
+            timer_armed_at: self.dev.timer_armed_at,
+            cluster_mode: self.dev.cluster_mode,
+        }
+    }
+
+    /// Reinstalls a [`LocalMachineBackupState`] onto a VM recreated from a
+    /// non-destructive backup snapshot so its original checkpoint tree and
+    /// dirty-tracking state remain intact (#1152, #1153).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn restore_local_backup_state(&mut self, state: LocalMachineBackupState) {
+        self.origin = state.origin;
+        self.checkpoints = state.checkpoints;
+        self.dev.io = state.io;
+        self.dev.switches = state.switches;
+        self.dev.schedule = state.schedule;
+        self.dev.idle = state.idle;
+        self.dev.net_rx_pending = state.net_rx_pending;
+        self.dev.stop = state.stop;
+        self.dev.tx_queue = state.tx_queue;
+        self.dev.tx_pending = state.tx_pending;
+        self.dev.monitor_dirty_pages = state.monitor_dirty_pages;
+        self.dev.record_buffer = state.record_buffer;
+        self.dev.event_buffer = state.event_buffer;
+        self.dev.event_pending = state.event_pending;
+        self.dev.inspect = state.inspect;
+        self.dev.input_sent = state.input_sent;
+        self.dev.timer_armed_at = state.timer_armed_at;
+        self.dev.cluster_mode = state.cluster_mode;
     }
 
     /// Same as [`Machine::restore_in_place`], returning how many guest pages
@@ -677,7 +909,8 @@ impl Machine {
         trace: &[(u64, Vec<u8>)],
     ) -> Result<usize> {
         let staged = self.stage_restore_in_place(chain, pages, trace)?;
-        self.apply_staged_restore_in_place(staged)
+        let (rewritten, _rb) = self.apply_staged_restore_in_place(staged)?;
+        Ok(rewritten)
     }
 
     /// Returns true if `page` is known to be all-zeros in the machine's origin

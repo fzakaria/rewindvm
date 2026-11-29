@@ -490,6 +490,9 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
                     && !alive(pid)
                 {
                     if is_dir {
+                        if dir_contains_used_image(&path, used_images)? {
+                            continue;
+                        }
                         let bytes = crate::home::bytes_under(&path);
                         found.push(Leftover { path, bytes });
                     } else {
@@ -510,6 +513,36 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// Returns true if `dir` (or any nested subdirectory) contains a file whose
+/// `(dev, ino)` is referenced by `used_images`. Fails closed on any unreadable
+/// directory or entry (#1156).
+fn dir_contains_used_image(dir: &Path, used_images: &HashSet<(u64, u64)>) -> Result<bool> {
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("inspecting spill transfer directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let sym_meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("stat entry {} inside spill directory", path.display()))?;
+        let ft = sym_meta.file_type();
+        if ft.is_dir() {
+            if dir_contains_used_image(&path, used_images)? {
+                return Ok(true);
+            }
+        } else if ft.is_file() {
+            if used_images.contains(&(sym_meta.dev(), sym_meta.ino())) {
+                return Ok(true);
+            }
+        } else if ft.is_symlink()
+            && let Ok(target_meta) = fs::metadata(&path)
+            && used_images.contains(&(target_meta.dev(), target_meta.ino()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The directories images are cached in: the cache's top, where the
@@ -1125,6 +1158,8 @@ mod tests {
         let cdir = home.clusters().join("c1");
         let ckf_dir = cdir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
         fs::create_dir_all(&ckf_dir).unwrap();
+        let disk_base_hash =
+            blake3::Hash::from(rewind_vmm::disk::hash_file(&disk_base).unwrap()).to_hex().to_string();
         let manifest_json = serde_json::json!({
             "version": 1,
             "id": "c1",
@@ -1134,6 +1169,7 @@ mod tests {
                 {
                     "name": "db",
                     "disk_image": disk_base,
+                    "disk_image_hash": disk_base_hash,
                     "spec": { "image": null }
                 }
             ]
@@ -1376,6 +1412,7 @@ mod tests {
             r#"{"nodes":[{"spex":{"image":null}}]}"#,
             r#"{"nodes":[{"spec":{"imagx":null}}]}"#,
             r#"{"nodes":[{"spec":{"image":null},"disk_imagx":"/tmp/x","disk_image_hash":"abc"}]}"#,
+            r#"{"nodes":[{"spec":{"image":null},"disk_image":"/tmp/x"}]}"#,
         ] {
             let mut bad_manifest_snap = exported.clone();
             bad_manifest_snap.manifest_json = bad_json.into();
@@ -1412,6 +1449,15 @@ mod tests {
         fs::write(&stale_disk, vec![0xBBu8; 128]).unwrap();
         fs::write(&stale_base, vec![0xCCu8; 128]).unwrap();
         fs::write(&user_backup, vec![0xDDu8; 128]).unwrap();
+        let stale_xfer_dir = home.disks().join(format!("rewind-xfer-{NO_PROCESS}-10.d"));
+        fs::create_dir_all(&stale_xfer_dir).unwrap();
+        fs::write(stale_xfer_dir.join("garbage.bin"), b"junk").unwrap();
+        // A dead-PID transfer dir containing a referenced live disk base must
+        // NEVER be deleted (#1156).
+        let protected_xfer_dir = home.disks().join(format!("rewind-xfer-{NO_PROCESS}-9.d"));
+        fs::create_dir_all(&protected_xfer_dir).unwrap();
+        let protected_link = protected_xfer_dir.join("live-base-link.img");
+        fs::hard_link(&disk_base, &protected_link).unwrap();
         let stale_root_tmp = home
             .snapshot_roots()
             .join(format!(".tmp-{NO_PROCESS}-0"));
@@ -1422,8 +1468,8 @@ mod tests {
         // - hashes[2] (unreferenced) GOES
         // - disk_base.erofs and kf_only_base.erofs STAY, unused.erofs GOES
         // - root_file STAYS (even though filename ends in a space!)
-        // - stale_xfer, stale_disk, stale_base, and stale_root_tmp GO
-        // - user_backup STAYS (#1069)
+        // - stale_xfer, stale_disk, stale_base, stale_xfer_dir, and stale_root_tmp GO
+        // - user_backup (#1069) and protected_xfer_dir (#1156) STAY
         let collected = settled(&home, Act::Remove);
         assert_eq!(collected.unreadable_keyframes, 0);
         assert_eq!(collected.pages.pages, 1);
@@ -1434,8 +1480,11 @@ mod tests {
         assert!(!stale_xfer.exists());
         assert!(!stale_disk.exists());
         assert!(!stale_base.exists());
+        assert!(!stale_xfer_dir.exists());
         assert!(!stale_root_tmp.exists());
         assert!(user_backup.exists());
+        assert!(protected_xfer_dir.exists());
+        assert!(protected_link.exists());
         {
             let store = Store::open(&home.store()).unwrap();
             assert!(store.contains(&hashes[0]));

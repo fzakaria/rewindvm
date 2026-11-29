@@ -2146,10 +2146,22 @@ impl ClusterSession {
             cluster_ns: snap.cluster_ns,
             cluster_step: snap.cluster_step,
         };
+        // Reject non-file targets (such as existing directories) BEFORE
+        // creating directories or writing any GC root marker so a failed save
+        // cannot leave an un-sweepable root marker behind (#1157).
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let ft = meta.file_type();
+            if !ft.is_file() && !ft.is_symlink() {
+                bail!(
+                    "snapshot destination {} is not a regular file",
+                    path.display()
+                );
+            }
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            create_dir_all_and_sync(parent)?;
         }
         let encoded = encode_saved_snapshot(&saved)?;
         // Register and durably fsync the GC root marker BEFORE publishing the
@@ -2209,6 +2221,10 @@ impl ClusterSession {
         self.node_kf_parents = snap.node_kf_parents;
         self.node_kf_boots = snap.node_kf_boots;
         self.next_kf_ns = snap.next_kf_ns;
+        // Restoring a snapshot resets every machine's checkpoint tree; drop
+        // pre-restore named checkpoint handles so rewind returns a recoverable
+        // error instead of targeting an invalidated tree (#1163).
+        self.checkpoints.clear();
         self.last_stop = ClusterStop::Paused;
         Ok((snap.cluster_ns, snap.cluster_step))
     }
@@ -2619,13 +2635,51 @@ fn register_snapshot_root(
         resolve_parent_only(path)
     };
     let roots_dir = home.snapshot_roots();
-    fs::create_dir_all(&roots_dir)?;
+    create_dir_all_and_sync(&roots_dir)?;
     let path_bytes = canonical.as_os_str().as_bytes();
     let root_file = roots_dir.join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
     let existed = root_file.exists();
     crate::image::write_atomic(&root_file, path_bytes)?;
     sync_parent_dir(&root_file)?;
     Ok((root_file, !existed))
+}
+
+/// Creates `dir` and any missing parent directories, then fsyncs every newly
+/// created directory entry in its parent so newly created directory chains are
+/// durable across sudden host power loss (#1166).
+fn create_dir_all_and_sync(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    let mut missing = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&abs)?;
+    for created in missing.iter().rev() {
+        sync_parent_dir(created)?;
+    }
+    let f = File::open(&abs)
+        .with_context(|| format!("opening directory {} for sync", abs.display()))?;
+    f.sync_all()
+        .with_context(|| format!("syncing directory {}", abs.display()))?;
+    Ok(())
 }
 
 fn sync_parent_dir(path: &Path) -> Result<()> {

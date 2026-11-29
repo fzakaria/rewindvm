@@ -954,10 +954,16 @@ fn create_unlinked_backing_file(explicit_dir: Option<&Path>) -> Result<File> {
 }
 
 const DISK_XFER_MAGIC: &[u8; 8] = b"rwdxfer\0";
-const DISK_XFER_VERSION: u32 = 2;
-/// Hard upper bound on serialized `DiskTransferHeader` size (64 MiB) so a
-/// corrupted length prefix cannot trigger unbounded allocation (#1138).
-const MAX_XFER_HEADER_BYTES: usize = 64 * 1024 * 1024;
+const DISK_XFER_VERSION: u32 = 3;
+/// Hard upper bound on serialized scalar `DiskTransferHeader` size (1 MiB) so a
+/// corrupted length prefix cannot trigger unbounded allocation (#1138). Block
+/// mapping tables are streamed in fixed-size records after the header (#1158).
+const MAX_XFER_HEADER_BYTES: usize = 1024 * 1024;
+/// Fixed-width streaming record sizes for committed `(blk: u64, raw_entry: u64)`
+/// and dirty `(blk: u64, mask: u8, has_slot: u8, slot: u64)` mapping entries.
+const XFER_COMMITTED_RECORD_BYTES: u64 = 16;
+const XFER_DIRTY_RECORD_BYTES: u64 = 18;
+const XFER_STREAM_CHUNK_RECORDS: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
 enum TransferredBase {
@@ -965,7 +971,8 @@ enum TransferredBase {
     /// Private `0o600` sibling filename (inside the same directory as the
     /// transfer file) cloned via O(1) CoW directly from the sender's already-
     /// sealed `BaseDisk.file`, authenticated by `(dev, ino, len, mtime, ctime)`
-    /// inside the BLAKE3-signed header so import is O(1) without rehashing (#1132, #1139).
+    /// inside the BLAKE3-signed header (and content-hashed when the transfer
+    /// directory is not exclusively private to the current user, #1132, #1139, #1167).
     ClonedFile {
         file_name: String,
         len: u64,
@@ -987,8 +994,8 @@ struct DiskTransferHeader {
     base_image: Option<PathBuf>,
     base_image_hash: Option<[u8; 32]>,
     transferred_base: TransferredBase,
-    committed: Vec<(u64, u64)>,
-    dirty: Vec<(u64, u8, Option<u64>)>,
+    committed_count: u64,
+    dirty_count: u64,
     dirty_sector_count: u64,
     log_len: u64,
     stats: DiskStats,
@@ -2295,6 +2302,13 @@ impl VirtualDisk {
             }
             let slices: Vec<&[u8]> = buf.iter().map(|b| b.as_slice()).collect();
             let hashes = pages.put_all(&slices)?;
+            if hashes.len() != keys.len() {
+                bail!(
+                    "page store put_all returned {} hashes for {} committed disk blocks",
+                    hashes.len(),
+                    keys.len()
+                );
+            }
             for (&blk, hash) in keys.iter().zip(hashes) {
                 out.push((blk, hash));
             }
@@ -2345,6 +2359,13 @@ impl VirtualDisk {
             }
             let slices: Vec<&[u8]> = buf.iter().map(|b| b.as_slice()).collect();
             let hashes = pages.put_all(&slices)?;
+            if hashes.len() != keys.len() {
+                bail!(
+                    "page store put_all returned {} hashes for {} dirty disk blocks",
+                    hashes.len(),
+                    keys.len()
+                );
+            }
             for (&(blk, mask), hash) in keys.iter().zip(hashes) {
                 out.push((blk, mask, hash));
             }
@@ -2669,50 +2690,41 @@ impl VirtualDisk {
         })
     }
 
-    /// Streams ONLY live overlay blocks (compacted so zero holes or obsolete
-    /// overwritten guest blocks are exported, with inactive partial-dirty
-    /// sector lanes zeroed, a sealed base transfer that never reopens the
-    /// mutable external base path, and a trailing BLAKE3 integrity digest) to
-    /// a private `0600` exclusive transfer file (#1015, #1016, #1025, #1071,
-    /// #1072, #1073, #1075).
+    /// Streams ONLY live overlay blocks and fixed-width mapping tables
+    /// (compacted so zero holes or obsolete overwritten guest blocks are
+    /// exported, with inactive partial-dirty sector lanes zeroed, a sealed base
+    /// transfer that never reopens the mutable external base path, and a
+    /// trailing BLAKE3 integrity digest) to a private `0600` exclusive transfer
+    /// file in bounded memory (#1015, #1016, #1025, #1071, #1072, #1073, #1075,
+    /// #1158).
     pub fn export_transfer_file(&self, path: &Path) -> Result<()> {
-        // Compact live committed and dirty slots to sequential offsets `0..compact_log_len`
-        // so freed holes and obsolete overwritten bytes are never transferred.
-        let mut live_src_slots: Vec<(u64, u8)> = Vec::new();
-        let mut next_compact_slot = 0u64;
-        let mut committed: Vec<(u64, u64)> = Vec::with_capacity(self.committed.len() as usize);
-        for (blk, entry) in self.committed.iter() {
+        // Count live committed/dirty mappings and compacted overlay length in
+        // one O(1)-memory pass so arbitrarily large disks (16 GiB+) never
+        // allocate monolithic header vectors (#1158).
+        let mut committed_count = 0u64;
+        let mut compact_log_len = 0u64;
+        for (_, entry) in self.committed.iter() {
             match entry {
                 BlockEntry::Unmapped => {}
                 BlockEntry::ExplicitZero => {
-                    committed.push((blk, BlockEntry::ExplicitZero.encode()));
+                    committed_count += 1;
                 }
-                BlockEntry::Slot(src_slot) => {
-                    let dst_slot = next_compact_slot;
-                    next_compact_slot += BLOCK_SIZE as u64;
-                    live_src_slots.push((src_slot, 0xFF));
-                    committed.push((blk, BlockEntry::Slot(dst_slot).encode()));
+                BlockEntry::Slot(_) => {
+                    committed_count += 1;
+                    compact_log_len = compact_log_len
+                        .checked_add(BLOCK_SIZE as u64)
+                        .context("compacted disk overlay length overflow")?;
                 }
             }
         }
-        let mut dirty: Vec<(u64, u8, Option<u64>)> = Vec::with_capacity(self.dirty.len());
-        for (&blk, &db) in self.dirty.as_ref() {
+        let dirty_count = self.dirty.len() as u64;
+        for &db in self.dirty.as_ref().values() {
             match db {
-                DirtyBlock::FullZero => dirty.push((blk, 0xFF, None)),
-                DirtyBlock::Full { slot: src_slot } => {
-                    let dst_slot = next_compact_slot;
-                    next_compact_slot += BLOCK_SIZE as u64;
-                    live_src_slots.push((src_slot, 0xFF));
-                    dirty.push((blk, 0xFF, Some(dst_slot)));
-                }
-                DirtyBlock::Partial {
-                    slot: src_slot,
-                    mask,
-                } => {
-                    let dst_slot = next_compact_slot;
-                    next_compact_slot += BLOCK_SIZE as u64;
-                    live_src_slots.push((src_slot, mask));
-                    dirty.push((blk, mask, Some(dst_slot)));
+                DirtyBlock::FullZero => {}
+                DirtyBlock::Full { .. } | DirtyBlock::Partial { .. } => {
+                    compact_log_len = compact_log_len
+                        .checked_add(BLOCK_SIZE as u64)
+                        .context("compacted disk overlay length overflow")?;
                 }
             }
         }
@@ -2758,10 +2770,10 @@ impl VirtualDisk {
             base_image: self.base.as_ref().map(|b| b.path.clone()),
             base_image_hash: self.base.as_ref().map(|b| b.hash),
             transferred_base,
-            committed,
-            dirty,
+            committed_count,
+            dirty_count,
             dirty_sector_count: self.dirty_sector_count,
-            log_len: next_compact_slot,
+            log_len: compact_log_len,
             stats: self.stats,
             faults: self.faults,
             rng_state: self.rng_state,
@@ -2802,6 +2814,65 @@ impl VirtualDisk {
             write_hashed(&DISK_XFER_VERSION.to_le_bytes())?;
             write_hashed(&(hdr_bytes.len() as u64).to_le_bytes())?;
             write_hashed(&hdr_bytes)?;
+
+            // Stream committed mapping records in fixed 16-byte LE entries (#1158).
+            let mut next_compact_slot = 0u64;
+            let mut rec_buf = Vec::with_capacity(
+                XFER_STREAM_CHUNK_RECORDS * XFER_DIRTY_RECORD_BYTES as usize,
+            );
+            for (blk, entry) in self.committed.iter() {
+                let encoded = match entry {
+                    BlockEntry::Unmapped => continue,
+                    BlockEntry::ExplicitZero => BlockEntry::ExplicitZero.encode(),
+                    BlockEntry::Slot(_) => {
+                        let dst_slot = next_compact_slot;
+                        next_compact_slot += BLOCK_SIZE as u64;
+                        BlockEntry::Slot(dst_slot).encode()
+                    }
+                };
+                rec_buf.extend_from_slice(&blk.to_le_bytes());
+                rec_buf.extend_from_slice(&encoded.to_le_bytes());
+                if rec_buf.len() >= XFER_STREAM_CHUNK_RECORDS * XFER_COMMITTED_RECORD_BYTES as usize
+                {
+                    write_hashed(&rec_buf)?;
+                    rec_buf.clear();
+                }
+            }
+            if !rec_buf.is_empty() {
+                write_hashed(&rec_buf)?;
+                rec_buf.clear();
+            }
+
+            // Stream dirty mapping records in fixed 18-byte LE entries (#1158).
+            for (&blk, &db) in self.dirty.as_ref() {
+                let (mask, has_slot, slot) = match db {
+                    DirtyBlock::FullZero => (0xFFu8, 0u8, 0u64),
+                    DirtyBlock::Full { .. } => {
+                        let dst_slot = next_compact_slot;
+                        next_compact_slot += BLOCK_SIZE as u64;
+                        (0xFFu8, 1u8, dst_slot)
+                    }
+                    DirtyBlock::Partial { mask, .. } => {
+                        let dst_slot = next_compact_slot;
+                        next_compact_slot += BLOCK_SIZE as u64;
+                        (mask, 1u8, dst_slot)
+                    }
+                };
+                rec_buf.extend_from_slice(&blk.to_le_bytes());
+                rec_buf.push(mask);
+                rec_buf.push(has_slot);
+                rec_buf.extend_from_slice(&slot.to_le_bytes());
+                if rec_buf.len() >= XFER_STREAM_CHUNK_RECORDS * XFER_DIRTY_RECORD_BYTES as usize {
+                    write_hashed(&rec_buf)?;
+                    rec_buf.clear();
+                }
+            }
+            if !rec_buf.is_empty() {
+                write_hashed(&rec_buf)?;
+                rec_buf.clear();
+            }
+            debug_assert_eq!(next_compact_slot, compact_log_len);
+
             if let TransferredBase::Embedded { len } = header.transferred_base
                 && len > 0
                 && let Some(base) = &self.base
@@ -2817,9 +2888,27 @@ impl VirtualDisk {
                     off += chunk as u64;
                 }
             }
+
+            // Stream compacted overlay blocks in the exact same committed-then-dirty
+            // order used to assign `dst_slot` above.
             let mut batch_buf = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS * BLOCK_SIZE);
             let mut blk_buf = [0u8; BLOCK_SIZE];
-            for (src_slot, mask) in live_src_slots {
+            for (_, entry) in self.committed.iter() {
+                if let BlockEntry::Slot(src_slot) = entry {
+                    self.read_backing_block(src_slot, &mut blk_buf)?;
+                    batch_buf.extend_from_slice(&blk_buf);
+                    if batch_buf.len() >= SNAPSHOT_BATCH_BLOCKS * BLOCK_SIZE {
+                        write_hashed(&batch_buf)?;
+                        batch_buf.clear();
+                    }
+                }
+            }
+            for &db in self.dirty.as_ref().values() {
+                let (src_slot, mask) = match db {
+                    DirtyBlock::FullZero => continue,
+                    DirtyBlock::Full { slot } => (slot, 0xFFu8),
+                    DirtyBlock::Partial { slot, mask } => (slot, mask),
+                };
                 self.read_backing_block(src_slot, &mut blk_buf)?;
                 if mask != 0xFF {
                     for sec in 0..8usize {
@@ -2856,8 +2945,8 @@ impl VirtualDisk {
     /// Reconstructs a [`VirtualDisk`] from a compacted transfer file written by
     /// [`VirtualDisk::export_transfer_file`], unlinking `path` immediately on
     /// open and verifying the streaming BLAKE3 integrity digest over the entire
-    /// header and payload BEFORE touching any sidecar clone (#1020, #1075,
-    /// #1132, #1138, #1139).
+    /// header, streamed mapping tables, and payload BEFORE touching any sidecar
+    /// clone (#1020, #1075, #1132, #1138, #1139, #1158, #1167).
     pub fn import_transfer_file(path: &Path, spill_dir: Option<&Path>) -> Result<VirtualDisk> {
         let transfer_dir = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -2922,12 +3011,40 @@ impl VirtualDisk {
             );
         }
 
+        let capacity_bytes = hdr.capacity_bytes.max(1024 * 1024);
+        let max_blocks = capacity_bytes.div_ceil(BLOCK_SIZE as u64);
+        if hdr.committed_count > max_blocks {
+            bail!(
+                "disk transfer committed_count {} exceeds capacity ({max_blocks} blocks)",
+                hdr.committed_count
+            );
+        }
+        if hdr.dirty_count > max_blocks {
+            bail!(
+                "disk transfer dirty_count {} exceeds capacity ({max_blocks} blocks)",
+                hdr.dirty_count
+            );
+        }
+        if !hdr.log_len.is_multiple_of(BLOCK_SIZE as u64) {
+            bail!("disk transfer overlay length {} is not block-aligned", hdr.log_len);
+        }
+
+        let committed_bytes = hdr
+            .committed_count
+            .checked_mul(XFER_COMMITTED_RECORD_BYTES)
+            .context("disk transfer committed table length overflow")?;
+        let dirty_bytes = hdr
+            .dirty_count
+            .checked_mul(XFER_DIRTY_RECORD_BYTES)
+            .context("disk transfer dirty table length overflow")?;
         let embedded_len = match &hdr.transferred_base {
             TransferredBase::Embedded { len } => *len,
             _ => 0,
         };
-        let expected_payload = embedded_len
-            .checked_add(hdr.log_len)
+        let expected_payload = committed_bytes
+            .checked_add(dirty_bytes)
+            .and_then(|n| n.checked_add(embedded_len))
+            .and_then(|n| n.checked_add(hdr.log_len))
             .context("disk transfer payload length overflow")?;
         let actual_payload = file_len - ENVELOPE_OVERHEAD - hdr_len_u64;
         if expected_payload != actual_payload {
@@ -2936,8 +3053,91 @@ impl VirtualDisk {
             );
         }
 
-        let capacity_bytes = hdr.capacity_bytes.max(1024 * 1024);
-        let max_blocks = capacity_bytes.div_ceil(BLOCK_SIZE as u64);
+        // Stream committed mapping records in bounded chunks (#1158).
+        let mut committed = BlockMap::default();
+        let mut rec_buf = vec![0u8; XFER_STREAM_CHUNK_RECORDS * XFER_DIRTY_RECORD_BYTES as usize];
+        let mut remaining = hdr.committed_count;
+        while remaining > 0 {
+            let take = (remaining as usize).min(XFER_STREAM_CHUNK_RECORDS);
+            let byte_len = take * XFER_COMMITTED_RECORD_BYTES as usize;
+            read_hashed(&mut inp, &mut hasher, &mut rec_buf[..byte_len])?;
+            for chunk in rec_buf[..byte_len]
+                .as_chunks::<{ XFER_COMMITTED_RECORD_BYTES as usize }>()
+                .0
+            {
+                let blk = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
+                let raw = u64::from_le_bytes(chunk[8..16].try_into().expect("8 bytes"));
+                if blk >= max_blocks {
+                    bail!("disk transfer committed block {blk} exceeds capacity");
+                }
+                let entry = BlockEntry::decode(raw);
+                if entry == BlockEntry::Unmapped {
+                    bail!("disk transfer committed block {blk} has unmapped entry");
+                }
+                if committed.get(blk) != BlockEntry::Unmapped {
+                    bail!("disk transfer contains duplicate committed block {blk}");
+                }
+                if let BlockEntry::Slot(slot) = entry
+                    && (!slot.is_multiple_of(BLOCK_SIZE as u64)
+                        || slot.saturating_add(BLOCK_SIZE as u64) > hdr.log_len)
+                {
+                    bail!(
+                        "disk transfer committed slot {slot} is misaligned or exceeds overlay length"
+                    );
+                }
+                committed.set(blk, entry);
+            }
+            remaining -= take as u64;
+        }
+
+        // Stream dirty mapping records in bounded chunks (#1158).
+        let mut dirty = BTreeMap::new();
+        let mut dirty_sector_count = 0u64;
+        let mut remaining_dirty = hdr.dirty_count;
+        while remaining_dirty > 0 {
+            let take = (remaining_dirty as usize).min(XFER_STREAM_CHUNK_RECORDS);
+            let byte_len = take * XFER_DIRTY_RECORD_BYTES as usize;
+            read_hashed(&mut inp, &mut hasher, &mut rec_buf[..byte_len])?;
+            for chunk in rec_buf[..byte_len]
+                .as_chunks::<{ XFER_DIRTY_RECORD_BYTES as usize }>()
+                .0
+            {
+                let blk = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
+                let mask = chunk[8];
+                let has_slot = chunk[9];
+                let slot_val = u64::from_le_bytes(chunk[10..18].try_into().expect("8 bytes"));
+                if blk >= max_blocks {
+                    bail!("disk transfer dirty block {blk} exceeds capacity");
+                }
+                if mask == 0 {
+                    bail!("disk transfer dirty block {blk} has empty sector mask");
+                }
+                let slot_opt = match has_slot {
+                    0 => None,
+                    1 => Some(slot_val),
+                    other => bail!("disk transfer dirty block {blk} has invalid slot tag {other}"),
+                };
+                if let Some(slot) = slot_opt
+                    && (!slot.is_multiple_of(BLOCK_SIZE as u64)
+                        || slot.saturating_add(BLOCK_SIZE as u64) > hdr.log_len)
+                {
+                    bail!("disk transfer dirty slot {slot} is misaligned or exceeds overlay length");
+                }
+                let entry = match (mask, slot_opt) {
+                    (0xFF, None) => DirtyBlock::FullZero,
+                    (0xFF, Some(slot)) => DirtyBlock::Full { slot },
+                    (m, Some(slot)) => DirtyBlock::Partial { slot, mask: m },
+                    (_, None) => {
+                        bail!("disk transfer partial dirty block {blk} missing backing slot")
+                    }
+                };
+                dirty_sector_count += entry.sector_count();
+                if dirty.insert(blk, entry).is_some() {
+                    bail!("disk transfer contains duplicate dirty block {blk}");
+                }
+            }
+            remaining_dirty -= take as u64;
+        }
 
         // Stream embedded base (if any) into an unlinked file while hashing in
         // a single pass. Do NOT touch any ClonedFile sidecar until AFTER the
@@ -2978,8 +3178,8 @@ impl VirtualDisk {
         }
 
         // Verify the trailing 32-byte BLAKE3 integrity digest covering the
-        // entire transfer header and payload BEFORE touching any ClonedFile
-        // sidecar (#1075, #1132), and reject trailing junk.
+        // entire transfer header, streamed tables, and payload BEFORE touching
+        // any ClonedFile sidecar (#1075, #1132), and reject trailing junk.
         let mut expected_digest = [0u8; 32];
         inp.read_exact(&mut expected_digest)
             .context("reading disk transfer integrity digest")?;
@@ -3032,6 +3232,8 @@ impl VirtualDisk {
                 let meta = base_file.metadata().with_context(|| {
                     format!("stat transferred base clone {}", base_xfer.display())
                 })?;
+                // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+                let euid = unsafe { libc::geteuid() };
                 if meta.len() != *len
                     || meta.dev() != *dev
                     || meta.ino() != *ino
@@ -3039,9 +3241,12 @@ impl VirtualDisk {
                     || meta.mtime_nsec() != *mtime_nsec
                     || meta.ctime() != *ctime
                     || meta.ctime_nsec() != *ctime_nsec
+                    || meta.nlink() != 1
+                    || meta.uid() != euid
+                    || (meta.mode() & 0o077) != 0
                 {
                     bail!(
-                        "transferred base clone {} metadata changed before import",
+                        "transferred base clone {} metadata or ownership changed before import",
                         base_xfer.display()
                     );
                 }
@@ -3049,6 +3254,24 @@ impl VirtualDisk {
                 let base_hash = hdr
                     .base_image_hash
                     .context("disk transfer cloned base missing base_image_hash")?;
+                // Keep O(1) import inside private `0o700` transfer directories
+                // owned by the current user (`TempDiskTransferFile`), and verify
+                // full content BLAKE3 whenever the caller chose a non-private
+                // directory (#1139, #1167).
+                let dir_is_private = fs::metadata(&transfer_dir)
+                    .map(|m| (m.mode() & 0o077) == 0 && m.uid() == euid)
+                    .unwrap_or(false);
+                if !dir_is_private {
+                    let actual_hash = hash_open_file(&base_xfer, &base_file)?;
+                    if actual_hash != base_hash {
+                        bail!(
+                            "transferred cloned base {} failed content hash verification (expected {}, got {})",
+                            base_xfer.display(),
+                            blake3::Hash::from(base_hash).to_hex(),
+                            blake3::Hash::from(actual_hash).to_hex()
+                        );
+                    }
+                }
                 let display_path = hdr
                     .base_image
                     .clone()
@@ -3083,51 +3306,6 @@ impl VirtualDisk {
             }
             (TransferredBase::Embedded { .. }, None) => unreachable!(),
         };
-
-        let mut committed = BlockMap::default();
-        let mut seen_committed = HashSet::with_capacity(hdr.committed.len());
-        for (blk, raw) in hdr.committed {
-            if blk >= max_blocks {
-                bail!("disk transfer committed block {blk} exceeds capacity");
-            }
-            if !seen_committed.insert(blk) {
-                bail!("disk transfer contains duplicate committed block {blk}");
-            }
-            let entry = BlockEntry::decode(raw);
-            if let BlockEntry::Slot(slot) = entry
-                && slot.saturating_add(BLOCK_SIZE as u64) > hdr.log_len
-            {
-                bail!("disk transfer committed slot {slot} exceeds overlay length");
-            }
-            committed.set(blk, entry);
-        }
-        let mut dirty = BTreeMap::new();
-        let mut seen_dirty = HashSet::with_capacity(hdr.dirty.len());
-        let mut dirty_sector_count = 0u64;
-        for (blk, mask, slot_opt) in hdr.dirty {
-            if blk >= max_blocks {
-                bail!("disk transfer dirty block {blk} exceeds capacity");
-            }
-            if mask == 0 {
-                bail!("disk transfer dirty block {blk} has empty sector mask");
-            }
-            if !seen_dirty.insert(blk) {
-                bail!("disk transfer contains duplicate dirty block {blk}");
-            }
-            if let Some(slot) = slot_opt
-                && slot.saturating_add(BLOCK_SIZE as u64) > hdr.log_len
-            {
-                bail!("disk transfer dirty slot {slot} exceeds overlay length");
-            }
-            let entry = match (mask, slot_opt) {
-                (0xFF, None) => DirtyBlock::FullZero,
-                (0xFF, Some(slot)) => DirtyBlock::Full { slot },
-                (m, Some(slot)) => DirtyBlock::Partial { slot, mask: m },
-                (_, None) => bail!("disk transfer partial dirty block {blk} missing backing slot"),
-            };
-            dirty_sector_count += entry.sector_count();
-            dirty.insert(blk, entry);
-        }
         let _ = hdr.dirty_sector_count;
 
         Ok(VirtualDisk {
@@ -4381,6 +4559,90 @@ mod tests {
         let mut b = [0u8; SECTOR_SIZE];
         assert!(imported_base.read_sectors(0, &mut b));
         assert_eq!(b, [0x44u8; SECTOR_SIZE]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_to_pages_rejects_short_put_all() {
+        struct ShortPages;
+        impl Pages for ShortPages {
+            fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                Ok(vec![[1u8; 32]; pages.len().saturating_sub(1)])
+            }
+            fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+                bail!("unused")
+            }
+        }
+
+        let mut disk = VirtualDisk::new(2);
+        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], true));
+        assert!(disk.write_sectors(8, &[0x22u8; BLOCK_SIZE], true));
+        let mut short = ShortPages;
+        assert!(
+            disk.snapshot_to_pages(&mut short).is_err(),
+            "committed batch must reject short put_all hash count (#1162)"
+        );
+
+        let mut dirty_only = VirtualDisk::new(2);
+        assert!(dirty_only.write_sectors(0, &[0x33u8; BLOCK_SIZE], false));
+        assert!(dirty_only.write_sectors(8, &[0x44u8; BLOCK_SIZE], false));
+        assert!(
+            dirty_only.snapshot_to_pages(&mut short).is_err(),
+            "dirty batch must reject short put_all hash count (#1162)"
+        );
+    }
+
+    #[test]
+    fn streamed_transfer_handles_multi_chunk_mappings_and_public_dir_hash_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-stream-xfer-{}-{}",
+            std::process::id(),
+            NEXT_DISK_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Multi-chunk mapping table (> XFER_STREAM_CHUNK_RECORDS) on a 16 GiB
+        // virtual capacity with a small base image (#1158).
+        let base_path = dir.join("base.img");
+        fs::write(&base_path, vec![0x77u8; BLOCK_SIZE * 2]).unwrap();
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: 16 * 1024 * 1024 * 1024,
+            base_image: Some(base_path),
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .unwrap();
+        let zero_block = [0u8; BLOCK_SIZE];
+        let count = (XFER_STREAM_CHUNK_RECORDS as u64) + 512;
+        for blk in 0..count {
+            assert!(disk.write_sectors(blk * 8, &zero_block, true));
+        }
+        assert!(disk.write_sectors(count * 8, &[0x9Au8; BLOCK_SIZE], true));
+        assert!(disk.write_sectors((count + 1) * 8, &[0x5Bu8; SECTOR_SIZE], false));
+
+        // Put transfer file in a non-private `0o755` directory to exercise the
+        // full-content hash check path on ClonedFile (#1167).
+        let public_dir = dir.join("public-xfer");
+        fs::create_dir_all(&public_dir).unwrap();
+        fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let xfer = public_dir.join("large-map.bin");
+        disk.export_transfer_file(&xfer).unwrap();
+
+        let mut imported = VirtualDisk::import_transfer_file(&xfer, Some(&dir)).unwrap();
+        imported.assert_invariants();
+        assert_eq!(imported.capacity_bytes(), 16 * 1024 * 1024 * 1024);
+        assert_eq!(imported.committed.len(), count + 1);
+        let mut buf = [0u8; BLOCK_SIZE];
+        assert!(imported.read_sectors(0, &mut buf));
+        assert_eq!(buf, [0u8; BLOCK_SIZE]);
+        assert!(imported.read_sectors(count * 8, &mut buf));
+        assert_eq!(buf, [0x9Au8; BLOCK_SIZE]);
+        let mut sec = [0u8; SECTOR_SIZE];
+        assert!(imported.read_sectors((count + 1) * 8, &mut sec));
+        assert_eq!(sec, [0x5Bu8; SECTOR_SIZE]);
 
         let _ = fs::remove_dir_all(&dir);
     }

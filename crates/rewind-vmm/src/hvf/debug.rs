@@ -478,6 +478,14 @@ impl Machine {
             let mut staged = data[done..done + chunk].to_vec();
             self.int3s.write_through(pa, &mut staged);
             self.dev.ram.write(off, &staged)?;
+            if !staged.is_empty() && self.dirty_log == crate::DirtyLog::On {
+                let first_page = (off as usize) / PAGE_SIZE;
+                let last_page = ((off as usize) + staged.len() - 1) / PAGE_SIZE;
+                for p in first_page..=last_page {
+                    self.dev.monitor_dirty_pages.push(p);
+                    self.checkpoints.since.insert(p as u32);
+                }
+            }
             done += chunk;
         }
         Ok(())
