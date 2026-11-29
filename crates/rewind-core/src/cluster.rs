@@ -238,12 +238,29 @@ pub(crate) fn convert_v3_keyframe(
         let disk = match ln.disk {
             None => None,
             Some(ld) => {
+                let cap_blocks = ld
+                    .capacity_bytes
+                    .div_ceil(rewind_vmm::disk::BLOCK_SIZE as u64);
+                let cap_sectors = ld
+                    .capacity_bytes
+                    .div_ceil(rewind_vmm::disk::SECTOR_SIZE as u64);
                 let mut committed_hashes = Vec::with_capacity(ld.committed.len());
-                for (blk_idx, mut bytes) in ld.committed {
+                for (blk_idx, bytes) in ld.committed {
+                    if bytes.len() != rewind_vmm::disk::BLOCK_SIZE {
+                        bail!(
+                            "v3 disk snapshot committed block {blk_idx} has invalid length {} (expected {})",
+                            bytes.len(),
+                            rewind_vmm::disk::BLOCK_SIZE
+                        );
+                    }
+                    if blk_idx >= cap_blocks {
+                        bail!(
+                            "v3 disk snapshot committed block {blk_idx} exceeds capacity ({cap_blocks} blocks)"
+                        );
+                    }
                     if bytes.iter().all(|&b| b == 0) {
                         committed_hashes.push((blk_idx, rewind_vmm::snapshot::ZERO_PAGE));
                     } else {
-                        bytes.resize(rewind_vmm::disk::BLOCK_SIZE, 0);
                         let s = store.as_deref_mut().context(
                             "migrating v3 inline disk blocks requires an open page store",
                         )?;
@@ -258,6 +275,18 @@ pub(crate) fn convert_v3_keyframe(
                 let mut dirty_blocks: BTreeMap<u64, (u8, [u8; rewind_vmm::disk::BLOCK_SIZE])> =
                     BTreeMap::new();
                 for (sec_idx, sec_bytes) in ld.dirty {
+                    if sec_bytes.len() != rewind_vmm::disk::SECTOR_SIZE {
+                        bail!(
+                            "v3 disk snapshot dirty sector {sec_idx} has invalid length {} (expected {})",
+                            sec_bytes.len(),
+                            rewind_vmm::disk::SECTOR_SIZE
+                        );
+                    }
+                    if sec_idx >= cap_sectors {
+                        bail!(
+                            "v3 disk snapshot dirty sector {sec_idx} exceeds capacity ({cap_sectors} sectors)"
+                        );
+                    }
                     let blk_idx = sec_idx / 8;
                     let sub = (sec_idx % 8) as usize;
                     let entry = dirty_blocks
@@ -265,8 +294,7 @@ pub(crate) fn convert_v3_keyframe(
                         .or_insert_with(|| (0, [0u8; rewind_vmm::disk::BLOCK_SIZE]));
                     entry.0 |= 1u8 << sub;
                     let off = sub * rewind_vmm::disk::SECTOR_SIZE;
-                    let take = sec_bytes.len().min(rewind_vmm::disk::SECTOR_SIZE);
-                    entry.1[off..off + take].copy_from_slice(&sec_bytes[..take]);
+                    entry.1[off..off + rewind_vmm::disk::SECTOR_SIZE].copy_from_slice(&sec_bytes);
                 }
                 let mut dirty_hashes = Vec::with_capacity(dirty_blocks.len());
                 for (blk_idx, (mask, block)) in dirty_blocks {
@@ -348,14 +376,8 @@ pub(crate) fn convert_v3_keyframe(
 /// or the JSON is malformed.
 pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
     #[derive(serde::Deserialize)]
-    struct MinSpec {
-        #[serde(default)]
-        image: Option<PathBuf>,
-    }
-    #[derive(serde::Deserialize)]
     struct MinNode {
-        #[serde(default)]
-        spec: Option<MinSpec>,
+        spec: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         disk_image: Option<PathBuf>,
     }
@@ -366,7 +388,13 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
     let manifest: MinManifest = serde_json::from_slice(bytes)?;
     let mut images = Vec::new();
     for node in manifest.nodes {
-        if let Some(img) = node.spec.and_then(|s| s.image) {
+        let image_val = node
+            .spec
+            .get("image")
+            .context("cluster node spec is missing required `image` field")?;
+        if let Some(img) = serde_json::from_value::<Option<PathBuf>>(image_val.clone())
+            .context("decoding cluster node `spec.image`")?
+        {
             images.push(img);
         }
         if let Some(disk_img) = node.disk_image {

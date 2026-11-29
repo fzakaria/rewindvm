@@ -259,7 +259,7 @@ class ClusterInspection:
         self, node: str, guest_port: int
     ) -> Tuple[TunnelReader, TunnelWriter]:
         """Opens a direct full-duplex Python async stream to ``node:guest_port``
-        over gRPC ``Tunnel`` — zero local TCP ports required."""
+        over gRPC ``Tunnel`` with zero local TCP ports required."""
         if self.id is None:
             raise ClusterError("inspection session is not open")
         return await self._grpc.open_tunnel(self.id, node, guest_port)

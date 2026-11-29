@@ -3906,30 +3906,38 @@ impl Cluster {
                 }
             };
 
-        // Pre-probe RAM page readability for every live target node BEFORE
-        // sending any worker restore request so missing/moved RAM packs fail
-        // cleanly without partially mutating sibling nodes (#1011).
+        // Verify EVERY unique non-zero RAM page across every live target node's
+        // keyframe chain BEFORE sending any worker restore request so a single
+        // missing, truncated, or corrupted page on one node fails cleanly
+        // without rewinding or mutating any healthy sibling (#1011, #1065).
         {
             let mut probe_buf = vec![0u8; crate::layout::PAGE_SIZE];
+            let mut verified_hashes = std::collections::HashSet::new();
             for (idx, last_nk) in last.nodes.iter().enumerate() {
                 if last_nk.keyframe.is_none() {
                     continue;
                 }
                 let node_chain = extract_node_chain(chain, idx, last_nk.boot_count);
+                if node_chain.is_empty() {
+                    discard_all_staged(&mut self.nodes, &mut staged_disks);
+                    bail!(
+                        "missing keyframe chain for cluster node {}",
+                        self.nodes[idx].cfg.name
+                    );
+                }
                 for kf in &node_chain {
-                    if let Some(&(_, hash)) = kf
-                        .pages
-                        .iter()
-                        .find(|&&(_, h)| h != crate::snapshot::ZERO_PAGE)
-                        && let Err(e) = pages.get(&hash, &mut probe_buf)
-                    {
-                        discard_all_staged(&mut self.nodes, &mut staged_disks);
-                        return Err(e).with_context(|| {
-                            format!(
-                                "verifying RAM page store readability for node {}",
-                                self.nodes[idx].cfg.name
-                            )
-                        });
+                    for &(_, hash) in &kf.pages {
+                        if hash != crate::snapshot::ZERO_PAGE && verified_hashes.insert(hash)
+                            && let Err(e) = pages.get(&hash, &mut probe_buf)
+                        {
+                            discard_all_staged(&mut self.nodes, &mut staged_disks);
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "verifying RAM page store integrity for node {}",
+                                    self.nodes[idx].cfg.name
+                                )
+                            });
+                        }
                     }
                 }
             }
@@ -3937,10 +3945,12 @@ impl Cluster {
 
         // Pre-build every live worker restore request BEFORE sending any message
         // so a page-source error never leaves another worker with an unread reply.
-        // Nodes whose target keyframe is crashed (`keyframe.is_none()`) are NOT
-        // torn down until Phase 3 so a sibling failure never powers off a live
-        // node or bumps its power-loss count (#1011).
-        let mut worker_dispatches: Vec<(usize, PendingRestore, WorkerReq)> = Vec::new();
+        // Separate Full restores (which recreate VMs) from InPlace restores so
+        // Full restores are validated and completed before healthy live siblings
+        // are mutated (#1065). Nodes whose target keyframe is crashed are NOT
+        // torn down until Phase 3 (#1011).
+        let mut full_dispatches: Vec<(usize, PendingRestore, WorkerReq)> = Vec::new();
+        let mut inplace_dispatches: Vec<(usize, PendingRestore, WorkerReq)> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if matches!(node.backend, NodeBackend::Worker(_)) {
                 let last_nk = &last.nodes[idx];
@@ -3968,7 +3978,7 @@ impl Cluster {
                         && node.meta.is_some()
                         && node.boot_count == last_nk.boot_count;
                     if can_reuse {
-                        worker_dispatches.push((
+                        inplace_dispatches.push((
                             idx,
                             PendingRestore::InPlace,
                             WorkerReq::RestoreInPlace {
@@ -3982,7 +3992,7 @@ impl Cluster {
                             },
                         ));
                     } else {
-                        worker_dispatches.push((
+                        full_dispatches.push((
                             idx,
                             PendingRestore::Full,
                             WorkerReq::Restore {
@@ -4000,9 +4010,61 @@ impl Cluster {
             }
         }
 
-        // Phase 2: Dispatch all live worker RAM/CPU restores concurrently.
+        // Phase 2a: Dispatch and drain Full worker restores first so a failure
+        // creating a VM on one node never rewinds a healthy live sibling (#1065).
         let mut first_err: Option<anyhow::Error> = None;
-        for (idx, kind, req) in worker_dispatches {
+        if !full_dispatches.is_empty() {
+            let mut full_pending: Vec<(usize, PendingRestore)> = Vec::new();
+            for (idx, kind, req) in full_dispatches {
+                let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
+                    unreachable!("dispatched entry is always a worker");
+                };
+                match w.send(req) {
+                    Ok(()) => full_pending.push((idx, kind)),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+            for (idx, _kind) in full_pending {
+                let node = &mut self.nodes[idx];
+                let NodeBackend::Worker(w) = &node.backend else {
+                    unreachable!("pending entry is always a worker");
+                };
+                let reply_res: Result<()> = match w.recv() {
+                    Err(e) => Err(e),
+                    Ok(WorkerResp::Meta(res)) => match res
+                        .with_context(|| format!("restoring cluster node {}", node.cfg.name))
+                    {
+                        Ok(meta) => {
+                            node.meta = Some(meta);
+                            stats.full_restore_nodes += 1;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Ok(_) => Err(anyhow!(
+                        "unexpected response to Restore from node {}",
+                        node.cfg.name
+                    )),
+                };
+                if let Err(e) = reply_res
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+            if let Some(err) = first_err {
+                discard_all_staged(&mut self.nodes, &mut staged_disks);
+                return Err(err);
+            }
+        }
+
+        // Phase 2b: Dispatch all live InPlace worker restores concurrently.
+        for (idx, kind, req) in inplace_dispatches {
             let NodeBackend::Worker(w) = &self.nodes[idx].backend else {
                 unreachable!("dispatched entry is always a worker");
             };

@@ -171,9 +171,10 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     // then the images, the source caches and the leftovers, then the
     // debuginfod caches, each of which a session may be holding until the
     // moment it is locked.
-    let images = unused_images(home)?;
+    let used_images = used_image_inodes(home)?;
+    let images = unused_images_with_used(home, &used_images)?;
     let source_caches = orphan_source_caches(home)?;
-    let leftovers = leftovers(home)?;
+    let leftovers = leftovers(home, &used_images)?;
     let (live, unreadable_keyframes) = live_pages(home)?;
     let store_act = match act {
         Act::DryRun => rewind_store::Act::DryRun,
@@ -238,6 +239,11 @@ fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
 /// only manifests, so it is cheap enough to say after each removal what
 /// collecting would free; it takes no lock, so the answer is as of now.
 pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
+    let used = used_image_inodes(home)?;
+    unused_images_with_used(home, &used)
+}
+
+fn used_image_inodes(home: &Home) -> Result<HashSet<(u64, u64)>> {
     // Runs name images by path. Two paths are the same image when they are
     // the same file, which also matches a home reached through a symlink.
     let mut named: HashSet<PathBuf> = HashSet::new();
@@ -273,12 +279,14 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
             })?;
         named.extend(images);
     }
-    let used: HashSet<(u64, u64)> = named
+    Ok(named
         .iter()
         .filter_map(|path| fs::metadata(path).ok())
         .map(|meta| (meta.dev(), meta.ino()))
-        .collect();
+        .collect())
+}
 
+fn unused_images_with_used(home: &Home, used: &HashSet<(u64, u64)>) -> Result<Vec<Image>> {
     let mut unused = Vec::new();
     for path in cached_images(home)? {
         let meta = fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -353,7 +361,28 @@ pub(crate) fn alive(pid: u32) -> bool {
 /// holds the home alone, so no process is packing or importing here now;
 /// a leftover whose process id is alive, as another program's by now,
 /// waits for a later collection.
-fn leftovers(home: &Home) -> Result<Vec<Leftover>> {
+/// Parses the writer PID from an exact generated spill filename of the form
+/// `rewind-{xfer,disk,base}-<pid>-<seq>.bin` where `<pid>` and `<seq>` are
+/// strictly ASCII decimal integers. Rejects any unrelated user filename (#1069).
+fn parse_spill_temp_pid(name: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix("rewind-xfer-")
+        .or_else(|| name.strip_prefix("rewind-disk-"))
+        .or_else(|| name.strip_prefix("rewind-base-"))?;
+    let stem = rest.strip_suffix(".bin")?;
+    let (pid_str, seq_str) = stem.split_once('-')?;
+    if pid_str.is_empty()
+        || seq_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    seq_str.parse::<u64>().ok()?;
+    pid_str.parse::<u32>().ok()
+}
+
+fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Leftover>> {
     let mut found = Vec::new();
 
     // Temporary images and their scratch files.
@@ -433,9 +462,10 @@ fn leftovers(home: &Home) -> Result<Vec<Leftover>> {
         Err(e) => return Err(e).context("reading exported snapshot roots"),
     }
 
-    // Interrupted cross-process disk transfer files (`rewind-xfer-<pid>-*.bin`)
+    // Interrupted cross-process disk transfer files (`rewind-xfer-<pid>-<seq>.bin`)
     // and pre-unlink spill/clone files (`rewind-disk-`/`rewind-base-`) left
-    // behind in the spill directory by dead processes (#1020).
+    // behind in the spill directory by dead processes (#1020, #1069). Validate
+    // the exact filename grammar and preserve any referenced live image inode.
     match fs::read_dir(home.disks()) {
         Ok(entries) => {
             for entry in entries {
@@ -447,16 +477,17 @@ fn leftovers(home: &Home) -> Result<Vec<Leftover>> {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if let Some(rest) = name
-                    .strip_prefix("rewind-xfer-")
-                    .or_else(|| name.strip_prefix("rewind-disk-"))
-                    .or_else(|| name.strip_prefix("rewind-base-"))
-                    && let Some(pid_str) = rest.split('-').next()
-                    && let Ok(pid) = pid_str.parse::<u32>()
+                if let Some(pid) = parse_spill_temp_pid(name)
                     && !alive(pid)
                 {
-                    let bytes = entry.metadata()?.len();
-                    found.push(Leftover { path, bytes });
+                    let meta = entry.metadata()?;
+                    if used_images.contains(&(meta.dev(), meta.ino())) {
+                        continue;
+                    }
+                    found.push(Leftover {
+                        path,
+                        bytes: meta.len(),
+                    });
                 }
             }
         }
@@ -1322,9 +1353,15 @@ mod tests {
         );
         fs::write(&ckf_path, &orig_ckf).unwrap();
 
-        // Damaging embedded manifest_json inside an exported snapshot (either
-        // invalid JSON or missing required `nodes`) must fail closed (#859, #1012).
-        for bad_json in ["{not-json", "{}"] {
+        // Damaging embedded manifest_json inside an exported snapshot (invalid
+        // JSON, missing `nodes`, or a typo in a required `spec` / `image` key)
+        // must fail closed (#859, #1012, #1068).
+        for bad_json in [
+            "{not-json",
+            "{}",
+            r#"{"nodes":[{"spex":{"image":null}}]}"#,
+            r#"{"nodes":[{"spec":{"imagx":null}}]}"#,
+        ] {
             let mut bad_manifest_snap = exported.clone();
             bad_manifest_snap.manifest_json = bad_json.into();
             let mut bad_snap_bytes = b"rwcsnap\0".to_vec();
@@ -1339,14 +1376,19 @@ mod tests {
         fs::write(&exported_snap, &snap_bytes).unwrap();
 
         // Interrupted dead-PID disk transfer/spill files and root-marker temp file
-        // must be swept by GC (#1013, #1020).
+        // must be swept by GC (#1013, #1020), while unrelated user files in the
+        // spill directory must NEVER be deleted (#1069).
         fs::create_dir_all(home.disks()).unwrap();
         let stale_xfer = home.disks().join(format!("rewind-xfer-{NO_PROCESS}-0.bin"));
         let stale_disk = home.disks().join(format!("rewind-disk-{NO_PROCESS}-0.bin"));
         let stale_base = home.disks().join(format!("rewind-base-{NO_PROCESS}-0.bin"));
+        let user_backup = home
+            .disks()
+            .join(format!("rewind-xfer-{NO_PROCESS}-my-backup.img"));
         fs::write(&stale_xfer, vec![0xAAu8; 128]).unwrap();
         fs::write(&stale_disk, vec![0xBBu8; 128]).unwrap();
         fs::write(&stale_base, vec![0xCCu8; 128]).unwrap();
+        fs::write(&user_backup, vec![0xDDu8; 128]).unwrap();
         let stale_root_tmp = home
             .snapshot_roots()
             .join(format!(".tmp-{NO_PROCESS}-0"));
@@ -1358,6 +1400,7 @@ mod tests {
         // - disk_base.erofs and kf_only_base.erofs STAY, unused.erofs GOES
         // - root_file STAYS (even though filename ends in a space!)
         // - stale_xfer, stale_disk, stale_base, and stale_root_tmp GO
+        // - user_backup STAYS (#1069)
         let collected = settled(&home, Act::Remove);
         assert_eq!(collected.unreadable_keyframes, 0);
         assert_eq!(collected.pages.pages, 1);
@@ -1369,6 +1412,7 @@ mod tests {
         assert!(!stale_disk.exists());
         assert!(!stale_base.exists());
         assert!(!stale_root_tmp.exists());
+        assert!(user_backup.exists());
         {
             let store = Store::open(&home.store()).unwrap();
             assert!(store.contains(&hashes[0]));

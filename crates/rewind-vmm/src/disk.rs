@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -357,25 +357,26 @@ fn hash_open_file(display_path: &Path, file: &File) -> Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
-
-fn file_identity(meta: &fs::Metadata) -> FileIdentity {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
+/// Policy for sealing a read-only base disk image at open time.
+///
+/// Production code always uses [`BaseSealPolicy::CowOrCopy`]: tries an O(1)
+/// kernel CoW clone first and falls back to a private unlinked copy so host
+/// writes, `mmap` mutations, renames, or unlinks never perturb guest reads or
+/// checkpoint rewinds (#1067).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseSealPolicy {
+    CowOrCopy,
+    #[cfg(test)]
+    CopyOnly,
+    #[cfg(test)]
+    Unsealed,
 }
 
 /// Attempts an O(1) kernel CoW clone of the open file descriptor `src` into a
-/// private, immediately-unlinked file in `spill_dir` (`fclonefileat` on macOS
-/// APFS, `FICLONE` on Linux Btrfs/XFS). Returns `None` if unsupported or across
-/// filesystems.
-fn try_cow_clone_unlinked(src: &File, spill_dir: Option<&Path>) -> Option<File> {
+/// private `0o600` named file `rewind-xfer-<pid>-<seq>.bin` inside `dst_dir`
+/// (`fclonefileat` on macOS APFS, `FICLONE` on Linux Btrfs/XFS). Returns `None`
+/// if unsupported or across filesystems.
+fn try_cow_clone_named(src: &File, dst_dir: &Path, prefix: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -389,25 +390,23 @@ fn try_cow_clone_unlinked(src: &File, spill_dir: Option<&Path>) -> Option<File> 
             ) -> libc::c_int;
         }
 
-        let dir = resolve_spill_dir(spill_dir);
-        fs::create_dir_all(&dir).ok()?;
-        let dir_file = File::open(&dir).ok()?;
+        fs::create_dir_all(dst_dir).ok()?;
+        let dir_file = File::open(dst_dir).ok()?;
         let pid = std::process::id();
         for _ in 0..16 {
             let seq = NEXT_DISK_FILE_ID.fetch_add(1, Ordering::Relaxed);
-            let name = format!("rewind-base-{pid}-{seq}.bin");
-            let full = dir.join(&name);
+            let name = format!("{prefix}-{pid}-{seq}.bin");
+            let full = dst_dir.join(&name);
             let c_name = CString::new(name.as_bytes()).ok()?;
             // SAFETY: `src` and `dir_file` are valid open file descriptors and
             // `c_name` is a NUL-terminated relative filename.
             let rc = unsafe { fclonefileat(src.as_raw_fd(), dir_file.as_raw_fd(), c_name.as_ptr(), 0) };
             if rc == 0 {
-                let opened = File::open(&full).ok();
-                let _ = fs::remove_file(&full);
-                if let Some(f) = opened {
-                    return Some(f);
+                if let Ok(f) = File::open(&full) {
+                    // SAFETY: `f` is a valid open file descriptor; restrict mode to 0o600.
+                    let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o600) };
                 }
-                return None;
+                return Some(full);
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::AlreadyExists {
@@ -416,6 +415,55 @@ fn try_cow_clone_unlinked(src: &File, spill_dir: Option<&Path>) -> Option<File> 
             return None;
         }
         None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+        fs::create_dir_all(dst_dir).ok()?;
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = NEXT_DISK_FILE_ID.fetch_add(1, Ordering::Relaxed);
+            let full = dst_dir.join(format!("{prefix}-{pid}-{seq}.bin"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&full)
+            {
+                Ok(dst) => {
+                    // SAFETY: `dst` and `src` are valid open regular file descriptors.
+                    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+                    if rc == 0 {
+                        return Some(full);
+                    }
+                    drop(dst);
+                    let _ = fs::remove_file(&full);
+                    return None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst_dir, prefix);
+        None
+    }
+}
+
+/// Attempts an O(1) kernel CoW clone of the open file descriptor `src` into a
+/// private, immediately-unlinked `0o600` file in `spill_dir`.
+fn try_cow_clone_unlinked(src: &File, spill_dir: Option<&Path>) -> Option<File> {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = resolve_spill_dir(spill_dir);
+        let full = try_cow_clone_named(src, &dir, "rewind-base")?;
+        let opened = File::open(&full).ok();
+        let _ = fs::remove_file(&full);
+        opened
     }
     #[cfg(target_os = "linux")]
     {
@@ -432,17 +480,42 @@ fn try_cow_clone_unlinked(src: &File, spill_dir: Option<&Path>) -> Option<File> 
     }
 }
 
+/// Copies `src` into a private unlinked `0o600` file in `spill_dir` while
+/// streaming its BLAKE3 content hash and exact byte length in a single pass.
+fn copy_and_hash_to_unlinked(
+    src: &File,
+    display_path: &Path,
+    spill_dir: Option<&Path>,
+) -> Result<(File, u64, [u8; 32])> {
+    let dst = create_unlinked_backing_file(spill_dir)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut off = 0u64;
+    loop {
+        let n = src
+            .read_at(&mut buf, off)
+            .with_context(|| format!("reading disk base image {}", display_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all_at(&buf[..n], off).with_context(|| {
+            format!(
+                "sealing private copy of disk base image {} at offset {off}",
+                display_path.display()
+            )
+        })?;
+        hasher.update(&buf[..n]);
+        off = off.saturating_add(n as u64);
+    }
+    Ok((dst, off, *hasher.finalize().as_bytes()))
+}
+
 #[derive(Debug)]
 struct BaseDisk {
     path: PathBuf,
     file: File,
     len: u64,
     hash: [u8; 32],
-    /// Whether `file` is a private unlinked CoW clone (immutable even against
-    /// in-place writes, truncations, or `mmap` writes to `path`).
-    is_private_clone: bool,
-    /// Metadata snapshot of the original `path` at open time.
-    orig_identity: FileIdentity,
 }
 
 impl BaseDisk {
@@ -451,32 +524,45 @@ impl BaseDisk {
         expected_hash: Option<[u8; 32]>,
         spill_dir: Option<&Path>,
     ) -> Result<Arc<Self>> {
-        Self::open_inner(path, expected_hash, spill_dir, true)
+        Self::open_inner(path, expected_hash, spill_dir, BaseSealPolicy::CowOrCopy)
     }
 
     fn open_inner(
         path: &Path,
         expected_hash: Option<[u8; 32]>,
         spill_dir: Option<&Path>,
-        allow_cow_clone: bool,
+        policy: BaseSealPolicy,
     ) -> Result<Arc<Self>> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let orig = File::open(&canonical)
             .with_context(|| format!("opening read-only disk base image {}", canonical.display()))?;
-        let orig_meta = orig
-            .metadata()
-            .with_context(|| format!("stat disk base image {}", canonical.display()))?;
-        let orig_identity = file_identity(&orig_meta);
 
-        let (file, is_private_clone) = if allow_cow_clone
-            && let Some(cloned) = try_cow_clone_unlinked(&orig, spill_dir)
-        {
-            (cloned, true)
-        } else {
-            (orig, false)
+        let (file, len, hash) = match policy {
+            BaseSealPolicy::CowOrCopy => {
+                if let Some(cloned) = try_cow_clone_unlinked(&orig, spill_dir) {
+                    let hash = hash_open_file(&canonical, &cloned)?;
+                    let len = cloned
+                        .metadata()
+                        .with_context(|| format!("stat disk base image {}", canonical.display()))?
+                        .len();
+                    (cloned, len, hash)
+                } else {
+                    copy_and_hash_to_unlinked(&orig, &canonical, spill_dir)?
+                }
+            }
+            #[cfg(test)]
+            BaseSealPolicy::CopyOnly => copy_and_hash_to_unlinked(&orig, &canonical, spill_dir)?,
+            #[cfg(test)]
+            BaseSealPolicy::Unsealed => {
+                let hash = hash_open_file(&canonical, &orig)?;
+                let len = orig
+                    .metadata()
+                    .with_context(|| format!("stat disk base image {}", canonical.display()))?
+                    .len();
+                (orig, len, hash)
+            }
         };
 
-        let hash = hash_open_file(&canonical, &file)?;
         if let Some(expected) = expected_hash
             && hash != expected
         {
@@ -487,17 +573,11 @@ impl BaseDisk {
                 blake3::Hash::from(hash).to_hex()
             );
         }
-        let len = file
-            .metadata()
-            .with_context(|| format!("stat disk base image {}", canonical.display()))?
-            .len();
         Ok(Arc::new(Self {
             path: canonical,
             file,
             len,
             hash,
-            is_private_clone,
-            orig_identity,
         }))
     }
 
@@ -521,43 +601,7 @@ impl BaseDisk {
             file,
             len: meta.len(),
             hash,
-            is_private_clone: true,
-            orig_identity: (0, 0, meta.len(), 0, 0, 0, 0),
         }))
-    }
-
-    /// Returns `true` if `self.path` still resolves to the same unmodified
-    /// inode we originally opened, so a cross-process transfer can reference it
-    /// by pathname instead of streaming the full base bytes.
-    fn path_still_matches_original(&self) -> bool {
-        if self.orig_identity.0 == 0 && self.orig_identity.1 == 0 {
-            return false;
-        }
-        fs::metadata(&self.path)
-            .ok()
-            .is_some_and(|m| file_identity(&m) == self.orig_identity)
-    }
-
-    /// Ensures the attached base descriptor has not been modified in place
-    /// since open (no-op when backed by a private unlinked CoW clone).
-    fn verify_unchanged_for_rewind(&self) {
-        if self.is_private_clone {
-            return;
-        }
-        let changed_meta = self
-            .file
-            .metadata()
-            .ok()
-            .is_none_or(|m| file_identity(&m) != self.orig_identity);
-        if changed_meta {
-            let current_hash = hash_open_file(&self.path, &self.file).ok();
-            assert_eq!(
-                current_hash,
-                Some(self.hash),
-                "base disk image {} was modified in place after checkpoint; cannot rewind safely",
-                self.path.display()
-            );
-        }
     }
 
     fn read_range(&self, byte_off: u64, out: &mut [u8]) -> Result<()> {
@@ -914,6 +958,35 @@ fn create_unlinked_backing_file(explicit_dir: Option<&Path>) -> Result<File> {
     )
 }
 
+const DISK_XFER_MAGIC: &[u8; 8] = b"rwdxfer\0";
+const DISK_XFER_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+enum TransferredBase {
+    None,
+    /// Private `0o600` sibling file cloned via O(1) CoW directly from the
+    /// sender's already-sealed `BaseDisk.file`.
+    ClonedFile { path: PathBuf, len: u64 },
+    /// Sealed base bytes streamed inline after the transfer header (also used
+    /// for 0-byte bases so zero length is unambiguous, #1073).
+    Embedded { len: u64 },
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiskTransferHeader {
+    capacity_bytes: u64,
+    base_image: Option<PathBuf>,
+    base_image_hash: Option<[u8; 32]>,
+    transferred_base: TransferredBase,
+    committed: Vec<(u64, u64)>,
+    dirty: Vec<(u64, u8, Option<u64>)>,
+    dirty_sector_count: u64,
+    log_len: u64,
+    stats: DiskStats,
+    faults: DiskFaultConfig,
+    rng_state: u64,
+}
+
 impl VirtualDisk {
     /// Creates an empty (all-zero) file-backed virtual disk of `size_mib` MiB.
     pub fn new(size_mib: u64) -> VirtualDisk {
@@ -929,16 +1002,16 @@ impl VirtualDisk {
     /// Creates a file-backed virtual disk with explicit capacity, optional
     /// read-only base image, and optional spill directory.
     pub fn open(opts: DiskOptions) -> Result<VirtualDisk> {
-        Self::open_with_clone_policy(opts, true)
+        Self::open_with_seal_policy(opts, BaseSealPolicy::CowOrCopy)
     }
 
-    fn open_with_clone_policy(opts: DiskOptions, allow_cow_clone: bool) -> Result<VirtualDisk> {
+    fn open_with_seal_policy(opts: DiskOptions, policy: BaseSealPolicy) -> Result<VirtualDisk> {
         let base = match &opts.base_image {
             Some(path) => Some(BaseDisk::open_inner(
                 path,
                 opts.expected_base_hash,
                 opts.spill_dir.as_deref(),
-                allow_cow_clone,
+                policy,
             )?),
             None => None,
         };
@@ -2158,9 +2231,6 @@ impl VirtualDisk {
             cp.backing.owner_id, self.owner_id,
             "cannot rewind a VirtualDisk to a DiskCheckpoint created by a different VirtualDisk"
         );
-        if let Some(base) = &cp.base {
-            base.verify_unchanged_for_rewind();
-        }
         let same_gen = Arc::ptr_eq(&self.backing, &cp.backing);
         if !same_gen {
             self.backing = Arc::clone(&cp.backing);
@@ -2591,31 +2661,15 @@ impl VirtualDisk {
     }
 
     /// Streams ONLY live overlay blocks (compacted so zero holes or obsolete
-    /// overwritten guest blocks are exported) and metadata to a private `0600`
-    /// exclusive transfer file in 1 MiB batches. When an attached `base_image`
-    /// was renamed or replaced while open, streams the open base descriptor so
-    /// the receiver never depends on the stale pathname (#1015, #1016, #1025).
+    /// overwritten guest blocks are exported, with inactive partial-dirty
+    /// sector lanes zeroed, a sealed base transfer that never reopens the
+    /// mutable external base path, and a trailing BLAKE3 integrity digest) to
+    /// a private `0600` exclusive transfer file (#1015, #1016, #1025, #1071,
+    /// #1072, #1073, #1075).
     pub fn export_transfer_file(&self, path: &Path) -> Result<()> {
-        #[derive(Serialize)]
-        struct DiskTransferHeader {
-            capacity_bytes: u64,
-            base_image: Option<PathBuf>,
-            base_image_hash: Option<[u8; 32]>,
-            /// Non-zero when the open base descriptor is streamed directly into
-            /// the transfer file (e.g. after the original pathname was renamed).
-            embedded_base_len: u64,
-            committed: Vec<(u64, u64)>,
-            dirty: Vec<(u64, u8, Option<u64>)>,
-            dirty_sector_count: u64,
-            log_len: u64,
-            stats: DiskStats,
-            faults: DiskFaultConfig,
-            rng_state: u64,
-        }
-
         // Compact live committed and dirty slots to sequential offsets `0..compact_log_len`
         // so freed holes and obsolete overwritten bytes are never transferred.
-        let mut live_src_slots: Vec<u64> = Vec::new();
+        let mut live_src_slots: Vec<(u64, u8)> = Vec::new();
         let mut next_compact_slot = 0u64;
         let mut committed: Vec<(u64, u64)> = Vec::with_capacity(self.committed.len() as usize);
         for (blk, entry) in self.committed.iter() {
@@ -2627,7 +2681,7 @@ impl VirtualDisk {
                 BlockEntry::Slot(src_slot) => {
                     let dst_slot = next_compact_slot;
                     next_compact_slot += BLOCK_SIZE as u64;
-                    live_src_slots.push(src_slot);
+                    live_src_slots.push((src_slot, 0xFF));
                     committed.push((blk, BlockEntry::Slot(dst_slot).encode()));
                 }
             }
@@ -2639,7 +2693,7 @@ impl VirtualDisk {
                 DirtyBlock::Full { slot: src_slot } => {
                     let dst_slot = next_compact_slot;
                     next_compact_slot += BLOCK_SIZE as u64;
-                    live_src_slots.push(src_slot);
+                    live_src_slots.push((src_slot, 0xFF));
                     dirty.push((blk, 0xFF, Some(dst_slot)));
                 }
                 DirtyBlock::Partial {
@@ -2648,27 +2702,42 @@ impl VirtualDisk {
                 } => {
                     let dst_slot = next_compact_slot;
                     next_compact_slot += BLOCK_SIZE as u64;
-                    live_src_slots.push(src_slot);
+                    live_src_slots.push((src_slot, mask));
                     dirty.push((blk, mask, Some(dst_slot)));
                 }
             }
         }
 
-        let embed_base = self
-            .base
-            .as_ref()
-            .is_some_and(|b| !b.path_still_matches_original());
-        let embedded_base_len = if embed_base {
-            self.base.as_ref().map_or(0, |b| b.len)
-        } else {
-            0
+        // Transfer the already-sealed private `BaseDisk.file` directly (never
+        // reopening the external mutable path, which APFS `mmap` writes or
+        // renames could alter, #1072, #1073): O(1) CoW clone into a sibling
+        // `0o600` file when possible, or inline stream (including 0-byte bases).
+        let mut cloned_base_path: Option<PathBuf> = None;
+        let transferred_base = match &self.base {
+            None => TransferredBase::None,
+            Some(base) if base.len == 0 => TransferredBase::Embedded { len: 0 },
+            Some(base) => {
+                let dst_dir = match path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                if let Some(cloned) = try_cow_clone_named(&base.file, dst_dir, "rewind-xfer") {
+                    cloned_base_path = Some(cloned.clone());
+                    TransferredBase::ClonedFile {
+                        path: cloned,
+                        len: base.len,
+                    }
+                } else {
+                    TransferredBase::Embedded { len: base.len }
+                }
+            }
         };
 
         let header = DiskTransferHeader {
             capacity_bytes: self.capacity_bytes,
             base_image: self.base.as_ref().map(|b| b.path.clone()),
             base_image_hash: self.base.as_ref().map(|b| b.hash),
-            embedded_base_len,
+            transferred_base,
             committed,
             dirty,
             dirty_sector_count: self.dirty_sector_count,
@@ -2677,50 +2746,88 @@ impl VirtualDisk {
             faults: self.faults,
             rng_state: self.rng_state,
         };
-        let hdr_bytes = bincode::serialize(&header)?;
+        let hdr_bytes = match bincode::serialize(&header) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(p) = &cloned_base_path {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e.into());
+            }
+        };
 
-        let mut out = OpenOptions::new()
+        let mut out = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)
-            .with_context(|| format!("creating private disk transfer file {}", path.display()))?;
+            .with_context(|| format!("creating private disk transfer file {}", path.display()))
+        {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(p) = &cloned_base_path {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        };
         let write_res: Result<()> = (|| {
-            out.write_all(&(hdr_bytes.len() as u64).to_le_bytes())?;
-            out.write_all(&hdr_bytes)?;
-            if embedded_base_len > 0
+            let mut hasher = blake3::Hasher::new();
+            let mut write_hashed = |data: &[u8]| -> Result<()> {
+                hasher.update(data);
+                out.write_all(data)?;
+                Ok(())
+            };
+            write_hashed(DISK_XFER_MAGIC)?;
+            write_hashed(&DISK_XFER_VERSION.to_le_bytes())?;
+            write_hashed(&(hdr_bytes.len() as u64).to_le_bytes())?;
+            write_hashed(&hdr_bytes)?;
+            if let TransferredBase::Embedded { len } = header.transferred_base
+                && len > 0
                 && let Some(base) = &self.base
             {
                 let mut buf = vec![0u8; 1024 * 1024];
                 let mut off = 0u64;
-                while off < embedded_base_len {
-                    let chunk = ((embedded_base_len - off) as usize).min(buf.len());
+                while off < len {
+                    let chunk = ((len - off) as usize).min(buf.len());
                     base.file
                         .read_exact_at(&mut buf[..chunk], off)
                         .with_context(|| format!("exporting live base descriptor at offset {off}"))?;
-                    out.write_all(&buf[..chunk])?;
+                    write_hashed(&buf[..chunk])?;
                     off += chunk as u64;
                 }
             }
             let mut batch_buf = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS * BLOCK_SIZE);
             let mut blk_buf = [0u8; BLOCK_SIZE];
-            for src_slot in live_src_slots {
+            for (src_slot, mask) in live_src_slots {
                 self.read_backing_block(src_slot, &mut blk_buf)?;
+                if mask != 0xFF {
+                    for sec in 0..8usize {
+                        if (mask & (1u8 << sec)) == 0 {
+                            blk_buf[sec * SECTOR_SIZE..(sec + 1) * SECTOR_SIZE].fill(0);
+                        }
+                    }
+                }
                 batch_buf.extend_from_slice(&blk_buf);
                 if batch_buf.len() >= SNAPSHOT_BATCH_BLOCKS * BLOCK_SIZE {
-                    out.write_all(&batch_buf)?;
+                    write_hashed(&batch_buf)?;
                     batch_buf.clear();
                 }
             }
             if !batch_buf.is_empty() {
-                out.write_all(&batch_buf)?;
+                write_hashed(&batch_buf)?;
             }
+            let digest = hasher.finalize();
+            out.write_all(digest.as_bytes())?;
             out.flush()?;
             Ok(())
         })();
         if let Err(e) = write_res {
             drop(out);
             let _ = fs::remove_file(path);
+            if let Some(p) = &cloned_base_path {
+                let _ = fs::remove_file(p);
+            }
             return Err(e);
         }
         Ok(())
@@ -2728,62 +2835,108 @@ impl VirtualDisk {
 
     /// Reconstructs a [`VirtualDisk`] from a compacted transfer file written by
     /// [`VirtualDisk::export_transfer_file`], unlinking `path` immediately on
-    /// open so the OS reclaims space even if the importer exits abruptly.
+    /// open and verifying the streaming BLAKE3 integrity digest over the entire
+    /// header and payload before returning the disk (#1020, #1075).
     pub fn import_transfer_file(path: &Path, spill_dir: Option<&Path>) -> Result<VirtualDisk> {
-        #[derive(Deserialize)]
-        struct DiskTransferHeader {
-            capacity_bytes: u64,
-            base_image: Option<PathBuf>,
-            base_image_hash: Option<[u8; 32]>,
-            embedded_base_len: u64,
-            committed: Vec<(u64, u64)>,
-            dirty: Vec<(u64, u8, Option<u64>)>,
-            dirty_sector_count: u64,
-            log_len: u64,
-            stats: DiskStats,
-            faults: DiskFaultConfig,
-            rng_state: u64,
-        }
-
         let mut inp = File::open(path)
             .with_context(|| format!("opening disk transfer file {}", path.display()))?;
         let _ = fs::remove_file(path);
 
+        let mut hasher = blake3::Hasher::new();
+        let read_hashed = |inp: &mut File, hasher: &mut blake3::Hasher, buf: &mut [u8]| -> Result<()> {
+            inp.read_exact(buf)?;
+            hasher.update(buf);
+            Ok(())
+        };
+
+        let mut magic = [0u8; 8];
+        read_hashed(&mut inp, &mut hasher, &mut magic)?;
+        if &magic != DISK_XFER_MAGIC {
+            bail!("invalid disk transfer magic");
+        }
+        let mut ver_buf = [0u8; 4];
+        read_hashed(&mut inp, &mut hasher, &mut ver_buf)?;
+        let version = u32::from_le_bytes(ver_buf);
+        if version != DISK_XFER_VERSION {
+            bail!("unsupported disk transfer version {version} (expected {DISK_XFER_VERSION})");
+        }
         let mut len_buf = [0u8; 8];
-        inp.read_exact(&mut len_buf)?;
+        read_hashed(&mut inp, &mut hasher, &mut len_buf)?;
         let hdr_len = u64::from_le_bytes(len_buf) as usize;
         let mut hdr_bytes = vec![0u8; hdr_len];
-        inp.read_exact(&mut hdr_bytes)?;
+        read_hashed(&mut inp, &mut hasher, &mut hdr_bytes)?;
         let hdr: DiskTransferHeader = bincode::deserialize(&hdr_bytes)?;
+
+        // Ensure any sibling cloned base file is always unlinked even if a
+        // subsequent validation or digest check fails.
+        struct UnlinkGuard(Option<PathBuf>);
+        impl Drop for UnlinkGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let mut cloned_guard = UnlinkGuard(match &hdr.transferred_base {
+            TransferredBase::ClonedFile { path, .. } => Some(path.clone()),
+            _ => None,
+        });
 
         let capacity_bytes = hdr.capacity_bytes.max(1024 * 1024);
         let max_blocks = capacity_bytes.div_ceil(BLOCK_SIZE as u64);
 
-        let base = if hdr.embedded_base_len > 0 {
-            let base_file = create_unlinked_backing_file(spill_dir)?;
-            let mut buf = vec![0u8; 1024 * 1024];
-            let mut off = 0u64;
-            while off < hdr.embedded_base_len {
-                let chunk = ((hdr.embedded_base_len - off) as usize).min(buf.len());
-                inp.read_exact(&mut buf[..chunk])?;
-                base_file
-                    .write_all_at(&buf[..chunk], off)
-                    .with_context(|| format!("importing embedded base image at offset {off}"))?;
-                off += chunk as u64;
+        let base = match &hdr.transferred_base {
+            TransferredBase::None => None,
+            TransferredBase::ClonedFile { path: base_xfer, len } => {
+                let base_file = File::open(base_xfer).with_context(|| {
+                    format!("opening transferred base clone {}", base_xfer.display())
+                })?;
+                let _ = fs::remove_file(base_xfer);
+                cloned_guard.0 = None;
+                let actual_len = base_file
+                    .metadata()
+                    .with_context(|| {
+                        format!("stat transferred base clone {}", base_xfer.display())
+                    })?
+                    .len();
+                if actual_len != *len {
+                    bail!(
+                        "transferred base clone length mismatch (expected {len}, got {actual_len})"
+                    );
+                }
+                let display_path = hdr
+                    .base_image
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("<transferred-base>"));
+                Some(BaseDisk::from_unlinked_file(
+                    display_path,
+                    base_file,
+                    hdr.base_image_hash,
+                )?)
             }
-            let display_path = hdr
-                .base_image
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("<transferred-base>"));
-            Some(BaseDisk::from_unlinked_file(
-                display_path,
-                base_file,
-                hdr.base_image_hash,
-            )?)
-        } else {
-            match &hdr.base_image {
-                Some(p) => Some(BaseDisk::open(p, hdr.base_image_hash, spill_dir)?),
-                None => None,
+            TransferredBase::Embedded { len } => {
+                let base_file = create_unlinked_backing_file(spill_dir)?;
+                let mut buf = vec![0u8; 1024 * 1024];
+                let mut off = 0u64;
+                while off < *len {
+                    let chunk = ((*len - off) as usize).min(buf.len());
+                    read_hashed(&mut inp, &mut hasher, &mut buf[..chunk])?;
+                    base_file
+                        .write_all_at(&buf[..chunk], off)
+                        .with_context(|| {
+                            format!("importing embedded base image at offset {off}")
+                        })?;
+                    off += chunk as u64;
+                }
+                let display_path = hdr
+                    .base_image
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("<transferred-base>"));
+                Some(BaseDisk::from_unlinked_file(
+                    display_path,
+                    base_file,
+                    hdr.base_image_hash,
+                )?)
             }
         };
 
@@ -2793,12 +2946,30 @@ impl VirtualDisk {
         let mut off = 0u64;
         while off < hdr.log_len {
             let chunk = ((hdr.log_len - off) as usize).min(buf.len());
-            inp.read_exact(&mut buf[..chunk])?;
+            read_hashed(&mut inp, &mut hasher, &mut buf[..chunk])?;
             new_backing
                 .file
                 .write_all_at(&buf[..chunk], off)
                 .with_context(|| format!("importing disk overlay at offset {off}"))?;
             off += chunk as u64;
+        }
+
+        // Verify the trailing 32-byte BLAKE3 integrity digest covering the
+        // entire transfer header and payload (#1075), and reject trailing junk.
+        let mut expected_digest = [0u8; 32];
+        inp.read_exact(&mut expected_digest)
+            .context("reading disk transfer integrity digest")?;
+        let computed = hasher.finalize();
+        if computed.as_bytes() != &expected_digest {
+            bail!(
+                "disk transfer integrity check failed (expected {}, got {})",
+                blake3::Hash::from(expected_digest).to_hex(),
+                computed.to_hex()
+            );
+        }
+        let mut trailing = [0u8; 1];
+        if inp.read(&mut trailing)? != 0 {
+            bail!("disk transfer file contains unexpected trailing bytes");
         }
 
         let mut committed = BlockMap::default();
@@ -3221,14 +3392,14 @@ mod tests {
         ));
         fs::write(&tmp, vec![9u8; BLOCK_SIZE]).unwrap();
 
-        let mut disk = VirtualDisk::open_with_clone_policy(
+        let mut disk = VirtualDisk::open_with_seal_policy(
             DiskOptions {
                 capacity_bytes: BLOCK_SIZE as u64 * 4,
                 base_image: Some(tmp.clone()),
                 expected_base_hash: None,
                 spill_dir: None,
             },
-            false,
+            BaseSealPolicy::Unsealed,
         )
         .unwrap();
 
@@ -3384,14 +3555,14 @@ mod tests {
         ));
         fs::write(&tmp, vec![0x99u8; BLOCK_SIZE]).unwrap();
 
-        let mut disk = VirtualDisk::open_with_clone_policy(
+        let mut disk = VirtualDisk::open_with_seal_policy(
             DiskOptions {
                 capacity_bytes: BLOCK_SIZE as u64 * 4,
                 base_image: Some(tmp.clone()),
                 expected_base_hash: None,
                 spill_dir: None,
             },
-            false,
+            BaseSealPolicy::Unsealed,
         )
         .unwrap();
         // Buffer sector 1 (offset 512..1024) with 0x55 while sector 0 stays on base (0x99).
@@ -3546,12 +3717,10 @@ mod tests {
         .unwrap();
         let cp = disk.checkpoint();
         fs::write(&tmp, vec![0x22u8; BLOCK_SIZE]).unwrap();
-        if disk.base.as_ref().is_some_and(|b| b.is_private_clone) {
-            disk.rewind(&cp);
-            let mut out = [0u8; SECTOR_SIZE];
-            assert!(disk.read_sectors(0, &mut out));
-            assert_eq!(out, [0x11u8; SECTOR_SIZE]);
-        }
+        disk.rewind(&cp);
+        let mut out = [0u8; SECTOR_SIZE];
+        assert!(disk.read_sectors(0, &mut out));
+        assert_eq!(out, [0x11u8; SECTOR_SIZE]);
         let _ = fs::remove_file(&tmp);
     }
 
@@ -3953,6 +4122,114 @@ mod tests {
         disk.flush().unwrap();
         committed_model.copy_from_slice(&visible_model);
         check_state(&mut disk, &visible_model, 999);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_fallback_seals_base_against_host_edits_and_rewinds_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-disk-copy-seal-{}",
+            NEXT_DISK_FILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        fs::write(&base_path, vec![17u8; BLOCK_SIZE]).unwrap();
+
+        // Force CopyOnly fallback (simulating non-CoW or cross-volume filesystem, #1067).
+        let mut disk = VirtualDisk::open_with_seal_policy(
+            DiskOptions {
+                capacity_bytes: 1024 * 1024,
+                base_image: Some(base_path.clone()),
+                expected_base_hash: None,
+                spill_dir: Some(dir.clone()),
+            },
+            BaseSealPolicy::CopyOnly,
+        )
+        .unwrap();
+        let cp = disk.checkpoint();
+
+        // Overwrite the host base file in place; guest reads and rewind must stay sealed.
+        fs::write(&base_path, vec![34u8; BLOCK_SIZE]).unwrap();
+        let mut out = [0u8; SECTOR_SIZE];
+        assert!(disk.read_sectors(0, &mut out));
+        assert_eq!(out, [17u8; SECTOR_SIZE]);
+        disk.rewind(&cp);
+        assert!(disk.read_sectors(0, &mut out));
+        assert_eq!(out, [17u8; SECTOR_SIZE]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_clears_inactive_dirty_lanes_rejects_bitflips_and_handles_empty_renamed_base() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-disk-xfer-hardening-{}",
+            NEXT_DISK_FILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Overwritten sector inside a partial dirty slot must NOT appear in transfer (#1071).
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: 1024 * 1024,
+            base_image: None,
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .unwrap();
+        let secret = [0xA7u8; SECTOR_SIZE];
+        let mut full_block = [0x33u8; BLOCK_SIZE];
+        full_block[..SECTOR_SIZE].copy_from_slice(&secret);
+        assert!(disk.write_sectors(0, &full_block, false));
+        // FUA-overwrite sector 0 so sector 0 leaves the dirty mask while sectors 1..8 stay dirty.
+        assert!(disk.write_sectors(0, &[0x55u8; SECTOR_SIZE], true));
+        let xfer1 = dir.join("xfer-privacy.bin");
+        disk.export_transfer_file(&xfer1).unwrap();
+        let raw = fs::read(&xfer1).unwrap();
+        assert!(
+            !raw.windows(64).any(|w| w == [0xA7u8; 64]),
+            "transfer file leaked overwritten inactive dirty sector bytes"
+        );
+
+        // 2. Flipping a single bit in the transfer file must be rejected on import (#1075).
+        let mut corrupted = raw.clone();
+        let flip_pos = corrupted.len() - 40;
+        corrupted[flip_pos] ^= 0x01;
+        let xfer_bad = dir.join("xfer-corrupt.bin");
+        fs::write(&xfer_bad, &corrupted).unwrap();
+        assert!(
+            VirtualDisk::import_transfer_file(&xfer_bad, Some(&dir)).is_err(),
+            "corrupted transfer overlay bitflip must be rejected"
+        );
+        // Valid transfer imports cleanly.
+        let mut imported = VirtualDisk::import_transfer_file(&xfer1, Some(&dir)).unwrap();
+        imported.assert_invariants();
+        let mut check = [0u8; BLOCK_SIZE];
+        assert!(imported.read_sectors(0, &mut check));
+        assert_eq!(&check[..SECTOR_SIZE], &[0x55u8; SECTOR_SIZE]);
+        assert_eq!(&check[SECTOR_SIZE..], &[0x33u8; BLOCK_SIZE - SECTOR_SIZE]);
+
+        // 3. Zero-byte base image renamed before transfer must import cleanly (#1073).
+        let empty_base = dir.join("empty.img");
+        fs::write(&empty_base, []).unwrap();
+        let empty_disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: 1024 * 1024,
+            base_image: Some(empty_base.clone()),
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .unwrap();
+        fs::rename(&empty_base, dir.join("empty-renamed.img")).unwrap();
+        let xfer_empty = dir.join("xfer-empty-base.bin");
+        empty_disk.export_transfer_file(&xfer_empty).unwrap();
+        let mut imported_empty =
+            VirtualDisk::import_transfer_file(&xfer_empty, Some(&dir)).unwrap();
+        imported_empty.assert_invariants();
+        let mut z = [0xFFu8; SECTOR_SIZE];
+        assert!(imported_empty.read_sectors(0, &mut z));
+        assert_eq!(z, [0u8; SECTOR_SIZE]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

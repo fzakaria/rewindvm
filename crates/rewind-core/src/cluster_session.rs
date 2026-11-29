@@ -926,10 +926,6 @@ impl ClusterSession {
             .with_context(|| format!("reading cluster snapshot {}", path.display()))?;
         let mut store = Store::open(&home.store())?;
         let saved = decode_saved_snapshot(&bytes, &mut store)?;
-        // Register the opened snapshot path as a GC root so legacy v3 exports
-        // (including newly migrated disk pages) and moved v4 exports stay
-        // protected from `rewind gc` (#1014).
-        register_snapshot_root(&home, path)?;
         let mut manifest: rewind_trace::cluster::ClusterManifest =
             serde_json::from_str(&saved.manifest_json)
                 .context("decoding cluster manifest from saved snapshot")?;
@@ -951,6 +947,11 @@ impl ClusterSession {
             DirtyLog::On,
         )?;
         cluster.set_node_encoders(&saved.node_encoders);
+        // Register the opened snapshot path as a GC root only after manifest
+        // decoding and Cluster::restore succeed (while `store` still holds the
+        // page-store lock) so rejected snapshots never leave a stale root
+        // marker blocking future GC runs (#1014, #1070).
+        let _ = register_snapshot_root(&home, path, true)?;
 
         let node_names: Vec<String> = manifest.nodes.iter().map(|n| n.name.clone()).collect();
         let name_to_idx: HashMap<String, usize> = node_names
@@ -2150,10 +2151,12 @@ impl ClusterSession {
         let encoded = encode_saved_snapshot(&saved)?;
         // Register the GC root marker BEFORE publishing the final snapshot file
         // so a failure or interruption never leaves an unregistered usable
-        // snapshot on disk (#1013).
-        let root_file = register_snapshot_root(&self.home, path)?;
+        // snapshot on disk (#1013). Pass `follow_leaf_symlink = false` because
+        // `write_atomic` atomically renames over `path` itself (replacing any
+        // leaf symlink rather than writing through it, #1066).
+        let (root_file, created_root) = register_snapshot_root(&self.home, path, false)?;
         if let Err(e) = crate::image::write_atomic(path, &encoded) {
-            if !path.is_file() {
+            if created_root {
                 let _ = fs::remove_file(&root_file);
             }
             return Err(e);
@@ -2596,33 +2599,45 @@ pub(crate) fn files_result_from_inspection(path: &str, insp: Inspection) -> Resu
     }
 }
 
-/// Resolves the canonical absolute path for `path` (even before `path` exists
-/// by canonicalizing its parent directory) and writes an atomic BLAKE3-named
-/// GC root marker under `home.snapshot_roots()` storing exact raw `OsStr` bytes.
-fn register_snapshot_root(home: &Home, path: &Path) -> Result<PathBuf> {
+/// Resolves the absolute path for `path` and writes an atomic BLAKE3-named GC
+/// root marker under `home.snapshot_roots()` storing exact raw `OsStr` bytes.
+///
+/// When `follow_leaf_symlink` is `false` (for `save_snapshot`, where
+/// `write_atomic` replaces `path` itself via rename), only the parent directory
+/// is canonicalized so saving over a symlink registers the symlink path rather
+/// than its old target (#1066). Returns `(root_file_path, created_new)`.
+fn register_snapshot_root(
+    home: &Home,
+    path: &Path,
+    follow_leaf_symlink: bool,
+) -> Result<(PathBuf, bool)> {
     use std::os::unix::ffi::OsStrExt;
 
-    let canonical = match fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(_) => {
-            let parent = match path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => {
-                    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-                }
-                _ => std::env::current_dir()?,
-            };
-            match path.file_name() {
-                Some(name) => parent.join(name),
-                None => path.to_path_buf(),
-            }
-        }
+    let canonical = if follow_leaf_symlink {
+        fs::canonicalize(path).unwrap_or_else(|_| resolve_parent_only(path))
+    } else {
+        resolve_parent_only(path)
     };
     let roots_dir = home.snapshot_roots();
     fs::create_dir_all(&roots_dir)?;
     let path_bytes = canonical.as_os_str().as_bytes();
     let root_file = roots_dir.join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
+    let existed = root_file.exists();
     crate::image::write_atomic(&root_file, path_bytes)?;
-    Ok(root_file)
+    Ok((root_file, !existed))
+}
+
+fn resolve_parent_only(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+        }
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    match path.file_name() {
+        Some(name) => parent.join(name),
+        None => path.to_path_buf(),
+    }
 }
 
 fn decode_exit_code(raw: i32) -> i32 {
