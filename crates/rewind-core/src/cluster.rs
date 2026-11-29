@@ -2992,6 +2992,7 @@ pub(crate) fn append_cluster_stop_failure(
 
 /// Zero-I/O observer that tracks only exit statuses and failed SDK assertions
 /// on the fly for fast in-memory exploration trials.
+#[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,

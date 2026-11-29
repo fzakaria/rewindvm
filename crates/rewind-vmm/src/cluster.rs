@@ -842,6 +842,10 @@ enum WorkerReq {
     DiscardStagedDisk,
     SetDiskFaults(DiskFaultConfig),
     Checkpoint,
+    ReleaseCheckpoint {
+        id: Option<CheckpointId>,
+        disk_cp: Option<usize>,
+    },
     Rewind {
         id: Option<CheckpointId>,
         disk_cp: Option<usize>,
@@ -881,6 +885,7 @@ enum WorkerResp {
     Coverage(Box<Result<Option<Vec<u8>>>>),
     CoverageWritten(Result<()>),
     Checkpointed(Result<(Option<CheckpointId>, Option<usize>)>),
+    Released(Result<()>),
     Rewound(Result<(Option<NodeMeta>, usize)>),
     RamHash(Option<[u8; 32]>),
     Unit,
@@ -1347,6 +1352,18 @@ fn worker_loop(
                 })();
                 WorkerResp::Checkpointed(res)
             }
+            WorkerReq::ReleaseCheckpoint { id, disk_cp } => {
+                let res = (|| -> Result<()> {
+                    if let (Some(m), Some(id)) = (machine.as_mut(), id) {
+                        m.release_checkpoint(id)?;
+                    }
+                    if let Some(slot) = disk_cp.and_then(|i| disk_checkpoints.get_mut(i)) {
+                        *slot = None;
+                    }
+                    Ok(())
+                })();
+                WorkerResp::Released(res)
+            }
             WorkerReq::Rewind {
                 id,
                 disk_cp,
@@ -1579,6 +1596,10 @@ mod proc_worker {
         DiscardStagedDisk,
         SetDiskFaults(DiskFaultConfig),
         Checkpoint,
+        ReleaseCheckpoint {
+            id: Option<CheckpointId>,
+            disk_cp: Option<usize>,
+        },
         Rewind {
             id: Option<CheckpointId>,
             disk_cp: Option<usize>,
@@ -1613,6 +1634,7 @@ mod proc_worker {
         Coverage(Box<std::result::Result<Option<Vec<u8>>, String>>),
         CoverageWritten(std::result::Result<(), String>),
         Checkpointed(std::result::Result<(Option<CheckpointId>, Option<usize>), String>),
+        Released(std::result::Result<(), String>),
         Rewound(std::result::Result<(Option<NodeMeta>, usize), String>),
         RamHash(Option<[u8; 32]>),
         Unit,
@@ -1751,6 +1773,9 @@ mod proc_worker {
                                     WireResp::Checkpointed(r) => {
                                         WorkerResp::Checkpointed(r.map_err(|e| anyhow!(e)))
                                     }
+                                    WireResp::Released(r) => {
+                                        WorkerResp::Released(r.map_err(|e| anyhow!(e)))
+                                    }
                                     WireResp::Rewound(r) => {
                                         WorkerResp::Rewound(r.map_err(|e| anyhow!(e)))
                                     }
@@ -1881,6 +1906,9 @@ mod proc_worker {
                 WorkerReq::DiscardStagedDisk => WireReq::DiscardStagedDisk,
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
+                WorkerReq::ReleaseCheckpoint { id, disk_cp } => {
+                    WireReq::ReleaseCheckpoint { id, disk_cp }
+                }
                 WorkerReq::Rewind {
                     id,
                     disk_cp,
@@ -2336,6 +2364,19 @@ mod proc_worker {
                     .map_err(|e| format!("{e:#}"));
                     WireResp::Checkpointed(res)
                 }
+                WireReq::ReleaseCheckpoint { id, disk_cp } => {
+                    let res = (|| -> Result<()> {
+                        if let (Some(m), Some(id)) = (machine.as_mut(), id) {
+                            m.release_checkpoint(id)?;
+                        }
+                        if let Some(slot) = disk_cp.and_then(|i| disk_checkpoints.get_mut(i)) {
+                            *slot = None;
+                        }
+                        Ok(())
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    WireResp::Released(res)
+                }
                 WireReq::Rewind {
                     id,
                     disk_cp,
@@ -2681,6 +2722,8 @@ struct ClusterCheckpoint {
     cluster_ns: u64,
     cluster_step: u64,
     nodes: Vec<NodeCheckpointState>,
+    /// Released by [`Cluster::release_checkpoint`]: its pages are gone.
+    released: bool,
 }
 
 /// Live runtime state of one node in the cluster.
@@ -4083,8 +4126,60 @@ impl Cluster {
             cluster_ns: self.cluster_ns,
             cluster_step: self.cluster_step,
             nodes: node_states,
+            released: false,
         }));
         Ok(id)
+    }
+
+    /// Frees checkpoint `id`'s pages on every node, for good. Only a
+    /// checkpoint no rewind can need any more can go: not the one the
+    /// cluster last rewound to or took, and none a checkpoint still kept
+    /// was taken over (see [`Machine::release_checkpoint`]).
+    pub fn release_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
+        let Some(Some(cp)) = self.checkpoints.get_mut(id.0) else {
+            bail!("unknown or invalidated cluster checkpoint {id:?}");
+        };
+        if cp.released {
+            bail!("cluster checkpoint {id:?} is released already");
+        }
+        cp.released = true;
+        let states: Vec<(Option<CheckpointId>, Option<usize>)> = cp
+            .nodes
+            .iter_mut()
+            .map(|n| {
+                n.local_disk_cp = None;
+                n.coverage_carry = None;
+                (n.machine_cp, n.worker_disk_cp)
+            })
+            .collect();
+        for (node, (machine_cp, disk_cp)) in self.nodes.iter_mut().zip(states) {
+            match &mut node.backend {
+                NodeBackend::Local(opt) => {
+                    if let (Some(m), Some(cp)) = (opt.as_deref_mut(), machine_cp) {
+                        m.release_checkpoint(cp)?;
+                    }
+                    if let Some(slot) = disk_cp.and_then(|i| node.disk_checkpoints.get_mut(i)) {
+                        *slot = None;
+                    }
+                }
+                NodeBackend::Worker(w) => {
+                    w.send(WorkerReq::ReleaseCheckpoint {
+                        id: machine_cp,
+                        disk_cp,
+                    })?;
+                    match w.recv()? {
+                        WorkerResp::Released(r) => r.with_context(|| {
+                            format!("releasing a checkpoint on node {}", node.cfg.name)
+                        })?,
+                        _ => bail!(
+                            "unexpected response to ReleaseCheckpoint from node {}",
+                            node.cfg.name
+                        ),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rewinds the entire cluster back to an in-RAM [`ClusterCheckpointId`]
@@ -4114,6 +4209,9 @@ impl Cluster {
         let Some(Some(cp)) = self.checkpoints.get(id.0) else {
             bail!("unknown or invalidated cluster checkpoint {:?}", id);
         };
+        if cp.released {
+            bail!("cluster checkpoint {id:?} was released");
+        }
         let cp_cluster_ns = cp.cluster_ns;
         let cp_cluster_step = cp.cluster_step;
         let cp_switch = cp.switch.clone();

@@ -520,6 +520,34 @@ fn a_lineage_branched_in_place_repeats_exactly() {
     let first = lineage();
     let second = lineage();
     assert_eq!(first, second);
+
+    // A checkpoint at the second step's moment, as an explore worker keeps
+    // one: the run from it is the run the replay from the root was.
+    c.rewind(cp).expect("rewind");
+    c.branch_in_place(&b1).expect("first step");
+    c.run(&mut Noop, Some(150_000_000), None)
+        .expect("run to the second step");
+    let fork = c.checkpoint().expect("checkpoint at the fork");
+    for _ in 0..2 {
+        c.rewind(fork).expect("rewind to the fork");
+        c.branch_in_place(&b2).expect("second step");
+        let out = run_to_end(&mut c);
+        assert_eq!((out.nodes, out.cluster_ns, node_coverage(&c)), first);
+    }
+
+    // It can go once the cluster is elsewhere, and is gone; the checkpoint
+    // the cluster last rewound to cannot.
+    c.rewind(cp).expect("rewind");
+    assert!(c.release_checkpoint(cp).is_err(), "the root is the anchor");
+    c.release_checkpoint(fork).expect("release the fork");
+    assert!(c.rewind(fork).is_err(), "a released checkpoint");
+    assert!(c.release_checkpoint(fork).is_err(), "released already");
+    c.branch_in_place(&b1).expect("first step");
+    c.run(&mut Noop, Some(150_000_000), None)
+        .expect("run to the second step");
+    c.branch_in_place(&b2).expect("second step");
+    let out = run_to_end(&mut c);
+    assert_eq!((out.nodes, out.cluster_ns, node_coverage(&c)), first);
 }
 
 /// A program built with the C SDK names every site it has in its

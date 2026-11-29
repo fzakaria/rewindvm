@@ -111,6 +111,8 @@ struct Tree {
     parents: Vec<Option<CheckpointId>>,
     /// The pages written between each checkpoint's parent and it, by id.
     written: Vec<BTreeSet<Page>>,
+    /// Which checkpoints were released, their pages freed.
+    released: Vec<bool>,
 }
 
 /// Where a page's contents come from on a rewind.
@@ -127,7 +129,28 @@ impl Tree {
     fn add(&mut self, parent: Option<CheckpointId>, written: BTreeSet<Page>) -> CheckpointId {
         self.parents.push(parent);
         self.written.push(written);
+        self.released.push(false);
         CheckpointId(self.parents.len() - 1)
+    }
+
+    /// Whether checkpoint `id` can be released with the machine's memory
+    /// at `anchor`: no rewind can need it once it is neither the anchor nor
+    /// on the line of any checkpoint not released, which is so when every
+    /// checkpoint over it is released.
+    fn releasable(&self, id: CheckpointId, anchor: Option<CheckpointId>) -> bool {
+        !self.released[id.0]
+            && anchor != Some(id)
+            && self
+                .parents
+                .iter()
+                .enumerate()
+                .all(|(child, parent)| *parent != Some(id) || self.released[child])
+    }
+
+    /// Marks `id` released; it is on no line a rewind walks any more.
+    fn release(&mut self, id: CheckpointId) {
+        self.released[id.0] = true;
+        self.written[id.0].clear();
     }
 
     /// `id` and its line of parents, nearest first.
@@ -376,6 +399,22 @@ impl Machine {
             Origin::Restored(pages) => Some(pages),
             Origin::Boot => None,
         }
+    }
+
+    /// Frees checkpoint `id`'s pages, for good: it can no longer be rewound
+    /// to. Only a checkpoint no rewind can need any more can go: not the
+    /// one the machine's memory is anchored to, and none another checkpoint
+    /// still kept was taken over.
+    pub fn release_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
+        if id.0 >= self.checkpoints.taken.len() {
+            bail!("no checkpoint {id:?}");
+        }
+        if !self.checkpoints.tree.releasable(id, self.checkpoints.anchor) {
+            bail!("checkpoint {id:?} is released already, the anchor, or under one kept");
+        }
+        self.checkpoints.tree.release(id);
+        self.checkpoints.taken[id.0].pages = KeptPages::default();
+        Ok(())
     }
 
     /// The step checkpoint `id` was taken at.
@@ -1033,6 +1072,26 @@ mod tests {
         );
         assert_eq!(tree.to_write_back(Some(a), &pages(&[]), a), pages(&[]));
         assert_eq!(tree.to_write_back(Some(a), &pages(&[]), c), pages(&[3, 4]));
+    }
+
+    /// A checkpoint can go once nothing kept depends on it: not while it
+    /// is the anchor, nor while a checkpoint over it is kept.
+    #[test]
+    fn a_checkpoint_goes_once_nothing_kept_is_over_it() {
+        let mut tree = Tree::default();
+        let root = tree.add(None, pages(&[1]));
+        let mid = tree.add(Some(root), pages(&[2]));
+        let leaf = tree.add(Some(mid), pages(&[3]));
+        assert!(!tree.releasable(leaf, Some(leaf)), "the anchor");
+        assert!(!tree.releasable(mid, Some(root)), "under a kept checkpoint");
+        assert!(tree.releasable(leaf, Some(root)));
+        tree.release(leaf);
+        assert!(!tree.releasable(leaf, Some(root)), "released already");
+        assert!(tree.releasable(mid, Some(root)));
+        tree.release(mid);
+        // A rewind from the root to itself writes back nothing the released
+        // checkpoints wrote.
+        assert_eq!(tree.to_write_back(Some(root), &pages(&[]), root), pages(&[]));
     }
 
     /// Two branches over one checkpoint: a rewind from one to the other

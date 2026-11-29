@@ -236,7 +236,7 @@ struct NoopObserver;
 impl rewind_vmm::cluster::ClusterObserver for NoopObserver {}
 
 /// The features a run has set so far, each with when it was first seen.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Sampler {
     first_seen: HashMap<Feature, u64>,
     /// BUGGIFY sites by hash, with when each was first seen drawn.
@@ -351,30 +351,76 @@ struct WarmCluster {
     root_ns: u64,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
+    /// Checkpoints at the moments runs forked their parents, the most
+    /// recently used last: a run forking a parent where an earlier run on
+    /// this worker forked it starts from there instead of replaying the
+    /// parent from the root.
+    forks: Vec<Fork>,
+}
+
+/// How many fork moments a worker keeps checkpoints of. Each holds the
+/// pages the cluster wrote between the root and the moment.
+const KEPT_FORKS: usize = 32;
+
+/// A run's state at the moment its last step forks it: the cluster's, and
+/// what the run had seen by then, so a run started from it is the run a
+/// replay from the root would be.
+struct Fork {
+    /// The steps before the fork and its moment, hashed.
+    key: u64,
+    checkpoint: ClusterCheckpointId,
+    observer: InMemoryJudgeObserver,
+    sampler: Sampler,
+}
+
+/// The key of the state a run reaches when it has run `steps` but the last,
+/// and on to the last's moment: two runs with one key are in one state
+/// there, the cluster being deterministic.
+fn fork_key(steps: &[(u64, String)]) -> Option<u64> {
+    let (last, before) = steps.split_last()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(before, last.0), &mut h);
+    Some(std::hash::Hasher::finish(&h))
 }
 
 impl WarmCluster {
     fn run(
         &mut self,
-        steps: &[(u64, String)],
+        raw_steps: &[(u64, String)],
         sample_ns: Option<u64>,
         wall_timeout_ms: Option<u64>,
     ) -> Result<RunResult> {
-        let steps: Vec<(u64, BranchConfig)> = steps
+        let steps: Vec<(u64, BranchConfig)> = raw_steps
             .iter()
             .map(|(at, json)| Ok((*at, serde_json::from_str(json)?)))
             .collect::<Result<_>>()
             .context("decoding explore branch config")?;
-        let t_rewind = Instant::now();
-        let stats = self.cluster.rewind(self.root)?;
-        let rewind_us = t_rewind.elapsed().as_micros() as u64;
+        let key = fork_key(raw_steps).filter(|_| steps.len() > 1);
+        let kept = key.and_then(|k| self.forks.iter().position(|f| f.key == k));
 
         let started = Instant::now();
         let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
-        let mut observer = InMemoryJudgeObserver::new(self.node_meta.len());
-        let mut sampler = Sampler::default();
+        let t_rewind = Instant::now();
+        let (stats, mut observer, mut sampler, todo) = match kept {
+            Some(i) => {
+                // Start where an earlier run forked the same parent, and
+                // keep the fork the most recently used.
+                let fork = self.forks.remove(i);
+                let stats = self.cluster.rewind(fork.checkpoint)?;
+                let (observer, sampler) = (fork.observer.clone(), fork.sampler.clone());
+                self.forks.push(fork);
+                (stats, observer, sampler, &steps[steps.len() - 1..])
+            }
+            None => (
+                self.cluster.rewind(self.root)?,
+                InMemoryJudgeObserver::new(self.node_meta.len()),
+                Sampler::default(),
+                &steps[..],
+            ),
+        };
+        let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut outcome = None;
-        for (at_ns, branch) in &steps {
+        for (i, (at_ns, branch)) in todo.iter().enumerate() {
             if *at_ns > self.cluster.cluster_ns() {
                 let out = run_sampled(
                     &mut self.cluster,
@@ -388,6 +434,12 @@ impl WarmCluster {
                     outcome = Some(out);
                     break;
                 }
+            }
+            if kept.is_none()
+                && i + 1 == todo.len()
+                && let Some(key) = key
+            {
+                self.keep_fork(key, &observer, &sampler)?;
             }
             self.cluster.branch_in_place(branch)?;
         }
@@ -449,6 +501,31 @@ impl WarmCluster {
     }
 }
 
+impl WarmCluster {
+    /// Checkpoints the cluster where it is, the moment a run's last step
+    /// forks its parent, under `key`, and lets the least recently used
+    /// checkpoint go past [`KEPT_FORKS`].
+    fn keep_fork(
+        &mut self,
+        key: u64,
+        observer: &InMemoryJudgeObserver,
+        sampler: &Sampler,
+    ) -> Result<()> {
+        let checkpoint = self.cluster.checkpoint()?;
+        self.forks.push(Fork {
+            key,
+            checkpoint,
+            observer: observer.clone(),
+            sampler: sampler.clone(),
+        });
+        if self.forks.len() > KEPT_FORKS {
+            let old = self.forks.remove(0);
+            self.cluster.release_checkpoint(old.checkpoint)?;
+        }
+        Ok(())
+    }
+}
+
 /// Entrypoint for `rewind cluster _explore-worker`: boots one warm sequential
 /// cluster, takes an in-RAM root checkpoint at `root_until_ns`, and serves
 /// lineage runs over stdin/stdout until `Shutdown` or EOF.
@@ -507,6 +584,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 root_ns,
                 node_meta,
                 stop_when,
+                forks: Vec::new(),
             },
             boot_started.elapsed().as_millis() as u64,
         ))
