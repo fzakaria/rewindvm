@@ -294,6 +294,8 @@ pub struct ClusterNodeManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_image: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_image_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
     #[serde(default)]
     pub nested_kvm: bool,

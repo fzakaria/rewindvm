@@ -1902,8 +1902,11 @@ impl Devices {
                     } else {
                         let st = match op {
                             pv::BLK_OP_FLUSH => {
-                                disk.flush();
-                                pv::BLK_STATUS_OK
+                                if disk.flush().is_ok() {
+                                    pv::BLK_STATUS_OK
+                                } else {
+                                    pv::BLK_STATUS_IOERR
+                                }
                             }
                             pv::BLK_OP_READ => {
                                 if len == 0 || len > pv::BLK_IO_MAX {

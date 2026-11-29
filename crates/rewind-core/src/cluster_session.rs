@@ -519,6 +519,7 @@ struct SessionCheckpoint {
 }
 
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
+const SAVED_SNAP_VERSION_V3: u32 = 3;
 const SAVED_SNAP_VERSION: u32 = 4;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
@@ -569,6 +570,101 @@ fn decode_saved_snapshot(bytes: &[u8]) -> Result<SavedClusterSnapshot> {
         bail!("unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})");
     }
     Ok(bincode::deserialize(&bytes[hdr..])?)
+}
+
+/// Extracts all live store page hashes (guest RAM + disk blocks) and referenced
+/// image paths (`spec.image` + `disk_image`) from a saved cluster snapshot file,
+/// supporting both v4 and legacy v3 snapshots for `rewind gc`.
+pub(crate) fn decode_saved_snapshot_live_assets(
+    bytes: &[u8],
+) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+    let hdr = SAVED_SNAP_MAGIC.len() + 4;
+    if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
+        bail!("not a valid rewind cluster snapshot file");
+    }
+    let version = u32::from_le_bytes(
+        bytes[SAVED_SNAP_MAGIC.len()..hdr]
+            .try_into()
+            .expect("four bytes"),
+    );
+    let mut hashes = Vec::new();
+    let mut images = Vec::new();
+    let collect_manifest_images = |manifest_json: &str, out: &mut Vec<PathBuf>| {
+        #[derive(serde::Deserialize)]
+        struct MinSpec {
+            #[serde(default)]
+            image: Option<PathBuf>,
+        }
+        #[derive(serde::Deserialize)]
+        struct MinNode {
+            #[serde(default)]
+            spec: Option<MinSpec>,
+            #[serde(default)]
+            disk_image: Option<PathBuf>,
+        }
+        #[derive(serde::Deserialize)]
+        struct MinManifest {
+            #[serde(default)]
+            nodes: Vec<MinNode>,
+        }
+        if let Ok(manifest) = serde_json::from_str::<MinManifest>(manifest_json) {
+            for node in manifest.nodes {
+                if let Some(img) = node.spec.and_then(|s| s.image) {
+                    out.push(img);
+                }
+                if let Some(disk_img) = node.disk_image {
+                    out.push(disk_img);
+                }
+            }
+        }
+    };
+    match version {
+        SAVED_SNAP_VERSION => {
+            let snap: SavedClusterSnapshot = bincode::deserialize(&bytes[hdr..])?;
+            collect_manifest_images(&snap.manifest_json, &mut images);
+            for ckf in snap.keyframes {
+                for node in ckf.nodes {
+                    if let Some(kf) = node.keyframe {
+                        hashes.extend(
+                            kf.pages
+                                .into_iter()
+                                .map(|(_, h)| h)
+                                .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
+                        );
+                    }
+                    if let Some(disk) = node.disk {
+                        hashes.extend(disk.referenced_hashes());
+                    }
+                }
+            }
+        }
+        SAVED_SNAP_VERSION_V3 => {
+            #[derive(serde::Deserialize)]
+            struct LegacyPrefixV3 {
+                manifest_json: String,
+                keyframes: Vec<crate::cluster::LegacyClusterKeyframeV3>,
+            }
+            let mut cursor = &bytes[hdr..];
+            let prefix: LegacyPrefixV3 = bincode::deserialize_from(&mut cursor)?;
+            collect_manifest_images(&prefix.manifest_json, &mut images);
+            for ckf in prefix.keyframes {
+                for node in ckf.nodes {
+                    if let Some(kf) = node.keyframe {
+                        hashes.extend(
+                            kf.pages
+                                .into_iter()
+                                .map(|(_, h)| h)
+                                .filter(|h| *h != rewind_vmm::snapshot::ZERO_PAGE),
+                        );
+                    }
+                }
+            }
+        }
+        other => {
+            bail!("unsupported cluster snapshot version {other} (expected {SAVED_SNAP_VERSION})");
+        }
+    }
+    Ok((hashes, images))
 }
 
 /// Per-node live snapshot returned by `status` / `advance`.
@@ -845,7 +941,7 @@ impl ClusterSession {
         if let Some(name) = name_override {
             manifest.name = name;
         }
-        let cluster_config = config_from_manifest(&manifest)?;
+        let cluster_config = config_from_manifest(&home, &manifest)?;
         let store = Store::open(&home.store())?;
         let pages = ReadPages(&store);
         let mut cluster = Cluster::restore(
@@ -2054,6 +2150,18 @@ impl ClusterSession {
         }
         let encoded = encode_saved_snapshot(&saved)?;
         crate::image::write_atomic(path, &encoded)?;
+        // Register the exported snapshot as a GC root in `home.snapshot_roots()`
+        // so `rewind gc` preserves its RAM and disk pages until the snapshot
+        // file is removed by the caller.
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let roots_dir = self.home.snapshot_roots();
+        fs::create_dir_all(&roots_dir)?;
+        let canonical_str = canonical.to_string_lossy();
+        let root_file = roots_dir.join(format!(
+            "{}.root",
+            blake3::hash(canonical_str.as_bytes()).to_hex()
+        ));
+        crate::image::write_atomic(&root_file, canonical_str.as_bytes())?;
         Ok((label, snap.cluster_ns, snap.cluster_step))
     }
 

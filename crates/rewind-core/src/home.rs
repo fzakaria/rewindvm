@@ -160,6 +160,13 @@ impl Home {
         self.root.join("tmp").join("disks")
     }
 
+    /// Registry of live exported `save_snapshot` files whose RAM and disk pages
+    /// live in `home.store()`, scanned by `rewind gc` so exported snapshots stay
+    /// protected until the user deletes them.
+    pub fn snapshot_roots(&self) -> PathBuf {
+        self.root.join("snapshot-roots")
+    }
+
     /// The source files read out of each run's VM, by run id (see
     /// [`crate::source_cache`]).
     pub fn source_cache(&self) -> PathBuf {

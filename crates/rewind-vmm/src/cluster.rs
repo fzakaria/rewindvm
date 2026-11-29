@@ -696,7 +696,7 @@ enum WorkerReq {
         store_path: Option<PathBuf>,
     },
     RestoreDisk {
-        snap: Option<crate::disk::DiskSnapshot>,
+        snap: Option<Box<crate::disk::DiskSnapshot>>,
         pages: PageSource,
         spill_dir: Option<PathBuf>,
     },
@@ -1048,7 +1048,7 @@ fn worker_loop(
                     &mut disk,
                     &mut machine,
                     &mut store_cache,
-                    snap,
+                    snap.map(|b| *b),
                     pages,
                     spill_dir.as_deref(),
                 );
@@ -1265,7 +1265,7 @@ mod proc_worker {
             store_path: Option<PathBuf>,
         },
         RestoreDisk {
-            snap: Option<crate::disk::DiskSnapshot>,
+            snap: Option<Box<crate::disk::DiskSnapshot>>,
             pages: PageSource,
             spill_dir: Option<PathBuf>,
         },
@@ -1872,7 +1872,7 @@ mod proc_worker {
                         &mut disk,
                         &mut machine,
                         &mut store_cache,
-                        snap,
+                        snap.map(|b| *b),
                         pages,
                         spill_dir.as_deref(),
                     )
@@ -2542,17 +2542,41 @@ impl LiveNode {
                     WorkerResp::DiskSnapshot(res) => match (*res)? {
                         None => Ok(None),
                         Some((snap, None)) => Ok(Some(snap)),
-                        Some((snap, Some(mem))) => {
-                            let mut batch: Vec<&[u8]> = Vec::new();
-                            for bytes in mem.pages.values() {
-                                batch.push(bytes.as_slice());
-                                if batch.len() >= 256 {
-                                    pages.put_all(&batch)?;
-                                    batch.clear();
+                        Some((mut snap, Some(mem))) => {
+                            let mut remap: HashMap<[u8; 32], [u8; 32]> =
+                                HashMap::with_capacity(mem.pages.len());
+                            let mut batch_keys: Vec<[u8; 32]> = Vec::with_capacity(256);
+                            let mut batch_slices: Vec<&[u8]> = Vec::with_capacity(256);
+                            for (tmp_key, bytes) in &mem.pages {
+                                batch_keys.push(*tmp_key);
+                                batch_slices.push(bytes.as_slice());
+                                if batch_keys.len() >= 256 {
+                                    let real_hashes = pages.put_all(&batch_slices)?;
+                                    for (tk, rh) in batch_keys.drain(..).zip(real_hashes) {
+                                        remap.insert(tk, rh);
+                                    }
+                                    batch_slices.clear();
                                 }
                             }
-                            if !batch.is_empty() {
-                                pages.put_all(&batch)?;
+                            if !batch_keys.is_empty() {
+                                let real_hashes = pages.put_all(&batch_slices)?;
+                                for (tk, rh) in batch_keys.drain(..).zip(real_hashes) {
+                                    remap.insert(tk, rh);
+                                }
+                            }
+                            for (_, hash) in &mut snap.committed_hashes {
+                                if *hash != crate::snapshot::ZERO_PAGE {
+                                    *hash = *remap.get(hash).ok_or_else(|| {
+                                        anyhow!("missing remapped committed disk page hash")
+                                    })?;
+                                }
+                            }
+                            for (_, _, hash) in &mut snap.dirty_hashes {
+                                if *hash != crate::snapshot::ZERO_PAGE {
+                                    *hash = *remap.get(hash).ok_or_else(|| {
+                                        anyhow!("missing remapped dirty disk page hash")
+                                    })?;
+                                }
                             }
                             Ok(Some(snap))
                         }
@@ -2607,7 +2631,7 @@ impl LiveNode {
                     None => PageSource::Inline(MemPages::default()),
                 };
                 w.send(WorkerReq::RestoreDisk {
-                    snap,
+                    snap: snap.map(Box::new),
                     pages: page_source,
                     spill_dir,
                 })?;
@@ -3735,6 +3759,15 @@ impl Cluster {
     ) -> Result<ClusterKeyframe> {
         let store_path = pages.store_path().map(Path::to_path_buf);
 
+        // Capture non-destructive disk snapshots BEFORE draining guest RAM
+        // dirty logs so a disk capture failure never discards dirty RAM pages
+        // before a retry.
+        let mut node_disks_opt: Vec<Option<crate::disk::DiskSnapshot>> =
+            Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            node_disks_opt.push(node.disk_snapshot(pages)?);
+        }
+
         let mut node_kfs_opt: Vec<Option<Keyframe>> = vec![None; self.nodes.len()];
 
         if let Some(store_path) = store_path {
@@ -3821,8 +3854,12 @@ impl Cluster {
         }
 
         let mut node_kfs = Vec::with_capacity(self.nodes.len());
-        for (node, kf) in self.nodes.iter().zip(node_kfs_opt) {
-            let disk = node.disk_snapshot(pages)?;
+        for ((node, kf), disk) in self
+            .nodes
+            .iter()
+            .zip(node_kfs_opt)
+            .zip(node_disks_opt)
+        {
             node_kfs.push(ClusterNodeKeyframe {
                 keyframe: kf,
                 idle: node.meta.as_ref().is_some_and(|m| m.is_idle),
