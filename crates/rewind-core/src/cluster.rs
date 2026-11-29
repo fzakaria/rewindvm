@@ -132,8 +132,24 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes.
+/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes (supports v4 and diskless v3).
 pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
+    decode_keyframe_inner(bytes, None)
+}
+
+/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes, migrating any legacy v3
+/// inline disk blocks into `store` when present.
+pub(crate) fn decode_keyframe_with_store(
+    bytes: &[u8],
+    store: &mut Store,
+) -> Result<ClusterKeyframe> {
+    decode_keyframe_inner(bytes, Some(store))
+}
+
+fn decode_keyframe_inner(
+    bytes: &[u8],
+    store: Option<&mut Store>,
+) -> Result<ClusterKeyframe> {
     let header_len = CKF_MAGIC.len() + 4;
     if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
         bail!("not a valid cluster keyframe file");
@@ -143,69 +159,187 @@ pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
             .try_into()
             .expect("four bytes"),
     );
-    if version != CKF_VERSION {
-        bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})");
+    match version {
+        CKF_VERSION => Ok(bincode::deserialize(&bytes[header_len..])?),
+        CKF_VERSION_V3 => {
+            let legacy: LegacyClusterKeyframeV3 = bincode::deserialize(&bytes[header_len..])?;
+            convert_v3_keyframe(legacy, store)
+        }
+        _ => bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})"),
     }
-    Ok(bincode::deserialize(&bytes[header_len..])?)
 }
 
 /// Legacy v3 `DiskStats` layout (without `backing_file_bytes`) for decoding
-/// pre-v4 `.ckf` and saved snapshot files during `rewind gc`.
+/// pre-v4 `.ckf` and saved snapshot files.
 #[derive(serde::Deserialize)]
 struct LegacyDiskStatsV3 {
-    _capacity_bytes: u64,
-    _reads: u64,
-    _writes: u64,
-    _fua_writes: u64,
-    _flushes: u64,
-    _bytes_read: u64,
-    _bytes_written: u64,
-    _committed_blocks: u64,
-    _dirty_sectors: u64,
-    _dirty_dropped_on_crash: u64,
-    _power_losses: u64,
-    _partial_flushed_on_crash: u64,
-    _torn_sectors_on_crash: u64,
-    _io_errors_injected: u64,
-    _total_delay_ns: u64,
+    capacity_bytes: u64,
+    reads: u64,
+    writes: u64,
+    fua_writes: u64,
+    flushes: u64,
+    bytes_read: u64,
+    bytes_written: u64,
+    committed_blocks: u64,
+    dirty_sectors: u64,
+    dirty_dropped_on_crash: u64,
+    power_losses: u64,
+    partial_flushed_on_crash: u64,
+    torn_sectors_on_crash: u64,
+    io_errors_injected: u64,
+    total_delay_ns: u64,
 }
 
 #[derive(serde::Deserialize)]
 struct LegacyDiskSnapshotV3 {
-    _capacity_bytes: u64,
-    _committed: Vec<(u64, Vec<u8>)>,
-    _dirty: Vec<(u64, Vec<u8>)>,
-    _stats: LegacyDiskStatsV3,
-    _faults: rewind_vmm::disk::DiskFaultConfig,
-    _rng_state: u64,
+    capacity_bytes: u64,
+    committed: Vec<(u64, Vec<u8>)>,
+    dirty: Vec<(u64, Vec<u8>)>,
+    stats: LegacyDiskStatsV3,
+    faults: rewind_vmm::disk::DiskFaultConfig,
+    rng_state: u64,
 }
 
 #[derive(serde::Deserialize)]
 pub(crate) struct LegacyClusterNodeKeyframeV3 {
     pub(crate) keyframe: Option<rewind_vmm::snapshot::Keyframe>,
-    _idle: bool,
-    _net_rx_pending: bool,
-    _cluster_ns: u64,
-    _boot_cluster_ns: u64,
-    _local_base_ns: u64,
-    _boot_count: u32,
-    _step_base: u64,
-    _exited: bool,
-    _paused: bool,
-    _clock_drift_ppm: Option<i32>,
-    _reset_switches_next: bool,
-    _reset_io_next: bool,
-    _disk: Option<LegacyDiskSnapshotV3>,
-    _pending_rx: Vec<rewind_vmm::net::InFlightFrame>,
+    idle: bool,
+    net_rx_pending: bool,
+    cluster_ns: u64,
+    boot_cluster_ns: u64,
+    local_base_ns: u64,
+    boot_count: u32,
+    step_base: u64,
+    exited: bool,
+    paused: bool,
+    clock_drift_ppm: Option<i32>,
+    reset_switches_next: bool,
+    reset_io_next: bool,
+    disk: Option<LegacyDiskSnapshotV3>,
+    pending_rx: Vec<rewind_vmm::net::InFlightFrame>,
 }
 
 #[derive(serde::Deserialize)]
 pub(crate) struct LegacyClusterKeyframeV3 {
-    _cluster_step: u64,
-    _cluster_ns: u64,
-    _parent: Option<u64>,
-    _switch: rewind_vmm::net::NetSwitchState,
+    cluster_step: u64,
+    cluster_ns: u64,
+    parent: Option<u64>,
+    switch: rewind_vmm::net::NetSwitchState,
     pub(crate) nodes: Vec<LegacyClusterNodeKeyframeV3>,
+}
+
+pub(crate) fn convert_v3_keyframe(
+    legacy: LegacyClusterKeyframeV3,
+    mut store: Option<&mut Store>,
+) -> Result<ClusterKeyframe> {
+    let mut nodes = Vec::with_capacity(legacy.nodes.len());
+    let mut wrote_pages = false;
+    for ln in legacy.nodes {
+        let disk = match ln.disk {
+            None => None,
+            Some(ld) => {
+                let mut committed_hashes = Vec::with_capacity(ld.committed.len());
+                for (blk_idx, mut bytes) in ld.committed {
+                    if bytes.iter().all(|&b| b == 0) {
+                        committed_hashes.push((blk_idx, rewind_vmm::snapshot::ZERO_PAGE));
+                    } else {
+                        bytes.resize(rewind_vmm::disk::BLOCK_SIZE, 0);
+                        let s = store.as_deref_mut().context(
+                            "migrating v3 inline disk blocks requires an open page store",
+                        )?;
+                        let h = s.put(&bytes)?;
+                        wrote_pages = true;
+                        committed_hashes.push((blk_idx, h));
+                    }
+                }
+                committed_hashes.sort_unstable_by_key(|&(blk, _)| blk);
+
+                // In v3, `dirty` stored `(sector_idx, 512B)` entries; coalesce by 4 KiB block.
+                let mut dirty_blocks: BTreeMap<u64, (u8, [u8; rewind_vmm::disk::BLOCK_SIZE])> =
+                    BTreeMap::new();
+                for (sec_idx, sec_bytes) in ld.dirty {
+                    let blk_idx = sec_idx / 8;
+                    let sub = (sec_idx % 8) as usize;
+                    let entry = dirty_blocks
+                        .entry(blk_idx)
+                        .or_insert_with(|| (0, [0u8; rewind_vmm::disk::BLOCK_SIZE]));
+                    entry.0 |= 1u8 << sub;
+                    let off = sub * rewind_vmm::disk::SECTOR_SIZE;
+                    let take = sec_bytes.len().min(rewind_vmm::disk::SECTOR_SIZE);
+                    entry.1[off..off + take].copy_from_slice(&sec_bytes[..take]);
+                }
+                let mut dirty_hashes = Vec::with_capacity(dirty_blocks.len());
+                for (blk_idx, (mask, block)) in dirty_blocks {
+                    if mask == 0xFF && block.iter().all(|&b| b == 0) {
+                        dirty_hashes.push((blk_idx, 0xFF, rewind_vmm::snapshot::ZERO_PAGE));
+                    } else {
+                        let s = store.as_deref_mut().context(
+                            "migrating v3 inline dirty disk blocks requires an open page store",
+                        )?;
+                        let h = s.put(&block)?;
+                        wrote_pages = true;
+                        dirty_hashes.push((blk_idx, mask, h));
+                    }
+                }
+                Some(rewind_vmm::disk::DiskSnapshot {
+                    capacity_bytes: ld.capacity_bytes,
+                    base_image: None,
+                    base_image_hash: None,
+                    committed_hashes,
+                    dirty_hashes,
+                    stats: rewind_vmm::disk::DiskStats {
+                        capacity_bytes: ld.stats.capacity_bytes,
+                        reads: ld.stats.reads,
+                        writes: ld.stats.writes,
+                        fua_writes: ld.stats.fua_writes,
+                        flushes: ld.stats.flushes,
+                        bytes_read: ld.stats.bytes_read,
+                        bytes_written: ld.stats.bytes_written,
+                        committed_blocks: ld.stats.committed_blocks,
+                        dirty_sectors: ld.stats.dirty_sectors,
+                        dirty_dropped_on_crash: ld.stats.dirty_dropped_on_crash,
+                        power_losses: ld.stats.power_losses,
+                        partial_flushed_on_crash: ld.stats.partial_flushed_on_crash,
+                        torn_sectors_on_crash: ld.stats.torn_sectors_on_crash,
+                        io_errors_injected: ld.stats.io_errors_injected,
+                        total_delay_ns: ld.stats.total_delay_ns,
+                        backing_file_bytes: 0,
+                    },
+                    faults: ld.faults,
+                    rng_state: ld.rng_state,
+                })
+            }
+        };
+        nodes.push(rewind_vmm::cluster::ClusterNodeKeyframe {
+            keyframe: ln.keyframe,
+            idle: ln.idle,
+            net_rx_pending: ln.net_rx_pending,
+            cluster_ns: ln.cluster_ns,
+            boot_cluster_ns: ln.boot_cluster_ns,
+            local_base_ns: ln.local_base_ns,
+            boot_count: ln.boot_count,
+            step_base: ln.step_base,
+            exited: ln.exited,
+            paused: ln.paused,
+            clock_drift_ppm: ln.clock_drift_ppm,
+            reset_switches_next: ln.reset_switches_next,
+            reset_io_next: ln.reset_io_next,
+            disk,
+            pending_rx: ln.pending_rx,
+        });
+    }
+    if wrote_pages
+        && let Some(s) = store
+    {
+        s.sync()?;
+    }
+    Ok(ClusterKeyframe {
+        cluster_step: legacy.cluster_step,
+        cluster_ns: legacy.cluster_ns,
+        parent: legacy.parent,
+        switch: legacy.switch,
+        nodes,
+    })
 }
 
 /// Extracts every non-zero content-addressed page hash (guest RAM and disk
@@ -1035,7 +1169,7 @@ pub fn prepare_cluster(
                         path.display()
                     )
                 })?;
-                let hash = rewind_vmm::disk::hash_file_cached(&canonical)?;
+                let hash = rewind_vmm::disk::hash_file(&canonical)?;
                 let hex = blake3::Hash::from(hash).to_hex().to_string();
                 (Some(canonical), Some(hash), Some(hex))
             }
@@ -1243,7 +1377,7 @@ fn verify_and_parse_disk_image_hash(
         )
     })?;
     let expected_bytes = *parsed.as_bytes();
-    let actual = rewind_vmm::disk::hash_file_cached(img)?;
+    let actual = rewind_vmm::disk::hash_file(img)?;
     if actual != expected_bytes {
         bail!(
             "node {:?} base disk image {} changed on disk (expected {}, got {})",
@@ -1510,7 +1644,7 @@ impl ClusterRun {
             cfg.network.nemesis = None;
         }
         if from_ns > 0
-            && let Ok(keyframes) = load_cluster_keyframes(&self.dir)
+            && let Ok(keyframes) = load_cluster_keyframes(home, &self.dir)
             && let Some(idx) = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns)
             && let Ok(store) = Store::open(&home.store())
         {
@@ -2281,7 +2415,7 @@ impl ClusterRun {
         let mut keyframes_compared = 0;
         let mut machine_diff = None;
         if compare != CompareMachine::Never
-            && let Some(last_ckf) = load_cluster_keyframes(&self.dir)?.pop()
+            && let Some(last_ckf) = load_cluster_keyframes(home, &self.dir)?.pop()
         {
             let _store = Store::open(&home.store())?;
             if last_ckf.cluster_step == cluster.cluster_step()
@@ -2321,7 +2455,7 @@ impl ClusterRun {
         let cfg = config_from_manifest(home, &self.manifest)?;
 
         // Try restoring from the latest cluster keyframe where node_idx <= target_step.
-        let keyframes = load_cluster_keyframes(&self.dir)?;
+        let keyframes = load_cluster_keyframes(home, &self.dir)?;
         let best_idx = keyframes.iter().rposition(|ckf| {
             let nk = &ckf.nodes[node_idx];
             let steps = nk.step_base + nk.keyframe.as_ref().map_or(0, |k| k.step);
@@ -2558,7 +2692,7 @@ pub(crate) fn save_cluster_keyframe(dir: &Path, ckf: &ClusterKeyframe) -> Result
     crate::image::write_atomic(&path, &encode_keyframe(ckf)?)
 }
 
-fn load_cluster_keyframes(dir: &Path) -> Result<Vec<ClusterKeyframe>> {
+fn load_cluster_keyframes(home: &Home, dir: &Path) -> Result<Vec<ClusterKeyframe>> {
     let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
     let entries = match fs::read_dir(&kf_dir) {
         Ok(e) => e,
@@ -2571,8 +2705,21 @@ fn load_cluster_keyframes(dir: &Path) -> Result<Vec<ClusterKeyframe>> {
         .collect();
     files.sort();
     let mut out = Vec::with_capacity(files.len());
+    let mut lazy_store: Option<Store> = None;
     for path in files {
-        out.push(decode_keyframe(&fs::read(&path)?)?);
+        let raw = fs::read(&path)?;
+        match decode_keyframe(&raw) {
+            Ok(ckf) => out.push(ckf),
+            Err(_) => {
+                // Retry with an open Store in case this is a legacy v3 keyframe
+                // carrying inline disk blocks that need content-addressed migration.
+                let store = match &mut lazy_store {
+                    Some(s) => s,
+                    None => lazy_store.insert(Store::open(&home.store())?),
+                };
+                out.push(decode_keyframe_with_store(&raw, store)?);
+            }
+        }
     }
     Ok(out)
 }

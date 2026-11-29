@@ -155,8 +155,12 @@ impl Home {
     }
 
     /// Real-disk spill directory for unlinked CoW virtual disk backing files
-    /// (keeps multi-GiB virtual disks off RAM-backed Linux `/tmp` `tmpfs`).
+    /// (honors `REWIND_DISK_DIR` when set, otherwise `<home>/tmp/disks` to keep
+    /// multi-GiB virtual disks off RAM-backed Linux `/tmp` `tmpfs`).
     pub fn disks(&self) -> PathBuf {
+        if let Some(dir) = std::env::var_os("REWIND_DISK_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
         self.root.join("tmp").join("disks")
     }
 

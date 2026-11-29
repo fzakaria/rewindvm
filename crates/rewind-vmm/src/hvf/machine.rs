@@ -361,6 +361,10 @@ impl Machine {
         self.dev.disk = Some(disk);
     }
 
+    pub fn disk(&self) -> Option<Arc<std::sync::Mutex<crate::disk::VirtualDisk>>> {
+        self.dev.disk.clone()
+    }
+
     pub fn disk_stats(&self) -> Option<crate::disk::DiskStats> {
         self.dev
             .disk

@@ -515,10 +515,12 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
                 continue;
             }
             let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let Ok(hashes) = crate::cluster::decode_keyframe_live_hashes(&bytes) else {
-                unreadable += 1;
-                continue;
-            };
+            let hashes = crate::cluster::decode_keyframe_live_hashes(&bytes).with_context(|| {
+                format!(
+                    "decoding recorded cluster keyframe {} (repair or remove the cluster before running gc)",
+                    path.display()
+                )
+            })?;
             live.extend(hashes);
         }
     }
@@ -554,6 +556,14 @@ fn read_snapshot_root_target(marker: &Path) -> Result<PathBuf> {
         .with_context(|| format!("reading snapshot root marker {}", marker.display()))?;
     if bytes.is_empty() {
         anyhow::bail!("snapshot root marker {} is empty", marker.display());
+    }
+    let expected_name = format!("{}.root", blake3::hash(&bytes).to_hex());
+    let actual_name = marker.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if actual_name != expected_name {
+        anyhow::bail!(
+            "snapshot root marker {} is damaged (content digest mismatch; expected {expected_name}); repair or remove the marker before running gc",
+            marker.display()
+        );
     }
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
@@ -1203,7 +1213,7 @@ mod tests {
             }],
         };
         let exported = TestSavedSnap {
-            manifest_json: "{}".into(),
+            manifest_json: r#"{"nodes":[]}"#.into(),
             keyframes: vec![exported_ckf],
             node_encoders: Vec::new(),
             node_kf_parents: Vec::new(),
@@ -1222,10 +1232,13 @@ mod tests {
         let mut snap_bytes = b"rwcsnap\0".to_vec();
         snap_bytes.extend_from_slice(&4u32.to_le_bytes());
         snap_bytes.extend_from_slice(&bincode::serialize(&exported).unwrap());
-        fs::write(&exported_snap, snap_bytes).unwrap();
-        let root_file = home.snapshot_roots().join("exported.root");
+        fs::write(&exported_snap, &snap_bytes).unwrap();
+        let path_bytes = exported_snap.as_os_str().as_bytes();
+        let root_file = home
+            .snapshot_roots()
+            .join(format!("{}.root", blake3::hash(path_bytes).to_hex()));
         fs::create_dir_all(home.snapshot_roots()).unwrap();
-        fs::write(&root_file, exported_snap.as_os_str().as_bytes()).unwrap();
+        fs::write(&root_file, path_bytes).unwrap();
 
         // Removing read permission on a live exported snapshot must make GC
         // fail closed instead of sweeping its pages (#853).
@@ -1235,6 +1248,40 @@ mod tests {
             "GC must fail closed when a live exported snapshot is unreadable"
         );
         fs::set_permissions(&exported_snap, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Damaging 1 byte of the snapshot root marker must make GC fail closed
+        // instead of treating ENOENT on the truncated path as deletion (#860).
+        fs::write(&root_file, &path_bytes[..path_bytes.len() - 1]).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when a snapshot root marker is damaged"
+        );
+        fs::write(&root_file, path_bytes).unwrap();
+
+        // Damaging 1 byte of a recorded .ckf header must make GC fail closed (#861).
+        let ckf_path = ckf_dir.join("0000000000000010.ckf");
+        let orig_ckf = fs::read(&ckf_path).unwrap();
+        let mut damaged_ckf = orig_ckf.clone();
+        damaged_ckf[0] ^= 0xFF;
+        fs::write(&ckf_path, &damaged_ckf).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when a recorded .ckf keyframe is unreadable"
+        );
+        fs::write(&ckf_path, &orig_ckf).unwrap();
+
+        // Damaging embedded manifest_json inside an exported snapshot must fail closed (#859).
+        let mut bad_manifest_snap = exported;
+        bad_manifest_snap.manifest_json = "{not-json".into();
+        let mut bad_snap_bytes = b"rwcsnap\0".to_vec();
+        bad_snap_bytes.extend_from_slice(&4u32.to_le_bytes());
+        bad_snap_bytes.extend_from_slice(&bincode::serialize(&bad_manifest_snap).unwrap());
+        fs::write(&exported_snap, &bad_snap_bytes).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when an exported snapshot has invalid manifest_json"
+        );
+        fs::write(&exported_snap, &snap_bytes).unwrap();
 
         // First GC pass:
         // - hashes[0] (v3 ckf) and hashes[1] (exported snap disk block) STAY

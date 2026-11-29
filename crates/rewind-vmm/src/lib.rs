@@ -972,6 +972,10 @@ impl Machine {
         self.dev.disk = Some(disk);
     }
 
+    pub fn disk(&self) -> Option<std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>> {
+        self.dev.disk.clone()
+    }
+
     pub fn disk_stats(&self) -> Option<disk::DiskStats> {
         self.dev
             .disk

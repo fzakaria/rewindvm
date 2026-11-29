@@ -556,7 +556,26 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_saved_snapshot(bytes: &[u8]) -> Result<SavedClusterSnapshot> {
+#[derive(serde::Deserialize)]
+struct LegacySavedClusterSnapshotV3 {
+    manifest_json: String,
+    keyframes: Vec<crate::cluster::LegacyClusterKeyframeV3>,
+    node_encoders: Vec<NodeEncoders>,
+    node_kf_parents: Vec<Option<u64>>,
+    node_kf_boots: Vec<u32>,
+    next_kf_ns: u64,
+    recorded_faults_json: String,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events_json: String,
+    statuses: Vec<Option<i32>>,
+    buffers: Vec<NodeBuffers>,
+    signals: Vec<ControlSignal>,
+    consumed_signals: BTreeSet<u64>,
+    cluster_ns: u64,
+    cluster_step: u64,
+}
+
+fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedClusterSnapshot> {
     let hdr = SAVED_SNAP_MAGIC.len() + 4;
     if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
         bail!("not a valid rewind cluster snapshot file");
@@ -566,10 +585,36 @@ fn decode_saved_snapshot(bytes: &[u8]) -> Result<SavedClusterSnapshot> {
             .try_into()
             .expect("four bytes"),
     );
-    if version != SAVED_SNAP_VERSION {
-        bail!("unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})");
+    match version {
+        SAVED_SNAP_VERSION => Ok(bincode::deserialize(&bytes[hdr..])?),
+        SAVED_SNAP_VERSION_V3 => {
+            let legacy: LegacySavedClusterSnapshotV3 = bincode::deserialize(&bytes[hdr..])?;
+            let mut keyframes = Vec::with_capacity(legacy.keyframes.len());
+            for lckf in legacy.keyframes {
+                keyframes.push(crate::cluster::convert_v3_keyframe(lckf, Some(store))?);
+            }
+            Ok(SavedClusterSnapshot {
+                manifest_json: legacy.manifest_json,
+                keyframes,
+                node_encoders: legacy.node_encoders,
+                node_kf_parents: legacy.node_kf_parents,
+                node_kf_boots: legacy.node_kf_boots,
+                next_kf_ns: legacy.next_kf_ns,
+                recorded_faults_json: legacy.recorded_faults_json,
+                node_records: legacy.node_records,
+                net_events_json: legacy.net_events_json,
+                statuses: legacy.statuses,
+                buffers: legacy.buffers,
+                signals: legacy.signals,
+                consumed_signals: legacy.consumed_signals,
+                cluster_ns: legacy.cluster_ns,
+                cluster_step: legacy.cluster_step,
+            })
+        }
+        _ => bail!(
+            "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
+        ),
     }
-    Ok(bincode::deserialize(&bytes[hdr..])?)
 }
 
 /// Extracts all live store page hashes (guest RAM + disk blocks) and referenced
@@ -589,7 +634,7 @@ pub(crate) fn decode_saved_snapshot_live_assets(
     );
     let mut hashes = Vec::new();
     let mut images = Vec::new();
-    let collect_manifest_images = |manifest_json: &str, out: &mut Vec<PathBuf>| {
+    let collect_manifest_images = |manifest_json: &str, out: &mut Vec<PathBuf>| -> Result<()> {
         #[derive(serde::Deserialize)]
         struct MinSpec {
             #[serde(default)]
@@ -604,24 +649,24 @@ pub(crate) fn decode_saved_snapshot_live_assets(
         }
         #[derive(serde::Deserialize)]
         struct MinManifest {
-            #[serde(default)]
             nodes: Vec<MinNode>,
         }
-        if let Ok(manifest) = serde_json::from_str::<MinManifest>(manifest_json) {
-            for node in manifest.nodes {
-                if let Some(img) = node.spec.and_then(|s| s.image) {
-                    out.push(img);
-                }
-                if let Some(disk_img) = node.disk_image {
-                    out.push(disk_img);
-                }
+        let manifest: MinManifest = serde_json::from_str(manifest_json)
+            .context("decoding embedded manifest_json in saved cluster snapshot")?;
+        for node in manifest.nodes {
+            if let Some(img) = node.spec.and_then(|s| s.image) {
+                out.push(img);
+            }
+            if let Some(disk_img) = node.disk_image {
+                out.push(disk_img);
             }
         }
+        Ok(())
     };
     match version {
         SAVED_SNAP_VERSION => {
             let snap: SavedClusterSnapshot = bincode::deserialize(&bytes[hdr..])?;
-            collect_manifest_images(&snap.manifest_json, &mut images);
+            collect_manifest_images(&snap.manifest_json, &mut images)?;
             for ckf in snap.keyframes {
                 for node in ckf.nodes {
                     if let Some(kf) = node.keyframe {
@@ -646,7 +691,7 @@ pub(crate) fn decode_saved_snapshot_live_assets(
             }
             let mut cursor = &bytes[hdr..];
             let prefix: LegacyPrefixV3 = bincode::deserialize_from(&mut cursor)?;
-            collect_manifest_images(&prefix.manifest_json, &mut images);
+            collect_manifest_images(&prefix.manifest_json, &mut images)?;
             for ckf in prefix.keyframes {
                 for node in ckf.nodes {
                     if let Some(kf) = node.keyframe {
@@ -929,7 +974,8 @@ impl ClusterSession {
     ) -> Result<ClusterSession> {
         let bytes = fs::read(path)
             .with_context(|| format!("reading cluster snapshot {}", path.display()))?;
-        let saved = decode_saved_snapshot(&bytes)?;
+        let mut store = Store::open(&home.store())?;
+        let saved = decode_saved_snapshot(&bytes, &mut store)?;
         let mut manifest: rewind_trace::cluster::ClusterManifest =
             serde_json::from_str(&saved.manifest_json)
                 .context("decoding cluster manifest from saved snapshot")?;
@@ -942,7 +988,6 @@ impl ClusterSession {
             manifest.name = name;
         }
         let cluster_config = config_from_manifest(&home, &manifest)?;
-        let store = Store::open(&home.store())?;
         let pages = ReadPages(&store);
         let mut cluster = Cluster::restore(
             cluster_config.clone(),
