@@ -2514,21 +2514,22 @@ in
       touch $out
     '';
 
-  # checks.in-rewind-containers: a NixOS test that defines `containers`
-  # but no `nodes` builds in `inRewind`. Its derivation asks for
-  # uid-range, which `inRewind` takes out of the features the host must
-  # have and passes to the VM in `rewindSandbox`. The test driver runs as
-  # root of a user namespace that maps 65536 ids from 872415232, as
-  # nix-daemon maps them, and can neither write a sysctl nor open the
-  # Rewind console, which belong to init. It starts each container with
+  # checks.in-rewind-containers: a NixOS test that defines `containers` but
+  # no `nodes` builds in `inRewind`. Its derivation asks for uid-range,
+  # which `inRewind` takes out of the features the host must have and passes
+  # to the VM in `rewindSandbox`. The test driver runs as root of a user
+  # namespace that maps 65536 ids from 872415232, as nix-daemon maps them,
+  # and can neither write a sysctl nor open the Rewind console, which belong
+  # to init. It can open /dev/net/tun, which also belongs to init. A
+  # container can make a dummy link. The driver starts each container with
   # systemd-nspawn in a cgroup of its own. Two containers share a bridge
   # through veth devices. The server's firewall, in nf_tables, lets port 80
   # in and rejects port 81, where nginx also listens. The client reaches
   # port 80, and curl is refused on port 81 (exit 7) rather than timed out
-  # (exit 28), which a dropped packet would give. A unit in the client
-  # with `PrivateUsers=` starts, so the guest has user namespaces. With 4
-  # cores, the client's /proc/cpuinfo says 4. The clock is exit time,
-  # which needs no counter. Boots the VM, so it needs /dev/kvm.
+  # (exit 28), which a dropped packet would give. A unit in the client with
+  # `PrivateUsers=` starts, so the guest has user namespaces. With 4 cores,
+  # the client's /proc/cpuinfo says 4. The clock is exit time, which needs
+  # no counter. Boots the VM, so it needs /dev/kvm.
   in-rewind-containers =
     let
       inherit (pkgs) lib;
@@ -2593,8 +2594,12 @@ in
           except PermissionError:
               pass
           assert not os.access("/dev/rewind-console", os.W_OK)
+          # The TUN node is not the driver's, but its mode lets the driver
+          # open it, so vde_plug2tap can make the TAP device of the VLAN.
+          os.close(os.open("/dev/net/tun", os.O_RDWR))
 
           start_all()
+          server.succeed("ip link add dummy0 type dummy")
           server.wait_for_unit("nginx.service")
           server.wait_for_open_port(81)
           assert "tcp dport 80 accept" in server.succeed("nft list ruleset")

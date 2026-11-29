@@ -112,10 +112,12 @@ CONFIG_GDB_SCRIPTS=y
 # NixOS tests with containers: the test driver runs each container with
 # systemd-nspawn in a network namespace of its own, joined to a bridge per
 # VLAN by a veth pair, and links the bridge to the VMs' VDE switch through
-# a TAP device.
+# a TAP device. Some tests also make dummy links with
+# `ip link add ... type dummy`.
 CONFIG_VETH=y
 CONFIG_BRIDGE=y
 CONFIG_TUN=y
+CONFIG_DUMMY=y
 
 # User namespaces: init runs a build that asks for uid-range in one of
 # its own, as nix-daemon does, and a systemd unit with `PrivateUsers=` in

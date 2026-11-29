@@ -91,10 +91,12 @@ namespaces: it cannot remount the guest's store, write the guest's
 sysctls or open Rewind's devices. Other builds run as the build user in
 init's namespaces, and their guest has no cgroup hierarchy mounted.
 
-The guest kernel has user namespaces, veth, bridge and TUN devices, and
-nf_tables. Thus a builder can start containers with `systemd-nspawn`, for
-example a NixOS test that defines `containers` but no `nodes`. The NixOS
-firewall works in such a container with `iptables-nft` or with
+The guest kernel has user namespaces, veth, bridge, dummy and TUN
+devices, and nf_tables. Init gives /dev/net/tun the mode 0666, as udev
+does on a host, so root of the build's user namespace can open it. Thus
+a builder can start containers with `systemd-nspawn`, for example a
+NixOS test that defines `containers` but no `nodes`. The NixOS firewall
+works in such a container with `iptables-nft` or with
 `networking.nftables`. The kernel also keeps x86_64_defconfig's legacy
 iptables filter table.
 
