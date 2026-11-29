@@ -1142,7 +1142,6 @@ fn footer(blamed: &Blamed, mono: &SharedString) -> Div {
 /// A button the card's size.
 fn small_button(id: &'static str, style: ButtonStyle, text: &'static str) -> Stateful<Div> {
     button(id, style, Availability::Enabled)
-        .aria_label(text)
         .h(px(size::BUTTON_HEIGHT * 0.7))
         .text_size(px(size::TEXT_SMALL))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

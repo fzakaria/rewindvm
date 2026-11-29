@@ -367,13 +367,6 @@ pub struct Scrubber {
     /// The families of the engine's runs, the one changed last first, for
     /// the empty state.
     pub(super) recent: Vec<Family>,
-    /// Recorded multi-node clusters under `$REWIND_HOME/clusters/`, newest
-    /// first, for the empty state.
-    pub(super) recent_clusters: Vec<crate::cluster::ClusterEntry>,
-    /// UI state for the Cluster tab (filter + scroll + swimlane hitbox).
-    pub(super) cluster_panel: crate::ui::cluster::ClusterPanel,
-    /// UI state for the Screen tab (`/dev/fb0` viewer + HID timeline).
-    pub(super) screen_panel: crate::ui::screen::ScreenPanel,
     /// The empty state's field that filters the families it lists.
     pub(super) recent_filter: Entity<TextInput>,
     /// Draws the list again as the filter is typed into.
@@ -428,15 +421,6 @@ pub struct Scrubber {
     /// Whether the shortcut sheet is open, and the focus it takes.
     pub(super) shortcuts_open: bool,
     pub(super) shortcuts_focus: FocusHandle,
-    /// Supervised local gRPC Unix domain socket daemon (desktop builds).
-    pub(super) api_daemon: Option<Arc<crate::api_daemon::ApiDaemon>>,
-    /// Whether the API / CLI / SDK info dialog is open, and its keyboard focus handles.
-    pub(super) api_dialog_open: bool,
-    pub(super) api_dialog_focus: crate::ui::api_dialog::ApiDialogFocus,
-    /// Selected destination directory for installing the `rewind` CLI symlink.
-    pub(super) cli_install_dir: PathBuf,
-    /// True while a CLI install/uninstall action is running on a worker thread.
-    pub(super) cli_installing: bool,
     /// The searches for who wrote values the source panel shows, and the
     /// one on screen.
     pub(super) blames: crate::ui::blame::Blames,
@@ -582,9 +566,6 @@ impl Scrubber {
         let on_quit = cx.on_app_quit(|this: &mut Scrubber, _| {
             this.close_run_panels();
             this.engine.stop_all();
-            if let Some(daemon) = &this.api_daemon {
-                daemon.stop();
-            }
             async {}
         });
         let recent_filter = cx.new(|cx| {
@@ -597,14 +578,6 @@ impl Scrubber {
             TextInput::new(style, cx)
         });
         let recent_typed = cx.observe(&recent_filter, |_, _, cx| cx.notify());
-        let cli_install_dir = launch
-            .api_daemon
-            .as_ref()
-            .and_then(|d| {
-                let snap = d.snapshot();
-                crate::cli_install::find_existing_install_dir(Path::new(&snap.bundle.rewind_bin))
-            })
-            .unwrap_or_else(|| crate::cli_install::InstallPreset::SystemLocal.dir());
         let mut this = Scrubber {
             _on_quit: on_quit,
             recent_filter,
@@ -624,9 +597,6 @@ impl Scrubber {
             place_answers: Answers::default(),
             link_dialog: None,
             recent: Vec::new(),
-            recent_clusters: Vec::new(),
-            cluster_panel: crate::ui::cluster::ClusterPanel::default(),
-            screen_panel: crate::ui::screen::ScreenPanel::default(),
             runs: RunsPanel::default(),
             right_tab: RightTab::AtStep,
             runs_tab: false,
@@ -651,11 +621,6 @@ impl Scrubber {
             tour_focus: cx.focus_handle(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
-            api_daemon: launch.api_daemon,
-            api_dialog_open: false,
-            api_dialog_focus: crate::ui::api_dialog::ApiDialogFocus::new(cx),
-            cli_install_dir,
-            cli_installing: false,
             titlebar_armed: false,
             selecting: SelectionState::default(),
             terminal: None,
@@ -685,32 +650,6 @@ impl Scrubber {
             this.reload_runs(cx);
         }
         this.check_engine(cx);
-        // Keep observing the embedded UDS gRPC daemon for the lifetime of this
-        // view so startup readiness, external-owner takeover, restarts, and
-        // failures always refresh the header API pill and modal.
-        if let Some(daemon) = this.api_daemon.clone() {
-            cx.spawn(async move |this, cx| {
-                let mut last = daemon.snapshot().status;
-                loop {
-                    let interval = if matches!(last, crate::api_daemon::ApiStatus::Starting) {
-                        Duration::from_millis(150)
-                    } else {
-                        Duration::from_secs(1)
-                    };
-                    cx.background_executor().timer(interval).await;
-                    let current = daemon.snapshot().status;
-                    if current != last {
-                        last = current;
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
-                            break;
-                        }
-                    } else if this.upgrade().is_none() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
         this
     }
 
@@ -782,56 +721,14 @@ impl Scrubber {
             self.search_index.another_run();
             self.blames.leave_run();
         }
-        let same_cluster = self
-            .session
-            .as_ref()
-            .and_then(|s| s.cluster.as_ref())
-            .map(|c| &c.dir)
-            == session.cluster.as_ref().map(|c| &c.dir);
         self.step = start;
         let keeps = match self.right_tab {
             RightTab::Runs | RightTab::Bookmarks | RightTab::Threads | RightTab::Time => true,
-            RightTab::Cluster => session.cluster.is_some(),
-            RightTab::Screen => session.cluster.as_ref().is_some_and(|c| c.has_display()),
             RightTab::Compare => session.other.is_some(),
             RightTab::AtStep | RightTab::File | RightTab::FileDiff | RightTab::Source => false,
         };
         if !keeps {
             self.right_tab = RightTab::AtStep;
-        }
-        // Landing on a newly opened cluster opens Screen automatically when a
-        // node has a paravirtual display (`/dev/fb0`), otherwise Cluster.
-        let mut sync_screen = false;
-        if let Some(cluster) = session.cluster.as_ref() {
-            if !same_cluster {
-                self.cluster_panel = crate::ui::cluster::ClusterPanel::default();
-                self.screen_panel.cancel_in_flight();
-                self.screen_panel = crate::ui::screen::ScreenPanel::default();
-                if cluster.has_display() {
-                    self.right_tab = RightTab::Screen;
-                    sync_screen = true;
-                    // When no explicit step was requested on a display cluster,
-                    // land on the last recorded HID action (before shutdown
-                    // clears /dev/fb0) so the desktop is immediately visible.
-                    if step.is_none()
-                        && let Some(node_idx) = session.cluster_node
-                        && let Some(act) = cluster
-                            .hid_actions
-                            .iter()
-                            .rev()
-                            .find(|a| a.kind != crate::cluster::HidActionKind::Move)
-                    {
-                        let target_ns = act.at_ns.saturating_add(100_000_000).min(cluster.total_ns);
-                        self.step = cluster.step_for_ns(node_idx, target_ns, &session.run.timeline.trace);
-                    }
-                } else {
-                    self.right_tab = RightTab::Cluster;
-                }
-            } else if self.right_tab == RightTab::Screen {
-                sync_screen = true;
-            }
-        } else {
-            self.screen_panel.cancel_in_flight();
         }
         self.selecting.selection = None;
 
@@ -869,9 +766,6 @@ impl Scrubber {
         self.lanes_session_changed();
         self.time_session_changed(cx);
         self.reload_runs(cx);
-        if sync_screen {
-            self.screen_playhead_moved(cx);
-        }
         cx.notify();
     }
 
@@ -952,18 +846,14 @@ impl Scrubber {
             return;
         };
         let read = cx.background_executor().spawn(async move {
-            let runs = crate::engine::runs_dir()
+            crate::engine::runs_dir()
                 .map(|dir| scan(&dir))
-                .unwrap_or_default();
-            let clusters = crate::engine::clusters_dir()
-                .map(|dir| crate::cluster::scan_clusters(&dir))
-                .unwrap_or_default();
-            (runs, clusters)
+                .unwrap_or_default()
         });
         cx.spawn(async move |this, cx| {
-            let (runs, clusters) = read.await;
+            let runs = read.await;
             let _ = this.update(cx, |this, cx| match this.runs_readings.finished(request) {
-                Finished::Show => this.apply_runs(runs, clusters, cx),
+                Finished::Show => this.apply_runs(runs, cx),
                 Finished::ReadAgain => this.read_runs(Reread::Changed, cx),
                 Finished::Drop => {}
             });
@@ -971,15 +861,9 @@ impl Scrubber {
         .detach();
     }
 
-    /// Shows `runs` and `clusters`, the engine's recorded runs and multi-node
-    /// clusters: the empty state lists both and the Runs panel shows the family
-    /// of the run on screen.
-    fn apply_runs(
-        &mut self,
-        runs: Vec<RunEntry>,
-        clusters: Vec<crate::cluster::ClusterEntry>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Shows `runs`, the engine's runs: the families the empty state lists
+    /// and the family of the run on screen.
+    fn apply_runs(&mut self, runs: Vec<RunEntry>, cx: &mut Context<Self>) {
         let running = runs.iter().any(|r| r.progress == Progress::Running);
         let origin = self.session.as_ref().map(|s| &s.run.origin);
         if origin != Some(&Origin::Example) {
@@ -993,7 +877,6 @@ impl Scrubber {
                 .set_family(shown.and_then(|id| family_of(runs.clone(), &id)));
         }
         self.recent = families(runs);
-        self.recent_clusters = clusters;
         if running {
             self.watch_running(cx);
         }
@@ -1333,7 +1216,6 @@ impl Scrubber {
     /// the engine command it waits on.
     fn close_run_panels(&mut self) {
         self.blames.stop_all();
-        self.screen_panel.cancel_in_flight();
         self.shown.viewer = None;
         self.shown.file_diff = None;
         self.shown.source = None;
@@ -1354,12 +1236,8 @@ impl Scrubber {
             return;
         };
         let replays = session.replays;
-        let cluster = session.cluster;
-        let cluster_node = session.cluster_node;
         let mut alone = Session::new(session.run, None);
         alone.replays = replays;
-        alone.cluster = cluster;
-        alone.cluster_node = cluster_node;
         self.session = Some(alone);
         self.close_comparison_tabs();
 
@@ -1483,17 +1361,10 @@ impl Scrubber {
         .detach();
     }
 
-    /// Sets the window title to the run's (or cluster + node's) name when it changes.
+    /// Sets the window title to the run's name when it changes.
     pub(super) fn sync_title(&mut self, window: &mut Window) {
         let title = match &self.session {
-            Some(s) => match (&s.cluster, s.cluster_node) {
-                (Some(c), Some(idx)) => format!(
-                    "Rewind \u{b7} {} \u{b7} {}",
-                    c.manifest.name,
-                    c.node_name(idx)
-                ),
-                _ => format!("Rewind \u{b7} {}", s.run.label()),
-            },
+            Some(s) => format!("Rewind \u{b7} {}", s.run.label()),
             None => "Rewind".to_string(),
         };
         if self.title.as_deref() == Some(title.as_str()) {
@@ -1530,9 +1401,7 @@ impl Scrubber {
             RightTab::FileDiff => self.file_diff_playhead_moved(cx),
             RightTab::Source => self.source_playhead_moved(cx),
             RightTab::Threads => self.lanes_playhead_moved(cx),
-            RightTab::Screen => self.screen_playhead_moved(cx),
             RightTab::AtStep
-            | RightTab::Cluster
             | RightTab::Compare
             | RightTab::Runs
             | RightTab::Bookmarks
@@ -1766,7 +1635,7 @@ impl Scrubber {
         }
     }
 
-    pub(super) fn post(
+    fn post(
         &mut self,
         tone: NoticeTone,
         title: SharedString,

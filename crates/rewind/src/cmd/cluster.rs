@@ -56,7 +56,7 @@ pub(crate) enum ClusterAction {
     Pcap(ClusterPcapArgs),
     /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, `.bmp`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
     Video(ClusterVideoArgs),
-    /// Build a low-res, deduplicated WebP scrub frame strip for instant desktop scrubbing in `rewind-app`.
+    /// Build a low-res, deduplicated WebP scrub frame strip for instant desktop scrubbing.
     Frames(ClusterFramesArgs),
     /// Open a read-only in-memory fork of a recorded cluster at a virtual timestamp and forward host TCP ports to guest services (CDP/Playwright, SSH, PostgreSQL, HTTP, etc.).
     Inspect(ClusterInspectArgs),

@@ -1,4 +1,4 @@
-# Running Real Jepsen on Rewind VM — NATS 2.12.1 (December 2025 Analysis)
+# Running Real Jepsen on Rewind VM: NATS 2.12.1 (December 2025 Analysis)
 
 Runs the **real Jepsen Clojure framework (`jepsen 0.3.10`)** and the JetStream
 queue workload/checker from Kyle Kingsbury's **December 8, 2025 Jepsen analysis
@@ -54,10 +54,12 @@ python3 examples/cluster/jepsen_nats.py --scenario chaos
 python3 examples/cluster/jepsen_nats.py --scenario all --replay
 ```
 
-## 3. Inspect in `rewind-app` (Cluster View)
+## 3. Inspect a recorded cluster run
 
 ```bash
-rewind open <cluster-id>
+rewind cluster show <cluster-id>
+rewind cluster net <cluster-id>
+rewind open <cluster-id> --node n1
 ```
 
 Each NATS node (`n1`, `n2`, `n3`) is backed by a deterministic 64 MiB paravirtual

@@ -35,9 +35,8 @@ def _rewind_home() -> Path:
 def find_rewind_bin(explicit: Optional[str] = None) -> str:
     """Locates the ``rewind`` CLI binary.
 
-    Search order: explicit argument, ``REWIND_BIN``, ``PATH``, standard macOS
-    ``Applications`` locations (``Rewind VM.app`` / ``Rewind.app``), and
-    finally bare ``"rewind"``.
+    Search order: explicit argument, ``REWIND_BIN``, ``PATH``, and finally bare
+    ``"rewind"``.
     """
     if explicit:
         return explicit
@@ -48,15 +47,6 @@ def find_rewind_bin(explicit: Optional[str] = None) -> str:
     on_path = shutil.which("rewind")
     if on_path:
         return on_path
-
-    for candidate in (
-        Path("/Applications/Rewind VM.app/Contents/MacOS/rewind"),
-        Path.home() / "Applications" / "Rewind VM.app" / "Contents" / "MacOS" / "rewind",
-        Path("/Applications/Rewind.app/Contents/MacOS/rewind"),
-        Path.home() / "Applications" / "Rewind.app" / "Contents" / "MacOS" / "rewind",
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
 
     return "rewind"
 
@@ -115,9 +105,9 @@ async def _rewind_socket_responds_to_ping(path: Path) -> bool:
 
 
 def default_app_socket() -> Optional[str]:
-    """Returns the live Unix domain socket exposed by a running ``Rewind VM.app``
-    (``REWIND_CLUSTER_SOCK``, or ``<REWIND_HOME>/rewind.sock`` owned by a Rewind
-    server), or ``None`` if no live Rewind socket is found."""
+    """Returns the live Unix domain socket exposed by a running ``rewind cluster
+    serve`` daemon (``REWIND_CLUSTER_SOCK``, or ``<REWIND_HOME>/rewind.sock``
+    owned by a Rewind server), or ``None`` if no live Rewind socket is found."""
     env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
     if env_sock:
         return env_sock

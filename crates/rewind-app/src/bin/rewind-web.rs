@@ -46,7 +46,6 @@ mod web {
             step: None,
             right: RightColumn::AtStep,
             engine: Arc::new(CliEngine::from_env()),
-            api_daemon: None,
         });
         page::fetch(&Address::parse(&query));
     }

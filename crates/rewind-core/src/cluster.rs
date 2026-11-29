@@ -2088,7 +2088,7 @@ impl ClusterRun {
 
     /// Replays this cluster run in one linear pass and builds a low-resolution,
     /// content-deduplicated WebP scrub strip under `clusters/<id>/frames/<node>/`
-    /// for instant 60 fps timeline scrubbing in `rewind-app`.
+    /// for instant 60 fps timeline scrubbing.
     pub fn export_frame_strip(
         &self,
         home: &Home,
