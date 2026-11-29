@@ -78,6 +78,17 @@ def name_hash(name: str) -> int:
     return h or 1
 
 
+def probe_slot(h: int) -> int:
+    """A probe's counter map slot: the hash's top 16 bits through murmur3's finalizer."""
+    z = h
+    z ^= z >> 33
+    z = (z * 0xFF51AFD7ED558CCD) & _MASK
+    z ^= z >> 33
+    z = (z * 0xC4CEB9FE1A85EC53) & _MASK
+    z ^= z >> 33
+    return z >> 48
+
+
 def _draw(seed: int, h: int, call: int) -> int:
     z = (seed ^ h ^ (call * 0x9E3779B97F4A7C15)) & _MASK
     z = (z + 0x9E3779B97F4A7C15) & _MASK
@@ -199,7 +210,7 @@ def probe(name: str) -> None:
         h, e = r.site(name, KIND_PROBE)
         if e >= 0:
             r.set_u64(e + SITE_HITS, r.u64(e + SITE_HITS) + 1)
-        slot = MAP_OFFSET + (h >> 48)
+        slot = MAP_OFFSET + probe_slot(h)
         c = r.m[slot]
         if c != 0xFF:
             r.m[slot] = c + 1

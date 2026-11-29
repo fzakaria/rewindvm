@@ -134,10 +134,18 @@ pub const fn name_hash(name: &[u8]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-/// The counter map slot a probe of hash `hash` counts in: the hash's top
-/// 16 bits, which FNV-1a mixes best.
+/// The counter map slot a probe of hash `hash` counts in: the top 16 bits
+/// of the hash through murmur3's finalizer. FNV-1a's own top bits barely
+/// depend on a name's last byte, so `streak-1` and `streak-2` would share a
+/// slot.
 pub const fn probe_slot(hash: u64) -> usize {
-    (hash >> 48) as usize
+    let mut z = hash;
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    z ^= z >> 33;
+    (z >> 48) as usize
 }
 
 /// The site table entry a hash's probing starts from.
@@ -623,6 +631,15 @@ mod tests {
     fn name_hash_is_fnv1a() {
         assert_eq!(name_hash(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(name_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(probe_slot(name_hash(b"a")), 0xaf63);
+        assert_eq!(probe_slot(name_hash(b"a")), 0x82a2);
+    }
+
+    /// Names that differ only in their last byte get slots of their own.
+    #[test]
+    fn last_byte_names_do_not_share_slots() {
+        let slots: std::collections::BTreeSet<usize> = (1..=12)
+            .map(|i| probe_slot(name_hash(format!("streak-{i}").as_bytes())))
+            .collect();
+        assert_eq!(slots.len(), 12);
     }
 }

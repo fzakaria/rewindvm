@@ -76,6 +76,18 @@ pub const fn site_record<const N: usize>(kind: u8, name: &str) -> [u8; N] {
     out
 }
 
+/// The counter map slot of a probe of hash `hash`: the top 16 bits of the
+/// hash through murmur3's finalizer.
+const fn probe_slot(hash: u64) -> usize {
+    let mut z = hash;
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    z ^= z >> 33;
+    (z >> 48) as usize
+}
+
 const fn draw(seed: u64, hash: u64, call: u64) -> u64 {
     let mut z = seed ^ hash ^ call.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -222,7 +234,7 @@ impl Site {
         if let Some(e) = self.entry(r) {
             r.u64(e + SITE_HITS).fetch_add(1, Ordering::Relaxed);
         }
-        let counter = r.u8(MAP_OFFSET + (self.hash >> 48) as usize);
+        let counter = r.u8(MAP_OFFSET + probe_slot(self.hash));
         let c = counter.load(Ordering::Relaxed);
         if c != u8::MAX {
             counter.store(c + 1, Ordering::Relaxed);

@@ -47,6 +47,8 @@ class CovTest(unittest.TestCase):
     def test_hash_matches_the_monitor(self) -> None:
         self.assertEqual(cov.name_hash(""), 0xCBF29CE484222325)
         self.assertEqual(cov.name_hash("a"), 0xAF63DC4C8601EC8C)
+        # crates/rewind-vmm/src/coverage.rs pins the same slot.
+        self.assertEqual(cov.probe_slot(cov.name_hash("a")), 0x82A2)
 
     def test_probe_counts_hits_and_its_slot(self) -> None:
         m = booted_region()
@@ -59,7 +61,7 @@ class CovTest(unittest.TestCase):
         name_off, name_len = struct.unpack_from("<IH", m, e + cov.SITE_NAME_OFF)
         start = cov.NAMES_OFFSET + name_off
         self.assertEqual(bytes(m[start : start + name_len]), b"recovery-complete")
-        slot = cov.MAP_OFFSET + (cov.name_hash("recovery-complete") >> 48)
+        slot = cov.MAP_OFFSET + cov.probe_slot(cov.name_hash("recovery-complete"))
         self.assertEqual(m[slot], 255)
 
     def test_buggify_is_false_while_off(self) -> None:
