@@ -521,11 +521,13 @@ struct SessionCheckpoint {
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION_V3: u32 = 3;
 const SAVED_SNAP_VERSION_V4: u32 = 4;
+const SAVED_SNAP_VERSION_FIRST_COVERAGE: u32 = 5;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 5: the same, then each keyframe's nodes' coverage carried from
-/// earlier boots, as a cluster keyframe file's version 5 has it. 3 and 4 still
+/// earlier boots in the first coverage layout. 6: the same in its second
+/// layout, as a cluster keyframe file's version 6 has it. 3, 4, and 5 still
 /// decode, with nothing carried.
-const SAVED_SNAP_VERSION: u32 = 5;
+const SAVED_SNAP_VERSION: u32 = 6;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -614,6 +616,10 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<SavedCluster
             }
             Ok(snap)
         }
+        SAVED_SNAP_VERSION_FIRST_COVERAGE => {
+            let mut rest = &bytes[hdr..];
+            Ok(bincode::deserialize_from(&mut rest)?)
+        }
         SAVED_SNAP_VERSION_V4 => crate::cluster::bincode_deserialize_exact(&bytes[hdr..]),
         SAVED_SNAP_VERSION_V3 => {
             let legacy: LegacySavedClusterSnapshotV3 =
@@ -676,6 +682,17 @@ pub(crate) fn decode_saved_snapshot_live_assets(
                     snap.keyframes.len()
                 );
             }
+            images.extend(
+                crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
+                    .context("decoding embedded manifest_json in saved cluster snapshot")?,
+            );
+            for ckf in &snap.keyframes {
+                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
+            }
+        }
+        SAVED_SNAP_VERSION_FIRST_COVERAGE => {
+            let mut rest = &bytes[hdr..];
+            let snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             images.extend(
                 crate::cluster::extract_cluster_manifest_images(snap.manifest_json.as_bytes())
                     .context("decoding embedded manifest_json in saved cluster snapshot")?,

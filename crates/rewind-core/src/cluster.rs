@@ -59,11 +59,14 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
 const CKF_VERSION_V3: u32 = 3;
 const CKF_VERSION_V4: u32 = 4;
+const CKF_VERSION_FIRST_COVERAGE: u32 = 5;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 5: the same, then each node's coverage
-/// carried from its earlier boots, also bincode. 3 and 4 still decode, with
-/// nothing carried.
-const CKF_VERSION: u32 = 5;
+/// carried from its earlier boots in the first coverage layout. 6: the same in
+/// its second layout (each module's edges, exact probe counts). 3, 4, and 5
+/// still decode, with nothing carried: a 5's carry has no meaning in the
+/// second layout.
+const CKF_VERSION: u32 = 6;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -212,6 +215,10 @@ fn decode_keyframe_inner(
             let carries: Vec<Option<Box<Coverage>>> = bincode_deserialize_exact(rest)?;
             restore_carries(&mut ckf, carries)?;
             Ok(ckf)
+        }
+        CKF_VERSION_FIRST_COVERAGE => {
+            let mut rest = &bytes[header_len..];
+            Ok(bincode::deserialize_from(&mut rest)?)
         }
         CKF_VERSION_V4 => bincode_deserialize_exact(&bytes[header_len..]),
         CKF_VERSION_V3 => {
@@ -581,6 +588,11 @@ pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>
                     ckf.nodes.len()
                 );
             }
+            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
+        }
+        CKF_VERSION_FIRST_COVERAGE => {
+            let mut rest = &bytes[header_len..];
+            let ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
         }
         CKF_VERSION_V4 => {
@@ -4272,6 +4284,20 @@ mod keyframe_file_tests {
         v4.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
         let back = decode_keyframe(&v4).expect("decoding a version 4 file");
         assert_eq!((back.cluster_step, back.nodes[0].step_base), (7, 3));
+        assert_eq!(back.nodes[0].coverage_carry, None);
+    }
+
+    /// A file of the coverage region's first layout, version 5, decodes
+    /// carrying nothing: its carry's bytes, whatever they are, are not
+    /// read as the second layout's.
+    #[test]
+    fn a_keyframe_file_of_the_first_coverage_layout_carries_nothing() {
+        let mut v5 = CKF_MAGIC.to_vec();
+        v5.extend_from_slice(&5u32.to_le_bytes());
+        v5.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
+        v5.extend_from_slice(&[0xff; 40]);
+        let back = decode_keyframe(&v5).expect("decoding a version 5 file");
+        assert_eq!(back.cluster_step, 7);
         assert_eq!(back.nodes[0].coverage_carry, None);
     }
 }
