@@ -8201,9 +8201,13 @@ impl Cluster {
             // 3b. Purge in-flight frames addressed to dead (!is_alive) nodes
             //     whose delivery timestamp <= gvt so they cannot pin GVT, and
             //     move due frames for paused nodes into their `pending_rx` queue.
+            let mut pre_progress = false;
             for idx in 0..n {
                 if !self.nodes[idx].is_alive() {
                     let due = self.switch.pop_due_frames_for(idx, gvt);
+                    if !due.is_empty() {
+                        pre_progress = true;
+                    }
                     for frame in due {
                         self.switch.note_dropped(
                             frame.deliver_at_ns,
@@ -8212,8 +8216,10 @@ impl Cluster {
                             &mut net_events,
                         );
                     }
-                } else if self.nodes[idx].paused {
-                    self.deliver_due_frames_for(idx, gvt, &mut net_events)?;
+                } else if self.nodes[idx].paused
+                    && self.deliver_due_frames_for(idx, gvt, &mut net_events)? > 0
+                {
+                    pre_progress = true;
                 }
             }
             self.flush_net_events(&mut net_events, obs);
@@ -8244,7 +8250,9 @@ impl Cluster {
                     let local_safe = bound.min(next_fault).min(max_frontier);
                     if self.nodes[idx].is_runnable() {
                         let deliver_up_to = self.nodes[idx].cluster_ns.min(local_safe);
-                        self.deliver_due_frames_for(idx, deliver_up_to, &mut net_events)?;
+                        if self.deliver_due_frames_for(idx, deliver_up_to, &mut net_events)? > 0 {
+                            pre_progress = true;
+                        }
                         self.drain_pending_rx(idx, &mut net_events)?;
                     } else {
                         let t_timer = self.nodes[idx].next_timer_cluster_ns();
@@ -8258,10 +8266,13 @@ impl Cluster {
                                 let wake = w.max(self.nodes[idx].cluster_ns);
                                 self.advance_idle_node_to(idx, wake)?;
                             }
-                            self.deliver_due_frames_for(idx, w, &mut net_events)?;
+                            if self.deliver_due_frames_for(idx, w, &mut net_events)? > 0 {
+                                pre_progress = true;
+                            }
                             self.drain_pending_rx(idx, &mut net_events)?;
                             if self.nodes[idx].is_runnable() {
                                 woke_any = true;
+                                pre_progress = true;
                             }
                         }
                     }
@@ -8308,6 +8319,12 @@ impl Cluster {
             }
 
             if batch.is_empty() {
+                if pre_progress {
+                    // Step 3b/3c purged or dropped in-flight frames (e.g. for a
+                    // partitioned idle node) that were pinning GVT below
+                    // `next_fault`; loop to recompute GVT and fire due faults.
+                    continue;
+                }
                 if obs.stop() {
                     return Ok(self.outcome(ClusterStop::Paused));
                 }
@@ -8814,12 +8831,13 @@ impl Cluster {
         dst: usize,
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let due = self.switch.pop_due_frames_for(dst, up_to_ns);
+        let count = due.len();
         for frame in due {
             self.deliver_single_frame(frame, events)?;
         }
-        Ok(())
+        Ok(count)
     }
 
     fn deliver_single_frame(
