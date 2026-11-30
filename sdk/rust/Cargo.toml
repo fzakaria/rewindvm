@@ -6,6 +6,11 @@ license = "MIT"
 description = "Assertions and test marks for Rewind VM's rewind check"
 repository = "https://github.com/fzakaria/rewindvm"
 
+[features]
+# `__sanitizer_cov_8bit_counters_init`, which maps a program's sanitizer
+# edge counters onto Rewind's coverage region (see src/cov.rs).
+sancov = []
+
 [lib]
 name = "rewind_sdk"
 path = "src/lib.rs"

@@ -290,6 +290,18 @@ const _: () = assert!(SHARED_BLK_ENABLED == 3616);
 const _: () = assert!(SHARED_BLK_SECTORS == 3624 && SHARED_BLK_SECTORS.is_multiple_of(8));
 const _: () = assert!(SHARED_BLK_SECTORS + 8 <= crate::layout::PAGE_SIZE as u64);
 
+/// The coverage region (`/dev/rewind-cov`, see [`crate::coverage`]): its
+/// guest physical address and size, which the monitor writes during
+/// `PORT_SETUP`, both 0 on a machine without one. The x86-64 kernel, which
+/// has no block device, keeps the block device's 16 bytes before them so
+/// they are at the same offsets on both.
+pub const SHARED_COV_ADDR: u64 = SHARED_BLK_SECTORS + 8;
+pub const SHARED_COV_SIZE: u64 = SHARED_COV_ADDR + 8;
+
+const _: () = assert!(SHARED_COV_ADDR == 3632 && SHARED_COV_ADDR.is_multiple_of(8));
+const _: () = assert!(SHARED_COV_SIZE == 3640);
+const _: () = assert!(SHARED_COV_SIZE + 8 <= crate::layout::PAGE_SIZE as u64);
+
 /// Whether a guest kernel that names interface `version` is one this
 /// monitor runs: its own, and no other.
 pub fn check_interface(version: u32) -> anyhow::Result<()> {

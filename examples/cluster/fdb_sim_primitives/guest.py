@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Guest workload for `examples/cluster/fdb_sim_primitives.py`.
 
-Exercises fault-domain metadata (`meta()`), two-stage `BUGGIFY` (`buggify()`),
-`CODE_PROBE` (`probe()`), clogged UDP burst delivery, vCPU pause/resume, and
-dynamic monotonic clock stepping via `http://rewind`.
+Exercises fault-domain metadata (`meta()`), clogged UDP burst delivery, vCPU
+pause/resume and dynamic monotonic clock stepping via `http://rewind`, and
+two-stage `BUGGIFY` (`buggify()`) and `CODE_PROBE` (`probe()`), which are plain
+stores into the node's coverage region (`/dev/rewind-cov`), with no exit.
 """
 
 import asyncio
@@ -24,15 +25,15 @@ from rewind.guest import barrier, buggify, meta, probe, signal
 
 async def run_n1() -> None:
     m = await meta()
-    await probe("boot-ok")
+    probe("boot-ok")
     sites = {}
     for i in range(24):
-        sites[f"site-{i}"] = await buggify(f"site-{i}", p=1.0)
+        sites[f"site-{i}"] = buggify(f"site-{i}", p=1.0)
     await signal("n1-meta", {"meta": m, "sites": sites})
 
     # Wait for host to disable buggify and send back one activated site to re-check.
     check_site = await barrier("check-buggify-off")
-    after_off = await buggify(check_site, p=1.0)
+    after_off = buggify(check_site, p=1.0)
     await signal("buggify-after-off", {"site": check_site, "fire": after_off})
 
     # Send two UDP datagrams while link n1 -> n2 is clogged.
@@ -40,7 +41,7 @@ async def run_n1() -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.sendto(b"msg-1", ("10.0.0.2", 9000))
     sock.sendto(b"msg-2", ("10.0.0.2", 9000))
-    await probe("sent-clogged")
+    probe("sent-clogged")
     await signal("sent-clogged-ok")
 
     # Send one UDP datagram while n2's vCPU is paused.
@@ -58,7 +59,7 @@ async def run_n1() -> None:
 
 async def run_n2() -> None:
     m = await meta()
-    await probe("boot-ok")
+    probe("boot-ok")
     await signal("n2-meta", {"meta": m})
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -70,7 +71,7 @@ async def run_n2() -> None:
     for _ in range(3):
         data = await loop.sock_recv(sock, 1024)
         msg = data.decode("utf-8", errors="replace")
-        await probe("udp-recv")
+        probe("udp-recv")
         await signal("udp-recv", {"msg": msg, "mono_ms": time.monotonic() * 1000.0})
 
     await barrier("done")

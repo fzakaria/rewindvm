@@ -33,6 +33,9 @@ service ClusterService {
   rpc SetBuggify(ToggleRequest) returns (ToggleResponse);
   rpc Probes(OptionalClusterRequest) returns (ProbesResponse);
   rpc BuggifySites(OptionalClusterRequest) returns (BuggifySitesResponse);
+  // Every node's (or one node's) coverage region, read in place: probes,
+  // BUGGIFY sites, and the counter map's nonzero slots.
+  rpc Coverage(OptionalNodeRequest) returns (JsonResponse);
   rpc NetEvents(NetEventsRequest) returns (JsonResponse);
 
   // Node lifecycle, clock, input, and live/historical inspection.

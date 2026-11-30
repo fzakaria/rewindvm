@@ -137,6 +137,20 @@ fn put_pages(
     Ok(stored)
 }
 
+/// Validates a single-boot RAM keyframe chain (full keyframe first and every
+/// page index inside `ram_pages`), returning the final non-zero page map.
+/// Shared by [`Machine::restore`], cluster restore, and `rewind gc`.
+pub fn validate_keyframe_chain<'a>(
+    chain: &[&'a Keyframe],
+    ram_pages: usize,
+) -> Result<Vec<(u32, &'a [u8; 32])>> {
+    let first = chain.first().context("restoring from no keyframes")?;
+    if first.parent.is_some() {
+        bail!("a keyframe chain must start with a full keyframe");
+    }
+    final_pages(chain.iter().copied(), ram_pages)
+}
+
 pub(crate) fn final_pages<'a>(
     chain: impl IntoIterator<Item = &'a Keyframe>,
     ram_pages: usize,
@@ -272,7 +286,7 @@ impl Machine {
         let dirty = self.dirty_pages()?;
         // Retain drained dirty pages until the coordinator commits the prepared
         // keyframe so a store or sibling failure never drops delta pages (#1199).
-        self.dev.monitor_dirty_pages = dirty.clone();
+        self.dev.monitor_dirty_pages = dirty.iter().copied().collect();
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
             Some(_) => dirty,
@@ -312,7 +326,7 @@ impl Machine {
         let dirty = self.dirty_pages()?;
         // Retain drained dirty pages until the coordinator commits the prepared
         // keyframe so a store or sibling failure never drops delta pages (#1199).
-        self.dev.monitor_dirty_pages = dirty.clone();
+        self.dev.monitor_dirty_pages = dirty.iter().copied().collect();
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
             Some(_) => dirty,
@@ -445,17 +459,18 @@ impl Machine {
         dirty_log: DirtyLog,
     ) -> Result<Machine> {
         let last = chain.last().context("restoring from no keyframes")?;
-        if chain[0].parent.is_some() {
-            bail!("a keyframe chain must start with a full keyframe");
-        }
+        let refs: Vec<&Keyframe> = chain.iter().collect();
+        let ram_pages = crate::ram_pages_for_mem_bytes(config.mem_bytes)?;
+        let restored = validate_keyframe_chain(&refs, ram_pages)?;
         let mut m = Self::create(config, dirty_log)?;
+        debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
 
-        let restored = final_pages(chain, m.dev.ram.len() / PAGE_SIZE)?;
         for (page, _) in &restored {
             m.dev.ram.mark_page(*page as usize);
         }
         read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
         m.origin = crate::Origin::Restored(restored.into_iter().map(|(i, h)| (i, *h)).collect());
+        m.cache_restored_origin_pages();
         if m.dirty_log == DirtyLog::On {
             let _ = m.drain_dirty_log()?;
         }

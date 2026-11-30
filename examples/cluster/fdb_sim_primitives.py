@@ -9,9 +9,9 @@
   3. Dynamic mid-run clock faults (`step_clock` + `set_clock_drift`).
   4. Quiet / settle phase (`set_nemesis`) + protected nodes (`protect_nodes`).
   5. Fault-domain locality (`zone`, `rack`, `dc`, `nodes_in`, `partition_zone`).
-  6. Language-agnostic `http://rewind` `BUGGIFY` (`/buggify/<name>`) & `CODE_PROBE`
-     (`/probe/<name>`), persisted in the cluster manifest and verified by
-     `replay(machine="every")`.
+  6. Two-stage `BUGGIFY` & `CODE_PROBE`, plain stores into each node's coverage
+     region (`/dev/rewind-cov`, no exits), read back by the host, persisted in
+     the cluster manifest and verified by `replay(machine="every")`.
 
 Run with:
     python3 examples/cluster/fdb_sim_primitives.py
@@ -113,6 +113,12 @@ async def main() -> None:
         print("[2] set_buggify(False) OK", flush=True)
 
         assert (await c.probes()).get("boot-ok") == 2
+        # Each node's coverage region, read in place with no exit.
+        n1_cov = await n1.coverage()
+        assert n1_cov["probes"]["boot-ok"] == 1, n1_cov
+        assert len(n1_cov["buggify_sites"]) == 24, n1_cov
+        assert n1_cov["buggify"]["enabled"] is False, n1_cov
+        print(f"[2b] coverage(): {n1_cov['features']} features on n1", flush=True)
 
         # 2. Network Clogging (packets queued with 0 drops, burst on unclog)
         await c.wait_signal("udp-listening", node="n2", timeout_ms=10_000)

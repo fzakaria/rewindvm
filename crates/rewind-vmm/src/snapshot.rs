@@ -270,7 +270,7 @@ impl Machine {
         let dirty = self.dirty_pages()?;
         // Retain drained dirty pages until the coordinator commits the prepared
         // keyframe so a store or sibling failure never drops delta pages (#1199).
-        self.dev.monitor_dirty_pages = dirty.clone();
+        self.dev.monitor_dirty_pages = dirty.iter().copied().collect();
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
             Some(_) => dirty,
@@ -339,7 +339,7 @@ impl Machine {
         let stored = match put_pages(pages, self.dev.ram.as_slice(), &indices, parent) {
             Ok(s) => s,
             Err(e) => {
-                self.dev.monitor_dirty_pages = dirty;
+                self.dev.monitor_dirty_pages = dirty.into_iter().collect();
                 return Err(e);
             }
         };
@@ -481,19 +481,20 @@ impl Machine {
         dirty_log: DirtyLog,
     ) -> Result<Machine> {
         let last = chain.last().context("restoring from no keyframes")?;
-        if chain[0].parent.is_some() {
-            bail!("a keyframe chain must start with a full keyframe");
-        }
+        let refs: Vec<&Keyframe> = chain.iter().collect();
+        let ram_pages = crate::ram_pages_for_mem_bytes(config.mem_bytes)?;
+        let restored = validate_keyframe_chain(&refs, ram_pages)?;
         let mut m = Self::create(config, dirty_log)?;
+        debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
 
         // Memory: each page once, with the contents the last keyframe that
         // lists it gives it, which a rewind to a checkpoint reads again.
-        let restored = final_pages(chain, m.dev.ram.len() / PAGE_SIZE)?;
         for (page, _) in &restored {
             m.dev.ram.mark_page(*page as usize);
         }
         read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
         m.origin = crate::Origin::Restored(restored.into_iter().map(|(i, h)| (i, *h)).collect());
+        m.cache_restored_origin_pages();
         // Start the dirty log, when there is one, afresh from the restored
         // memory.
         if m.dirty_log == DirtyLog::On {
@@ -695,6 +696,20 @@ pub(crate) fn read_pages(
         }
         Ok(())
     })
+}
+
+/// Validates a single-boot RAM keyframe chain (full keyframe first and every
+/// page index inside `ram_pages`), returning the final non-zero page map.
+/// Shared by [`Machine::restore`], cluster restore, and `rewind gc`.
+pub fn validate_keyframe_chain<'k>(
+    chain: &[&'k Keyframe],
+    ram_pages: usize,
+) -> Result<Vec<(u32, &'k [u8; 32])>> {
+    let first = chain.first().context("restoring from no keyframes")?;
+    if first.parent.is_some() {
+        bail!("a keyframe chain must start with a full keyframe");
+    }
+    final_pages(chain.iter().copied(), ram_pages)
 }
 
 /// The pages restoring `chain` leaves non-zero, in page order, each once

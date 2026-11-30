@@ -1470,7 +1470,7 @@ impl Machine {
                 let first_page = (physical as usize) / crate::layout::PAGE_SIZE;
                 let last_page = ((physical as usize) + chunk.len() - 1) / crate::layout::PAGE_SIZE;
                 for p in first_page..=last_page {
-                    self.dev.monitor_dirty_pages.push(p);
+                    self.dev.monitor_dirty_pages.insert(p);
                     self.checkpoints.since.insert(p as u32);
                 }
             }

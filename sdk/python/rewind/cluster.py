@@ -1098,6 +1098,18 @@ class Cluster:
         resp = await self._grpc.invoke(lambda s: s.BuggifySites(req))
         return {str(k): bool(v) for k, v in resp.sites.items()}
 
+    async def coverage(self, node: Optional[str] = None) -> Dict[str, Any]:
+        """Every node's coverage so far (or ``node``'s), read straight from its
+        coverage region with no exit: ``{name: {"probes", "buggify_sites",
+        "buggify", "features", "edges_taken", "modules", "stats"}}``, where
+        ``probes`` maps each probe hit to its exact count and ``modules`` lists
+        each instrumented module's ``{"key", "edges", "taken"}``."""
+        req = cluster_pb2.OptionalNodeRequest()
+        if node is not None:
+            req.node = node
+        resp = await self._grpc.invoke(lambda s: s.Coverage(req))
+        return json.loads(resp.json)["nodes"]
+
     async def nodes_in(
         self,
         *,
@@ -1853,11 +1865,11 @@ class Cluster:
         self,
         spec_path: Optional[Union[str, os.PathLike[str]]] = None,
         *,
+        mode: str = "guided",
         branches: int = 32,
+        time_budget_ms: Optional[int] = None,
+        sample_ms: int = 20,
         warm_ms: int = 50,
-        depth_ms: Optional[Sequence[int]] = None,
-        branch_factor: int = 4,
-        frontier: int = 4,
         seed: Optional[int] = None,
         jobs: Optional[int] = None,
         epoch: Optional[int] = None,
@@ -1872,17 +1884,30 @@ class Cluster:
         all: bool = False,
         record_failure: bool = False,
         wall_timeout_ms: Optional[int] = None,
+        sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
     ) -> Dict[str, Any]:
-        """Runs high-throughput parallel warm cluster exploration (flat or multiverse tree mode).
+        """Explores the cluster from a warm root over worker processes, as
+        ``rewind cluster explore`` does.
+
+        ``mode="guided"`` keeps the runs that reach coverage no run reached
+        (probes, BUGGIFY sites and sanitizer edges, read from each node's
+        coverage region) and forks them at virtual times along their runs;
+        ``mode="flat"`` is a seed sweep of the root. ``branches`` caps the
+        runs and ``time_budget_ms`` the wall time; ``sample_ms`` is how often
+        a guided run's coverage is read. ``sites_from`` names guest binaries
+        (host paths) built with the C or Rust SDK, whose probes no run reached
+        the report lists as ``unreached_probes``.
 
         Either pass ``spec_path`` pointing to a JSON cluster spec file, or call on a
         configured ``Cluster`` instance with nodes registered via :meth:`add_node`.
         """
+        if mode not in ("guided", "flat"):
+            raise ClusterError(f"unknown explore mode {mode!r} (expected 'guided' or 'flat')")
         params: Dict[str, Any] = {
+            "mode": mode,
             "branches": int(branches),
+            "sample_ms": int(sample_ms),
             "warm_ms": int(warm_ms),
-            "branch_factor": int(branch_factor),
-            "frontier": int(frontier),
             "seed": int(seed if seed is not None else (self._seed or 0)),
             "nemesis_enabled": bool(nemesis),
             "buggify": bool(buggify),
@@ -1913,8 +1938,8 @@ class Cluster:
                 params["faults"] = self._faults
             if self._nemesis is not None:
                 params["nemesis"] = self._nemesis
-        if depth_ms:
-            params["depth_ms"] = [int(d) for d in depth_ms]
+        if time_budget_ms is not None:
+            params["time_budget_ms"] = int(time_budget_ms)
         if jobs is not None:
             params["jobs"] = int(jobs)
         if epoch is not None:
@@ -1940,6 +1965,8 @@ class Cluster:
             )
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
+        if sites_from:
+            params["sites_from"] = [self._host_path(p) for p in sites_from]
         resp = await self._grpc.invoke(
             lambda s: s.Explore(
                 cluster_pb2.ExploreRequest(params_json=json.dumps(params))

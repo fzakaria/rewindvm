@@ -2,9 +2,9 @@
 //! built directly into the cluster's L2 virtual Ethernet switch.
 //!
 //! Exposes a zero-dependency, single-request HTTP/1.1 control plane over TCP
-//! port 80 (plus ARP and ICMP Echo) so guest workloads in any language —
-//! including non-root processes, `curl`, Python, Go, Java, Node, and browser
-//! JS — can coordinate with the host test script without touching character
+//! port 80 (plus ARP and ICMP Echo) so guest workloads in any language
+//! (including non-root processes, `curl`, Python, Go, Java, Node, and browser
+//! JS) can coordinate with the host test script without touching character
 //! devices:
 //!
 //! - `GET  /meta`            → JSON metadata for the calling node & cluster peers
@@ -52,11 +52,11 @@ pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
 
-/// Default two-stage FDB-style BUGGIFY probabilities (25% activate per site,
-/// 25% fire per call when activated).
-pub const DEFAULT_BUGGIFY_ACTIVATE_PPM: u32 = 250_000;
-pub const DEFAULT_BUGGIFY_FIRE_PPM: u32 = 250_000;
-const BUGGIFY_PPM_SCALE: u64 = 1_000_000;
+/// Legacy two-stage FDB-style BUGGIFY probabilities for HTTP `/buggify/`
+/// replay compatibility (25% activate per site, 25% fire per call).
+const DEFAULT_LEGACY_BUGGIFY_ACTIVATE_PPM: u32 = 250_000;
+const DEFAULT_LEGACY_BUGGIFY_FIRE_PPM: u32 = 250_000;
+const LEGACY_BUGGIFY_PPM_SCALE: u64 = 1_000_000;
 
 /// Static per-node metadata returned by `GET http://rewind/meta`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,8 +114,9 @@ struct ControlConn {
 }
 
 /// Serializable state of the virtual coordinator, captured inside
-/// [`NetSwitchState`] so snapshots preserve in-flight barriers, BUGGIFY
-/// activations, and CODE_PROBE counts cleanly.
+/// [`NetSwitchState`] so snapshots preserve in-flight barriers and whether
+/// BUGGIFY is on. BUGGIFY's activations and the probes' counts are in each
+/// node's coverage region ([`crate::coverage`]), with no HTTP at all.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlPlaneState {
     next_conn_id: u64,
@@ -124,12 +125,14 @@ pub struct ControlPlaneState {
     conns: BTreeMap<ControlConnKey, ControlConn>,
     #[serde(default)]
     buggify_enabled: bool,
+    /// Legacy HTTP BUGGIFY and probe state kept for deterministic replay of
+    /// recordings taken before coverage regions existed.
     #[serde(default)]
-    buggify_sites: BTreeMap<String, bool>,
+    legacy_buggify_sites: BTreeMap<String, bool>,
     #[serde(default)]
-    buggify_calls: BTreeMap<String, u64>,
+    legacy_buggify_calls: BTreeMap<String, u64>,
     #[serde(default)]
-    probes: BTreeMap<String, u64>,
+    legacy_probes: BTreeMap<String, u64>,
 }
 
 /// Output produced by handling one guest frame or one host barrier release.
@@ -170,8 +173,8 @@ impl ControlPlane {
             ip,
             nodes,
             buggify_seed,
-            buggify_activate_ppm: DEFAULT_BUGGIFY_ACTIVATE_PPM,
-            buggify_fire_ppm: DEFAULT_BUGGIFY_FIRE_PPM,
+            buggify_activate_ppm: DEFAULT_LEGACY_BUGGIFY_ACTIVATE_PPM,
+            buggify_fire_ppm: DEFAULT_LEGACY_BUGGIFY_FIRE_PPM,
             host_bridge: false,
             state: ControlPlaneState {
                 buggify_enabled,
@@ -190,8 +193,8 @@ impl ControlPlane {
             ip,
             nodes,
             buggify_seed,
-            buggify_activate_ppm: DEFAULT_BUGGIFY_ACTIVATE_PPM,
-            buggify_fire_ppm: DEFAULT_BUGGIFY_FIRE_PPM,
+            buggify_activate_ppm: DEFAULT_LEGACY_BUGGIFY_ACTIVATE_PPM,
+            buggify_fire_ppm: DEFAULT_LEGACY_BUGGIFY_FIRE_PPM,
             host_bridge: false,
             state,
         }
@@ -212,8 +215,6 @@ impl ControlPlane {
         self.state.buggify_enabled = enabled;
     }
 
-    /// Updates the buggify PRNG seed and enabled flag when branching from a
-    /// checkpoint with a fresh exploration seed.
     pub(crate) fn reseed_buggify(&mut self, seed: u64, enabled: bool) {
         self.buggify_seed = seed;
         self.state.buggify_enabled = enabled;
@@ -223,12 +224,12 @@ impl ControlPlane {
         self.state.buggify_enabled
     }
 
-    pub(crate) fn buggify_sites(&self) -> &BTreeMap<String, bool> {
-        &self.state.buggify_sites
+    pub(crate) fn legacy_buggify_sites(&self) -> &BTreeMap<String, bool> {
+        &self.state.legacy_buggify_sites
     }
 
-    pub(crate) fn probes(&self) -> &BTreeMap<String, u64> {
-        &self.state.probes
+    pub(crate) fn legacy_probes(&self) -> &BTreeMap<String, u64> {
+        &self.state.legacy_probes
     }
 
     pub(crate) fn snapshot(&self) -> ControlPlaneState {
@@ -815,7 +816,7 @@ impl ControlPlane {
         if let Some(raw_name) = path_only.strip_prefix("/probe/") {
             let name = percent_decode(raw_name.trim_end_matches('/'));
             if !name.is_empty() {
-                let entry = self.state.probes.entry(name.clone()).or_insert(0);
+                let entry = self.state.legacy_probes.entry(name.clone()).or_insert(0);
                 *entry = entry.saturating_add(1);
                 let count = *entry;
                 let body = format!(
@@ -852,18 +853,22 @@ impl ControlPlane {
         let activate_ppm = self.buggify_activate_ppm;
         let activated = *self
             .state
-            .buggify_sites
+            .legacy_buggify_sites
             .entry(name.to_string())
             .or_insert_with(|| {
-                let draw = (buggify_hash(seed, name, 0) % BUGGIFY_PPM_SCALE) as u32;
+                let draw = (buggify_hash(seed, name, 0) % LEGACY_BUGGIFY_PPM_SCALE) as u32;
                 draw < activate_ppm
             });
         if !activated {
             return (false, false);
         }
-        let calls = self.state.buggify_calls.entry(name.to_string()).or_insert(0);
+        let calls = self
+            .state
+            .legacy_buggify_calls
+            .entry(name.to_string())
+            .or_insert(0);
         *calls = calls.wrapping_add(1);
-        let draw = (buggify_hash(seed, name, *calls) % BUGGIFY_PPM_SCALE) as u32;
+        let draw = (buggify_hash(seed, name, *calls) % LEGACY_BUGGIFY_PPM_SCALE) as u32;
         (true, draw < fire_ppm)
     }
 
@@ -931,15 +936,13 @@ fn parse_query_probability_ppm(path: &str) -> Option<u32> {
             && p.is_finite()
         {
             let clamped = p.clamp(0.0, 1.0);
-            return Some((clamped * BUGGIFY_PPM_SCALE as f64).round() as u32);
+            return Some((clamped * LEGACY_BUGGIFY_PPM_SCALE as f64).round() as u32);
         }
     }
     None
 }
 
 fn buggify_hash(seed: u64, name: &str, call: u64) -> u64 {
-    // Deterministic FNV-1a + SplitMix64 mixing so each (seed, site, call) has
-    // independent, well-distributed bits.
     let mut h = seed ^ 0xcbf2_9ce4_8422_2325u64;
     for b in name.as_bytes() {
         h ^= u64::from(*b);
@@ -1286,7 +1289,7 @@ fn json_escape(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[allow(
@@ -1406,7 +1409,7 @@ mod tests {
         assert_eq!(bar_out.signals.len(), 1);
         assert!(bar_out.signals[0].barrier);
         assert_eq!(bar_out.signals[0].name, "ready");
-        // Only TCP ACK so far — HTTP response is held open!
+        // Only TCP ACK so far: HTTP response is held open!
         let (ack_payload, ack_flags, _) = tcp_payload_from_frame(&bar_out.frames[0].2);
         assert!(ack_payload.is_empty());
         assert_eq!(ack_flags, TCP_ACK);
@@ -1455,7 +1458,7 @@ mod tests {
         assert!(String::from_utf8_lossy(body_b).ends_with("\r\n\r\nbranch-B"));
     }
 
-    fn http_roundtrip(
+    pub(crate) fn http_roundtrip(
         cp: &mut ControlPlane,
         ctrl_ip: [u8; 4],
         guest_mac: [u8; 6],
@@ -1486,8 +1489,10 @@ mod tests {
         }
     }
 
+    /// `/meta` names the node's locality and whether BUGGIFY is on, and legacy
+    /// HTTP `/buggify/<site>` and `/probe/<name>` requests replay deterministically.
     #[test]
-    fn meta_locality_buggify_two_stage_and_probes_roundtrip() {
+    fn meta_locality_and_legacy_http_probes_and_buggify() {
         let ctrl_ip = [10, 0, 0, 254];
         let guest_ip = [10, 0, 0, 1];
         let guest_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
@@ -1514,8 +1519,6 @@ mod tests {
         assert!(meta.contains(r#""dc":"dc-1""#), "{meta}");
         assert!(meta.contains(r#""buggify":true"#), "{meta}");
 
-        // Hit 20 distinct buggify sites with p=1.0: some activate (~25%), some do not,
-        // and re-querying any activated site always stays activated.
         let mut port = 41001;
         let mut activated_site = None;
         let mut inactive_site = None;
@@ -1541,10 +1544,9 @@ mod tests {
         }
         let act = activated_site.expect("at least one site activates");
         let inact = inactive_site.expect("at least one site stays inactive");
-        assert_eq!(cp.buggify_sites().get(&act), Some(&true));
-        assert_eq!(cp.buggify_sites().get(&inact), Some(&false));
+        assert_eq!(cp.legacy_buggify_sites().get(&act), Some(&true));
+        assert_eq!(cp.legacy_buggify_sites().get(&inact), Some(&false));
 
-        // Disabling buggify prevents even activated sites from firing.
         cp.set_buggify(false);
         let req = format!("GET /buggify/{act}?p=1.0 HTTP/1.1\r\nHost: rewind\r\n\r\n");
         let body = http_roundtrip(
@@ -1560,7 +1562,6 @@ mod tests {
         assert!(body.contains(r#""fire":false"#), "{body}");
         assert!(body.contains(r#""enabled":false"#), "{body}");
 
-        // Probes increment deterministically and survive snapshot/restore.
         let p1 = http_roundtrip(
             &mut cp,
             ctrl_ip,
@@ -1574,6 +1575,7 @@ mod tests {
         assert!(p1.contains(r#""count":1"#), "{p1}");
         let snap = cp.snapshot();
         let mut cp2 = ControlPlane::restore(Some(ctrl_ip), nodes, 12345, snap);
+        assert!(!cp2.buggify_enabled());
         let p2 = http_roundtrip(
             &mut cp2,
             ctrl_ip,
@@ -1584,6 +1586,6 @@ mod tests {
             b"GET /probe/recovery-complete HTTP/1.1\r\nHost: rewind\r\n\r\n",
         );
         assert!(p2.contains(r#""count":2"#), "{p2}");
-        assert_eq!(cp2.probes().get("recovery-complete"), Some(&2));
+        assert_eq!(cp2.legacy_probes().get("recovery-complete"), Some(&2));
     }
 }

@@ -38,7 +38,7 @@ pub(crate) enum ClusterAction {
     Serve(ClusterServeArgs),
     /// Explore schedules, seeds, and nemesis faults by running a test script in parallel.
     Check(ClusterCheckArgs),
-    /// Explore a cluster spec at high throughput via warm multi-process in-RAM rewind (flat or multiverse tree mode).
+    /// Explore a cluster spec from a warm root over worker processes, guided by the nodes' coverage (or a flat seed sweep).
     Explore(ClusterExploreArgs),
     /// Boot and run a cluster from a JSON spec file.
     Run(ClusterRunArgs),
@@ -118,7 +118,7 @@ pub(crate) struct ClusterCommonArgs {
     /// Enable schedule-driven nemesis (random partitions, heals, node crashes & restarts).
     #[arg(long)]
     pub(crate) nemesis: bool,
-    /// Enable deterministic `http://rewind/buggify/<name>` fault injection.
+    /// Turn BUGGIFY on: guests' BUGGIFY sites fire, drawn from the seed.
     #[arg(long)]
     pub(crate) buggify: bool,
     /// Host wall-clock timeout in seconds.
@@ -170,7 +170,7 @@ pub(crate) struct ClusterCheckArgs {
     /// Enable schedule-driven nemesis on perturbed runs (schedule > 0).
     #[arg(long)]
     pub(crate) nemesis: bool,
-    /// Enable deterministic `http://rewind/buggify/<name>` on perturbed runs (schedule > 0).
+    /// Turn BUGGIFY on in perturbed runs (schedule > 0).
     #[arg(long)]
     pub(crate) buggify: bool,
     /// Parallel script executions across host cores.
@@ -197,21 +197,31 @@ pub(crate) struct ClusterCheckArgs {
 pub(crate) struct ClusterExploreArgs {
     /// Path to a JSON cluster spec file.
     pub(crate) spec: PathBuf,
-    /// Total number of warm branches to evaluate.
+    /// `guided`: fork the runs that reached new coverage (probes, BUGGIFY
+    /// sites, sanitizer edges); `flat`: a seed sweep of the root.
+    #[arg(long, default_value = "guided")]
+    pub(crate) mode: rewind_core::explore::ExploreMode,
+    /// The most runs to make.
     #[arg(long, default_value_t = 32)]
     pub(crate) branches: usize,
+    /// Stop starting runs after this many seconds of wall time.
+    #[arg(long = "time-budget", value_name = "SECONDS")]
+    pub(crate) time_budget: Option<u64>,
+    /// How often a guided run's coverage is read, in virtual milliseconds,
+    /// to learn when it took the sanitizer edges it took. When a probe
+    /// first entered each hit-count bucket comes from the coverage region's
+    /// event log, to within a slice, whatever this is. 0 reads it only at
+    /// the end.
+    #[arg(long = "sample-ms", default_value_t = 20)]
+    pub(crate) sample_ms: u64,
     /// Virtual-time root checkpoint before branching (ms).
     #[arg(long = "warm-ms", default_value_t = 50)]
     pub(crate) warm_ms: u64,
-    /// Intermediate virtual-time checkpoint depths (ms) for multiverse tree exploration (repeatable).
-    #[arg(long = "depth-ms", value_name = "MS")]
-    pub(crate) depth_ms: Vec<u64>,
-    /// Child branches spawned per frontier checkpoint in multiverse mode.
-    #[arg(long = "branch-factor", default_value_t = 4)]
-    pub(crate) branch_factor: usize,
-    /// Maximum state-hash-distinct frontier nodes kept per depth in multiverse mode.
-    #[arg(long, default_value_t = 4)]
-    pub(crate) frontier: usize,
+    /// A guest program (host path) built with the C or Rust SDK, whose
+    /// `rewind_sites` section names its probes, so the report lists the
+    /// ones no run reached (repeatable).
+    #[arg(long = "sites-from", value_name = "BINARY")]
+    pub(crate) sites_from: Vec<PathBuf>,
     /// Base RNG seed for deterministic branch generation.
     #[arg(long, default_value_t = 0)]
     pub(crate) seed: u64,
@@ -221,7 +231,7 @@ pub(crate) struct ClusterExploreArgs {
     /// Enable schedule-driven nemesis across branches.
     #[arg(long)]
     pub(crate) nemesis: bool,
-    /// Enable deterministic `http://rewind/buggify/<name>` across branches.
+    /// Turn BUGGIFY on in every branch.
     #[arg(long)]
     pub(crate) buggify: bool,
     /// Override branch network jitter in milliseconds.
@@ -1001,6 +1011,8 @@ fn build_options(
         max_virtual_ms_override: common.max_virtual_ms,
         nemesis_enabled: common.nemesis,
         buggify_enabled: common.buggify,
+        jitter_ns: None,
+        link_overrides: Vec::new(),
         keyframes,
         echo,
         wall_timeout: common.timeout.map(Duration::from_secs),
@@ -1043,11 +1055,11 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     let disk_faults = disk_cfg.is_active().then_some(disk_cfg);
 
     let opts = ExploreSpecOptions {
+        mode: args.mode,
         warm_ms: args.warm_ms,
         branches: args.branches.max(1),
-        depth_ms: args.depth_ms.clone(),
-        branch_factor: args.branch_factor.max(1),
-        frontier: args.frontier.max(1),
+        time_budget: args.time_budget.map(Duration::from_secs),
+        sample_ms: args.sample_ms,
         seed: args.seed,
         jobs,
         epoch: args.epoch,
@@ -1064,6 +1076,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         run_all: args.all,
         record_failure: args.record_failure,
         wall_timeout: args.timeout.map(Duration::from_secs),
+        sites_from: args.sites_from.clone(),
     };
 
     let print_progress = !args.json;
@@ -1108,11 +1121,43 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             report.passed,
             report.failed
         );
-        if report.tree_depth > 0 {
+        println!(
+            "  coverage: {} features at {} points (probes and edges), {} corpus entries, {} probes reached",
+            report.features,
+            report.points,
+            report.corpus_size,
+            report.probes.len()
+        );
+        if let Some(last) = report.growth.last() {
+            let half = report
+                .growth
+                .iter()
+                .find(|g| g.features * 2 >= last.features)
+                .map_or(0, |g| g.at_ms);
             println!(
-                "  multiverse: depth={}, unique_states={}, frontier_checkpoints={}",
-                report.tree_depth, report.unique_states, report.frontier_checkpoints
+                "  growth: half the features by {half}ms, the last new one at {}ms (run {})",
+                last.at_ms, last.branches
             );
+        }
+        if report.sancov.sancov_partial > 0 {
+            println!(
+                "  warning: {} instrumented module(s) had counters that were not page aligned; \
+                 {} edge counters were not counted (link with -Wl,-T,sdk/c/rewind-cov.ld)",
+                report.sancov.sancov_partial, report.sancov.sancov_lost
+            );
+        }
+        if report.sancov.modules_full > 0 {
+            println!(
+                "  warning: {} instrumented module(s) found no room in the coverage region; \
+                 their edges were not counted",
+                report.sancov.modules_full
+            );
+        }
+        if !report.probes.is_empty() {
+            println!("  probes: {}", report.probes.join(", "));
+        }
+        if !report.unreached_probes.is_empty() {
+            println!("  never reached: {}", report.unreached_probes.join(", "));
         }
         if let Some(ref fail) = report.first_failure {
             let reason = fail
@@ -1120,7 +1165,8 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 .first()
                 .map_or("failed", String::as_str);
             println!(
-                "  first failure: seed={} schedule={} depth={} ({:.1}ms): {}",
+                "  first failure after {}ms: seed={} schedule={} depth={} ({:.1}ms): {}",
+                fail.at_ms,
                 fail.seed,
                 fail.schedule,
                 fail.depth,
@@ -1131,20 +1177,47 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 let path: Vec<String> = fail
                     .lineage
                     .iter()
-                    .map(|s| format!("({}:{})", s.seed, s.schedule))
+                    .map(|s| {
+                        format!(
+                            "{:.1}ms:{}:{}",
+                            s.from_ns as f64 / 1_000_000.0,
+                            s.seed,
+                            s.schedule
+                        )
+                    })
                     .collect();
                 println!("  lineage: {}", path.join(" -> "));
             }
+        }
+        if let Some(ref err) = report.first_error {
+            let path: Vec<String> = err
+                .lineage
+                .iter()
+                .map(|s| format!("{:.1}ms:{}:{}", s.from_ns as f64 / 1_000_000.0, s.seed, s.schedule))
+                .collect();
+            println!(
+                "  {} run(s) Rewind failed to make; the first: {} (lineage {})",
+                report.errors,
+                err.error.as_deref().unwrap_or(""),
+                path.join(" -> ")
+            );
         }
         if let Some(ref id) = report.recorded_run_id {
             println!("  recorded failing run: cluster {id}");
         }
     }
 
-    if report.failed > 0 {
-        return Ok(ExitCode::from(exit::DIFFERS));
+    Ok(explore_exit_code(report.failed, report.errors))
+}
+
+fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
+    if failed > 0 {
+        ExitCode::from(exit::DIFFERS)
+    } else if errors > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
@@ -1611,5 +1684,27 @@ pub(crate) fn resolve_run_or_node(
         cluster.node_run(name)
     } else {
         rewind_core::Run::find(home, query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explore_exit_code_fails_on_engine_errors() {
+        assert_eq!(format!("{:?}", explore_exit_code(0, 0)), format!("{:?}", ExitCode::SUCCESS));
+        assert_eq!(
+            format!("{:?}", explore_exit_code(0, 1)),
+            format!("{:?}", ExitCode::FAILURE)
+        );
+        assert_eq!(
+            format!("{:?}", explore_exit_code(1, 0)),
+            format!("{:?}", ExitCode::from(exit::DIFFERS))
+        );
+        assert_eq!(
+            format!("{:?}", explore_exit_code(1, 2)),
+            format!("{:?}", ExitCode::from(exit::DIFFERS))
+        );
     }
 }

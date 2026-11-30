@@ -633,30 +633,8 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
         }
     }
     for dir in cluster_dirs(home)? {
-        let kf_dir = dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
-        let entries = match fs::read_dir(&kf_dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", kf_dir.display())),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            let is_ckf = path
-                .extension()
-                .is_some_and(|e| e == rewind_trace::cluster::CLUSTER_KEYFRAME_EXT);
-            if !is_ckf {
-                continue;
-            }
-            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let (hashes, _) =
-                crate::cluster::decode_keyframe_live_assets(&bytes).with_context(|| {
-                    format!(
-                        "decoding recorded cluster keyframe {} (repair or remove the cluster before running gc)",
-                        path.display()
-                    )
-                })?;
-            live.extend(hashes);
-        }
+        let (hashes, _) = crate::cluster::scan_cluster_dir_keyframes(&dir)?;
+        live.extend(hashes);
     }
     for snap_path in live_snapshot_root_paths(home)? {
         let bytes = match fs::read(&snap_path) {
@@ -792,33 +770,10 @@ fn cluster_named_images(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     // Also mark any `disk.base_image` referenced directly inside recorded `.ckf`
-    // keyframes so base images stay protected even if manifest JSON omitted them (#1012).
-    let kf_dir = dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
-    match fs::read_dir(&kf_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry?.path();
-                let is_ckf = path
-                    .extension()
-                    .is_some_and(|e| e == rewind_trace::cluster::CLUSTER_KEYFRAME_EXT);
-                if !is_ckf {
-                    continue;
-                }
-                let bytes =
-                    fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                let (_, ckf_images) = crate::cluster::decode_keyframe_live_assets(&bytes)
-                    .with_context(|| {
-                        format!(
-                            "decoding recorded cluster keyframe {} (repair or remove the cluster before running gc)",
-                            path.display()
-                        )
-                    })?;
-                images.extend(ckf_images);
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("reading {}", kf_dir.display())),
-    }
+    // keyframes so base images stay protected even if manifest JSON omitted them (#1012),
+    // while validating the keyframe sequence's RAM chains against `cluster.json` (#1422).
+    let (_, ckf_images) = crate::cluster::scan_cluster_dir_keyframes(dir)?;
+    images.extend(ckf_images);
     Ok(images)
 }
 
@@ -1164,7 +1119,7 @@ mod tests {
         // Images in home.images():
         // - disk_base.erofs: referenced only as a cluster node's `disk_image`
         // - kf_only_base.erofs: referenced ONLY by `DiskSnapshot.base_image` in an
-        //   exported snapshot whose manifest_json has `nodes: []` (#1012)
+        //   exported snapshot whose manifest node omits `disk_image` (#1012)
         // - unused.erofs: unreferenced (should be swept)
         let disk_base = image(&home.images().join("disk-base.erofs"), 64);
         let kf_only_base = image(&home.images().join("kf-only-base.erofs"), 64);
@@ -1176,23 +1131,12 @@ mod tests {
         fs::create_dir_all(&ckf_dir).unwrap();
         let disk_base_hash =
             blake3::Hash::from(rewind_vmm::disk::hash_file(&disk_base).unwrap()).to_hex().to_string();
-        let manifest_json = serde_json::json!({
-            "version": 1,
-            "id": "c1",
-            "name": "test-cluster",
-            "created": 0,
-            "nodes": [
-                {
-                    "name": "db",
-                    "disk_image": disk_base,
-                    "disk_image_hash": disk_base_hash,
-                    "spec": { "image": null }
-                }
-            ]
-        });
+        let mut cluster_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
+        cluster_manifest.nodes[0].disk_image = Some(disk_base.clone());
+        cluster_manifest.nodes[0].disk_image_hash = Some(disk_base_hash);
         fs::write(
             cdir.join(rewind_trace::cluster::CLUSTER_MANIFEST),
-            manifest_json.to_string(),
+            serde_json::to_string(&cluster_manifest).unwrap(),
         )
         .unwrap();
 
@@ -1308,27 +1252,10 @@ mod tests {
         // Create an exported v4 cluster snapshot with a trailing space in its
         // filename (verifying #854 exact path bytes without trimming) referencing
         // disk page `hashes[1]`, and register it under `home.snapshot_roots()`.
+        use std::collections::BTreeSet;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         let exported_snap = home.root().join("exported snapshot ");
-        #[derive(Clone, serde::Serialize)]
-        struct TestSavedSnap {
-            manifest_json: String,
-            keyframes: Vec<ClusterKeyframe>,
-            node_encoders: Vec<rewind_vmm::cluster::NodeEncoders>,
-            node_kf_parents: Vec<Option<u64>>,
-            node_kf_boots: Vec<u32>,
-            next_kf_ns: u64,
-            recorded_faults_json: String,
-            node_records: Vec<Vec<(u64, Vec<u8>)>>,
-            net_events_json: String,
-            statuses: Vec<Option<i32>>,
-            buffers: Vec<u8>,
-            signals: Vec<u8>,
-            consumed_signals: Vec<u64>,
-            cluster_ns: u64,
-            cluster_step: u64,
-        }
         let exported_ckf = ClusterKeyframe {
             cluster_step: 20,
             cluster_ns: 2000,
@@ -1359,28 +1286,35 @@ mod tests {
                     rng_state: 0,
                 }),
                 pending_rx: Vec::new(),
+                coverage_carry: None,
             }],
+            switch_config: None,
         };
-        let exported = TestSavedSnap {
-            manifest_json: r#"{"nodes":[]}"#.into(),
+        let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
+        let exported = crate::cluster_session::SavedClusterSnapshot {
+            manifest_json: serde_json::to_string(&exported_manifest).unwrap(),
             keyframes: vec![exported_ckf],
-            node_encoders: Vec::new(),
-            node_kf_parents: Vec::new(),
-            node_kf_boots: Vec::new(),
+            node_encoders: vec![None],
+            node_kf_parents: vec![None],
+            node_kf_boots: vec![1],
             next_kf_ns: 0,
             recorded_faults_json: "[]".into(),
-            node_records: Vec::new(),
+            node_records: vec![Vec::new()],
             net_events_json: "[]".into(),
-            statuses: Vec::new(),
-            buffers: Vec::new(),
+            statuses: vec![None],
+            buffers: vec![crate::cluster_session::NodeBuffers::default()],
             signals: Vec::new(),
-            consumed_signals: Vec::new(),
+            consumed_signals: BTreeSet::new(),
             cluster_ns: 2000,
             cluster_step: 20,
         };
-        let mut snap_bytes = b"rwcsnap\0".to_vec();
-        snap_bytes.extend_from_slice(&4u32.to_le_bytes());
-        snap_bytes.extend_from_slice(&bincode::serialize(&exported).unwrap());
+        let encode_v4 = |snap: &crate::cluster_session::SavedClusterSnapshot| {
+            let mut out = crate::cluster_session::SAVED_SNAP_MAGIC.to_vec();
+            out.extend_from_slice(&crate::cluster_session::SAVED_SNAP_VERSION_V4.to_le_bytes());
+            out.extend_from_slice(&bincode::serialize(snap).unwrap());
+            out
+        };
+        let snap_bytes = encode_v4(&exported);
         fs::write(&exported_snap, &snap_bytes).unwrap();
         let path_bytes = exported_snap.as_os_str().as_bytes();
         let root_file = home
@@ -1421,7 +1355,11 @@ mod tests {
 
         // Damaging embedded manifest_json inside an exported snapshot (invalid
         // JSON, missing `nodes`, typo in required `spec` / `image` key, or
-        // `disk_image_hash` without `disk_image`) must fail closed (#859, #1012, #1068, #1134).
+        // `disk_image_hash` without `disk_image`) must fail closed (#859, #1012, #1068, #1134, #1357).
+        let mut half_pair_manifest = exported_manifest.clone();
+        half_pair_manifest.nodes[0].disk_image = Some(PathBuf::from("/tmp/x"));
+        half_pair_manifest.nodes[0].disk_image_hash = None;
+        let half_pair_json = serde_json::to_string(&half_pair_manifest).unwrap();
         for bad_json in [
             "{not-json",
             "{}",
@@ -1429,18 +1367,24 @@ mod tests {
             r#"{"nodes":[{"spec":{"imagx":null}}]}"#,
             r#"{"nodes":[{"spec":{"image":null},"disk_imagx":"/tmp/x","disk_image_hash":"abc"}]}"#,
             r#"{"nodes":[{"spec":{"image":null},"disk_image":"/tmp/x"}]}"#,
+            half_pair_json.as_str(),
         ] {
             let mut bad_manifest_snap = exported.clone();
             bad_manifest_snap.manifest_json = bad_json.into();
-            let mut bad_snap_bytes = b"rwcsnap\0".to_vec();
-            bad_snap_bytes.extend_from_slice(&4u32.to_le_bytes());
-            bad_snap_bytes.extend_from_slice(&bincode::serialize(&bad_manifest_snap).unwrap());
-            fs::write(&exported_snap, &bad_snap_bytes).unwrap();
+            fs::write(&exported_snap, encode_v4(&bad_manifest_snap)).unwrap();
             assert!(
                 collect(&home, Act::DryRun).is_err(),
                 "GC must fail closed when an exported snapshot has manifest_json={bad_json}"
             );
         }
+        // Corrupt recorded_faults_json in an exported snapshot must fail closed (#1357).
+        let mut bad_faults_snap = exported.clone();
+        bad_faults_snap.recorded_faults_json = "{]".into();
+        fs::write(&exported_snap, encode_v4(&bad_faults_snap)).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when an exported snapshot has corrupt recorded_faults_json"
+        );
         // Trailing bytes on a keyframe/snapshot (e.g. damaged node count) must fail closed (#1135).
         let mut trailing_snap = snap_bytes.clone();
         trailing_snap.push(0x42);
@@ -1523,5 +1467,87 @@ mod tests {
         }
 
         fs::remove_dir_all(home.root()).unwrap();
+    }
+
+    /// Finding #1422: a cluster run directory containing a `.ckf` with an
+    /// out-of-bounds guest RAM page index or a delta-only node RAM chain must
+    /// make `rewind gc` fail closed (refusing to sweep pages or images).
+    #[test]
+    fn gc_fails_closed_on_cluster_dir_ckf_with_invalid_ram_chain() {
+        use rewind_vmm::cluster::{ClusterKeyframe, ClusterNodeKeyframe};
+        use rewind_vmm::net::{NetSwitch, NetSwitchConfig};
+
+        let make_home = |label: &str, kf: Keyframe| {
+            let h = home(label);
+            let hashes = pages(&h, &[41, 42]);
+            let cdir = h.clusters().join("c-bad-ram");
+            let ckf_dir = cdir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+            fs::create_dir_all(&ckf_dir).unwrap();
+            let manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
+            fs::write(
+                cdir.join(rewind_trace::cluster::CLUSTER_MANIFEST),
+                serde_json::to_string(&manifest).unwrap(),
+            )
+            .unwrap();
+            let mut node_kf = kf;
+            if let Some((_, hash)) = node_kf.pages.first_mut() {
+                *hash = hashes[0];
+            }
+            let ckf = ClusterKeyframe {
+                cluster_step: 10,
+                cluster_ns: 1000,
+                parent: None,
+                switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
+                nodes: vec![ClusterNodeKeyframe {
+                    keyframe: Some(node_kf),
+                    idle: false,
+                    net_rx_pending: false,
+                    cluster_ns: 1000,
+                    boot_cluster_ns: 0,
+                    local_base_ns: 0,
+                    boot_count: 1,
+                    step_base: 0,
+                    exited: false,
+                    paused: false,
+                    clock_drift_ppm: None,
+                    reset_switches_next: false,
+                    reset_io_next: false,
+                    disk: None,
+                    pending_rx: Vec::new(),
+                    coverage_carry: None,
+                }],
+                switch_config: None,
+            };
+            crate::cluster::save_cluster_keyframe(&cdir, &ckf).unwrap();
+            h
+        };
+
+        let ram_pages = rewind_vmm::ram_pages_for_mem_bytes(64 << 20).unwrap();
+
+        // Out-of-bounds page index (`>= ram_pages`).
+        let mut oob_kf = Keyframe::default();
+        oob_kf.parent = None;
+        oob_kf.pages = vec![(ram_pages as u32, [0xaa; 32])];
+        let oob_home = make_home("gc-ckf-oob", oob_kf);
+        assert!(
+            collect(&oob_home, Act::DryRun).is_err(),
+            "gc must fail closed on .ckf with out-of-bounds guest RAM page"
+        );
+        assert!(
+            unused_images(&oob_home).is_err(),
+            "unused_images must fail closed on .ckf with out-of-bounds guest RAM page"
+        );
+        let _ = fs::remove_dir_all(oob_home.root());
+
+        // Delta-only `.ckf` (no preceding full keyframe for boot 1).
+        let mut delta_kf = Keyframe::default();
+        delta_kf.parent = Some(1);
+        delta_kf.pages = vec![(0, [0xbb; 32])];
+        let delta_home = make_home("gc-ckf-delta", delta_kf);
+        assert!(
+            collect(&delta_home, Act::DryRun).is_err(),
+            "gc must fail closed on delta-only .ckf chain"
+        );
+        let _ = fs::remove_dir_all(delta_home.root());
     }
 }

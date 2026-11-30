@@ -55,6 +55,65 @@ miss once, per id and process, since every write costs the VM an exit.
 `rewind check` judges the `sdk` property by itself when the job writes any
 of these lines.
 
+## Probes and BUGGIFY
+
+Cluster nodes have a coverage region, `/dev/rewind-cov`: RAM every process
+of the node maps shared, which the monitor reads straight from guest memory.
+A probe or a BUGGIFY call is a few stores into it and makes no exit at all,
+so unlike the calls above it moves no step and can go in a hot loop.
+
+`probe(name)` (FoundationDB's `CODE_PROBE`) counts a hit of the probe named
+`name` in its own 64-bit count in the region's site table. `rewind cluster
+explore` reads the counts to tell a run that reached something new from one
+that did not, and keeps the first kind to explore from (see
+`docs/design.md`).
+
+`buggify(name)` is true only where the exploring host turned BUGGIFY on.
+Then each site is active in a branch or not, a draw of the branch's seed and
+the site's name, and an active site fires on a quarter of its calls, or on
+`p` of them for `buggify(name, p)`. The host can force a site on or off.
+
+| Language | Probe                       | BUGGIFY                                                 |
+| -------- | --------------------------- | ------------------------------------------------------- |
+| C, C++   | `REWIND_PROBE("id")`        | `REWIND_BUGGIFY("id")`, `REWIND_BUGGIFY_WITH_PROB("id", p)` |
+| Rust     | `rewind_sdk::probe!("id")`  | `rewind_sdk::buggify!("id")`, `buggify!("id", p)`       |
+| Python   | `rewind.guest.probe("id")`  | `rewind.guest.buggify("id", p=None)`                    |
+
+C and Rust also keep each site's kind and name in the binary's
+`rewind_sites` section, so a host can list a program's sites, the ones no
+run reached included, from the binary alone. Outside Rewind there is no
+`/dev/rewind-cov`: a probe does nothing and BUGGIFY is false.
+
+### Edge coverage
+
+A program built with clang's or rustc's inline 8-bit sanitizer counters
+counts every edge it takes in the region, with no change to its source:
+link [`c/rewind-cov.c`](c/rewind-cov.c) (or enable `rewind-sdk`'s `sancov`
+feature), which at start-up claims the binary's counter section a run of
+the region's counter space and maps it over the section. The section needs
+pages of its own, which [`c/rewind-cov.ld`](c/rewind-cov.ld) gives it:
+
+```sh
+clang -fsanitize-coverage=inline-8bit-counters,pc-table -fno-sanitize-link-runtime \
+      -Wl,-T,sdk/c/rewind-cov.ld prog.c sdk/c/rewind-cov.c
+```
+
+Without the linker script only the section's whole pages are mapped, and
+`rewind cluster explore` warns how many counters it could not see. Each edge
+has a counter of its own: edge `i` of a module counts at index `i` of the
+module's run, and the binary's pc-table names it. The counter space holds
+about four million edges.
+
+## The region's layout
+
+A library for another language maps the first 64 KiB of `/dev/rewind-cov`
+shared and follows the layout in `crates/rewind-vmm/src/coverage.rs`: a
+header (magic `RCOV`, version 2, BUGGIFY's settings), a table of 64
+instrumented modules, a table of 1024 sites of 32 bytes keyed by the name's
+64-bit FNV-1a hash, and a name heap; the counter space the modules' edges
+count in follows, to the region's end at 4 MiB. A BUGGIFY draw is splitmix64
+of the seed, the hash and the call number.
+
 ## Getting a library
 
 Each library is one or two files with no dependencies, under the MIT

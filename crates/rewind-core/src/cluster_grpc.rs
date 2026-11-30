@@ -760,6 +760,7 @@ enum WorkerOp {
     SetBuggify(ToggleRequest),
     Probes(OptionalClusterRequest),
     BuggifySites(OptionalClusterRequest),
+    Coverage(OptionalNodeRequest),
     NetEvents(NetEventsRequest),
     Crash(NodeRequest),
     Restart(NodeRequest),
@@ -929,12 +930,12 @@ fn default_explore_warm_ms() -> u64 {
     50
 }
 
-fn default_explore_branch_factor() -> usize {
-    4
+fn default_explore_mode() -> crate::explore::ExploreMode {
+    crate::explore::ExploreMode::Guided
 }
 
-fn default_explore_frontier() -> usize {
-    4
+fn default_explore_sample_ms() -> u64 {
+    20
 }
 
 #[derive(Deserialize)]
@@ -959,16 +960,15 @@ struct ExploreParams {
     #[serde(default)]
     nodes: Vec<NodeStartParams>,
 
+    #[serde(default = "default_explore_mode")]
+    mode: crate::explore::ExploreMode,
     #[serde(default = "default_explore_branches")]
     branches: usize,
+    time_budget_ms: Option<u64>,
+    #[serde(default = "default_explore_sample_ms")]
+    sample_ms: u64,
     #[serde(default = "default_explore_warm_ms")]
     warm_ms: u64,
-    #[serde(default)]
-    depth_ms: Vec<u64>,
-    #[serde(default = "default_explore_branch_factor")]
-    branch_factor: usize,
-    #[serde(default = "default_explore_frontier")]
-    frontier: usize,
     #[serde(default)]
     seed: u64,
     jobs: Option<usize>,
@@ -987,6 +987,8 @@ struct ExploreParams {
     #[serde(default)]
     record_failure: bool,
     wall_timeout_ms: Option<u64>,
+    #[serde(default)]
+    sites_from: Vec<PathBuf>,
 }
 
 fn node_start_to_spec(n: NodeStartParams) -> NodeSpecFile {
@@ -1090,6 +1092,8 @@ fn handle_worker_op(
                 max_virtual_ms_override: None,
                 nemesis_enabled,
                 buggify_enabled,
+                jitter_ns: None,
+                link_overrides: Vec::new(),
                 keyframes: if take_kf {
                     Keyframes::Take
                 } else {
@@ -1113,7 +1117,7 @@ fn handle_worker_op(
                 &defaults.workdir,
                 &opts,
             )?;
-            let status = s.status();
+            let status = s.status()?;
             *session = Some(s);
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
         }
@@ -1140,13 +1144,13 @@ fn handle_worker_op(
                 kf_mode,
                 p.echo,
             )?;
-            let status = s.status();
+            let status = s.status()?;
             *session = Some(s);
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
         }
         WorkerOp::Status => {
             let s = require_session(session)?;
-            Ok(WorkerResp::Json(serde_json::to_string(&s.status())?))
+            Ok(WorkerResp::Json(serde_json::to_string(&s.status()?)?))
         }
         WorkerOp::Advance(p) => {
             let delta_ns = p
@@ -1193,7 +1197,7 @@ fn handle_worker_op(
             let s = require_session(session)?;
             let released =
                 s.release_barrier(&p.name, p.node.as_deref(), status, p.content_type, p.body)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Release(ReleaseResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1222,7 +1226,7 @@ fn handle_worker_op(
             let s = require_session(session)?;
             let b = if p.has_b { Some(p.b.as_slice()) } else { None };
             let blocked = s.partition(&p.a, b, p.symmetric)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Partition(PartitionResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1234,7 +1238,7 @@ fn handle_worker_op(
             let a = if p.has_a { Some(p.a.as_slice()) } else { None };
             let b = if p.has_b { Some(p.b.as_slice()) } else { None };
             s.heal(a, b)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1259,7 +1263,7 @@ fn handle_worker_op(
                 p.duplicate_ppm,
                 p.bidirectional,
             )?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1268,7 +1272,7 @@ fn handle_worker_op(
         WorkerOp::Crash(p) => {
             let s = require_session(session)?;
             let boot_count = s.crash(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::BootCount(BootCountResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1278,12 +1282,52 @@ fn handle_worker_op(
         WorkerOp::Restart(p) => {
             let s = require_session(session)?;
             let boot_count = s.restart(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::BootCount(BootCountResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
                 boot_count,
             }))
+        }
+        WorkerOp::Coverage(p) => {
+            let s = require_session(session)?;
+            let mut nodes = serde_json::Map::new();
+            for (name, cov) in s.coverage()? {
+                if p.node.as_ref().is_some_and(|n| *n != name) {
+                    continue;
+                }
+                // Each module's key, as hex, with its counters and how many
+                // of its edges were taken.
+                let modules: Vec<_> = cov
+                    .edges
+                    .iter()
+                    .map(|(key, counters)| {
+                        json!({
+                            "key": format!("{key:016x}"),
+                            "edges": counters.len(),
+                            "taken": counters.iter().filter(|c| **c != 0).count(),
+                        })
+                    })
+                    .collect();
+                nodes.insert(
+                    name,
+                    json!({
+                        "probes": cov.probes(),
+                        "buggify_sites": cov.buggify_sites(),
+                        "buggify": cov.buggify,
+                        "features": crate::coverage::features(0, &cov).len(),
+                        "edges_taken": cov.edges_reached(),
+                        "modules": modules,
+                        "stats": cov.stats,
+                    }),
+                );
+            }
+            if let Some(n) = &p.node
+                && !nodes.contains_key(n)
+            {
+                bail!("node {n:?} has no coverage region");
+            }
+            Ok(WorkerResp::Json(json!({ "nodes": nodes }).to_string()))
         }
         WorkerOp::DiskStats(p) => {
             let s = require_session(session)?;
@@ -1305,7 +1349,7 @@ fn handle_worker_op(
                 io_error_ppm: p.io_error_ppm,
             };
             s.set_disk_faults(&p.node, cfg)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1319,7 +1363,7 @@ fn handle_worker_op(
                 .context("ClogLink requires duration_ms, duration_us, or duration_ns")?;
             let s = require_session(session)?;
             let until_ns = s.clog_link(&p.from, &p.to, duration_ns, p.bidirectional)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Until(UntilResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1329,7 +1373,7 @@ fn handle_worker_op(
         WorkerOp::UnclogLink(p) => {
             let s = require_session(session)?;
             s.unclog_link(&p.from, &p.to, p.bidirectional)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1349,7 +1393,7 @@ fn handle_worker_op(
             };
             let s = require_session(session)?;
             let until_ns = s.clog_node(&p.node, duration_ns, mode)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Until(UntilResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1359,7 +1403,7 @@ fn handle_worker_op(
         WorkerOp::Unclog(p) => {
             let s = require_session(session)?;
             s.unclog(p.node.as_deref())?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1368,7 +1412,7 @@ fn handle_worker_op(
         WorkerOp::Pause(p) => {
             let s = require_session(session)?;
             s.pause(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1377,7 +1421,7 @@ fn handle_worker_op(
         WorkerOp::Resume(p) => {
             let s = require_session(session)?;
             s.resume(&p.node)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1391,7 +1435,7 @@ fn handle_worker_op(
                 .context("StepClock requires delta_ms, delta_us, or delta_ns")?;
             let s = require_session(session)?;
             s.step_clock(&p.node, delta_ns)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1400,7 +1444,7 @@ fn handle_worker_op(
         WorkerOp::SetClockDrift(p) => {
             let s = require_session(session)?;
             s.set_clock_drift(&p.node, p.drift_ppm)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1409,7 +1453,7 @@ fn handle_worker_op(
         WorkerOp::SetNemesis(p) => {
             let s = require_session(session)?;
             s.set_nemesis(p.enabled)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Toggle(ToggleResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1419,7 +1463,7 @@ fn handle_worker_op(
         WorkerOp::SetBuggify(p) => {
             let s = require_session(session)?;
             s.set_buggify(p.enabled)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::Toggle(ToggleResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1437,7 +1481,7 @@ fn handle_worker_op(
                 run.manifest.probes.into_iter().collect()
             } else {
                 let s = require_session(session)?;
-                s.probes().into_iter().collect()
+                s.probes()?.into_iter().collect()
             };
             Ok(WorkerResp::Probes(ProbesResponse { probes }))
         }
@@ -1452,14 +1496,14 @@ fn handle_worker_op(
                 run.manifest.buggify_sites.into_iter().collect()
             } else {
                 let s = require_session(session)?;
-                s.buggify_sites().into_iter().collect()
+                s.buggify_sites()?.into_iter().collect()
             };
             Ok(WorkerResp::BuggifySites(BuggifySitesResponse { sites }))
         }
         WorkerOp::SendInput(p) => {
             let s = require_session(session)?;
             s.send_input(&p.node, p.data)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1477,7 +1521,7 @@ fn handle_worker_op(
                 .collect();
             let s = require_session(session)?;
             s.send_hid(&p.node, events)?;
-            let st = s.status();
+            let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
@@ -1816,6 +1860,8 @@ fn handle_worker_op(
                 buggify_enabled: env_bool("REWIND_BUGGIFY")
                     .or(p.buggify)
                     .unwrap_or(false),
+                jitter_ns: None,
+                link_overrides: Vec::new(),
                 keyframes: kf_mode,
                 echo: p.echo,
                 wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
@@ -2043,11 +2089,11 @@ fn handle_worker_op(
                 .map(|u| u.saturating_mul(1_000))
                 .or_else(|| params.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
             let opts = ExploreSpecOptions {
+                mode: params.mode,
                 warm_ms: params.warm_ms,
                 branches: params.branches.max(1),
-                depth_ms: params.depth_ms,
-                branch_factor: params.branch_factor.max(1),
-                frontier: params.frontier.max(1),
+                time_budget: params.time_budget_ms.map(Duration::from_millis),
+                sample_ms: params.sample_ms,
                 seed: params.seed,
                 jobs,
                 epoch: params.epoch,
@@ -2064,6 +2110,11 @@ fn handle_worker_op(
                 run_all: params.all,
                 record_failure: params.record_failure,
                 wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
+                sites_from: params
+                    .sites_from
+                    .into_iter()
+                    .map(|p| resolve_path(p, defaults))
+                    .collect(),
             };
             let report = explore_cluster_spec(
                 &defaults.home,
@@ -2418,6 +2469,13 @@ impl ClusterService for ClusterGrpcService {
         req: Request<NodeRequest>,
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::DiskStats(req.into_inner())).await
+    }
+
+    async fn coverage(
+        &self,
+        req: Request<OptionalNodeRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::Coverage(req.into_inner())).await
     }
 
     async fn set_disk_faults(

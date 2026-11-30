@@ -141,6 +141,7 @@ impl SpecExt for Spec {
             disk_image_hash: None,
             disk_dir: None,
             nested_kvm: false,
+            coverage: false,
         })
     }
 }

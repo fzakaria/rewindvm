@@ -56,7 +56,9 @@ set -euo pipefail
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends python3 ca-certificates iproute2 procps erofs-utils >/dev/null
 mkdir -p /rootfs
+# /lib64 holds the x86-64 ELF interpreter (ld-linux-x86-64.so.2); arm64 has none.
 cp -a /bin /etc /lib /sbin /usr /rootfs/
+if [ -e /lib64 ]; then cp -a /lib64 /rootfs/; fi
 mkdir -p /rootfs/dev /rootfs/proc /rootfs/sys /rootfs/tmp \
          /rootfs/var/lib/fdb /rootfs/var/log/fdb /rootfs/build /rootfs/root /rootfs/run
 cp "/fdb/fdbserver.${FDB_ARCH}" /rootfs/usr/local/bin/fdbserver

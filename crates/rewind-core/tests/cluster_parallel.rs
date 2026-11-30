@@ -558,7 +558,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
     // Restore `after-part` -> partition MUST still be active!
     session.restore(&snap_b).expect("restore snap_b");
     assert!(
-        !session.status().active_partitions.is_empty(),
+        !session.status().unwrap().active_partitions.is_empty(),
         "restoring snapshot taken immediately after partition must keep partition active"
     );
     session
@@ -581,7 +581,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
 
     // Restore `before-part` -> partition must be gone -> P2 succeeds!
     session.restore(&snap_a).expect("restore snap_a");
-    assert!(session.status().active_partitions.is_empty());
+    assert!(session.status().unwrap().active_partitions.is_empty());
     session
         .release_barrier("phase2", Some("cli"), 200, None, Vec::new())
         .expect("release phase2 ok");
@@ -1235,4 +1235,221 @@ fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkp
     // GC must succeed on the same home after the failed directory save (#1157).
     rewind_core::gc::collect(&tmp.home, rewind_core::gc::Act::DryRun)
         .expect("GC must not be blocked after failed save_snapshot to directory");
+}
+
+/// Finding #1417: opening a saved 2-node cluster with `DirtyLog::On`, taking
+/// a checkpoint, dirtying an originally non-zero restored page on node B, and
+/// calling `Cluster::rewind` must succeed cleanly on BOTH nodes with
+/// byte-identical RAM hashes.
+#[test]
+fn restored_two_node_cluster_rewinds_modified_nonzero_origin_pages_cleanly() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("restored-2node-rewind");
+    let spec = ClusterSpecFile {
+        name: "restored-2node-rewind".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![
+            node_spec("a", "10.0.0.1", "service", "sleep 2; echo a", 0, 0),
+            node_spec(
+                "b",
+                "10.0.0.2",
+                "service",
+                "sleep 1; head -c 16384 /dev/zero >/tmp/dirty; echo b",
+                0,
+                0,
+            ),
+        ],
+    };
+    let opts = ClusterRunOptions {
+        seed: 71,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let prepared = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        "",
+        &opts,
+    )
+    .expect("prepare");
+    let mut cfg = prepared.cluster_config.clone();
+    cfg.parallel = true;
+
+    let mut pages = InMemPages::default();
+    let kf0 = {
+        let mut c = Cluster::boot(cfg.clone(), DirtyLog::On).expect("boot");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let _ = c.run(&mut obs, Some(200_000_000), None).expect("warm 200ms");
+        c.keyframe(&mut pages, None, &[None, None]).expect("kf0")
+    };
+
+    // Reopen fresh from the saved keyframe with DirtyLog::On.
+    let mut restored = Cluster::restore(
+        cfg,
+        &[kf0],
+        &pages,
+        &[Vec::new(), Vec::new()],
+        DirtyLog::On,
+    )
+    .expect("restore 2-node cluster");
+    let cp = restored.checkpoint().expect("checkpoint restored cluster");
+    let expected_hashes = restored.ram_hashes().expect("hashes at checkpoint");
+
+    // Advance past node B's 1s sleep so guest execution dirties originally
+    // non-zero restored pages (stack, kernel heap, page cache) on node B.
+    let mut obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = restored
+        .run(&mut obs, Some(1_500_000_000), None)
+        .expect("advance after checkpoint");
+    let mutated_hashes = restored.ram_hashes().expect("hashes after run");
+    assert_ne!(
+        mutated_hashes[1], expected_hashes[1],
+        "node B guest execution must have mutated restored pages"
+    );
+
+    let stats = restored
+        .rewind(cp)
+        .expect("rewind on restored 2-node cluster must succeed without external page store");
+    assert!(
+        stats.pages_rewritten > 0,
+        "rewind must rewrite dirtied restored pages"
+    );
+    assert_eq!(
+        restored.ram_hashes().expect("hashes after rewind"),
+        expected_hashes,
+        "both nodes must return to byte-identical RAM after rewind"
+    );
+}
+
+/// Finding #1421: branching a live session to enable a nemesis + custom seed
+/// and jitter absent from the base spec, saving a snapshot, and reopening it
+/// fresh must preserve the active branch's effective `NetSwitchConfig`.
+#[test]
+fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("branched-snap-switch-cfg");
+    let spec = ClusterSpecFile {
+        name: "branched-snap-switch-cfg".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
+    };
+    let opts = ClusterRunOptions {
+        seed: 23,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let snap_path = tmp.dir.join("branched.rwcsnap");
+    let nem = rewind_vmm::net::NemesisConfig {
+        tick_ns: 20_000_000,
+        partition_prob_ppm: 150_000,
+        heal_prob_ppm: 250_000,
+        crash_prob_ppm: 50_000,
+        restart_prob_ppm: 300_000,
+        max_crashed: 1,
+        eligible_nodes: vec![0],
+        clog_prob_ppm: 0,
+        pause_prob_ppm: 0,
+    };
+    let expected_cfg = {
+        let mut session = ClusterSession::start(
+            tmp.home.clone(),
+            &guest,
+            &spec,
+            PathBuf::from(".").as_path(),
+            &opts,
+        )
+        .expect("start session");
+        let _ = session
+            .advance(Some(120_000_000), None, None)
+            .expect("warm 120ms");
+        let (cp, _, _) = session.checkpoint(Some("root".into())).expect("cp");
+        let branch = rewind_vmm::cluster::BranchConfig {
+            seed: 0x9999_8888,
+            schedule: 42,
+            fault_window: 50_000_000..4_000_000_000,
+            jitter_ns: Some(375_000),
+            nemesis: Some(nem.clone()),
+            buggify_enabled: true,
+            ..rewind_vmm::cluster::BranchConfig::default()
+        };
+        let _ = session
+            .rewind(&cp, Some(&branch))
+            .expect("rewind with branch");
+        let cfg = session.switch_config().clone();
+        assert_eq!(cfg.jitter_ns, 375_000);
+        assert_eq!(cfg.nemesis, Some(nem));
+        assert!(cfg.buggify_enabled);
+        let _ = session
+            .save_snapshot(Some("branched".into()), &snap_path)
+            .expect("save branched snapshot");
+        cfg
+    };
+
+    let reopened = ClusterSession::start_from_snapshot(
+        tmp.home.clone(),
+        &snap_path,
+        None,
+        Keyframes::Take,
+        false,
+    )
+    .expect("reopen branched snapshot");
+    assert_eq!(
+        reopened.switch_config(),
+        &expected_cfg,
+        "reopened session must preserve active branch switch_config"
+    );
 }

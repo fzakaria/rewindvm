@@ -1,14 +1,14 @@
 diff --git a/arch/x86/kernel/cpu/rewind.c b/arch/x86/kernel/cpu/rewind.c
 --- a/arch/x86/kernel/cpu/rewind.c
 +++ b/arch/x86/kernel/cpu/rewind.c
-@@ -44,6 +44,7 @@
- #include <linux/fcntl.h>
- #include <linux/file.h>
+@@ -46,6 +46,7 @@
  #include <linux/fs.h>
  #include <linux/fs_struct.h>
  #include <linux/init.h>
 +#include <linux/input.h>
  #include <linux/kfifo.h>
+ #include <linux/kstrtox.h>
+ #include <linux/miscdevice.h>
 @@ -52,6 +53,8 @@
  #include <linux/mutex.h>
  #include <linux/namei.h>

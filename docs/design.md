@@ -1681,6 +1681,143 @@ Three earlier designs did not work, and why is worth keeping.
   nearly every step turns out to be needed. The window's last step already
   gives two runs that differ by one perturbation, at no cost.
 
+### Coverage
+
+A cluster search needs to know when a run did something no run did before,
+and the SDK's lines cannot tell it cheaply: every line is an exit, and an
+exit is a step, so counting a hot path's hits would add steps and move every
+perturbation after them. Hashing the machine's memory, the first signal
+`rewind cluster explore` tried, told too much: two runs that differ in a
+clock, a counter or an allocator's address hash differently, so nearly every
+state was new and deduplicating by it pruned nothing.
+
+So every cluster node has a coverage region: 4 MiB at the top of its RAM,
+below the framebuffer when there is one, which the monitor keeps out of the
+kernel's memory map (an e820 reserved range on x86-64, a gap in the device
+tree's `/memory` on arm64) and names in the shared page. The guest kernel
+makes it `/dev/rewind-cov`, which every process maps shared. Its first
+64 KiB hold a header, a table of instrumented modules, a table of 1024 named
+sites and a heap of their names; the rest is counter space for the modules'
+edges (`crates/rewind-vmm/src/coverage.rs`). A store into it is a store: no
+exit, no step. Pages no guest writes stay zero and cost a checkpoint
+nothing, and the monitor reads only the counter space modules claimed. The region is RAM like the rest,
+so a keyframe, a checkpoint, a rewind and a fork carry it with no code of
+their own, and two runs of one input leave the same bytes in it; the monitor
+reads it in place, between steps, without asking the guest.
+
+- **Probes.** `probe(name)` adds one to the 64-bit hit count in the site's
+  table entry, which the site claims by a compare-and-swap of its name's
+  FNV-1a hash the first time. The count is the probe's alone: no two probes,
+  and no probe and edge, share a counter. 100,000 probes in a loop take
+  exactly the steps one probe does. The one exit probing costs a process is
+  the file event of opening `/dev/rewind-cov`, once.
+- **BUGGIFY.** The monitor writes BUGGIFY's switch, seed and chances into the
+  header at boot, at every branch and when a fault turns it on or off. A
+  call draws the site's activation from the seed and the name's hash the
+  first time, and each fire from the seed, the hash and the call's number,
+  in the guest. Before, each call was an HTTP request to the switch's
+  control endpoint, dozens of exits. The monitor can also force a drawn
+  site on or off by writing its entry, which a search uses as a mutation.
+- **Edges.** A program built with clang's or rustc's inline 8-bit sanitizer
+  counters counts every edge in the region: at start-up `sdk/c/rewind-cov.c`
+  (or the Rust SDK's `sancov` feature) claims the binary's counter section a
+  module entry, under a key of the program's path, the section's length and
+  which of the process's sections it is, takes a run of the counter space
+  as long as the section, and maps that run over the section's pages,
+  shared and fixed, so the compiler's increments land in it. Every edge has
+  a counter of its own, at its index in the section and its pc-table, and
+  another process of the same program counts into the same run. The section
+  must not share its pages with other data, which `sdk/c/rewind-cov.ld`
+  arranges; without it the shim maps only whole pages and the header says
+  how many counters it could not, as it does for a module the counter space
+  has no room for.
+
+A crash takes a node's RAM and its region with it, so the cluster keeps the
+coverage the node's earlier boots counted, adds it to the next boot's, and
+checkpoints and keyframes carry it.
+
+`rewind cluster explore` buckets each node's probe hit counts and edge
+counters as AFL does (1, 2, 3, 4 to 7, 8 to 15, 16 to 31, 32 to 127, 128 or
+more) into (node, point, bucket) features, a point being a probe or an edge,
+and keeps one virgin map of the features every run of every worker has set.
+Each worker process boots the cluster once, takes an in-memory checkpoint at
+the warm root, and keeps an LRU cache of up to 32 in-memory checkpoints at
+recent fork moments. To run a lineage, it rewinds either to a cached fork
+checkpoint or to the root, then for each remaining step runs to its virtual
+time and branches there in place, with a new seed and schedule, BUGGIFY sites
+reset to `STATE_UNDRAWN` so the child draws fresh active/inactive states under
+its own seed, optional forced BUGGIFY sites, and the nemesis on or off. A
+lineage is a run's whole reproduction. Probes log the slice horizon at which
+they cross each count bucket into the region's event log, so forking at a
+probe's logged time runs past the slice that fired it and probe-only workloads
+need no mid-run sampling pauses; binaries with sanitizer edge counters sample
+periodically to time edge hits.
+
+The flat mode branches the root with a new seed each run. The guided mode
+starts the same way, keeps every run that sets a new feature (or reaches a
+rare point meaningfully earlier) as a corpus entry, and dispatches per-worker
+fork bursts (6 children at the same parent and fork time, preempted if a
+cluster-wide brand-new point appears) so children 2 through 6 rewind directly
+to the worker's cached fork checkpoint instead of replaying from the root.
+When both probes and sanitizer edges exist, probes and edges are sampled from
+separate pools (75% probes, 25% edges) so thousands of edges never drown out
+probes. Within a pool, features are weighted by the inverse of their organic
+discovery rate (excluding runs that inherited the point from their parent
+before the fork), remaining virtual runway, relative full-run cost, and
+inverse-square picks collapsed across symmetric nodes and buckets of the same
+point. Half of forks preserve up to two of the parent's active BUGGIFY sites
+so multi-step fault chains can keep progressing while the other half redraw
+cleanly; a fork never turns the nemesis off mid-partition. During coverage
+plateaus with no brand-new points, guided mixes in fresh root runs to discover
+new rare basins and snaps back to pure frontier climbing as soon as a new
+point appears. A run that fails stops the search, and its lineage is in the
+report. The report also has coverage over time and, for each entry, the probes
+and edges it was the first to reach. The C and Rust SDKs also keep every
+site's kind and name in the binary's `rewind_sites` section, and `--sites-from
+BINARY` reads it, so the report names the probes a program has that no run
+reached.
+
+The multiverse mode this replaced expanded the root level by level at fixed
+virtual-time depths and kept the states whose memory and step hashed
+differently. Materializing a frontier node also took an in-memory
+checkpoint per level that nothing freed, so a long search's memory grew with
+every node it materialized.
+
+`examples/cluster/probe_maze.py` is a bug behind a chain of races: two
+replicas answer each of a client's 40 rounds after delays their kernels'
+RNG draws, and the client fails if the second answers first N rounds
+running. At depth 16 (6 workers, 120 s budget, `tools/explore_bench.py`):
+
+| Seed | Guided                            | Flat                     |
+| ---- | --------------------------------- | ------------------------ |
+| 1    | 104.1 s, 60 runs (depth 5, 17/17) | none in 120 s (79 runs)  |
+| 2    | 97.7 s, 69 runs (depth 4, 17/17)  | none in 120 s (81 runs)  |
+| 3    | 84.5 s, 60 runs (depth 4, 17/17)  | none in 120 s (85 runs)  |
+| 4    | 116.0 s, 72 runs (depth 4, 17/17) | none in 120 s (96 runs)  |
+
+`examples/cluster/quorum` is a 3-replica Raft key-value store with log
+compaction, snapshot installation, lease reads, and a linearizability-checking
+client. Its `--bug delta-snapshot` bug requires a multi-step chain: a follower
+falls behind the leader's compacted log, installs an incremental snapshot that
+drops a cold key written at startup, wins a later election, and serves a
+stale read of the cold key. `tools/explore_bench.py` ran 5 seeds at 240 s with
+6 workers (`--nemesis --buggify`, `--build plain`):
+
+| Seed | Guided                                        | Flat                                  |
+| ---- | --------------------------------------------- | ------------------------------------- |
+| 1    | 109.6 s, 132 runs (depth 3, 1.13 runs/s)      | none in 240 s (200 runs, 0.81 runs/s) |
+| 2    | 14.0 s, 14 runs (depth 1, 0.69 runs/s)        | none in 240 s (200 runs, 0.81 runs/s) |
+| 3    | 119.4 s, 135 runs (depth 2, 1.08 runs/s)      | 141.7 s, 119 runs (0.80 runs/s)       |
+| 4    | 102.5 s, 110 runs (depth 1, 1.03 runs/s)      | 140.2 s, 126 runs (0.86 runs/s)       |
+| 5    | 236.9 s, 309 runs (depth 2, 1.28 runs/s)      | none in 240 s (248 runs, 1.01 runs/s) |
+
+Guided found `delta-snapshot` on all 5 seeds (median 109.6 s, every failure
+found by forking at depths 1–3) against flat's 2 of 5 (median >240 s), and
+ran 20–40% faster in runs per second because burst forks rewind straight to
+cached in-memory checkpoints. On `quorum --bug lease --build sancov` (29k+
+sanitizer edge features alongside probes), guided likewise found the bug on
+all 4 of 4 seeds (14–168 s) without edge features drowning out probes.
+
 ## Where the time went
 
 `rewind time` and the app's Time tab read where a run's time went from its

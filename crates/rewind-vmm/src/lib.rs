@@ -19,6 +19,7 @@ pub mod boot;
 pub mod checkpoint;
 pub mod cluster;
 pub mod control;
+pub mod coverage;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -88,10 +89,30 @@ pub fn process_alive(pid: u32) -> bool {
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 }
+
+/// Number of guest RAM pages for a machine configured with `mem_bytes` of RAM,
+/// matching [`Machine::create`] and [`Machine::restore`].
+pub fn ram_pages_for_mem_bytes(mem_bytes: u64) -> Result<usize> {
+    if !((64 << 20)..=MEM_MAX).contains(&mem_bytes) {
+        bail!(
+            "VM memory must be between 64 MiB and {} MiB",
+            MEM_MAX >> 20
+        );
+    }
+    let span = ram_span(mem_bytes);
+    #[cfg(target_arch = "aarch64")]
+    let ram_len = usize::try_from(span)
+        .ok()
+        .and_then(|n| n.checked_next_multiple_of(layout::HOST_PAGE_SIZE))
+        .context("guest RAM size overflow")?;
+    #[cfg(not(target_arch = "aarch64"))]
+    let ram_len = usize::try_from(span).context("guest RAM size overflow")?;
+    Ok(ram_len / PAGE_SIZE)
+}
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use layout::*;
 #[cfg(target_arch = "aarch64")]
-use layout::{PAGE_SIZE, RAM_BASE};
+use layout::{MEM_MAX, PAGE_SIZE, RAM_BASE, ram_span};
 use memory::Mapping;
 use pv::{Clock, GuestExit, Schedule};
 pub use rewind_trace::machine::{
@@ -263,6 +284,57 @@ pub(crate) fn framebuffer_layout(
     Ok((info, fb_offset, alloc_size))
 }
 
+/// What the monitor keeps at the top of guest RAM, out of the kernel's
+/// memory map: the framebuffer highest, then the coverage region below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TopOfRam {
+    /// Where the RAM the kernel may use ends, as an offset into RAM: below
+    /// everything reserved.
+    pub usable_end: u64,
+    /// The framebuffer, its offset into RAM and the bytes reserved for it.
+    pub fb: Option<(FramebufferInfo, u64, u64)>,
+    /// The coverage region and its offset into RAM.
+    pub coverage: Option<(coverage::CoverageInfo, u64)>,
+}
+
+/// Lays out [`TopOfRam`] for RAM at `ram_base` whose top the kernel could
+/// use ends `top` bytes in: the low RAM below the MMIO hole on x86-64, all
+/// of it on arm64.
+pub(crate) fn top_of_ram(
+    ram_base: u64,
+    top: u64,
+    fb: Option<FramebufferConfig>,
+    coverage: bool,
+) -> Result<TopOfRam> {
+    let fb = fb.map(|fb| framebuffer_layout(ram_base, top, fb)).transpose()?;
+    let below_fb = fb.map_or(top, |(_, off, _)| off);
+    let coverage = if coverage {
+        // 64 KiB aligned, which suits 4, 16 and 64 KiB pages alike.
+        let off = below_fb
+            .checked_sub(coverage::REGION_SIZE)
+            .map(|off| off & !((64 << 10) - 1))
+            .filter(|&off| off >= 32 << 20)
+            .with_context(|| {
+                format!(
+                    "guest RAM ({} MiB) is too small to reserve the coverage region",
+                    top >> 20
+                )
+            })?;
+        let info = coverage::CoverageInfo {
+            addr: ram_base + off,
+            size: coverage::REGION_SIZE as u32,
+        };
+        Some((info, off))
+    } else {
+        None
+    };
+    Ok(TopOfRam {
+        usable_end: coverage.map_or(below_fb, |(_, off)| off),
+        fb,
+        coverage,
+    })
+}
+
 /// Everything that determines a run. Two machines built from equal configs
 /// run identically.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -311,6 +383,11 @@ pub struct Config {
     /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
     #[serde(default)]
     pub nested_kvm: bool,
+    /// Reserve the coverage region (`/dev/rewind-cov`, see [`coverage`]) at
+    /// the top of RAM. Left out of a config made before it existed, so such
+    /// a run keeps the memory map it was recorded with.
+    #[serde(default)]
+    pub coverage: bool,
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -536,6 +613,8 @@ pub(crate) struct Devices {
     pub net_config: Option<NetDeviceConfig>,
     /// Paravirtual framebuffer geometry + guest physical address, if attached.
     pub fb_region: Option<FramebufferInfo>,
+    /// The coverage region, if the machine reserves one.
+    pub cov_region: Option<coverage::CoverageInfo>,
     /// Optional crash-consistent paravirtual block device (`/dev/rwd0`).
     pub disk: Option<std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>>,
     /// Guest physical address of `rewind_net_rx` (published at setup).
@@ -555,10 +634,13 @@ pub(crate) struct Devices {
     pub cluster_mode: bool,
     /// An RX frame was placed in guest RAM whose MSI was not yet accepted.
     pub net_rx_pending: bool,
+    /// Whether dirty-page logging is enabled on this machine; when false,
+    /// `monitor_dirty_pages` stays empty instead of retaining repeated writes.
+    pub dirty_log_enabled: bool,
     /// Pages written directly by the monitor (outside guest execution, such
     /// as `net_rx_ring` slots) since the last keyframe, so delta keyframes
     /// capture them even though KVM's dirty log only tracks guest writes.
-    pub monitor_dirty_pages: Vec<usize>,
+    pub monitor_dirty_pages: std::collections::BTreeSet<usize>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -743,13 +825,12 @@ impl Machine {
         vcpu.set_cpuid2(&cpuid)?;
         cpu::setup_capability_msrs(&kvm, &vcpu, cpuid.as_slice())?;
         let immediate_exit = std::ptr::addr_of_mut!(vcpu.get_kvm_run().immediate_exit);
-        let fb_region = config
-            .fb
-            .map(|fb| {
-                let low = (ram.len() as u64).min(RAM_MAX);
-                framebuffer_layout(RAM_BASE, low, fb).map(|(info, _, _)| info)
-            })
-            .transpose()?;
+        let top = top_of_ram(
+            RAM_BASE,
+            (ram.len() as u64).min(RAM_MAX),
+            config.fb,
+            config.coverage,
+        )?;
 
         Ok(Machine {
             kvm,
@@ -775,7 +856,8 @@ impl Machine {
                 event_pending: false,
                 event_buffer: Vec::new(),
                 net_config: config.net,
-                fb_region,
+                fb_region: top.fb.map(|(info, _, _)| info),
+                cov_region: top.coverage.map(|(info, _)| info),
                 disk: disk::VirtualDisk::from_config(
                     config.disk_mib,
                     config.disk_image.as_deref(),
@@ -789,7 +871,8 @@ impl Machine {
                 tx_pending: None,
                 cluster_mode: false,
                 net_rx_pending: false,
-                monitor_dirty_pages: Vec::new(),
+                dirty_log_enabled: dirty_log == DirtyLog::On,
+                monitor_dirty_pages: std::collections::BTreeSet::new(),
             },
             pmem,
             extras,
@@ -834,33 +917,38 @@ impl Machine {
     /// page tables) into guest RAM and returns the kernel's entry point.
     fn write_boot_ram(&mut self) -> Result<u64> {
         let kernel = memory::read_file_cached(&self.config.kernel)?;
-        let spec = boot::BootSpec {
-            kernel: &kernel,
-            initrd: &self.config.initrd,
-            cmdline: &self.config.cmdline,
-            seed: self.config.seed,
-            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
-            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
-            fb: self.config.fb,
-        };
+        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref());
         let entry = boot::load_into(&mut self.dev.ram, &spec)?;
         boot::write_tables_into(&mut self.dev.ram)?;
         Ok(entry)
+    }
+
+    /// What boot loads for a machine of `config` with these memory slots,
+    /// `kernel` its kernel's bytes. It takes the machine's fields rather
+    /// than the machine, so boot can write into the machine's RAM.
+    fn boot_spec<'a>(
+        config: &'a Config,
+        kernel: &'a [u8],
+        pmem: Option<&Mapping>,
+        extras: Option<&Mapping>,
+    ) -> boot::BootSpec<'a> {
+        boot::BootSpec {
+            kernel,
+            initrd: &config.initrd,
+            cmdline: &config.cmdline,
+            seed: config.seed,
+            pmem_len: pmem.map_or(0, |p| p.len() as u64),
+            extras_len: extras.map_or(0, |e| e.len() as u64),
+            fb: config.fb,
+            coverage: config.coverage,
+        }
     }
 
     /// Reconstructs a single `PAGE_SIZE` origin page as boot wrote it, without
     /// allocating a full-RAM scratch copy.
     pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
         let kernel = memory::read_file_cached(&self.config.kernel)?;
-        let spec = boot::BootSpec {
-            kernel: &kernel,
-            initrd: &self.config.initrd,
-            cmdline: &self.config.cmdline,
-            seed: self.config.seed,
-            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
-            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
-            fb: self.config.fb,
-        };
+        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref());
         let mut target = memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
         boot::load_into(&mut target, &spec)?;
         boot::write_tables_into(&mut target)?;
@@ -1079,7 +1167,7 @@ impl Machine {
             let last_page =
                 ((slot_addr as usize) + 4 + frame.len().saturating_sub(1)) / PAGE_SIZE;
             for p in first_page..=last_page {
-                self.dev.monitor_dirty_pages.push(p);
+                self.dev.monitor_dirty_pages.insert(p);
                 self.checkpoints.since.insert(p as u32);
             }
         }
@@ -1106,7 +1194,7 @@ impl Machine {
             && let Some(off) = shared.checked_sub(RAM_BASE)
         {
             let page = (off as usize) / PAGE_SIZE;
-            self.dev.monitor_dirty_pages.push(page);
+            self.dev.monitor_dirty_pages.insert(page);
             self.checkpoints.since.insert(page as u32);
         }
         let _ = self.inject(pv::PENDING_HID)?;
@@ -1803,11 +1891,11 @@ impl Devices {
             bail!("guest physical address {gpa:#x} is below RAM_BASE");
         };
         self.ram.write(off, buf)?;
-        if !buf.is_empty() {
+        if self.dirty_log_enabled && !buf.is_empty() {
             let first = (off as usize) / PAGE_SIZE;
             let last = ((off as usize).saturating_add(buf.len() - 1)) / PAGE_SIZE;
             for p in first..=last {
-                self.monitor_dirty_pages.push(p);
+                self.monitor_dirty_pages.insert(p);
             }
         }
         Ok(())
@@ -2048,6 +2136,9 @@ impl Devices {
                     self.ram_write(shared + pv::SHARED_BLK_SECTORS, &0u64.to_le_bytes())?;
                     self.ram_write(shared + pv::SHARED_BLK_ENABLED, &0u32.to_le_bytes())?;
                 }
+                let (cov_addr, cov_size) = self.cov_region.map_or((0, 0), |c| (c.addr, c.size));
+                self.ram_write(shared + pv::SHARED_COV_ADDR, &cov_addr.to_le_bytes())?;
+                self.ram_write(shared + pv::SHARED_COV_SIZE, &cov_size.to_le_bytes())?;
                 self.shared = Some(shared);
                 self.io = Some(rewind_trace::io_records::Encoder::new());
                 self.switches = Some(rewind_trace::switches::Encoder::new());
@@ -2417,6 +2508,7 @@ mod tests {
             event_buffer: Vec::new(),
             net_config: None,
             fb_region: None,
+            cov_region: None,
             disk: None,
             net_rx_ring: None,
             net_rx_slots: 0,
@@ -2424,7 +2516,8 @@ mod tests {
             tx_pending: None,
             cluster_mode: false,
             net_rx_pending: false,
-            monitor_dirty_pages: Vec::new(),
+            dirty_log_enabled: false,
+            monitor_dirty_pages: std::collections::BTreeSet::new(),
         }
     }
 
@@ -2765,6 +2858,36 @@ mod tests {
         assert!(err.to_string().contains("exceeds"), "{err}");
     }
 
+    /// The coverage region goes right below the framebuffer, or at the top
+    /// of RAM without one, and the kernel's RAM ends below it.
+    #[test]
+    fn the_coverage_region_goes_below_the_framebuffer() {
+        let base = 0x4000_0000;
+        let with_fb = top_of_ram(base, 256 << 20, Some(FramebufferConfig::default()), true).unwrap();
+        let fb_off = (256 - 4) << 20;
+        assert_eq!(with_fb.fb.map(|(_, off, _)| off), Some(fb_off));
+        let cov_off = fb_off - coverage::REGION_SIZE;
+        assert_eq!(
+            with_fb.coverage,
+            Some((
+                coverage::CoverageInfo {
+                    addr: base + cov_off,
+                    size: coverage::REGION_SIZE as u32
+                },
+                cov_off
+            ))
+        );
+        assert_eq!(with_fb.usable_end, cov_off);
+
+        let alone = top_of_ram(base, 256 << 20, None, true).unwrap();
+        assert_eq!(alone.usable_end, (256 << 20) - coverage::REGION_SIZE);
+        assert_eq!(alone.fb, None);
+
+        let neither = top_of_ram(base, 256 << 20, None, false).unwrap();
+        assert_eq!(neither.usable_end, 256 << 20);
+        assert_eq!(neither.coverage, None);
+    }
+
     #[test]
     fn a_kernel_without_records_is_not_drained() {
         // A guest kernel of the interface before records: whatever its
@@ -2832,6 +2955,34 @@ mod tests {
         dev.io_in(pv::PORT_CLOCK, &mut short).unwrap();
         assert_eq!(short, [0x88, 0x77]);
     }
+
+    /// Finding #1425: repeated monitor writes (such as per-slice coverage
+    /// clock updates) must NOT accumulate in `monitor_dirty_pages` when dirty
+    /// logging is off, and must deduplicate to a single page entry when on.
+    #[test]
+    fn monitor_dirty_pages_skips_when_off_and_dedups_when_on() {
+        let mut dev = devices(0);
+        assert!(!dev.dirty_log_enabled);
+        for slice in 0u64..2_000 {
+            dev.ram_write(RAM_BASE, &slice.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            dev.monitor_dirty_pages.len(),
+            0,
+            "DirtyLog::Off must not accumulate monitor_dirty_pages"
+        );
+
+        dev.dirty_log_enabled = true;
+        for slice in 0u64..2_000 {
+            dev.ram_write(RAM_BASE, &slice.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            dev.monitor_dirty_pages.len(),
+            1,
+            "DirtyLog::On must deduplicate repeated writes to the same header page"
+        );
+        assert!(dev.monitor_dirty_pages.contains(&0));
+    }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -2869,6 +3020,7 @@ mod machine_tests {
             disk_image_hash: None,
             disk_dir: None,
             nested_kvm: false,
+            coverage: false,
         }
     }
 
@@ -2930,5 +3082,82 @@ mod machine_tests {
             m.apply_state(&cpu, &irqchips, &devices)
                 .unwrap_or_else(|e| panic!("{model:?}: {e:#}"));
         }
+    }
+
+    /// Finding #1425: repeated `set_coverage_now` calls stay empty under
+    /// `DirtyLog::Off` and deduplicate to a single page under `DirtyLog::On`.
+    #[test]
+    fn set_coverage_now_keeps_monitor_dirty_pages_bounded() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let mut cfg = config(cpu::default_model(&kvm).unwrap());
+        cfg.coverage = true;
+
+        let mut off = Machine::create(&cfg, DirtyLog::Off).unwrap();
+        for i in 0u64..1_500 {
+            off.set_coverage_now(i * 1_000).unwrap();
+        }
+        assert_eq!(off.dev.monitor_dirty_pages.len(), 0);
+
+        let mut on = Machine::create(&cfg, DirtyLog::On).unwrap();
+        for i in 0u64..1_500 {
+            on.set_coverage_now(i * 1_000).unwrap();
+        }
+        assert_eq!(on.dev.monitor_dirty_pages.len(), 1);
+    }
+
+    /// Finding #1417: if `Pages::get` fails while staging `Source::Origin`
+    /// pages in `Machine::rewind`, live guest RAM and the checkpoint anchor
+    /// must remain completely untouched.
+    #[test]
+    fn rewind_with_failing_origin_pages_leaves_ram_and_anchor_untouched() {
+        struct FailingPages;
+        impl snapshot::Pages for FailingPages {
+            fn put_all(&mut self, _pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                anyhow::bail!("injected put_all failure")
+            }
+            fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+                anyhow::bail!("injected origin page read failure")
+            }
+        }
+
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let cfg = config(cpu::default_model(&kvm).unwrap());
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+
+        let page_idx = 16usize;
+        let page_gpa = RAM_BASE + (page_idx * PAGE_SIZE) as u64;
+        // Anchor machine to a Restored origin whose page 16 is non-zero and
+        // NOT in `origin_pages` cache, then take cp1.
+        m.dev.ram_write(page_gpa, &[0x11; PAGE_SIZE]).unwrap();
+        let _ = m.dirty_pages().unwrap();
+        m.origin = Origin::Restored(vec![(page_idx as u32, [0x42; 32])]);
+        m.checkpoints.since.clear();
+        let cp1 = m.checkpoint().unwrap();
+
+        // Dirty page 16 after cp1 and take cp2 so cp2 is now the anchor.
+        m.dev.ram_write(page_gpa, &[0xDD; PAGE_SIZE]).unwrap();
+        let cp2 = m.checkpoint().unwrap();
+        let hash_before = m.ram_hash();
+
+        // Rewinding to cp1 requires page 16 from `Source::Origin`, which fails.
+        assert!(
+            m.rewind(cp1, &FailingPages).is_err(),
+            "rewind must fail when Pages::get errors"
+        );
+        assert_eq!(
+            m.ram_hash(),
+            hash_before,
+            "failed rewind must not mutate a single byte of guest RAM"
+        );
+        assert!(
+            m.release_checkpoint(cp2).is_err(),
+            "cp2 must still be the active anchor after failed rewind to cp1"
+        );
     }
 }

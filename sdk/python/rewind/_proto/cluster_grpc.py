@@ -103,6 +103,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def Coverage(self, stream: 'grpclib.server.Stream[cluster_pb2.OptionalNodeRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def NetEvents(self, stream: 'grpclib.server.Stream[cluster_pb2.NetEventsRequest, cluster_pb2.JsonResponse]') -> None:
         pass
 
@@ -375,6 +379,12 @@ class ClusterServiceBase(abc.ABC):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 cluster_pb2.OptionalClusterRequest,
                 cluster_pb2.BuggifySitesResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/Coverage': grpclib.const.Handler(
+                self.Coverage,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.OptionalNodeRequest,
+                cluster_pb2.JsonResponse,
             ),
             '/rewind.cluster.v1.ClusterService/NetEvents': grpclib.const.Handler(
                 self.NetEvents,
@@ -723,6 +733,12 @@ class ClusterServiceStub:
             '/rewind.cluster.v1.ClusterService/BuggifySites',
             cluster_pb2.OptionalClusterRequest,
             cluster_pb2.BuggifySitesResponse,
+        )
+        self.Coverage = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/Coverage',
+            cluster_pb2.OptionalNodeRequest,
+            cluster_pb2.JsonResponse,
         )
         self.NetEvents = grpclib.client.UnaryUnaryMethod(
             channel,
