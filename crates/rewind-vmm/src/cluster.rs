@@ -185,6 +185,9 @@ pub struct QuiescentState {
 
 /// Receives per-node trace records and cluster-wide network/fault events.
 pub trait ClusterObserver {
+    /// Called right before delivering a node's slice trace records and serial
+    /// bytes at canonical cluster virtual timestamp `cluster_ns`.
+    fn node_slice_time(&mut self, _node: usize, _cluster_ns: u64) {}
     fn node_record(&mut self, _node: usize, _step: u64, _record: &[u8]) {}
     fn node_serial(&mut self, _node: usize, _step: u64, _byte: u8) {}
     fn net_event(&mut self, _event: &NetEvent) {}
@@ -6051,7 +6054,7 @@ impl Cluster {
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
         if let Some(b) = branch
-            && let Err(err) = self.branch_switch(b)
+            && let Err(err) = self.branch_switch(b, None)
         {
             self.poisoned = Some(format!(
                 "mid-commit branch_switch failure during rewind: {err:#}"
@@ -6068,6 +6071,24 @@ impl Cluster {
     /// Running a lineage of branches this way from one checkpoint goes
     /// through the same states every time, and leaves no checkpoint behind.
     pub fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
+        self.branch_in_place_inner(branch, None)
+    }
+
+    /// Like [`Cluster::branch_in_place`], but delivers all committed immediate
+    /// and zero-delay branch fault events to `obs` (#1552).
+    pub fn branch_in_place_observed(
+        &mut self,
+        branch: &BranchConfig,
+        obs: &mut dyn ClusterObserver,
+    ) -> Result<()> {
+        self.branch_in_place_inner(branch, Some(obs))
+    }
+
+    fn branch_in_place_inner(
+        &mut self,
+        branch: &BranchConfig,
+        obs: Option<&mut dyn ClusterObserver>,
+    ) -> Result<()> {
         self.ensure_not_poisoned()?;
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             let at_step = node.meta.as_ref().map_or(0, |m| m.step);
@@ -6075,11 +6096,15 @@ impl Cluster {
             node.cfg.base_seed = nb.base_seed;
             node.set_branch(nb.schedule, nb.disk_faults)?;
         }
-        self.branch_switch(branch)
+        self.branch_switch(branch, obs)
     }
 
     /// The switch's part of a branch, at the cluster's time now.
-    fn branch_switch(&mut self, b: &BranchConfig) -> Result<()> {
+    fn branch_switch(
+        &mut self,
+        b: &BranchConfig,
+        obs: Option<&mut dyn ClusterObserver>,
+    ) -> Result<()> {
         let switch_seed = mix64(b.seed ^ b.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let effective_jitter = b.jitter_ns.or(
             if b.schedule != 0 && self.config.network.jitter_ns == 0 {
@@ -6162,6 +6187,9 @@ impl Cluster {
             }
             if applied_immediate {
                 self.cluster_step += 1;
+            }
+            if let Some(obs) = obs {
+                self.flush_net_events(&mut net_events, obs);
             }
         }
         Ok(())
@@ -8383,6 +8411,10 @@ impl Cluster {
                 let prev_steps = self.nodes[idx].total_steps();
                 let prev_local = self.nodes[idx].local_now();
                 let prev_idle = self.nodes[idx].meta.as_ref().is_some_and(|m| m.is_idle);
+                let slice_cns = self.nodes[idx]
+                    .cluster_ns
+                    .max(self.nodes[idx].local_to_cluster_ns(reply.meta.now));
+                obs.node_slice_time(idx, slice_cns);
 
                 for (step, mut rec) in reply.events.records {
                     if self.nodes[idx].reset_switches_next

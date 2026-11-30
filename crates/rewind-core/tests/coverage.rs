@@ -1269,3 +1269,173 @@ fn c_sancov_dso_module_key_matches_rust_and_separates_dlopen_plugins() {
         .collect();
     assert_eq!(actual, expected, "C and Rust DSO module keys diverged");
 }
+
+#[test]
+fn branch_in_place_observed_delivers_immediate_fault_to_trace_observer() {
+    use rewind_vmm::net::NetEvent;
+
+    struct NetRecorder(Vec<NetEvent>);
+    impl ClusterObserver for NetRecorder {
+        fn net_event(&mut self, ev: &NetEvent) {
+            self.0.push(ev.clone());
+        }
+    }
+
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let dir = TempDir::new("branch-observed");
+    let home = Home::at(dir.0.join("home")).expect("home");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    build_program(&root, &cc, &[]);
+
+    let mut cluster = boot(&home, &guest, cpu, &root, &["phases"]);
+    let warm = cluster
+        .run(&mut Noop, Some(50_000_000), None)
+        .expect("warm run");
+    assert_eq!(warm.stop, ClusterStop::Paused);
+    let cp = cluster.checkpoint().expect("checkpoint");
+
+    // Parent: continues unbranched from the checkpoint.
+    cluster.rewind(cp).expect("rewind parent");
+    let mut parent_obs = NetRecorder(Vec::new());
+    let parent_out = cluster.run(&mut parent_obs, None, None).expect("parent run");
+    assert_eq!(parent_out.stop, ClusterStop::Completed);
+
+    // Child: applies an immediate Pause and a zero-delay Resume at the fork.
+    cluster.rewind(cp).expect("rewind child");
+    let mut child_obs = NetRecorder(Vec::new());
+    let branch = BranchConfig {
+        seed: 2,
+        schedule: 2,
+        faults: vec![rewind_vmm::net::FaultKind::Pause { node: 0 }],
+        delayed_faults: vec![(0, rewind_vmm::net::FaultKind::Resume { node: 0 })],
+        ..BranchConfig::default()
+    };
+    cluster
+        .branch_in_place_observed(&branch, &mut child_obs)
+        .expect("observed branch");
+    let child_out = cluster.run(&mut child_obs, None, None).expect("child run");
+    assert_eq!(child_out.stop, ClusterStop::Completed);
+
+    assert!(
+        parent_obs
+            .0
+            .iter()
+            .all(|e| !matches!(e, NetEvent::NodePause { .. } | NetEvent::NodeResume { .. })),
+        "unbranched parent must not record pause/resume: {:?}",
+        parent_obs.0
+    );
+    assert!(
+        child_obs
+            .0
+            .iter()
+            .any(|e| matches!(e, NetEvent::NodePause { node: 0, .. })),
+        "immediate branch fault must reach the observer: {:?}",
+        child_obs.0
+    );
+    assert!(
+        child_obs
+            .0
+            .iter()
+            .any(|e| matches!(e, NetEvent::NodeResume { node: 0, .. })),
+        "zero-delay branch fault must reach the observer: {:?}",
+        child_obs.0
+    );
+}
+
+#[test]
+fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
+    use rewind_core::explore::{
+        LineageStep, MINIMIZED_REPRODUCER_VERSION, MinimizedReproducer,
+        replay_minimized_reproducer,
+    };
+
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let dir = TempDir::new("repro-replay");
+    let home = Home::at(dir.0.join("home")).expect("home");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    build_program(&root, &cc, &[]);
+
+    let cluster_spec = spec(&root, &["sibling-branch"]);
+    let spec_source = serde_json::to_string(&cluster_spec).expect("spec json");
+    let branch_template = BranchConfig {
+        seed: 1,
+        schedule: 1,
+        buggify_enabled: true,
+        jitter_ns: Some(250_000),
+        ..BranchConfig::default()
+    };
+
+    let repro = MinimizedReproducer {
+        format_version: MINIMIZED_REPRODUCER_VERSION,
+        name: cluster_spec.name.clone(),
+        spec: cluster_spec,
+        spec_dir: dir.0.display().to_string(),
+        spec_source,
+        warm_ms: 10,
+        root_ns: 10_000_000,
+        seed: 1,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        mem_mib_override: None,
+        cores_override: None,
+        max_virtual_ms_override: Some(5_000),
+        branch_template,
+        lineage: vec![LineageStep {
+            from_ns: 10_000_000,
+            seed: 42,
+            schedule: 42,
+            buggify: true,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        }],
+        stop: ClusterStop::Completed,
+        failure_reasons: vec!["node n1: assertion failed: branch-a-invariant".into()],
+        divergence: None,
+    };
+
+    let repro_path = dir.0.join("repro.json");
+    fs::write(
+        &repro_path,
+        serde_json::to_vec_pretty(&repro).expect("encode repro"),
+    )
+    .expect("write repro");
+
+    let loaded = MinimizedReproducer::load(&repro_path).expect("load repro");
+    let outcome = replay_minimized_reproducer(&home, &guest, &loaded, None)
+        .expect("replay minimized reproducer");
+    assert!(
+        !outcome.passed,
+        "replayed reproducer must reproduce the buggify failure: {outcome:?}"
+    );
+    assert!(
+        outcome
+            .failure_reasons
+            .iter()
+            .any(|r| r.contains("branch-a-invariant")),
+        "unexpected failure reasons: {:?}",
+        outcome.failure_reasons
+    );
+
+    // Effective overrides carried in the artifact (e.g. max_virtual_ms_override)
+    // must be honored on replay.
+    let mut capped = loaded;
+    capped.max_virtual_ms_override = Some(15);
+    let capped_outcome = replay_minimized_reproducer(&home, &guest, &capped, None)
+        .expect("replay capped reproducer");
+    assert_eq!(
+        capped_outcome.stop,
+        ClusterStop::MaxVirtualTime,
+        "max_virtual_ms_override from reproducer must take effect during replay"
+    );
+}

@@ -1219,8 +1219,14 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             }
         }
         if let Some(ref min) = report.minimized_failure {
+            let status_note = match (min.incomplete, min.error_trials > 0) {
+                (true, true) => format!(", incomplete, {} error trial(s)", min.error_trials),
+                (true, false) => ", incomplete (trial cap reached)".to_string(),
+                (false, true) => format!(", {} error trial(s)", min.error_trials),
+                (false, false) => String::new(),
+            };
             println!(
-                "  minimized: steps {} -> {}, mutations {} -> {} ({} trials, {}ms)",
+                "  minimized: steps {} -> {}, mutations {} -> {} ({} trials, {}ms{status_note})",
                 min.original_steps,
                 min.minimized_steps,
                 min.original_mutations,
@@ -1237,8 +1243,20 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                     (Some(k), None) => k.clone(),
                     _ => "none".into(),
                 };
+                let mut notes = Vec::new();
+                if !diff.boundary_reached {
+                    notes.push("fork boundary not reached".to_string());
+                }
+                if diff.trace_truncated {
+                    notes.push(format!("truncated: {}", diff.truncated_streams.join(",")));
+                }
+                let suffix = if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", notes.join("; "))
+                };
                 println!(
-                    "  divergence from {:.1}ms (earliest: {earliest}):",
+                    "  divergence from {:.1}ms (earliest: {earliest}){suffix}:",
                     diff.fork_at_ns as f64 / 1e6
                 );
                 if let Some(ref p) = diff.first_probe {
@@ -1260,7 +1278,8 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 }
                 if let Some(ref l) = diff.first_log {
                     println!(
-                        "    log ({} #{}): pass={} | fail={}",
+                        "    log @ {:.1}ms ({} #{}): pass={} | fail={}",
+                        l.at_ns as f64 / 1e6,
                         l.node,
                         l.line_index,
                         l.passing.as_deref().unwrap_or("<none>"),

@@ -3326,19 +3326,108 @@ const MAX_TRACED_LOG_LINES: usize = 1024;
 const MAX_TRACED_LINE_BYTES: usize = 512;
 
 /// Compact network or fault event captured after a shared fork checkpoint for
-/// passing-vs-failing divergence diffing.
+/// passing-vs-failing divergence diffing. `fingerprint` hashes the exact
+/// structured `NetEvent` fields so lossy display strings never hide a
+/// difference (#1567).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TracedNetEvent {
     pub ns: u64,
+    pub fingerprint: u64,
     pub summary: String,
     pub frame_hash: Option<u64>,
 }
 
-/// One console/serial log line captured after a shared fork checkpoint.
+/// One console/serial log line captured after a shared fork checkpoint, stamped
+/// with canonical cluster slice time (`at_ns`) and a full-line hash (`line_hash`)
+/// so lines truncated past 512 bytes still detect trailing differences (#1555,
+/// #1556, #1565).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TracedLogLine {
+    pub at_ns: u64,
     pub node: usize,
+    pub line_hash: u64,
+    pub truncated: bool,
     pub line: String,
+}
+
+/// Result drained from [`InMemoryJudgeObserver::take_trace`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CapturedTrace {
+    pub(crate) net_events: Vec<TracedNetEvent>,
+    pub(crate) console_lines: Vec<TracedLogLine>,
+    pub(crate) net_truncated: bool,
+    pub(crate) log_truncated: bool,
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+fn fnv_u64(mut h: u64, v: u64) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+#[derive(Clone)]
+struct PartialLineState {
+    buf: Vec<u8>,
+    hash: u64,
+    total_len: usize,
+    truncated: bool,
+}
+
+impl Default for PartialLineState {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            hash: FNV_OFFSET,
+            total_len: 0,
+            truncated: false,
+        }
+    }
+}
+
+impl PartialLineState {
+    fn push_byte(&mut self, b: u8) {
+        self.hash ^= u64::from(b);
+        self.hash = self.hash.wrapping_mul(FNV_PRIME);
+        self.total_len += 1;
+        if self.buf.len() < MAX_TRACED_LINE_BYTES {
+            self.buf.push(b);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn finish_line(&mut self, node: usize, at_ns: u64) -> TracedLogLine {
+        if self.buf.last() == Some(&b'\r') && !self.truncated {
+            self.buf.pop();
+        }
+        let line = String::from_utf8_lossy(&self.buf).into_owned();
+        let line_hash = fnv_u64(self.hash, self.total_len as u64);
+        let truncated = self.truncated;
+        self.buf.clear();
+        self.hash = FNV_OFFSET;
+        self.total_len = 0;
+        self.truncated = false;
+        TracedLogLine {
+            at_ns,
+            node,
+            line_hash,
+            truncated,
+            line,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -3346,7 +3435,9 @@ struct DivergenceTraceCapture {
     from_ns: u64,
     net_events: Vec<TracedNetEvent>,
     console_lines: Vec<TracedLogLine>,
-    partial_lines: Vec<Vec<u8>>,
+    partial_lines: Vec<PartialLineState>,
+    net_truncated: bool,
+    log_truncated: bool,
 }
 
 impl DivergenceTraceCapture {
@@ -3355,25 +3446,217 @@ impl DivergenceTraceCapture {
             from_ns,
             net_events: Vec::new(),
             console_lines: Vec::new(),
-            partial_lines: vec![Vec::new(); nodes],
+            partial_lines: vec![PartialLineState::default(); nodes],
+            net_truncated: false,
+            log_truncated: false,
         }
     }
 
-    fn flush_partial(&mut self) {
-        for (node, buf) in self.partial_lines.iter_mut().enumerate() {
-            if buf.is_empty() || self.console_lines.len() >= MAX_TRACED_LOG_LINES {
-                continue;
+    fn push_bytes(&mut self, node: usize, at_ns: u64, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.console_lines.len() >= MAX_TRACED_LOG_LINES {
+                self.log_truncated = true;
+                return;
             }
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            let line = String::from_utf8_lossy(buf).into_owned();
-            buf.clear();
-            if !line.is_empty() {
-                self.console_lines.push(TracedLogLine { node, line });
+            let Some(st) = self.partial_lines.get_mut(node) else {
+                return;
+            };
+            if byte == b'\n' {
+                let line = st.finish_line(node, at_ns);
+                self.console_lines.push(line);
+            } else {
+                st.push_byte(byte);
             }
         }
     }
+
+    fn flush_partial(&mut self, node_slice_ns: &[u64]) {
+        for (node, st) in self.partial_lines.iter_mut().enumerate() {
+            if st.total_len == 0 {
+                continue;
+            }
+            if self.console_lines.len() >= MAX_TRACED_LOG_LINES {
+                self.log_truncated = true;
+                continue;
+            }
+            let at_ns = node_slice_ns.get(node).copied().unwrap_or(self.from_ns);
+            let line = st.finish_line(node, at_ns);
+            if !line.line.is_empty() || line.truncated {
+                self.console_lines.push(line);
+            }
+        }
+    }
+}
+
+/// Computes a canonical 64-bit fingerprint over ALL exact fields of `event` so
+/// divergence diffing never misses differences hidden by rounded or abbreviated
+/// display strings (#1567).
+fn fingerprint_net_event(event: &NetEvent) -> u64 {
+    let mut h = FNV_OFFSET;
+    match event {
+        NetEvent::Tx {
+            ns,
+            src,
+            dst_mac,
+            len,
+            frame_hash,
+            summary,
+        } => {
+            h = fnv_u64(h, 1);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *src as u64);
+            h = fnv_bytes(h, dst_mac.as_bytes());
+            h = fnv_u64(h, *len as u64);
+            h = fnv_u64(h, *frame_hash);
+            h = fnv_bytes(h, summary.as_bytes());
+        }
+        NetEvent::Deliver {
+            ns,
+            src,
+            dst,
+            len,
+            latency_ns,
+        } => {
+            h = fnv_u64(h, 2);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *src as u64);
+            h = fnv_u64(h, *dst as u64);
+            h = fnv_u64(h, *len as u64);
+            h = fnv_u64(h, *latency_ns);
+        }
+        NetEvent::Drop {
+            ns,
+            src,
+            dst,
+            len,
+            reason,
+        } => {
+            h = fnv_u64(h, 3);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *src as u64);
+            h = fnv_u64(h, *dst as u64);
+            h = fnv_u64(h, *len as u64);
+            h = fnv_u64(h, *reason as u64);
+        }
+        NetEvent::Duplicate {
+            ns,
+            src,
+            dst,
+            len,
+            extra_delay_ns,
+        } => {
+            h = fnv_u64(h, 4);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *src as u64);
+            h = fnv_u64(h, *dst as u64);
+            h = fnv_u64(h, *len as u64);
+            h = fnv_u64(h, *extra_delay_ns);
+        }
+        NetEvent::Partition {
+            ns,
+            blocked_pairs,
+            asymmetric,
+        } => {
+            h = fnv_u64(h, 5);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *blocked_pairs as u64);
+            h = fnv_u64(h, u64::from(*asymmetric));
+        }
+        NetEvent::Heal { ns } => {
+            h = fnv_u64(h, 6);
+            h = fnv_u64(h, *ns);
+        }
+        NetEvent::NodeCrash { ns, node } => {
+            h = fnv_u64(h, 7);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+        }
+        NetEvent::NodeRestart {
+            ns,
+            node,
+            boot_count,
+        } => {
+            h = fnv_u64(h, 8);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+            h = fnv_u64(h, u64::from(*boot_count));
+        }
+        NetEvent::LinkUpdated {
+            ns,
+            from,
+            to,
+            latency_ns,
+            jitter_ns,
+            drop_ppm,
+            duplicate_ppm,
+        } => {
+            h = fnv_u64(h, 9);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *from as u64);
+            h = fnv_u64(h, *to as u64);
+            h = fnv_u64(h, *latency_ns);
+            h = fnv_u64(h, *jitter_ns);
+            h = fnv_u64(h, u64::from(*drop_ppm));
+            h = fnv_u64(h, u64::from(*duplicate_ppm));
+        }
+        NetEvent::Clog {
+            ns,
+            from,
+            to,
+            until_ns,
+            mode,
+        } => {
+            h = fnv_u64(h, 10);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, from.map_or(u64::MAX, |v| v as u64));
+            h = fnv_u64(h, to.map_or(u64::MAX, |v| v as u64));
+            h = fnv_u64(h, *until_ns);
+            h = fnv_u64(h, *mode as u64);
+        }
+        NetEvent::Unclog { ns, from, to } => {
+            h = fnv_u64(h, 11);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, from.map_or(u64::MAX, |v| v as u64));
+            h = fnv_u64(h, to.map_or(u64::MAX, |v| v as u64));
+        }
+        NetEvent::NodePause { ns, node } => {
+            h = fnv_u64(h, 12);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+        }
+        NetEvent::NodeResume { ns, node } => {
+            h = fnv_u64(h, 13);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+        }
+        NetEvent::ClockStep { ns, node, delta_ns } => {
+            h = fnv_u64(h, 14);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+            h = fnv_u64(h, *delta_ns);
+        }
+        NetEvent::ClockDrift {
+            ns,
+            node,
+            drift_ppm,
+        } => {
+            h = fnv_u64(h, 15);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+            h = fnv_u64(h, *drift_ppm as u64);
+        }
+        NetEvent::NemesisToggled { ns, enabled } => {
+            h = fnv_u64(h, 16);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, u64::from(*enabled));
+        }
+        NetEvent::BuggifyToggled { ns, enabled } => {
+            h = fnv_u64(h, 17);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, u64::from(*enabled));
+        }
+    }
+    h
 }
 
 fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
@@ -3395,10 +3678,7 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
             latency_ns,
             ..
         } => (
-            format!(
-                "deliver node{src}->node{dst} ({len}B, +{:.2}ms)",
-                *latency_ns as f64 / 1e6
-            ),
+            format!("deliver node{src}->node{dst} ({len}B, +{latency_ns}ns)"),
             None,
         ),
         NetEvent::Drop {
@@ -3418,10 +3698,7 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
             extra_delay_ns,
             ..
         } => (
-            format!(
-                "duplicate node{src}->node{dst} ({len}B, +{:.2}ms)",
-                *extra_delay_ns as f64 / 1e6
-            ),
+            format!("duplicate node{src}->node{dst} ({len}B, +{extra_delay_ns}ns)"),
             None,
         ),
         NetEvent::Partition {
@@ -3441,10 +3718,14 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
             from,
             to,
             latency_ns,
+            jitter_ns,
             drop_ppm,
+            duplicate_ppm,
             ..
         } => (
-            format!("link node{from}->node{to} (lat={latency_ns}ns, drop={drop_ppm}ppm)"),
+            format!(
+                "link node{from}->node{to} (lat={latency_ns}ns, jit={jitter_ns}ns, drop={drop_ppm}ppm, dup={duplicate_ppm}ppm)"
+            ),
             None,
         ),
         NetEvent::Clog {
@@ -3471,13 +3752,18 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
     }
 }
 
-/// Zero-I/O observer that tracks exit statuses and failed SDK assertions
-/// on the fly for fast in-memory exploration trials, plus optional post-fork
-/// network and console trace capture for divergence diffing.
+/// Zero-I/O observer that tracks exit statuses, failed SDK assertions, and
+/// node crash/restart lifecycle boundaries on the fly for fast in-memory
+/// exploration trials, plus optional post-fork network and console trace
+/// capture for divergence diffing.
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
+    /// Crash/restart lifecycle boundaries `(ns, node)` so cross-node pair
+    /// extraction invalidates dead node phases (#1560).
+    pub(crate) lifecycle_resets: Vec<(u64, usize)>,
+    node_slice_ns: Vec<u64>,
     trace: Option<DivergenceTraceCapture>,
 }
 
@@ -3486,40 +3772,69 @@ impl InMemoryJudgeObserver {
         Self {
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],
+            lifecycle_resets: Vec::new(),
+            node_slice_ns: vec![0; nodes],
             trace: None,
         }
     }
 
     pub(crate) fn enable_trace(&mut self, from_ns: u64) {
+        for t in &mut self.node_slice_ns {
+            *t = (*t).max(from_ns);
+        }
         self.trace = Some(DivergenceTraceCapture::new(self.statuses.len(), from_ns));
     }
 
-    pub(crate) fn take_trace(&mut self) -> Option<(Vec<TracedNetEvent>, Vec<TracedLogLine>)> {
+    pub(crate) fn take_trace(&mut self) -> Option<CapturedTrace> {
         let mut tr = self.trace.take()?;
-        tr.flush_partial();
-        Some((tr.net_events, tr.console_lines))
+        tr.flush_partial(&self.node_slice_ns);
+        Some(CapturedTrace {
+            net_events: tr.net_events,
+            console_lines: tr.console_lines,
+            net_truncated: tr.net_truncated,
+            log_truncated: tr.log_truncated,
+        })
     }
 }
 
 impl ClusterObserver for InMemoryJudgeObserver {
+    fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
+        if let Some(slot) = self.node_slice_ns.get_mut(node) {
+            *slot = (*slot).max(cluster_ns);
+        }
+    }
+
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
         let Ok(event) = Event::decode(step, record) else {
             return;
         };
-        if let EventKind::Mark { .. } = &event.kind {
-            if let Some(rewind_init::Mark::Exit { status }) = event.init_mark() {
-                self.statuses[node] = Some(status);
+        match &event.kind {
+            EventKind::Console { text } => {
+                if let Some(tr) = &mut self.trace {
+                    let at_ns = self
+                        .node_slice_ns
+                        .get(node)
+                        .copied()
+                        .unwrap_or(tr.from_ns);
+                    tr.push_bytes(node, at_ns, text.as_bytes());
+                }
             }
-            if let Some(mark) = event.sdk_mark()
-                && mark.is_failed_assertion()
-            {
-                self.failed_assertions[node].push(FailedAssertion {
-                    step: event.step,
-                    pid: event.pid,
-                    tid: event.tid,
-                    text: mark.words(),
-                });
+            EventKind::Mark { .. } => {
+                if let Some(rewind_init::Mark::Exit { status }) = event.init_mark() {
+                    self.statuses[node] = Some(status);
+                }
+                if let Some(mark) = event.sdk_mark()
+                    && mark.is_failed_assertion()
+                {
+                    self.failed_assertions[node].push(FailedAssertion {
+                        step: event.step,
+                        pid: event.pid,
+                        tid: event.tid,
+                        text: mark.words(),
+                    });
+                }
             }
+            _ => {}
         }
     }
 
@@ -3527,34 +3842,35 @@ impl ClusterObserver for InMemoryJudgeObserver {
         let Some(tr) = &mut self.trace else {
             return;
         };
-        if tr.console_lines.len() >= MAX_TRACED_LOG_LINES {
-            return;
-        }
-        let Some(buf) = tr.partial_lines.get_mut(node) else {
-            return;
-        };
-        if byte == b'\n' {
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            let line = String::from_utf8_lossy(buf).into_owned();
-            buf.clear();
-            tr.console_lines.push(TracedLogLine { node, line });
-        } else if buf.len() < MAX_TRACED_LINE_BYTES {
-            buf.push(byte);
-        }
+        let at_ns = self
+            .node_slice_ns
+            .get(node)
+            .copied()
+            .unwrap_or(tr.from_ns);
+        tr.push_bytes(node, at_ns, &[byte]);
     }
 
     fn net_event(&mut self, event: &NetEvent) {
+        match event {
+            NetEvent::NodeCrash { ns, node } | NetEvent::NodeRestart { ns, node, .. } => {
+                self.lifecycle_resets.push((*ns, *node));
+            }
+            _ => {}
+        }
         let Some(tr) = &mut self.trace else {
             return;
         };
-        if event.ns() < tr.from_ns || tr.net_events.len() >= MAX_TRACED_NET_EVENTS {
+        if event.ns() < tr.from_ns {
+            return;
+        }
+        if tr.net_events.len() >= MAX_TRACED_NET_EVENTS {
+            tr.net_truncated = true;
             return;
         }
         let (summary, frame_hash) = format_net_event_compact(event);
         tr.net_events.push(TracedNetEvent {
             ns: event.ns(),
+            fingerprint: fingerprint_net_event(event),
             summary,
             frame_hash,
         });

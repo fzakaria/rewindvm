@@ -427,9 +427,6 @@ impl NetSwitchCoverage {
         outcome: u8,
         topo_sig: u64,
     ) {
-        if self.entries.len() >= MAX_SWITCH_COVERAGE_ENTRIES {
-            return;
-        }
         let mut h = mix64(0x5257_4e45_5431_0001 ^ topo_sig);
         let packed_nodes = ((src as u64) << 16) ^ (dst as u64);
         let packed_meta = (u64::from(fk.proto) << 40)
@@ -500,30 +497,61 @@ fn tcp_flags_class(flags: u8) -> u8 {
 }
 
 /// Extracts a compact protocol key from an Ethernet frame for black-box switch
-/// coverage. Ignores ARP, ICMP, and malformed frames so background chatter does
-/// not pollute the switch feature set.
+/// coverage. Validates IP version, declared packet/transport lengths, IPv4
+/// fragmentation, and complete TCP/UDP headers so Ethernet padding, truncated
+/// packets, and non-initial fragments never produce false switch features.
 fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
     if frame.len() < 14 {
         return None;
     }
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    let (proto, l4) = match ethertype {
+    let (proto, l4, l4_end) = match ethertype {
         0x0800 if frame.len() >= 34 => {
+            if (frame[14] >> 4) != 4 {
+                return None;
+            }
             let ihl = usize::from(frame[14] & 0x0f) * 4;
             if ihl < 20 {
                 return None;
             }
-            (frame[23], 14 + ihl)
+            let total_len = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+            let l4_end = 14usize.checked_add(total_len)?;
+            if total_len < ihl || l4_end > frame.len() {
+                return None;
+            }
+            // Reject non-initial IPv4 fragments (fragment offset != 0), which
+            // do not carry an L4 TCP/UDP header at `14 + ihl`.
+            let frag = u16::from_be_bytes([frame[20], frame[21]]);
+            if (frag & 0x1fff) != 0 {
+                return None;
+            }
+            (frame[23], 14 + ihl, l4_end)
         }
-        0x86dd if frame.len() >= 54 => (frame[20], 54),
+        0x86dd if frame.len() >= 54 => {
+            if (frame[14] >> 4) != 6 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([frame[18], frame[19]]));
+            let l4_end = 54usize.checked_add(payload_len)?;
+            if l4_end > frame.len() {
+                return None;
+            }
+            (frame[20], 54, l4_end)
+        }
         _ => return None,
     };
     match proto {
-        6 if frame.len() >= l4 + 14 => {
+        6 => {
+            if l4.checked_add(20)? > l4_end {
+                return None;
+            }
             let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
             let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
             let data_off = usize::from(frame[l4 + 12] >> 4) * 4;
-            let payload_len = frame.len().saturating_sub(l4 + data_off.max(20));
+            if data_off < 20 || l4.checked_add(data_off)? > l4_end {
+                return None;
+            }
+            let payload_len = l4_end - (l4 + data_off);
             Some(FrameCoverageKey {
                 proto,
                 src_port: norm_port(sp),
@@ -532,10 +560,17 @@ fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
                 size_bucket: payload_size_bucket(payload_len),
             })
         }
-        17 if frame.len() >= l4 + 8 => {
+        17 => {
+            if l4.checked_add(8)? > l4_end {
+                return None;
+            }
             let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
             let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
-            let payload_len = frame.len().saturating_sub(l4 + 8);
+            let udp_len = usize::from(u16::from_be_bytes([frame[l4 + 4], frame[l4 + 5]]));
+            if udp_len < 8 || l4.checked_add(udp_len)? > l4_end {
+                return None;
+            }
+            let payload_len = udp_len - 8;
             Some(FrameCoverageKey {
                 proto,
                 src_port: norm_port(sp),
@@ -580,6 +615,9 @@ pub struct NetSwitch {
     host_rx: Vec<(u64, usize, Vec<u8>)>,
     /// Opt-in black-box switch coverage (enabled during guided exploration).
     coverage: Option<NetSwitchCoverage>,
+    /// Cached `(valid_until_ns, topo_sig)` invalidated whenever fault topology
+    /// mutates or an active clog expires, avoiding per-packet rescans (#1566).
+    cached_topo: Option<(u64, u64)>,
 }
 
 const PURPOSE_DROP: u64 = 1;
@@ -687,6 +725,7 @@ impl NetSwitch {
             last_control_released: 0,
             host_rx: Vec::new(),
             coverage: None,
+            cached_topo: None,
         }
     }
 
@@ -744,6 +783,7 @@ impl NetSwitch {
             last_control_released: 0,
             host_rx: Vec::new(),
             coverage: None,
+            cached_topo: None,
         }
     }
 
@@ -868,46 +908,65 @@ impl NetSwitch {
     }
 
     /// Canonical 64-bit hash of the active fault topology at `now_ns`
-    /// (`0` when no partition, crash, pause, or active clog is present).
-    fn topology_signature(&self, now_ns: u64) -> u64 {
-        let has_clog = self.clogged_links.values().any(|&u| u > now_ns)
-            || self.clogged_send.values().any(|&u| u > now_ns)
-            || self.clogged_recv.values().any(|&u| u > now_ns);
-        if self.blocked.is_empty()
+    /// (`0` when no partition, crash, pause, or active clog is present),
+    /// cached across unchanged packets until a fault mutates or a clog expires.
+    fn topology_signature(&mut self, now_ns: u64) -> u64 {
+        if let Some((valid_until, sig)) = self.cached_topo
+            && now_ns < valid_until
+        {
+            return sig;
+        }
+        let mut next_expiry = u64::MAX;
+        let mut has_clog = false;
+        for &u in self
+            .clogged_links
+            .values()
+            .chain(self.clogged_send.values())
+            .chain(self.clogged_recv.values())
+        {
+            if u > now_ns {
+                has_clog = true;
+                next_expiry = next_expiry.min(u);
+            }
+        }
+        let sig = if self.blocked.is_empty()
             && self.crashed.is_empty()
             && self.paused.is_empty()
             && !has_clog
         {
-            return 0;
-        }
-        let mut h = 0x5257_544f_504f_0001u64;
-        for &(a, b) in &self.blocked {
-            h = mix64(h ^ (((a as u64) << 16) | (b as u64)) ^ 0x1001);
-        }
-        for &n in &self.crashed {
-            h = mix64(h ^ (n as u64) ^ 0x2002);
-        }
-        for &n in &self.paused {
-            h = mix64(h ^ (n as u64) ^ 0x3003);
-        }
-        if has_clog {
-            for (&(a, b), &u) in &self.clogged_links {
-                if u > now_ns {
-                    h = mix64(h ^ (((a as u64) << 16) | (b as u64)) ^ 0x4004);
+            0
+        } else {
+            let mut h = 0x5257_544f_504f_0001u64;
+            for &(a, b) in &self.blocked {
+                h = mix64(h ^ (((a as u64) << 16) | (b as u64)) ^ 0x1001);
+            }
+            for &n in &self.crashed {
+                h = mix64(h ^ (n as u64) ^ 0x2002);
+            }
+            for &n in &self.paused {
+                h = mix64(h ^ (n as u64) ^ 0x3003);
+            }
+            if has_clog {
+                for (&(a, b), &u) in &self.clogged_links {
+                    if u > now_ns {
+                        h = mix64(h ^ (((a as u64) << 16) | (b as u64)) ^ 0x4004);
+                    }
+                }
+                for (&n, &u) in &self.clogged_send {
+                    if u > now_ns {
+                        h = mix64(h ^ (n as u64) ^ 0x5005);
+                    }
+                }
+                for (&n, &u) in &self.clogged_recv {
+                    if u > now_ns {
+                        h = mix64(h ^ (n as u64) ^ 0x6006);
+                    }
                 }
             }
-            for (&n, &u) in &self.clogged_send {
-                if u > now_ns {
-                    h = mix64(h ^ (n as u64) ^ 0x5005);
-                }
-            }
-            for (&n, &u) in &self.clogged_recv {
-                if u > now_ns {
-                    h = mix64(h ^ (n as u64) ^ 0x6006);
-                }
-            }
-        }
-        h
+            h
+        };
+        self.cached_topo = Some((next_expiry, sig));
+        sig
     }
 
     /// Replaces pending dynamic faults (used when rewinding an in-RAM checkpoint).
@@ -1590,6 +1649,7 @@ impl NetSwitch {
         actions: &mut Vec<FaultAction>,
         hooks: &mut H,
     ) -> Result<(), H::Error> {
+        self.cached_topo = None;
         match kind {
             FaultKind::Partition { groups } => {
                 self.blocked.clear();
@@ -2726,14 +2786,18 @@ mod tests {
     }
 
     fn udp_frame(src_node: usize, dst_node: usize, sp: u16, dp: u16, payload_len: usize) -> Vec<u8> {
-        let mut f = vec![0u8; 14 + 20 + 8 + payload_len];
+        let udp_len = (8 + payload_len) as u16;
+        let ip_len = 20 + udp_len;
+        let mut f = vec![0u8; 14 + usize::from(ip_len)];
         f[0..6].copy_from_slice(&mac_for_node(dst_node));
         f[6..12].copy_from_slice(&mac_for_node(src_node));
         f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
         f[14] = 0x45; // IPv4, IHL=5 (20 bytes)
+        f[16..18].copy_from_slice(&ip_len.to_be_bytes());
         f[23] = 17; // UDP
         f[34..36].copy_from_slice(&sp.to_be_bytes());
         f[36..38].copy_from_slice(&dp.to_be_bytes());
+        f[38..40].copy_from_slice(&udp_len.to_be_bytes());
         f
     }
 
@@ -2791,5 +2855,89 @@ mod tests {
             sw.coverage().unwrap().len() > before_drop,
             "partitioned drop must be recorded as distinct switch coverage"
         );
+    }
+
+    #[test]
+    fn parse_frame_coverage_key_validates_lengths_fragments_options_and_padding() {
+        // Ethernet trailing padding must not change the declared UDP payload bucket.
+        let base_udp = udp_frame(0, 1, 7000, 7001, 4);
+        let mut padded_udp = base_udp.clone();
+        padded_udp.resize(base_udp.len() + 200, 0);
+        assert_eq!(
+            parse_frame_coverage_key(&base_udp),
+            parse_frame_coverage_key(&padded_udp),
+            "Ethernet padding past IPv4/UDP declared lengths must not alter size_bucket"
+        );
+
+        // Non-initial IPv4 fragment (frag_offset != 0) must be rejected.
+        let mut non_initial_frag = base_udp.clone();
+        non_initial_frag[20..22].copy_from_slice(&0x0001u16.to_be_bytes());
+        assert_eq!(parse_frame_coverage_key(&non_initial_frag), None);
+
+        // Truncated 14-byte TCP header (< 20 bytes) must be rejected.
+        let mut short_tcp = vec![0u8; 14 + 20 + 14];
+        short_tcp[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        short_tcp[14] = 0x45;
+        short_tcp[16..18].copy_from_slice(&34u16.to_be_bytes());
+        short_tcp[23] = 6;
+        short_tcp[14 + 20 + 12] = 0x50;
+        assert_eq!(parse_frame_coverage_key(&short_tcp), None);
+
+        // Valid TCP with IPv4 options (IHL=6 -> 24B) and TCP options (data_off=6 -> 24B).
+        let mut opt_tcp = vec![0u8; 14 + 24 + 24 + 40];
+        opt_tcp[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        opt_tcp[14] = 0x46; // IPv4, IHL=24
+        opt_tcp[16..18].copy_from_slice(&(24u16 + 24 + 40).to_be_bytes());
+        opt_tcp[23] = 6;
+        let l4 = 14 + 24;
+        opt_tcp[l4..l4 + 2].copy_from_slice(&49_152u16.to_be_bytes());
+        opt_tcp[l4 + 2..l4 + 4].copy_from_slice(&4222u16.to_be_bytes());
+        opt_tcp[l4 + 12] = 0x60; // data_off=24
+        opt_tcp[l4 + 13] = 0x18; // PSH+ACK
+        let parsed = parse_frame_coverage_key(&opt_tcp).expect("valid options TCP");
+        assert_eq!(parsed.src_port, 0);
+        assert_eq!(parsed.dst_port, 4222);
+        assert_eq!(parsed.size_bucket, payload_size_bucket(40));
+
+        // TCP with bogus data_off (60B) exceeding L4 length (32B) must be rejected.
+        let mut bogus_off_tcp = opt_tcp[..14 + 24 + 32].to_vec();
+        bogus_off_tcp[16..18].copy_from_slice(&(24u16 + 32).to_be_bytes());
+        bogus_off_tcp[l4 + 12] = 0xf0; // data_off=60 > 32
+        assert_eq!(parse_frame_coverage_key(&bogus_off_tcp), None);
+    }
+
+    #[test]
+    fn switch_coverage_updates_earlier_timestamp_when_saturated() {
+        let mut cov = NetSwitchCoverage::default();
+        let fk = FrameCoverageKey {
+            proto: 17,
+            src_port: 7000,
+            dst_port: 7001,
+            flags_class: 0,
+            size_bucket: 1,
+        };
+        cov.record(50_000, 0, 1, fk, 0, 0);
+        let first_sig = cov.entries().next().unwrap().0;
+        for i in 1..=(MAX_SWITCH_COVERAGE_ENTRIES + 32) {
+            cov.record(
+                60_000 + i as u64,
+                0,
+                1,
+                FrameCoverageKey {
+                    dst_port: (i % 30_000) as u16,
+                    ..fk
+                },
+                0,
+                i as u64,
+            );
+        }
+        assert_eq!(cov.len(), MAX_SWITCH_COVERAGE_ENTRIES);
+        // Recording an earlier timestamp for an existing key must still update first_ns.
+        cov.record(10_000, 0, 1, fk, 0, 0);
+        let updated = cov
+            .entries()
+            .find(|&(sig, _, _)| sig == first_sig)
+            .expect("first key retained");
+        assert_eq!(updated.1, 10_000);
     }
 }
