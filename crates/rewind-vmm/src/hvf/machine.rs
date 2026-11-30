@@ -212,7 +212,8 @@ impl Machine {
                 tx_pending: None,
                 cluster_mode: false,
                 net_rx_pending: false,
-                monitor_dirty_pages: Vec::new(),
+                dirty_log_enabled: dirty_log == DirtyLog::On,
+                monitor_dirty_pages: std::collections::BTreeSet::new(),
             },
             pmem,
             extras,
@@ -442,7 +443,7 @@ impl Machine {
             let first_page = (off as usize) / PAGE_SIZE;
             let last_page = ((off as usize) + 4 + frame.len().saturating_sub(1)) / PAGE_SIZE;
             for p in first_page..=last_page {
-                self.dev.monitor_dirty_pages.push(p);
+                self.dev.monitor_dirty_pages.insert(p);
                 self.checkpoints.since.insert(p as u32);
             }
         }
@@ -513,7 +514,7 @@ impl Machine {
             && let Some(off) = shared.checked_sub(RAM_BASE)
         {
             let page = (off as usize) / PAGE_SIZE;
-            self.dev.monitor_dirty_pages.push(page);
+            self.dev.monitor_dirty_pages.insert(page);
             self.checkpoints.since.insert(page as u32);
         }
         let _ = self.inject(pv::PENDING_HID)?;

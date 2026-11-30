@@ -1344,6 +1344,7 @@ mod tests {
                 pending_rx: Vec::new(),
                 coverage_carry: None,
             }],
+            switch_config: None,
         };
         let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
         let exported = crate::cluster_session::SavedClusterSnapshot {

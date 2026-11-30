@@ -521,11 +521,14 @@ struct SessionCheckpoint {
 pub(crate) const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION_V3: u32 = 3;
 pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
+const SAVED_SNAP_VERSION_V7: u32 = 7;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
-/// coverage carried from earlier boots in the v3 coverage layout. Unshipped
-/// dev versions 5 and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 7;
+/// coverage carried from earlier boots in the v3 coverage layout. 8: v7
+/// followed by per-keyframe optional JSON-encoded `NetSwitchConfig` so active
+/// branch network settings survive snapshot export/reopen. Unshipped dev
+/// versions 5 and 6 are rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 8;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -564,6 +567,17 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         .map(crate::cluster::keyframe_carries)
         .collect();
     out.extend_from_slice(&bincode::serialize(&carries)?);
+    let switch_configs_json: Vec<Option<String>> = snap
+        .keyframes
+        .iter()
+        .map(|kf| {
+            kf.switch_config
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    out.extend_from_slice(&bincode::serialize(&switch_configs_json)?);
     Ok(out)
 }
 
@@ -739,6 +753,57 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
     );
     let raw = match version {
         SAVED_SNAP_VERSION => {
+            let mut rest = &bytes[hdr..];
+            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+                bincode::deserialize_from(&mut rest)?;
+            let switch_configs_json: Vec<Option<String>> =
+                crate::cluster::bincode_deserialize_exact(rest)?;
+            if carries.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries coverage for {} keyframes, has {}",
+                    carries.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if switch_configs_json.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries switch_config for {} keyframes, has {}",
+                    switch_configs_json.len(),
+                    snap.keyframes.len()
+                );
+            }
+            for ((kf, c), sc_json) in snap
+                .keyframes
+                .iter_mut()
+                .zip(carries)
+                .zip(switch_configs_json)
+            {
+                crate::cluster::restore_carries(kf, c)?;
+                kf.switch_config = sc_json
+                    .map(|json| {
+                        serde_json::from_str(&json)
+                            .context("decoding switch_config from saved cluster snapshot")
+                    })
+                    .transpose()?;
+            }
+            RawSavedSnapshot {
+                manifest_json: snap.manifest_json,
+                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
+                node_encoders: snap.node_encoders,
+                node_kf_parents: snap.node_kf_parents,
+                node_kf_boots: snap.node_kf_boots,
+                next_kf_ns: snap.next_kf_ns,
+                recorded_faults_json: snap.recorded_faults_json,
+                node_records: snap.node_records,
+                net_events_json: snap.net_events_json,
+                statuses: snap.statuses,
+                buffers: snap.buffers,
+                signals: snap.signals,
+                consumed_signals: snap.consumed_signals,
+            }
+        }
+        SAVED_SNAP_VERSION_V7 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
@@ -1222,6 +1287,11 @@ impl ClusterSession {
                 self.node_names.join(", ")
             )
         })
+    }
+
+    /// Current effective virtual switch configuration (including active branch overrides).
+    pub fn switch_config(&self) -> &NetSwitchConfig {
+        self.cluster.switch_config()
     }
 
     /// Returns the live status of the cluster and every node.
@@ -3085,6 +3155,7 @@ mod saved_snapshot_tests {
             parent: None,
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes,
+            switch_config: None,
         };
         SavedClusterSnapshot {
             manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
@@ -3467,6 +3538,78 @@ mod saved_snapshot_tests {
             &mut store,
             "v3 dirty sector index >= cap_sectors",
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Finding #1421: v8 `rwcsnap` preserves per-keyframe `switch_config`
+    /// (including nemesis, seed, jitter, and tagged-serde faults) and fails
+    /// closed on invalid `switch_config` in both restore and GC.
+    #[test]
+    fn saved_snapshot_roundtrips_and_validates_switch_config() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-snap-switch-cfg-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut store = Store::open(&tmp.join("store")).expect("open store");
+
+        let mut snap = sample_snapshot(vec![ClusterNodeKeyframe {
+            keyframe: None,
+            idle: false,
+            net_rx_pending: false,
+            cluster_ns: 10,
+            boot_cluster_ns: 0,
+            local_base_ns: 0,
+            boot_count: 1,
+            step_base: 0,
+            exited: false,
+            paused: false,
+            clock_drift_ppm: None,
+            reset_switches_next: false,
+            reset_io_next: false,
+            disk: None,
+            pending_rx: Vec::new(),
+            coverage_carry: None,
+        }]);
+        let switch_cfg = NetSwitchConfig {
+            node_count: 1,
+            latency_ns: 1_500_000,
+            jitter_ns: 300_000,
+            seed: 0x1234_5678,
+            fault_window: 0..10_000_000,
+            faults: vec![ScheduledFault {
+                at_ns: 2_000_000,
+                at_step: None,
+                kind: FaultKind::SetBuggify { enabled: true },
+            }],
+            nemesis: Some(rewind_vmm::net::NemesisConfig {
+                tick_ns: 5_000_000,
+                partition_prob_ppm: 50_000,
+                heal_prob_ppm: 100_000,
+                crash_prob_ppm: 25_000,
+                restart_prob_ppm: 250_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0],
+                clog_prob_ppm: 0,
+                pause_prob_ppm: 0,
+            }),
+            buggify_enabled: true,
+            ..NetSwitchConfig::default()
+        };
+        snap.keyframes[0].switch_config = Some(switch_cfg.clone());
+
+        let bytes = encode_saved_snapshot(&snap).expect("encode v8 snapshot");
+        let decoded = decode_saved_snapshot(&bytes, &mut store).expect("decode v8 snapshot");
+        assert_eq!(decoded.keyframes[0].switch_config.as_ref(), Some(&switch_cfg));
+        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v8 snapshot");
+
+        // Mismatched node_count in switch_config must be rejected by both restore and GC.
+        let mut bad = snap;
+        bad.keyframes[0].switch_config.as_mut().unwrap().node_count = 4;
+        let bad_bytes = encode_saved_snapshot(&bad).expect("encode bad v8 snapshot");
+        assert!(decode_saved_snapshot(&bad_bytes, &mut store).is_err());
+        assert!(decode_saved_snapshot_live_assets(&bad_bytes).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

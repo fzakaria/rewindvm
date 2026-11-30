@@ -270,7 +270,7 @@ impl Machine {
         let dirty = self.dirty_pages()?;
         // Retain drained dirty pages until the coordinator commits the prepared
         // keyframe so a store or sibling failure never drops delta pages (#1199).
-        self.dev.monitor_dirty_pages = dirty.clone();
+        self.dev.monitor_dirty_pages = dirty.iter().copied().collect();
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
             Some(_) => dirty,
@@ -339,7 +339,7 @@ impl Machine {
         let stored = match put_pages(pages, self.dev.ram.as_slice(), &indices, parent) {
             Ok(s) => s,
             Err(e) => {
-                self.dev.monitor_dirty_pages = dirty;
+                self.dev.monitor_dirty_pages = dirty.into_iter().collect();
                 return Err(e);
             }
         };
@@ -494,6 +494,7 @@ impl Machine {
         }
         read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
         m.origin = crate::Origin::Restored(restored.into_iter().map(|(i, h)| (i, *h)).collect());
+        m.cache_restored_origin_pages();
         // Start the dirty log, when there is one, afresh from the restored
         // memory.
         if m.dirty_log == DirtyLog::On {

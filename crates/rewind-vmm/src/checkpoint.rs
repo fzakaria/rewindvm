@@ -75,7 +75,7 @@ pub(crate) struct InPlaceRollback {
     old_stop: Option<Stop>,
     old_tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
     old_tx_pending: Option<Vec<u8>>,
-    old_monitor_dirty: Vec<usize>,
+    old_monitor_dirty: BTreeSet<usize>,
     old_record_buffer: Vec<u8>,
     old_event_buffer: Vec<u8>,
     old_event_pending: bool,
@@ -99,7 +99,7 @@ pub(crate) struct LocalMachineBackupState {
     stop: Option<Stop>,
     tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
     tx_pending: Option<Vec<u8>>,
-    monitor_dirty_pages: Vec<usize>,
+    monitor_dirty_pages: BTreeSet<usize>,
     record_buffer: Vec<u8>,
     event_buffer: Vec<u8>,
     event_pending: bool,
@@ -321,8 +321,8 @@ impl Machine {
         }
         let mut pages = self.drain_dirty_log()?;
         let had_monitor = !self.dev.monitor_dirty_pages.is_empty();
-        pages.append(&mut self.dev.monitor_dirty_pages);
         if had_monitor {
+            pages.extend(std::mem::take(&mut self.dev.monitor_dirty_pages));
             pages.sort_unstable();
             pages.dedup();
         }
@@ -486,6 +486,36 @@ impl Machine {
         self.release_checkpoint_inner(id, true)
     }
 
+    /// Rolls back a freshly created leaf checkpoint that is still the current
+    /// anchor (used when a sibling node or disk lock fails during multi-node
+    /// `Cluster::checkpoint`, restoring the exact pre-checkpoint anchor and
+    /// `since` set).
+    pub(crate) fn rollback_leaf_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
+        if self.checkpoints.anchor != Some(id) {
+            bail!("checkpoint {id:?} is not the current leaf anchor");
+        }
+        self.release_checkpoint_inner(id, true)
+    }
+
+    /// Populates `checkpoints.origin_pages` from the non-zero restored pages
+    /// currently in guest RAM when `dirty_log == DirtyLog::On`, so subsequent
+    /// `rewind_local` calls never require an external [`Pages`] store.
+    pub(crate) fn cache_restored_origin_pages(&mut self) {
+        if self.dirty_log != crate::DirtyLog::On {
+            return;
+        }
+        let Origin::Restored(hashes) = &self.origin else {
+            return;
+        };
+        let ram = self.dev.ram.as_slice();
+        let mut kept = KeptPages::with_capacity(hashes.len());
+        for &(page, _) in hashes {
+            let at = page as usize * PAGE_SIZE;
+            kept.insert(page, &ram[at..at + PAGE_SIZE]);
+        }
+        self.checkpoints.origin_pages = kept;
+    }
+
     fn release_checkpoint_inner(&mut self, id: CheckpointId, allow_anchor: bool) -> Result<()> {
         self.can_release_checkpoint_inner(id, allow_anchor)?;
         if allow_anchor && self.checkpoints.anchor == Some(id) {
@@ -526,16 +556,22 @@ impl Machine {
     }
 
     fn rewind_count(&mut self, id: CheckpointId, pages: &dyn Pages) -> Result<usize> {
-        let Some(target) = self.checkpoints.taken.get(&id) else {
-            bail!("unknown, invalidated, or released checkpoint id {}", id.0);
+        self.can_rewind(id)?;
+        let target_shared = {
+            let target = self
+                .checkpoints
+                .taken
+                .get(&id)
+                .expect("checked live by can_rewind");
+            self.validate_state(&target.cpu, &target.irqchips, &target.devices)?;
+            target.devices.shared
         };
-        let target_shared = target.devices.shared;
         self.complete_pending_exit()?;
-        let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
-        for physical in int3s {
-            self.remove_int3(physical)?;
-        }
-        self.dirty_pages()?;
+        // Drain the hypervisor dirty log into `checkpoints.since`, while
+        // keeping the drained pages in `monitor_dirty_pages` until commit so
+        // a preflight or apply failure never drops delta pages.
+        let drained = self.dirty_pages()?;
+        self.dev.monitor_dirty_pages.extend(drained);
 
         // The pages that can differ, the shared page among them, now and
         // at the checkpoint, each with the checkpoint's contents.
@@ -552,16 +588,86 @@ impl Machine {
         );
         let rewritten = back.len();
         let target_line = self.checkpoints.tree.line(Some(id));
+
+        // Stage-then-commit: resolve every required non-zero origin page BEFORE
+        // removing int3s or writing a single byte of guest RAM.
+        let mut planned: Vec<(Page, Source)> = Vec::with_capacity(rewritten);
         for page in back {
             let source = self.checkpoints.tree.source_along(&target_line, page);
+            if source == Source::Origin && !self.is_zero_origin_page(page) {
+                self.read_origin_page(page, pages)?;
+            }
+            planned.push((page, source));
+        }
+
+        // Validate the target checkpoint's shared PV interface against the
+        // planned RAM contents before touching live RAM or int3 traps.
+        if let Some(shared) = target_shared {
+            let base_off = shared
+                .checked_sub(RAM_BASE)
+                .and_then(|o| o.checked_add(crate::pv::SHARED_INTERFACE))
+                .context("checkpoint shared page address is outside guest RAM")?;
+            let ram = self.dev.ram.as_slice();
+            let end_off = base_off
+                .checked_add(4)
+                .context("checkpoint shared interface offset overflow")?;
+            if end_off as usize > ram.len() {
+                bail!("checkpoint shared interface offset {base_off:#x} exceeds guest RAM");
+            }
+            let mut ver = [0u8; 4];
+            for (i, byte) in ver.iter_mut().enumerate() {
+                let off = base_off as usize + i;
+                let page = (off / PAGE_SIZE) as Page;
+                let in_page = off % PAGE_SIZE;
+                if let Ok(pos) = planned.binary_search_by_key(&page, |&(p, _)| p) {
+                    *byte = match planned[pos].1 {
+                        Source::Checkpoint(from) => {
+                            self.checkpoints
+                                .taken
+                                .get(&from)
+                                .expect("ancestor checkpoint is live")
+                                .pages
+                                .get(page)
+                                .expect("page is kept where its source says")[in_page]
+                        }
+                        Source::Origin if self.is_zero_origin_page(page) => 0,
+                        Source::Origin => {
+                            self.checkpoints
+                                .origin_pages
+                                .get(page)
+                                .expect("origin page staged above")[in_page]
+                        }
+                    };
+                } else {
+                    *byte = ram[off];
+                }
+            }
+            crate::pv::check_interface(u32::from_le_bytes(ver))?;
+        }
+
+        let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
+        for physical in int3s {
+            self.remove_int3(physical)?;
+        }
+
+        // Snapshot the O(dirty) pages about to be overwritten so a fallible
+        // `apply_state` restores guest RAM cleanly with zero partial mutation.
+        let mut saved_ram = vec![0u8; planned.len() * PAGE_SIZE];
+        {
+            let ram = self.dev.ram.as_slice();
+            for (i, &(page, _)) in planned.iter().enumerate() {
+                let at = page as usize * PAGE_SIZE;
+                saved_ram[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]
+                    .copy_from_slice(&ram[at..at + PAGE_SIZE]);
+            }
+        }
+
+        for &(page, source) in &planned {
             let at = page as usize * PAGE_SIZE;
             if source == Source::Origin && self.is_zero_origin_page(page) {
                 self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].fill(0);
                 self.dev.ram.mark_page(page as usize);
                 continue;
-            }
-            if source == Source::Origin {
-                self.read_origin_page(page, pages)?;
             }
             let kept = match source {
                 Source::Checkpoint(from) => {
@@ -601,7 +707,15 @@ impl Machine {
             checkpoint.net_rx_pending,
             checkpoint.stop,
         );
-        self.apply_state(&cpu, &irqchips, &devices)?;
+        if let Err(e) = self.apply_state(&cpu, &irqchips, &devices) {
+            for (i, &(page, _)) in planned.iter().enumerate() {
+                let at = page as usize * PAGE_SIZE;
+                self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE]
+                    .copy_from_slice(&saved_ram[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
+                self.dev.ram.mark_page(page as usize);
+            }
+            return Err(e);
+        }
         self.dev.io = io;
         self.dev.switches = switches;
         self.dev.schedule = schedule;
@@ -624,6 +738,7 @@ impl Machine {
         if !self.has_checkpoints() {
             self.origin = Origin::Restored(pages);
             self.checkpoints.since.clear();
+            self.cache_restored_origin_pages();
         }
     }
 
@@ -950,6 +1065,7 @@ impl Machine {
             self.rollback_in_place(rollback);
             return Err(e);
         }
+        self.cache_restored_origin_pages();
         Ok((staged.rewritten, rollback))
     }
 

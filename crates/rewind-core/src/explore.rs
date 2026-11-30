@@ -523,6 +523,10 @@ struct Fork<C> {
     checkpoint: C,
     observer: InMemoryJudgeObserver,
     sampler: Sampler,
+    /// True once eviction release has started for this entry; prevents
+    /// cache hits from rewinding to a half-released checkpoint while keeping
+    /// the entry at index 0 so eviction release can be retried.
+    releasing: bool,
 }
 
 /// LRU cache of fork checkpoints that preserves transactional ownership:
@@ -542,7 +546,9 @@ impl<C> Default for ForkCache<C> {
 
 impl<C: Copy> ForkCache<C> {
     fn position(&self, key: u64) -> Option<usize> {
-        self.entries.iter().position(|f| f.key == key)
+        self.entries
+            .iter()
+            .position(|f| f.key == key && !f.releasing)
     }
 
     /// Rewinds to `entries[idx]` BEFORE moving it to the MRU position so a
@@ -560,19 +566,24 @@ impl<C: Copy> ForkCache<C> {
         Ok((out, observer, sampler))
     }
 
-    /// Inserts `fork` as MRU and, when above `max_kept`, releases the LRU
+    /// Inserts `fork` as MRU and, while above `max_kept`, releases the LRU
     /// checkpoint BEFORE removing `entries[0]` so a failed release never
-    /// orphans the evicted entry (#1353).
+    /// orphans the evicted entry (#1353). On release failure, marks the
+    /// oldest entry `releasing = true` so lookups never rewind to it while
+    /// future evictions retry releasing it and drain back down to `max_kept`.
     fn insert_and_evict(
         &mut self,
         fork: Fork<C>,
         max_kept: usize,
-        release: impl FnOnce(C) -> Result<()>,
+        mut release: impl FnMut(C) -> Result<()>,
     ) -> Result<()> {
         self.entries.push(fork);
-        if self.entries.len() > max_kept {
+        while self.entries.len() > max_kept {
             let old_cp = self.entries[0].checkpoint;
-            release(old_cp)?;
+            if let Err(err) = release(old_cp) {
+                self.entries[0].releasing = true;
+                return Err(err);
+            }
             self.entries.remove(0);
         }
         Ok(())
@@ -775,6 +786,7 @@ impl WarmCluster {
             checkpoint,
             observer: observer.clone(),
             sampler: sampler.clone(),
+            releasing: false,
         };
         let cluster = &mut self.cluster;
         self.forks
@@ -2762,6 +2774,7 @@ mod tests {
             checkpoint: cp,
             observer: InMemoryJudgeObserver::new(1),
             sampler: Sampler::default(),
+            releasing: false,
         };
         let mut cache: ForkCache<u64> = ForkCache::default();
         cache
@@ -2787,7 +2800,9 @@ mod tests {
         assert_eq!(cache.entries[0].key, 20);
         assert_eq!(cache.entries[1].key, 10);
 
-        // Failed eviction release must NOT remove LRU entry (key 20, cp 200).
+        // Failed eviction release must NOT remove LRU entry (key 20, cp 200),
+        // must mark it releasing so lookups skip it, and subsequent evictions
+        // must retry releasing it and drain back down to `max_kept`.
         let mut seen_evict = None;
         let err = cache.insert_and_evict(mk_fork(30, 300), 2, |old| {
             seen_evict = Some(old);
@@ -2799,6 +2814,23 @@ mod tests {
             cache.entries.iter().map(|f| f.checkpoint).collect::<Vec<_>>(),
             vec![200, 100, 300],
             "LRU checkpoint 200 must remain tracked after failed release"
+        );
+        assert!(
+            cache.position(20).is_none(),
+            "releasing LRU entry must not be selected for rewind"
+        );
+
+        let mut released_order = Vec::new();
+        cache
+            .insert_and_evict(mk_fork(40, 400), 2, |old| {
+                released_order.push(old);
+                Ok(())
+            })
+            .expect("retry eviction drains both 200 and 100");
+        assert_eq!(released_order, vec![200, 100]);
+        assert_eq!(
+            cache.entries.iter().map(|f| f.checkpoint).collect::<Vec<_>>(),
+            vec![300, 400]
         );
     }
 

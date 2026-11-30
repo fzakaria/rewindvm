@@ -986,16 +986,14 @@ fn c_sancov_recovers_abandoned_module_claim_slot() {
     // Rewind to pre-start and inject an abandoned MODULE_CLAIMING entry for
     // `module_key` in slot 0.
     c.rewind(boot_cp).expect("rewind to boot");
-    {
-        let m = c.node_machine_mut(0).expect("local node 0 machine");
-        m.write_coverage_region(coverage::MODULES_OFFSET, &module_key.to_le_bytes())
-            .expect("write abandoned MOD_KEY");
-        m.write_coverage_region(
-            coverage::MODULES_OFFSET + coverage::MOD_STATE,
-            &coverage::MODULE_CLAIMING.to_le_bytes(),
-        )
-        .expect("write abandoned MODULE_CLAIMING");
-    }
+    c.write_node_coverage_region(0, coverage::MODULES_OFFSET, &module_key.to_le_bytes())
+        .expect("write abandoned MOD_KEY");
+    c.write_node_coverage_region(
+        0,
+        coverage::MODULES_OFFSET + coverage::MOD_STATE,
+        &coverage::MODULE_CLAIMING.to_le_bytes(),
+    )
+    .expect("write abandoned MODULE_CLAIMING");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let out = c
@@ -1009,4 +1007,10 @@ fn c_sancov_recovers_abandoned_module_claim_slot() {
     let cov2 = node_coverage(&c);
     assert!(cov2.edges.contains_key(&module_key));
     assert!(cov2.edges_reached() > 10);
+
+    // Finding #1420: `write_node_coverage_region` must NOT destroy live
+    // checkpoints (on macOS HVF or Linux KVM), so rewinding to `boot_cp`
+    // continues to succeed cleanly.
+    c.rewind(boot_cp)
+        .expect("boot_cp must remain rewindable after write_node_coverage_region");
 }

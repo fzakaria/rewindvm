@@ -59,12 +59,15 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
 const CKF_VERSION_V3: u32 = 3;
 const CKF_VERSION_V4: u32 = 4;
+const CKF_VERSION_V7: u32 = 7;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
-/// (edges, exact probe counts, bucket-crossing events). Unshipped dev versions
-/// 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 7;
+/// (edges, exact probe counts, bucket-crossing events). 8: v7 followed by
+/// optional JSON-encoded effective [`rewind_vmm::net::NetSwitchConfig`] so
+/// active branch network settings survive snapshot/keyframe round-trips.
+/// Unshipped dev versions 5 and 6 are rejected fail-closed.
+const CKF_VERSION: u32 = 8;
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -141,6 +144,12 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     out.extend_from_slice(&CKF_VERSION.to_le_bytes());
     out.extend_from_slice(&bincode::serialize(ckf)?);
     out.extend_from_slice(&bincode::serialize(&keyframe_carries(ckf))?);
+    let switch_cfg_json: Option<String> = ckf
+        .switch_config
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    out.extend_from_slice(&bincode::serialize(&switch_cfg_json)?);
     Ok(out)
 }
 
@@ -216,6 +225,21 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
     );
     match version {
         CKF_VERSION => {
+            let mut rest = &bytes[header_len..];
+            let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
+            let switch_cfg_json: Option<String> = bincode_deserialize_exact(rest)?;
+            ckf.switch_config = switch_cfg_json
+                .map(|json| {
+                    serde_json::from_str(&json)
+                        .context("decoding switch_config from cluster keyframe")
+                })
+                .transpose()?;
+            restore_carries(&mut ckf, carries)?;
+            validate_keyframe(&ckf)?;
+            Ok(DecodedKeyframeFile::Current(ckf))
+        }
+        CKF_VERSION_V7 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = bincode_deserialize_exact(rest)?;
@@ -310,9 +334,38 @@ pub(crate) struct LegacyClusterKeyframeV3 {
     pub(crate) nodes: Vec<LegacyClusterNodeKeyframeV3>,
 }
 
-/// Single authoritative read-only validator for current (v4/v7) cluster
+/// Single authoritative read-only validator for current (v4/v7/v8) cluster
 /// keyframes, shared by keyframe/snapshot restore and `rewind gc`.
 pub(crate) fn validate_keyframe(ckf: &ClusterKeyframe) -> Result<()> {
+    if let Some(sc) = &ckf.switch_config {
+        if sc.node_count != ckf.nodes.len() {
+            bail!(
+                "cluster keyframe switch_config has {} nodes, keyframe has {}",
+                sc.node_count,
+                ckf.nodes.len()
+            );
+        }
+        for link in &sc.links {
+            if link.from >= sc.node_count || link.to >= sc.node_count {
+                bail!(
+                    "cluster keyframe switch_config link ({}, {}) out of range for {} nodes",
+                    link.from,
+                    link.to,
+                    sc.node_count
+                );
+            }
+        }
+        if let Some(nem) = &sc.nemesis {
+            for &n in &nem.eligible_nodes {
+                if n >= sc.node_count {
+                    bail!(
+                        "cluster keyframe switch_config nemesis eligible node {n} out of range for {} nodes",
+                        sc.node_count
+                    );
+                }
+            }
+        }
+    }
     for node in &ckf.nodes {
         if let Some(disk) = &node.disk {
             disk.validate_structure()?;
@@ -484,6 +537,7 @@ pub(crate) fn convert_v3_keyframe(
         parent: legacy.parent,
         switch: legacy.switch,
         nodes,
+        switch_config: None,
     })
 }
 
@@ -4336,6 +4390,7 @@ mod keyframe_file_tests {
                 pending_rx: Vec::new(),
                 coverage_carry: carry,
             }],
+            switch_config: None,
         }
     }
 
@@ -4362,6 +4417,75 @@ mod keyframe_file_tests {
         assert_eq!((back.cluster_step, back.nodes[0].step_base), (7, 3));
         assert_eq!(back.nodes[0].coverage_carry, None);
         decode_keyframe_live_assets(&v4).expect("gc accepts valid v4");
+    }
+
+    /// Finding #1421: v8 `.ckf` preserves the active branch's `NetSwitchConfig`
+    /// (including nemesis, seed, jitter, and tagged-serde faults), v7 `.ckf`
+    /// still decodes with `switch_config: None`, and invalid `switch_config`
+    /// fails closed in both restore and GC.
+    #[test]
+    fn keyframe_file_roundtrips_and_validates_switch_config() {
+        let mut kf = keyframe(None);
+        let switch_cfg = NetSwitchConfig {
+            node_count: 1,
+            latency_ns: 2_000_000,
+            jitter_ns: 250_000,
+            seed: 0xfeed_face,
+            fault_window: 100..900_000_000,
+            faults: vec![ScheduledFault {
+                at_ns: 500_000,
+                at_step: None,
+                kind: FaultKind::Heal,
+            }],
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                partition_prob_ppm: 100_000,
+                heal_prob_ppm: 200_000,
+                crash_prob_ppm: 50_000,
+                restart_prob_ppm: 300_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0],
+                clog_prob_ppm: 0,
+                pause_prob_ppm: 0,
+            }),
+            buggify_enabled: true,
+            ..NetSwitchConfig::default()
+        };
+        kf.switch_config = Some(switch_cfg.clone());
+        let bytes = encode_keyframe(&kf).expect("encode v8");
+        let back = decode_keyframe(&bytes).expect("decode v8");
+        assert_eq!(back.switch_config.as_ref(), Some(&switch_cfg));
+        decode_keyframe_live_assets(&bytes).expect("gc accepts valid v8");
+
+        // Legacy v7 file without trailing switch_config still decodes cleanly.
+        let mut v7 = CKF_MAGIC.to_vec();
+        v7.extend_from_slice(&CKF_VERSION_V7.to_le_bytes());
+        v7.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("v7 body"));
+        v7.extend_from_slice(&bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v7 carries"));
+        let back_v7 = decode_keyframe(&v7).expect("decode v7");
+        assert!(back_v7.switch_config.is_none());
+        decode_keyframe_live_assets(&v7).expect("gc accepts valid v7");
+
+        // Mismatched node_count in switch_config fails both restore and GC.
+        let mut bad = kf.clone();
+        bad.switch_config.as_mut().unwrap().node_count = 3;
+        let bad_bytes = encode_keyframe(&bad).expect("encode bad");
+        assert!(decode_keyframe(&bad_bytes).is_err());
+        assert!(decode_keyframe_live_assets(&bad_bytes).is_err());
+
+        // Out-of-range nemesis eligible_nodes fails both restore and GC.
+        let mut bad_nem = kf;
+        bad_nem
+            .switch_config
+            .as_mut()
+            .unwrap()
+            .nemesis
+            .as_mut()
+            .unwrap()
+            .eligible_nodes = vec![5];
+        let bad_nem_bytes = encode_keyframe(&bad_nem).expect("encode bad nem");
+        assert!(decode_keyframe(&bad_nem_bytes).is_err());
+        assert!(decode_keyframe_live_assets(&bad_nem_bytes).is_err());
     }
 
     /// Unshipped dev versions (5, 6), truncated, trailing-garbage, 1-byte

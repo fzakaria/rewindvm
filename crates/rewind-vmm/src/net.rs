@@ -272,7 +272,6 @@ pub struct InFlightFrame {
 /// Action the switch instructs the cluster coordinator to perform on a VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FaultAction {
-    Restart(usize),
     Pause(usize),
     Resume(usize),
     StepClock(usize, u64),
@@ -282,6 +281,43 @@ pub enum FaultAction {
     /// BUGGIFY was turned on or off: every node's coverage region takes
     /// the switch's new settings (see [`NetSwitch::buggify`]).
     Buggify,
+}
+
+/// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
+/// crash or restart to switch state.
+pub trait FaultHooks {
+    type Error;
+
+    /// Crashes `node`'s VM before the switch records `node` as crashed.
+    fn on_crash(&mut self, node: usize) -> Result<(), Self::Error>;
+
+    /// Restarts crashed `node`'s VM at `at_ns` with the switch's effective
+    /// `buggify` settings, returning its new monotonic `boot_count`.
+    fn on_restart(
+        &mut self,
+        at_ns: u64,
+        node: usize,
+        buggify: crate::coverage::BuggifyConfig,
+    ) -> Result<u32, Self::Error>;
+}
+
+struct NoopFaultHooks;
+
+impl FaultHooks for NoopFaultHooks {
+    type Error = std::convert::Infallible;
+
+    fn on_crash(&mut self, _node: usize) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn on_restart(
+        &mut self,
+        _at_ns: u64,
+        _node: usize,
+        _buggify: crate::coverage::BuggifyConfig,
+    ) -> Result<u32, Self::Error> {
+        Ok(0)
+    }
 }
 
 /// Cumulative switch counters.
@@ -1107,18 +1143,15 @@ impl NetSwitch {
     }
 
     /// Fires at most one due step-pinned interactive fault at
-    /// `(cluster_ns, cluster_step)`, running `on_crash` before committing a
-    /// `FaultKind::Crash` to switch state or emitting `NetEvent::NodeCrash`.
-    pub fn fire_next_pinned_fault_with<F, E>(
+    /// `(cluster_ns, cluster_step)`, running `hooks` inline before committing
+    /// any `FaultKind::Crash` or `FaultKind::Restart` to switch state.
+    pub fn fire_next_pinned_fault_with<H: FaultHooks>(
         &mut self,
         cluster_ns: u64,
         cluster_step: u64,
         events: &mut Vec<NetEvent>,
-        mut on_crash: F,
-    ) -> Result<Option<(u64, Vec<FaultAction>)>, E>
-    where
-        F: FnMut(usize) -> Result<(), E>,
-    {
+        hooks: &mut H,
+    ) -> Result<Option<(u64, Vec<FaultAction>)>, H::Error> {
         let Some(fault) = self.pinned_faults.get(self.next_pinned_fault_idx).cloned() else {
             return Ok(None);
         };
@@ -1129,13 +1162,7 @@ impl NetSwitch {
             return Ok(None);
         }
         let mut actions = Vec::new();
-        self.apply_fault(
-            fault.at_ns,
-            &fault.kind,
-            events,
-            &mut actions,
-            &mut on_crash,
-        )?;
+        self.apply_fault(fault.at_ns, &fault.kind, events, &mut actions, hooks)?;
         self.next_pinned_fault_idx += 1;
         Ok(Some((fault.at_ns, actions)))
     }
@@ -1148,24 +1175,20 @@ impl NetSwitch {
         cluster_step: u64,
         events: &mut Vec<NetEvent>,
     ) -> Option<(u64, Vec<FaultAction>)> {
-        let Ok(res) = self.fire_next_pinned_fault_with(cluster_ns, cluster_step, events, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        });
+        let Ok(res) =
+            self.fire_next_pinned_fault_with(cluster_ns, cluster_step, events, &mut NoopFaultHooks);
         res
     }
 
     /// Fires all time-scheduled faults and nemesis ticks due at or before
-    /// `up_to_ns`, running `on_crash` before committing any `FaultKind::Crash`
-    /// to switch state or emitting `NetEvent::NodeCrash`.
-    pub fn fire_due_timed_faults_with<F, E>(
+    /// `up_to_ns`, running `hooks` inline before committing any
+    /// `FaultKind::Crash` or `FaultKind::Restart` to switch state.
+    pub fn fire_due_timed_faults_with<H: FaultHooks>(
         &mut self,
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
-        mut on_crash: F,
-    ) -> Result<Vec<(u64, FaultAction)>, E>
-    where
-        F: FnMut(usize) -> Result<(), E>,
-    {
+        hooks: &mut H,
+    ) -> Result<Vec<(u64, FaultAction)>, H::Error> {
         let mut actions = Vec::new();
 
         // 1. Time-scheduled scripted faults
@@ -1174,13 +1197,7 @@ impl NetSwitch {
                 break;
             }
             let mut fault_actions = Vec::new();
-            self.apply_fault(
-                fault.at_ns,
-                &fault.kind,
-                events,
-                &mut fault_actions,
-                &mut on_crash,
-            )?;
+            self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions, hooks)?;
             self.next_timed_fault_idx += 1;
             for a in fault_actions {
                 actions.push((fault.at_ns, a));
@@ -1203,7 +1220,7 @@ impl NetSwitch {
                     continue;
                 }
                 let mut tick_actions = Vec::new();
-                self.run_nemesis_tick(t, &nem, events, &mut tick_actions, &mut on_crash)?;
+                self.run_nemesis_tick(t, &nem, events, &mut tick_actions, hooks)?;
                 self.next_nemesis_ns = t.saturating_add(tick);
                 for a in tick_actions {
                     actions.push((t, a));
@@ -1224,27 +1241,22 @@ impl NetSwitch {
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
     ) -> Vec<(u64, FaultAction)> {
-        let Ok(res) = self.fire_due_timed_faults_with(up_to_ns, events, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        });
+        let Ok(res) = self.fire_due_timed_faults_with(up_to_ns, events, &mut NoopFaultHooks);
         res
     }
 
     /// Immediately applies an interactive fault at virtual time `at_ns`,
-    /// running `on_crash` before committing a `FaultKind::Crash` to switch
-    /// state or emitting `NetEvent::NodeCrash`.
-    pub fn apply_immediate_fault_with<F, E>(
+    /// running `hooks` inline before committing any `FaultKind::Crash` or
+    /// `FaultKind::Restart` to switch state.
+    pub fn apply_immediate_fault_with<H: FaultHooks>(
         &mut self,
         at_ns: u64,
         kind: &FaultKind,
         events: &mut Vec<NetEvent>,
-        mut on_crash: F,
-    ) -> Result<Vec<FaultAction>, E>
-    where
-        F: FnMut(usize) -> Result<(), E>,
-    {
+        hooks: &mut H,
+    ) -> Result<Vec<FaultAction>, H::Error> {
         let mut actions = Vec::new();
-        self.apply_fault(at_ns, kind, events, &mut actions, &mut on_crash)?;
+        self.apply_fault(at_ns, kind, events, &mut actions, hooks)?;
         Ok(actions)
     }
 
@@ -1255,23 +1267,18 @@ impl NetSwitch {
         kind: &FaultKind,
         events: &mut Vec<NetEvent>,
     ) -> Vec<FaultAction> {
-        let Ok(res) = self.apply_immediate_fault_with(at_ns, kind, events, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        });
+        let Ok(res) = self.apply_immediate_fault_with(at_ns, kind, events, &mut NoopFaultHooks);
         res
     }
 
-    fn apply_fault<F, E>(
+    fn apply_fault<H: FaultHooks>(
         &mut self,
         at_ns: u64,
         kind: &FaultKind,
         events: &mut Vec<NetEvent>,
         actions: &mut Vec<FaultAction>,
-        on_crash: &mut F,
-    ) -> Result<(), E>
-    where
-        F: FnMut(usize) -> Result<(), E>,
-    {
+        hooks: &mut H,
+    ) -> Result<(), H::Error> {
         match kind {
             FaultKind::Partition { groups } => {
                 self.blocked.clear();
@@ -1462,7 +1469,7 @@ impl NetSwitch {
             }
             FaultKind::Crash { node } => {
                 if *node < self.config.node_count && !self.crashed.contains(node) {
-                    on_crash(*node)?;
+                    hooks.on_crash(*node)?;
                     self.crashed.insert(*node);
                     self.paused.remove(node);
                     self.control.drop_node(*node);
@@ -1474,10 +1481,16 @@ impl NetSwitch {
                 }
             }
             FaultKind::Restart { node } => {
-                if *node < self.config.node_count && self.crashed.remove(node) {
+                if *node < self.config.node_count && self.crashed.contains(node) {
+                    let boot_count = hooks.on_restart(at_ns, *node, self.buggify())?;
+                    self.crashed.remove(node);
                     self.paused.remove(node);
                     self.stats.restarts += 1;
-                    actions.push(FaultAction::Restart(*node));
+                    events.push(NetEvent::NodeRestart {
+                        ns: at_ns,
+                        node: *node,
+                        boot_count,
+                    });
                 }
             }
             FaultKind::Pause { node } => {
@@ -1588,17 +1601,14 @@ impl NetSwitch {
         Ok(())
     }
 
-    fn run_nemesis_tick<F, E>(
+    fn run_nemesis_tick<H: FaultHooks>(
         &mut self,
         at_ns: u64,
         nem: &NemesisConfig,
         events: &mut Vec<NetEvent>,
         actions: &mut Vec<FaultAction>,
-        on_crash: &mut F,
-    ) -> Result<(), E>
-    where
-        F: FnMut(usize) -> Result<(), E>,
-    {
+        hooks: &mut H,
+    ) -> Result<(), H::Error> {
         let seed = self.config.seed;
         // Partition or heal
         if self.blocked.is_empty() {
@@ -1619,7 +1629,7 @@ impl NetSwitch {
                         },
                         events,
                         actions,
-                        on_crash,
+                        hooks,
                     )?;
                 }
             }
@@ -1627,7 +1637,7 @@ impl NetSwitch {
             let draw =
                 (nemesis_draw(seed, at_ns, NEMESIS_HEAL_ROLL) % u64::from(PPM_SCALE)) as u32;
             if draw < nem.heal_prob_ppm {
-                self.apply_fault(at_ns, &FaultKind::Heal, events, actions, on_crash)?;
+                self.apply_fault(at_ns, &FaultKind::Heal, events, actions, hooks)?;
             }
         }
 
@@ -1658,7 +1668,7 @@ impl NetSwitch {
                         &FaultKind::Restart { node: pick },
                         events,
                         actions,
-                        on_crash,
+                        hooks,
                     )?;
                     return Ok(());
                 }
@@ -1679,7 +1689,7 @@ impl NetSwitch {
                         &FaultKind::Crash { node: pick },
                         events,
                         actions,
-                        on_crash,
+                        hooks,
                     )?;
                 }
             }
@@ -1703,7 +1713,7 @@ impl NetSwitch {
                         },
                         events,
                         actions,
-                        on_crash,
+                        hooks,
                     )?;
                 }
             }
@@ -1732,7 +1742,7 @@ impl NetSwitch {
                             &FaultKind::Resume { node: pick },
                             events,
                             actions,
-                            on_crash,
+                            hooks,
                         )?;
                     }
                 } else {
@@ -1754,7 +1764,7 @@ impl NetSwitch {
                                 &FaultKind::Pause { node: pick },
                                 events,
                                 actions,
-                                on_crash,
+                                hooks,
                             )?;
                         }
                     }
@@ -2160,5 +2170,189 @@ mod tests {
         // Re-enabling at 50ms schedules the next tick at 55ms, not a backlog.
         sw.apply_immediate_fault(50_000_000, &FaultKind::SetNemesis { enabled: true }, &mut ev);
         assert_eq!(sw.next_timed_fault_ns(), Some(55_000_000));
+    }
+
+    /// Finding #1416: same-timestamp `[SetBuggify, Restart, Crash]` must run
+    /// `Restart` inline (observing the updated `BuggifyConfig`) BEFORE `Crash`,
+    /// leaving the node dead with `is_crashed == true` and ordered events.
+    #[test]
+    fn timed_restart_then_crash_same_timestamp_executes_in_order() {
+        struct MockVm {
+            alive: bool,
+            boot_count: u32,
+            log: Vec<(&'static str, bool)>,
+        }
+        impl FaultHooks for MockVm {
+            type Error = &'static str;
+
+            fn on_crash(&mut self, _node: usize) -> Result<(), Self::Error> {
+                assert!(self.alive, "crash hook must run on a live VM");
+                self.alive = false;
+                self.log.push(("crash", false));
+                Ok(())
+            }
+
+            fn on_restart(
+                &mut self,
+                _at_ns: u64,
+                _node: usize,
+                buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<u32, Self::Error> {
+                assert!(!self.alive, "restart hook must run on a dead VM");
+                self.alive = true;
+                self.boot_count += 1;
+                self.log.push(("restart", buggify.enabled));
+                Ok(self.boot_count)
+            }
+        }
+
+        let cfg = NetSwitchConfig {
+            node_count: 1,
+            latency_ns: 1_000_000,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 1_000_000,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetBuggify { enabled: true },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Restart { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut vm = MockVm {
+            alive: true,
+            boot_count: 1,
+            log: Vec::new(),
+        };
+        let mut ev = Vec::new();
+
+        sw.fire_due_timed_faults_with(1_000_000, &mut ev, &mut vm)
+            .expect("initial crash");
+        assert!(!vm.alive);
+        assert!(sw.is_crashed(0));
+        ev.clear();
+        vm.log.clear();
+
+        let actions = sw
+            .fire_due_timed_faults_with(10_000_000, &mut ev, &mut vm)
+            .expect("same-timestamp set_buggify + restart + crash");
+        assert_eq!(actions, vec![(10_000_000, FaultAction::Buggify)]);
+        assert!(!vm.alive, "VM must end dead after [Restart, Crash]");
+        assert!(sw.is_crashed(0), "switch must report node 0 crashed");
+        assert_eq!(vm.boot_count, 2);
+        assert_eq!(vm.log, vec![("restart", true), ("crash", false)]);
+        assert_eq!(
+            ev,
+            vec![
+                NetEvent::BuggifyToggled {
+                    ns: 10_000_000,
+                    enabled: true,
+                },
+                NetEvent::NodeRestart {
+                    ns: 10_000_000,
+                    node: 0,
+                    boot_count: 2,
+                },
+                NetEvent::NodeCrash {
+                    ns: 10_000_000,
+                    node: 0,
+                },
+            ]
+        );
+    }
+
+    /// Finding #1416: a failed `on_restart` must leave `node` crashed with
+    /// `stats.restarts` unchanged so a retry succeeds cleanly.
+    #[test]
+    fn failed_restart_leaves_node_crashed_and_retryable() {
+        struct FlakyVm {
+            fail_next_restart: bool,
+            alive: bool,
+            boot_count: u32,
+        }
+        impl FaultHooks for FlakyVm {
+            type Error = &'static str;
+
+            fn on_crash(&mut self, _node: usize) -> Result<(), Self::Error> {
+                self.alive = false;
+                Ok(())
+            }
+
+            fn on_restart(
+                &mut self,
+                _at_ns: u64,
+                _node: usize,
+                _buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<u32, Self::Error> {
+                if self.fail_next_restart {
+                    self.fail_next_restart = false;
+                    return Err("injected restart boot failure");
+                }
+                self.alive = true;
+                self.boot_count += 1;
+                Ok(self.boot_count)
+            }
+        }
+
+        let cfg = NetSwitchConfig {
+            node_count: 1,
+            latency_ns: 1_000_000,
+            faults: vec![ScheduledFault {
+                at_ns: 5_000_000,
+                at_step: None,
+                kind: FaultKind::Restart { node: 0 },
+            }],
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut vm = FlakyVm {
+            fail_next_restart: true,
+            alive: true,
+            boot_count: 1,
+        };
+        let mut ev = Vec::new();
+
+        sw.apply_immediate_fault_with(1_000_000, &FaultKind::Crash { node: 0 }, &mut ev, &mut vm)
+            .expect("initial crash");
+        assert!(sw.is_crashed(0));
+        ev.clear();
+
+        assert!(
+            sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut vm)
+                .is_err()
+        );
+        assert!(sw.is_crashed(0), "failed restart must keep node crashed");
+        assert_eq!(sw.stats().restarts, 0);
+        assert!(ev.is_empty(), "failed restart must emit no NodeRestart");
+        assert!(!vm.alive);
+
+        sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut vm)
+            .expect("retry restart succeeds");
+        assert!(!sw.is_crashed(0));
+        assert!(vm.alive);
+        assert_eq!(sw.stats().restarts, 1);
+        assert_eq!(
+            ev,
+            vec![NetEvent::NodeRestart {
+                ns: 5_000_000,
+                node: 0,
+                boot_count: 2,
+            }]
+        );
     }
 }

@@ -614,10 +614,13 @@ pub(crate) struct Devices {
     pub cluster_mode: bool,
     /// An RX frame was placed in guest RAM whose MSI was not yet accepted.
     pub net_rx_pending: bool,
+    /// Whether dirty-page logging is enabled on this machine; when false,
+    /// `monitor_dirty_pages` stays empty instead of retaining repeated writes.
+    pub dirty_log_enabled: bool,
     /// Pages written directly by the monitor (outside guest execution, such
     /// as `net_rx_ring` slots) since the last keyframe, so delta keyframes
     /// capture them even though KVM's dirty log only tracks guest writes.
-    pub monitor_dirty_pages: Vec<usize>,
+    pub monitor_dirty_pages: std::collections::BTreeSet<usize>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -848,7 +851,8 @@ impl Machine {
                 tx_pending: None,
                 cluster_mode: false,
                 net_rx_pending: false,
-                monitor_dirty_pages: Vec::new(),
+                dirty_log_enabled: dirty_log == DirtyLog::On,
+                monitor_dirty_pages: std::collections::BTreeSet::new(),
             },
             pmem,
             extras,
@@ -1143,7 +1147,7 @@ impl Machine {
             let last_page =
                 ((slot_addr as usize) + 4 + frame.len().saturating_sub(1)) / PAGE_SIZE;
             for p in first_page..=last_page {
-                self.dev.monitor_dirty_pages.push(p);
+                self.dev.monitor_dirty_pages.insert(p);
                 self.checkpoints.since.insert(p as u32);
             }
         }
@@ -1170,7 +1174,7 @@ impl Machine {
             && let Some(off) = shared.checked_sub(RAM_BASE)
         {
             let page = (off as usize) / PAGE_SIZE;
-            self.dev.monitor_dirty_pages.push(page);
+            self.dev.monitor_dirty_pages.insert(page);
             self.checkpoints.since.insert(page as u32);
         }
         let _ = self.inject(pv::PENDING_HID)?;
@@ -1867,11 +1871,11 @@ impl Devices {
             bail!("guest physical address {gpa:#x} is below RAM_BASE");
         };
         self.ram.write(off, buf)?;
-        if !buf.is_empty() {
+        if self.dirty_log_enabled && !buf.is_empty() {
             let first = (off as usize) / PAGE_SIZE;
             let last = ((off as usize).saturating_add(buf.len() - 1)) / PAGE_SIZE;
             for p in first..=last {
-                self.monitor_dirty_pages.push(p);
+                self.monitor_dirty_pages.insert(p);
             }
         }
         Ok(())
@@ -2492,7 +2496,8 @@ mod tests {
             tx_pending: None,
             cluster_mode: false,
             net_rx_pending: false,
-            monitor_dirty_pages: Vec::new(),
+            dirty_log_enabled: false,
+            monitor_dirty_pages: std::collections::BTreeSet::new(),
         }
     }
 
@@ -2930,6 +2935,34 @@ mod tests {
         dev.io_in(pv::PORT_CLOCK, &mut short).unwrap();
         assert_eq!(short, [0x88, 0x77]);
     }
+
+    /// Finding #1425: repeated monitor writes (such as per-slice coverage
+    /// clock updates) must NOT accumulate in `monitor_dirty_pages` when dirty
+    /// logging is off, and must deduplicate to a single page entry when on.
+    #[test]
+    fn monitor_dirty_pages_skips_when_off_and_dedups_when_on() {
+        let mut dev = devices(0);
+        assert!(!dev.dirty_log_enabled);
+        for slice in 0u64..2_000 {
+            dev.ram_write(RAM_BASE, &slice.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            dev.monitor_dirty_pages.len(),
+            0,
+            "DirtyLog::Off must not accumulate monitor_dirty_pages"
+        );
+
+        dev.dirty_log_enabled = true;
+        for slice in 0u64..2_000 {
+            dev.ram_write(RAM_BASE, &slice.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            dev.monitor_dirty_pages.len(),
+            1,
+            "DirtyLog::On must deduplicate repeated writes to the same header page"
+        );
+        assert!(dev.monitor_dirty_pages.contains(&0));
+    }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -3029,5 +3062,82 @@ mod machine_tests {
             m.apply_state(&cpu, &irqchips, &devices)
                 .unwrap_or_else(|e| panic!("{model:?}: {e:#}"));
         }
+    }
+
+    /// Finding #1425: repeated `set_coverage_now` calls stay empty under
+    /// `DirtyLog::Off` and deduplicate to a single page under `DirtyLog::On`.
+    #[test]
+    fn set_coverage_now_keeps_monitor_dirty_pages_bounded() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let mut cfg = config(cpu::default_model(&kvm).unwrap());
+        cfg.coverage = true;
+
+        let mut off = Machine::create(&cfg, DirtyLog::Off).unwrap();
+        for i in 0u64..1_500 {
+            off.set_coverage_now(i * 1_000).unwrap();
+        }
+        assert_eq!(off.dev.monitor_dirty_pages.len(), 0);
+
+        let mut on = Machine::create(&cfg, DirtyLog::On).unwrap();
+        for i in 0u64..1_500 {
+            on.set_coverage_now(i * 1_000).unwrap();
+        }
+        assert_eq!(on.dev.monitor_dirty_pages.len(), 1);
+    }
+
+    /// Finding #1417: if `Pages::get` fails while staging `Source::Origin`
+    /// pages in `Machine::rewind`, live guest RAM and the checkpoint anchor
+    /// must remain completely untouched.
+    #[test]
+    fn rewind_with_failing_origin_pages_leaves_ram_and_anchor_untouched() {
+        struct FailingPages;
+        impl snapshot::Pages for FailingPages {
+            fn put_all(&mut self, _pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                anyhow::bail!("injected put_all failure")
+            }
+            fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+                anyhow::bail!("injected origin page read failure")
+            }
+        }
+
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let cfg = config(cpu::default_model(&kvm).unwrap());
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+
+        let page_idx = 16usize;
+        let page_gpa = RAM_BASE + (page_idx * PAGE_SIZE) as u64;
+        // Anchor machine to a Restored origin whose page 16 is non-zero and
+        // NOT in `origin_pages` cache, then take cp1.
+        m.dev.ram_write(page_gpa, &[0x11; PAGE_SIZE]).unwrap();
+        let _ = m.dirty_pages().unwrap();
+        m.origin = Origin::Restored(vec![(page_idx as u32, [0x42; 32])]);
+        m.checkpoints.since.clear();
+        let cp1 = m.checkpoint().unwrap();
+
+        // Dirty page 16 after cp1 and take cp2 so cp2 is now the anchor.
+        m.dev.ram_write(page_gpa, &[0xDD; PAGE_SIZE]).unwrap();
+        let cp2 = m.checkpoint().unwrap();
+        let hash_before = m.ram_hash();
+
+        // Rewinding to cp1 requires page 16 from `Source::Origin`, which fails.
+        assert!(
+            m.rewind(cp1, &FailingPages).is_err(),
+            "rewind must fail when Pages::get errors"
+        );
+        assert_eq!(
+            m.ram_hash(),
+            hash_before,
+            "failed rewind must not mutate a single byte of guest RAM"
+        );
+        assert!(
+            m.release_checkpoint(cp2).is_err(),
+            "cp2 must still be the active anchor after failed rewind to cp1"
+        );
     }
 }
