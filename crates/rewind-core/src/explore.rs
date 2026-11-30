@@ -1398,8 +1398,6 @@ impl MaxFrontier {
 enum MutOp {
     Reseed,
     Isolate,
-    AsymmetricPartition,
-    TimedSequence,
     Heal,
     Pause,
     Clog,
@@ -2006,13 +2004,8 @@ impl<'a> Search<'a> {
             && let Some(nem) = &self.cfg.template.nemesis
             && !nem.eligible_nodes.is_empty()
         {
-            let can_partition = nem.partition_prob_ppm > 0 && nem.eligible_nodes.len() >= 2;
-            if can_partition {
+            if nem.partition_prob_ppm > 0 && nem.eligible_nodes.len() >= 2 {
                 ops.push(MutOp::Isolate);
-                ops.push(MutOp::AsymmetricPartition);
-            }
-            if can_partition || nem.pause_prob_ppm > 0 {
-                ops.push(MutOp::TimedSequence);
             }
             if nem.heal_prob_ppm > 0 || nem.pause_prob_ppm > 0 || nem.clog_prob_ppm > 0 {
                 ops.push(MutOp::Heal);
@@ -2180,53 +2173,40 @@ impl<'a> Search<'a> {
             let total_nodes = self
                 .node_count
                 .max(eligible.iter().copied().max().map_or(0, |m| m + 1));
+            const DELAY_TICKS: [u64; 4] = [2, 4, 8, 16];
             match op {
                 MutOp::Isolate if eligible.len() >= 2 => {
                     let victim = self.pick_fault_victim(eligible, focus_node);
-                    let groups = self.isolate_groups(eligible, total_nodes, victim);
-                    step.faults.push(BranchFault::Partition { groups });
-                }
-                MutOp::AsymmetricPartition if eligible.len() >= 2 => {
-                    let victim = self.pick_fault_victim(eligible, focus_node);
                     let peers: Vec<usize> =
                         eligible.iter().copied().filter(|&n| n != victim).collect();
-                    let blocked = if eligible.len() >= 3 && self.chance(2) {
-                        // Bridge partition: cut `victim <-> peer` while a third
-                        // eligible node can still reach both.
-                        let peer = peers[(self.next_u64() % peers.len() as u64) as usize];
-                        vec![(victim, peer), (peer, victim)]
-                    } else if self.chance(2) {
-                        // One-way outbound drop from `victim` to its peers.
-                        peers.into_iter().map(|p| (victim, p)).collect()
-                    } else {
-                        // One-way inbound drop from peers to `victim`.
-                        peers.into_iter().map(|p| (p, victim)).collect()
-                    };
-                    step.faults
-                        .push(BranchFault::AsymmetricPartition { blocked });
-                }
-                MutOp::TimedSequence => {
-                    const DELAY_TICKS: [u64; 4] = [2, 4, 8, 16];
-                    let ticks = DELAY_TICKS[(self.next_u64() % DELAY_TICKS.len() as u64) as usize];
-                    let delay_ns = nem.tick_ns.max(1).saturating_mul(ticks);
-                    let can_part = nem.partition_prob_ppm > 0 && eligible.len() >= 2;
-                    let mut recipes = Vec::new();
-                    if can_part && nem.heal_prob_ppm > 0 {
-                        recipes.push(0u8); // Isolate -> Heal
-                    }
-                    if can_part {
-                        recipes.push(1u8); // Isolate -> Swap victim
-                    }
-                    if nem.pause_prob_ppm > 0 && !eligible.is_empty() {
-                        recipes.push(2u8); // Pause -> Resume (GC stall)
-                    }
-                    if !recipes.is_empty() {
-                        let choice = recipes[(self.next_u64() % recipes.len() as u64) as usize];
-                        let victim = self.pick_fault_victim(eligible, focus_node);
-                        match choice {
-                            0 => {
-                                let groups = self.isolate_groups(eligible, total_nodes, victim);
-                                step.faults.push(BranchFault::Partition { groups });
+                    // Keep the MOpt operator space compact by folding partition
+                    // shapes under `Isolate`: 40% symmetric isolate, 30%
+                    // asymmetric/bridge partition, 30% timed 2-step sequence
+                    // (`Isolate -> Heal` or `Isolate -> Swap`).
+                    match self.next_u64() % 10 {
+                        0..=3 => {
+                            let groups = self.isolate_groups(eligible, total_nodes, victim);
+                            step.faults.push(BranchFault::Partition { groups });
+                        }
+                        4..=6 => {
+                            let blocked = if eligible.len() >= 3 && self.chance(2) {
+                                let peer = peers[(self.next_u64() % peers.len() as u64) as usize];
+                                vec![(victim, peer), (peer, victim)]
+                            } else if self.chance(2) {
+                                peers.into_iter().map(|p| (victim, p)).collect()
+                            } else {
+                                peers.into_iter().map(|p| (p, victim)).collect()
+                            };
+                            step.faults
+                                .push(BranchFault::AsymmetricPartition { blocked });
+                        }
+                        _ => {
+                            let groups = self.isolate_groups(eligible, total_nodes, victim);
+                            step.faults.push(BranchFault::Partition { groups });
+                            let ticks =
+                                DELAY_TICKS[(self.next_u64() % DELAY_TICKS.len() as u64) as usize];
+                            let delay_ns = nem.tick_ns.max(1).saturating_mul(ticks);
+                            if nem.heal_prob_ppm > 0 && self.chance(2) {
                                 step.delayed_faults.push((delay_ns, BranchFault::Heal));
                                 if nem.pause_prob_ppm > 0 {
                                     for &n in eligible {
@@ -2234,12 +2214,7 @@ impl<'a> Search<'a> {
                                             .push((delay_ns, BranchFault::Resume { node: n }));
                                     }
                                 }
-                            }
-                            1 => {
-                                let groups = self.isolate_groups(eligible, total_nodes, victim);
-                                step.faults.push(BranchFault::Partition { groups });
-                                let peers: Vec<usize> =
-                                    eligible.iter().copied().filter(|&n| n != victim).collect();
+                            } else {
                                 let next_victim =
                                     peers[(self.next_u64() % peers.len() as u64) as usize];
                                 let next_groups =
@@ -2251,16 +2226,6 @@ impl<'a> Search<'a> {
                                         groups: next_groups,
                                     },
                                 ));
-                            }
-                            _ => {
-                                for &n in eligible {
-                                    if n != victim {
-                                        step.faults.push(BranchFault::Resume { node: n });
-                                    }
-                                }
-                                step.faults.push(BranchFault::Pause { node: victim });
-                                step.delayed_faults
-                                    .push((delay_ns, BranchFault::Resume { node: victim }));
                             }
                         }
                     }
@@ -2286,6 +2251,15 @@ impl<'a> Search<'a> {
                         }
                     }
                     step.faults.push(BranchFault::Pause { node: victim });
+                    // Half the time pair `Pause` with a scheduled `Resume`
+                    // (bounded GC / VM stall).
+                    if self.chance(2) {
+                        let ticks =
+                            DELAY_TICKS[(self.next_u64() % DELAY_TICKS.len() as u64) as usize];
+                        let delay_ns = nem.tick_ns.max(1).saturating_mul(ticks);
+                        step.delayed_faults
+                            .push((delay_ns, BranchFault::Resume { node: victim }));
+                    }
                 }
                 MutOp::Clog if !eligible.is_empty() => {
                     let victim = self.pick_fault_victim(eligible, focus_node);
