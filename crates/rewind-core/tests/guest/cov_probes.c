@@ -36,6 +36,11 @@ static void pause_ms(long ms)
 	nanosleep(&ts, NULL);
 }
 
+static int check_site0(void)
+{
+	return REWIND_BUGGIFY("site-0");
+}
+
 int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "";
@@ -75,6 +80,32 @@ int main(int argc, char **argv)
 		REWIND_ALWAYS(0, "warmup-invariant", "before-root");
 		pause_ms(120);
 		say("warmup", 1);
+	} else if (strcmp(mode, "post-warm-buggify") == 0) {
+		pause_ms(60);
+		for (int i = 0; i < 64; i++) {
+			if (check_site0()) {
+				REWIND_ALWAYS(0, "post-warm-buggify-fail", "fired");
+				return 1;
+			}
+		}
+		say("pwbug", 0);
+	} else if (strcmp(mode, "sibling-branch") == 0) {
+		pause_ms(20);
+		unsigned char *cov = rewind_cov();
+		int enabled = cov && __atomic_load_n(
+					     rewind_cov_u32(cov, REWIND_COV_BUGGIFY_ENABLED),
+					     __ATOMIC_ACQUIRE);
+
+		if (enabled) {
+			REWIND_ALWAYS(0, "branch-a-invariant", "from-a");
+			say("branchA", 1);
+			pause_ms(40);
+			return 1;
+		}
+		REWIND_ALWAYS(0, "branch-b-invariant", "from-b");
+		REWIND_ALWAYS(0, "branch-b-extra", "from-b-2");
+		say("branchB", 2);
+		pause_ms(40);
 	} else if (strcmp(mode, "buggify") == 0) {
 		unsigned long fired = 0;
 
@@ -83,7 +114,7 @@ int main(int argc, char **argv)
 			int f = 0;
 
 			switch (i % 16) {
-			case 0: f = REWIND_BUGGIFY("site-0"); break;
+			case 0: f = check_site0(); break;
 			case 1: f = REWIND_BUGGIFY("site-1"); break;
 			case 2: f = REWIND_BUGGIFY("site-2"); break;
 			case 3: f = REWIND_BUGGIFY("site-3"); break;

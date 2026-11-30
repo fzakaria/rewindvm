@@ -1014,3 +1014,185 @@ fn c_sancov_recovers_abandoned_module_claim_slot() {
     c.rewind(boot_cp)
         .expect("boot_cp must remain rewindable after write_node_coverage_region");
 }
+
+/// Finding #1427: rewinding a `ClusterSession` to a sibling checkpoint after
+/// exploring a different branch must restore the target branch's exact trace
+/// records and verdict (zero contamination from the other branch).
+#[test]
+fn sibling_session_rewind_preserves_target_branch_trace() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root-sibling-session");
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("home-sibling-session");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+    let cluster_spec = spec(&root.0, &["sibling-branch"]);
+    let opts = ClusterRunOptions {
+        seed: 7,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = rewind_core::cluster_session::ClusterSession::start(
+        home,
+        &guest,
+        &cluster_spec,
+        Path::new("."),
+        &opts,
+    )
+    .expect("start ClusterSession");
+
+    // Advance 10ms into the initial 20ms sleep and checkpoint `root`.
+    session
+        .advance(None, Some(10_000_000), None)
+        .expect("warm up to root");
+    session
+        .checkpoint(Some("root".into()))
+        .expect("checkpoint root");
+
+    // Branch A: enable BUGGIFY -> emits `branch-a-invariant` and pauses before exit.
+    let branch_a = BranchConfig {
+        seed: 101,
+        schedule: 1,
+        fault_window: 0..u64::MAX,
+        buggify_enabled: true,
+        ..BranchConfig::default()
+    };
+    session
+        .rewind("root", Some(&branch_a))
+        .expect("rewind to root for A");
+    session
+        .advance(None, Some(40_000_000), None)
+        .expect("advance branch A");
+    session
+        .checkpoint(Some("branch_a".into()))
+        .expect("checkpoint branch_a");
+
+    // Rewind to `root` and run Branch B: disable BUGGIFY -> emits two
+    // different assertions (`branch-b-invariant` and `branch-b-extra`).
+    let branch_b = BranchConfig {
+        seed: 202,
+        schedule: 2,
+        fault_window: 0..u64::MAX,
+        buggify_enabled: false,
+        ..BranchConfig::default()
+    };
+    session
+        .rewind("root", Some(&branch_b))
+        .expect("rewind to root for B");
+    session
+        .advance(None, Some(40_000_000), None)
+        .expect("advance branch B");
+
+    // Rewind to sibling checkpoint `branch_a` and finish: must carry ONLY A's trace!
+    session
+        .rewind("branch_a", None)
+        .expect("rewind to sibling branch_a");
+    session.advance(None, None, None).expect("finish branch A");
+    let run = session.finish(None, None).expect("finish session");
+    let rewind_trace::cluster::ClusterVerdict::Failed { reasons } = &run.manifest.verdict else {
+        panic!("expected failed verdict from branch A, got {:?}", run.manifest.verdict);
+    };
+    let joined = reasons.join("\n");
+    assert!(
+        joined.contains("branch-a-invariant"),
+        "expected branch A assertion in verdict, got: {joined}"
+    );
+    assert!(
+        !joined.contains("branch-b-invariant") && !joined.contains("branch-b-extra"),
+        "branch B records contaminated branch A verdict: {joined}"
+    );
+}
+
+/// Finding #1428: verifies `sdk/c/rewind-cov.c` compiles cleanly with
+/// `-Wall -Wextra -Werror` without `-ldl`, resolves DSO path + ASLR-invariant
+/// offset (including `.bss` tails across 8 KiB buffer boundaries) identically
+/// to `sdk/rust/src/cov.rs`, and separates real `dlopen`ed plugins with
+/// identical counter lengths.
+#[cfg(target_os = "linux")]
+#[test]
+fn c_sancov_dso_module_key_matches_rust_and_separates_dlopen_plugins() {
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let sdk = repo().join("sdk/c");
+    let dir = TempDir::new("c-dso-parity");
+
+    // 1. Standalone compile of `sdk/c/rewind-cov.c` with strict warnings and zero extra libs.
+    let obj = dir.0.join("rewind-cov.o");
+    let st = Command::new(&cc)
+        .args(["-Wall", "-Wextra", "-Werror", "-c", "-I"])
+        .arg(&sdk)
+        .arg(sdk.join("rewind-cov.c"))
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .expect("compiling rewind-cov.c");
+    assert!(st.success(), "rewind-cov.c failed strict compile: {st}");
+
+    // 2. Build two distinct .so plugins with identical counter section layout.
+    let plugin_src = repo().join("crates/rewind-core/tests/guest/dso_plugin.c");
+    let liba = dir.0.join("libplugin_a.so");
+    let libb = dir.0.join("libplugin_b.so");
+    for lib in [&liba, &libb] {
+        let st = Command::new(&cc)
+            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o"])
+            .arg(lib)
+            .arg(&plugin_src)
+            .status()
+            .expect("building test plugin .so");
+        assert!(st.success(), "building {} failed: {st}", lib.display());
+    }
+
+    // 3. Build and run the C parity + dlopen harness.
+    let harness_bin = dir.0.join("dso_cov_test");
+    let st = Command::new(&cc)
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(&sdk)
+        .arg(repo().join("crates/rewind-core/tests/guest/dso_cov_test.c"))
+        .args(["-o"])
+        .arg(&harness_bin)
+        .arg("-ldl")
+        .status()
+        .expect("compiling dso_cov_test.c");
+    assert!(st.success(), "dso_cov_test.c compile failed: {st}");
+
+    let out = Command::new(&harness_bin)
+        .arg(&dir.0)
+        .arg(&liba)
+        .arg(&libb)
+        .output()
+        .expect("running dso_cov_test");
+    assert!(
+        out.status.success(),
+        "dso_cov_test failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4. Verify bit-for-bit parity with the Rust FNV-1a + SplitMix draw formula.
+    let draw = |seed: u64, hash: u64, call: u64| -> u64 {
+        let mut z = seed ^ hash ^ call.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let k = z ^ (z >> 31);
+        if k == 0 { 1 } else { k }
+    };
+    let expected = [
+        draw(coverage::name_hash(b"/opt/plugins/libalpha.so"), 4096, 0x3000),
+        draw(coverage::name_hash(b"/opt/plugins/libbeta.so"), 4096, 0x3000),
+        draw(coverage::name_hash(b"/opt/plugins/libalpha.so"), 4096, 0x8000),
+        draw(coverage::name_hash(b"/usr/bin/host-app"), 4096, 3),
+    ];
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let actual: Vec<u64> = stdout
+        .split_whitespace()
+        .map(|tok| u64::from_str_radix(tok, 16).expect("hex key"))
+        .collect();
+    assert_eq!(actual, expected, "C and Rust DSO module keys diverged");
+}

@@ -6660,9 +6660,11 @@ impl Cluster {
                         let target_last = node_chain
                             .last()
                             .context("restoring from no keyframes")?;
-                        if node_chain[0].parent.is_some() {
-                            bail!("a keyframe chain must start with a full keyframe");
-                        }
+                        let ram_pages = crate::ram_pages_for_mem_bytes(m_cfg.mem_bytes)?;
+                        let ram_len = ram_pages * crate::layout::PAGE_SIZE;
+                        let node_refs: Vec<&Keyframe> = node_chain.iter().collect();
+                        let final_p =
+                            crate::snapshot::validate_keyframe_chain(&node_refs, ram_pages)?;
                         if let Some(old_m) = opt.as_ref() {
                             old_m.validate_state(
                                 &target_last.cpu,
@@ -6670,10 +6672,6 @@ impl Cluster {
                                 &target_last.devices,
                             )?;
                         }
-                        let ram_len = (m_cfg.mem_bytes as usize)
-                            .next_multiple_of(crate::layout::PAGE_SIZE);
-                        let ram_pages = ram_len / crate::layout::PAGE_SIZE;
-                        let final_p = crate::snapshot::final_pages(&node_chain, ram_pages)?;
                         let mut mem = MemPages::default();
                         let mut scratch = vec![0u8; crate::layout::PAGE_SIZE];
                         for &(_, h) in &final_p {

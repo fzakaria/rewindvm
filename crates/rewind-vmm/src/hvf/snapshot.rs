@@ -127,6 +127,20 @@ fn put_pages(
     Ok(stored)
 }
 
+/// Validates a single-boot RAM keyframe chain (full keyframe first and every
+/// page index inside `ram_pages`), returning the final non-zero page map.
+/// Shared by [`Machine::restore`], cluster restore, and `rewind gc`.
+pub fn validate_keyframe_chain<'a>(
+    chain: &[&'a Keyframe],
+    ram_pages: usize,
+) -> Result<Vec<(u32, &'a [u8; 32])>> {
+    let first = chain.first().context("restoring from no keyframes")?;
+    if first.parent.is_some() {
+        bail!("a keyframe chain must start with a full keyframe");
+    }
+    final_pages(chain.iter().copied(), ram_pages)
+}
+
 pub(crate) fn final_pages<'a>(
     chain: impl IntoIterator<Item = &'a Keyframe>,
     ram_pages: usize,
@@ -447,13 +461,13 @@ impl Machine {
         dirty_log: DirtyLog,
     ) -> Result<Machine> {
         let last = chain.last().context("restoring from no keyframes")?;
-        if chain[0].parent.is_some() {
-            bail!("a keyframe chain must start with a full keyframe");
-        }
+        let refs: Vec<&Keyframe> = chain.iter().collect();
+        let ram_pages = crate::ram_pages_for_mem_bytes(config.mem_bytes)?;
+        let restored = validate_keyframe_chain(&refs, ram_pages)?;
         let mut m = Self::create(config, dirty_log)?;
+        debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
         crate::hvf::cpu::configure_feature_id_regs(&m.vcpu, config.nested_kvm)?;
 
-        let restored = final_pages(chain, m.dev.ram.len() / PAGE_SIZE)?;
         for (page, _) in &restored {
             m.dev.ram.mark_page(*page as usize);
         }

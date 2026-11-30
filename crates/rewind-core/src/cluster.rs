@@ -408,6 +408,7 @@ pub(crate) fn validate_v3_keyframe(ckf: &LegacyClusterKeyframeV3) -> Result<()> 
                 bail!("v3 disk snapshot contains duplicate committed block {blk_idx}");
             }
         }
+        let mut seen_dirty: HashSet<u64> = HashSet::with_capacity(ld.dirty.len());
         for (sec_idx, sec_bytes) in &ld.dirty {
             if sec_bytes.len() != rewind_vmm::disk::SECTOR_SIZE {
                 bail!(
@@ -420,6 +421,9 @@ pub(crate) fn validate_v3_keyframe(ckf: &LegacyClusterKeyframeV3) -> Result<()> 
                 bail!(
                     "v3 disk snapshot dirty sector {sec_idx} exceeds capacity ({cap_sectors} sectors)"
                 );
+            }
+            if !seen_dirty.insert(*sec_idx) {
+                bail!("v3 disk snapshot contains duplicate dirty sector {sec_idx}");
             }
         }
     }
@@ -616,10 +620,202 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
     Ok(images)
 }
 
+/// Computes the exact guest RAM page count for every node in `manifest`,
+/// sharing [`rewind_vmm::ram_pages_for_mem_bytes`] with [`Machine::create`]
+/// and [`Machine::restore`].
+pub(crate) fn manifest_node_ram_pages(manifest: &ClusterManifest) -> Result<Vec<usize>> {
+    manifest
+        .nodes
+        .iter()
+        .map(|node| {
+            let mem_bytes = node
+                .spec
+                .mem_mib
+                .checked_shl(20)
+                .with_context(|| format!("node {:?} memory size {} MiB overflows", node.name, node.spec.mem_mib))?;
+            rewind_vmm::ram_pages_for_mem_bytes(mem_bytes)
+                .with_context(|| format!("node {:?} configured memory is invalid", node.name))
+        })
+        .collect()
+}
+
+/// Validates every live node's per-boot RAM keyframe chains across a sequence
+/// of decoded keyframes against `manifest`, sharing
+/// [`rewind_vmm::snapshot::validate_keyframe_chain`] with [`Machine::restore`].
+fn validate_node_ram_chains<'a, T>(
+    kfs: &'a [T],
+    manifest: &ClusterManifest,
+    node_count_of: impl Fn(&T) -> usize,
+    node_kf_of: impl Fn(&'a T, usize) -> (u32, Option<&'a rewind_vmm::snapshot::Keyframe>),
+) -> Result<()> {
+    let ram_pages = manifest_node_ram_pages(manifest)?;
+    let node_count = ram_pages.len();
+    for (kf_idx, kf) in kfs.iter().enumerate() {
+        let actual = node_count_of(kf);
+        if actual != node_count {
+            bail!(
+                "cluster keyframe {kf_idx} has {actual} nodes, manifest has {node_count}"
+            );
+        }
+    }
+    for (idx, &node_ram_pages) in ram_pages.iter().enumerate() {
+        let mut by_boot: BTreeMap<u32, Vec<&rewind_vmm::snapshot::Keyframe>> = BTreeMap::new();
+        for kf in kfs {
+            let (boot_count, opt_kf) = node_kf_of(kf, idx);
+            if let Some(node_kf) = opt_kf {
+                let chain = by_boot.entry(boot_count).or_default();
+                if node_kf.parent.is_none() && !chain.is_empty() {
+                    rewind_vmm::snapshot::validate_keyframe_chain(chain, node_ram_pages)
+                        .with_context(|| {
+                            format!(
+                                "validating RAM keyframe chain for node {:?} boot {boot_count}",
+                                manifest.nodes[idx].name
+                            )
+                        })?;
+                    chain.clear();
+                }
+                chain.push(node_kf);
+            }
+        }
+        for (boot_count, chain) in by_boot {
+            rewind_vmm::snapshot::validate_keyframe_chain(&chain, node_ram_pages)
+                .with_context(|| {
+                    format!(
+                        "validating RAM keyframe chain for node {:?} boot {boot_count}",
+                        manifest.nodes[idx].name
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates per-boot RAM keyframe chains and page bounds for current
+/// (v4/v7/v8) cluster keyframes against `manifest` (#1422).
+pub(crate) fn validate_cluster_keyframe_ram(
+    kfs: &[ClusterKeyframe],
+    manifest: &ClusterManifest,
+) -> Result<()> {
+    validate_node_ram_chains(
+        kfs,
+        manifest,
+        |kf| kf.nodes.len(),
+        |kf, idx| (kf.nodes[idx].boot_count, kf.nodes[idx].keyframe.as_ref()),
+    )
+}
+
+/// Validates per-boot RAM keyframe chains and page bounds for legacy v3
+/// cluster keyframes against `manifest` (#1422).
+pub(crate) fn validate_v3_cluster_keyframe_ram(
+    kfs: &[LegacyClusterKeyframeV3],
+    manifest: &ClusterManifest,
+) -> Result<()> {
+    validate_node_ram_chains(
+        kfs,
+        manifest,
+        |kf| kf.nodes.len(),
+        |kf, idx| (kf.nodes[idx].boot_count, kf.nodes[idx].keyframe.as_ref()),
+    )
+}
+
+/// Scans a recorded cluster run directory's sorted `.ckf` keyframe sequence,
+/// validating every keyframe (including per-boot RAM chains and page bounds
+/// against the run's `cluster.json` manifest) and returning every referenced
+/// non-zero page hash and `disk.base_image` path (#1422).
+pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+    let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
+    let entries = match fs::read_dir(&kf_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", kf_dir.display())),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|e| e == CLUSTER_KEYFRAME_EXT)
+        {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    files.sort();
+    let mut decoded = Vec::with_capacity(files.len());
+    for path in &files {
+        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let kf = parse_keyframe_file(&bytes).with_context(|| {
+            format!(
+                "decoding recorded cluster keyframe {} (repair or remove the cluster before running gc)",
+                path.display()
+            )
+        })?;
+        decoded.push(kf);
+    }
+    let manifest_path = dir.join(CLUSTER_MANIFEST);
+    let manifest_bytes = fs::read(&manifest_path).with_context(|| {
+        format!(
+            "reading {} to validate recorded cluster keyframes (repair or remove the cluster before running gc)",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: ClusterManifest = serde_json::from_slice(&manifest_bytes).with_context(|| {
+        format!(
+            "decoding {} to validate recorded cluster keyframes (repair or remove the cluster before running gc)",
+            manifest_path.display()
+        )
+    })?;
+    let _ = validate_manifest_and_collect_images(&manifest).with_context(|| {
+        format!(
+            "validating {} for recorded cluster keyframes",
+            manifest_path.display()
+        )
+    })?;
+    validate_node_ram_chains(
+        &decoded,
+        &manifest,
+        |kf| match kf {
+            DecodedKeyframeFile::Current(c) => c.nodes.len(),
+            DecodedKeyframeFile::LegacyV3(c) => c.nodes.len(),
+        },
+        |kf, idx| match kf {
+            DecodedKeyframeFile::Current(c) => {
+                (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
+            }
+            DecodedKeyframeFile::LegacyV3(c) => {
+                (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
+            }
+        },
+    )
+    .with_context(|| {
+        format!(
+            "validating recorded cluster keyframes under {} (repair or remove the cluster before running gc)",
+            kf_dir.display()
+        )
+    })?;
+
+    let mut hashes = Vec::new();
+    let mut images = Vec::new();
+    for kf in &decoded {
+        match kf {
+            DecodedKeyframeFile::Current(c) => {
+                collect_keyframe_live_assets(c, &mut hashes, &mut images)?;
+            }
+            DecodedKeyframeFile::LegacyV3(c) => {
+                collect_v3_keyframe_live_assets(c, &mut hashes);
+            }
+        }
+    }
+    Ok((hashes, images))
+}
+
 /// Validates the pure-data manifest invariants enforced by
 /// [`config_from_manifest`] (format version, network config JSON, `stop_when`,
-/// per-node `role`, and `(disk_image, disk_image_hash)` pairs) and returns
-/// every image path (`spec.image` and `disk_image`) named by `manifest`.
+/// per-node `role`, memory bounds, and `(disk_image, disk_image_hash)` pairs)
+/// and returns every image path (`spec.image` and `disk_image`) named by
+/// `manifest`.
 pub(crate) fn validate_manifest_and_collect_images(
     manifest: &ClusterManifest,
 ) -> Result<Vec<PathBuf>> {
@@ -632,6 +828,7 @@ pub(crate) fn validate_manifest_and_collect_images(
     let _: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
         .context("decoding cluster network configuration from manifest")?;
     parse_stop_when(Some(&manifest.stop_when), false)?;
+    let _ = manifest_node_ram_pages(manifest)?;
     let mut images = Vec::new();
     for node in &manifest.nodes {
         parse_role(Some(&node.role))?;
@@ -701,6 +898,7 @@ pub(crate) fn collect_v3_keyframe_live_assets(
 /// blocks) and every `disk.base_image` path referenced by a `.ckf` file,
 /// sharing [`parse_keyframe_file`] with restore so `rewind gc` validates
 /// identically and fails closed on corrupt or unsupported keyframes.
+#[cfg(test)]
 pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
     let mut hashes = Vec::new();
     let mut images = Vec::new();
@@ -1990,7 +2188,7 @@ impl ClusterRun {
             cfg.network.nemesis = None;
         }
         if from_ns > 0
-            && let Ok(keyframes) = load_cluster_keyframes(home, &self.dir)
+            && let Ok(keyframes) = load_cluster_keyframes(home, &self.dir, &self.manifest)
             && let Some(idx) = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns)
             && let Ok(store) = Store::open(&home.store())
         {
@@ -2761,7 +2959,7 @@ impl ClusterRun {
         let mut keyframes_compared = 0;
         let mut machine_diff = None;
         if compare != CompareMachine::Never
-            && let Some(last_ckf) = load_cluster_keyframes(home, &self.dir)?.pop()
+            && let Some(last_ckf) = load_cluster_keyframes(home, &self.dir, &self.manifest)?.pop()
         {
             let _store = Store::open(&home.store())?;
             if last_ckf.cluster_step == cluster.cluster_step()
@@ -2801,7 +2999,7 @@ impl ClusterRun {
         let cfg = config_from_manifest(home, &self.manifest)?;
 
         // Try restoring from the latest cluster keyframe where node_idx <= target_step.
-        let keyframes = load_cluster_keyframes(home, &self.dir)?;
+        let keyframes = load_cluster_keyframes(home, &self.dir, &self.manifest)?;
         let best_idx = keyframes.iter().rposition(|ckf| {
             let nk = &ckf.nodes[node_idx];
             let steps = nk.step_base + nk.keyframe.as_ref().map_or(0, |k| k.step);
@@ -3019,7 +3217,11 @@ pub(crate) fn save_cluster_keyframe(dir: &Path, ckf: &ClusterKeyframe) -> Result
     crate::image::write_atomic(&path, &encode_keyframe(ckf)?)
 }
 
-fn load_cluster_keyframes(home: &Home, dir: &Path) -> Result<Vec<ClusterKeyframe>> {
+fn load_cluster_keyframes(
+    home: &Home,
+    dir: &Path,
+    manifest: &ClusterManifest,
+) -> Result<Vec<ClusterKeyframe>> {
     let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
     let entries = match fs::read_dir(&kf_dir) {
         Ok(e) => e,
@@ -3048,6 +3250,7 @@ fn load_cluster_keyframes(home: &Home, dir: &Path) -> Result<Vec<ClusterKeyframe
             }
         }
     }
+    validate_cluster_keyframe_ram(&out, manifest)?;
     Ok(out)
 }
 
@@ -4644,6 +4847,17 @@ mod keyframe_file_tests {
         let mut bad_dirty_idx = base_disk.clone();
         bad_dirty_idx.dirty = vec![(16, vec![0u8; rewind_vmm::disk::SECTOR_SIZE])];
         let raw = encode_v3_keyframe(&v3_keyframe_with_disk(bad_dirty_idx));
+        assert!(decode_keyframe(&raw).is_err());
+        assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
+        assert!(decode_keyframe_live_assets(&raw).is_err());
+
+        // Duplicate v3 dirty sector index (#1423).
+        let mut dup_dirty = base_disk.clone();
+        dup_dirty.dirty = vec![
+            (1, vec![0x22u8; rewind_vmm::disk::SECTOR_SIZE]),
+            (1, vec![0x99u8; rewind_vmm::disk::SECTOR_SIZE]),
+        ];
+        let raw = encode_v3_keyframe(&v3_keyframe_with_disk(dup_dirty));
         assert!(decode_keyframe(&raw).is_err());
         assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
         assert!(decode_keyframe_live_assets(&raw).is_err());

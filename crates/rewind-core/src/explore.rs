@@ -45,7 +45,7 @@ use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{
-    ClusterRun, ClusterRunOptions, InMemoryJudgeObserver, PreparedClusterTemplate,
+    ClusterRunOptions, InMemoryJudgeObserver, PreparedClusterTemplate,
     append_cluster_stop_failure, format_reason, judge_cluster_node_with_assertions,
 };
 use crate::coverage::{Feature, Point, Virgin, cluster_features};
@@ -873,8 +873,9 @@ pub fn run_explore_worker_stdio() -> Result<()> {
 
 struct WorkerHandle {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    stdin: Option<BufWriter<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
+    ready: bool,
     boot_ms: u64,
     root_ns: u64,
 }
@@ -904,22 +905,30 @@ impl WorkerHandle {
             .stderr(Stdio::inherit())
             .spawn()
             .with_context(|| format!("spawning explore worker {}", exe.display()))?;
-        let mut stdin = BufWriter::new(
-            child
-                .stdin
-                .take()
-                .context("capturing explore worker stdin")?,
-        );
-        let mut stdout = BufReader::new(
-            child
-                .stdout
-                .take()
-                .context("capturing explore worker stdout")?,
-        );
+        let stdin = child
+            .stdin
+            .take()
+            .context("capturing explore worker stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("capturing explore worker stdout")?;
+        // Wrap `child` in `WorkerHandle` immediately so any init failure
+        // (serialization error, broken pipe, ExploreResp::Error, or EOF)
+        // tears down and reaps the child in `Drop` instead of leaving zombies
+        // (#1426).
+        let mut handle = Self {
+            child,
+            stdin: Some(BufWriter::new(stdin)),
+            stdout: BufReader::new(stdout),
+            ready: false,
+            boot_ms: 0,
+            root_ns: 0,
+        };
         let network_json = serde_json::to_string(&base_config.network)
             .context("encoding explore network config")?;
         write_frame(
-            &mut stdin,
+            handle.stdin.as_mut().expect("worker stdin open"),
             &ExploreReq::Init {
                 nodes: base_config.nodes.clone(),
                 network_json,
@@ -930,16 +939,15 @@ impl WorkerHandle {
                 root_until_ns,
             },
         )?;
-        match read_frame::<_, ExploreResp>(&mut stdout)? {
+        match read_frame::<_, ExploreResp>(&mut handle.stdout)? {
             Some(ExploreResp::Ready {
                 boot_ms, root_ns, ..
-            }) => Ok(Self {
-                child,
-                stdin,
-                stdout,
-                boot_ms,
-                root_ns,
-            }),
+            }) => {
+                handle.ready = true;
+                handle.boot_ms = boot_ms;
+                handle.root_ns = root_ns;
+                Ok(handle)
+            }
             Some(ExploreResp::Error(e)) => bail!("explore worker init failed: {e}"),
             Some(_) => bail!("unexpected response from explore worker during init"),
             None => bail!("explore worker exited unexpectedly during init"),
@@ -962,7 +970,9 @@ impl WorkerHandle {
             .collect::<Result<Vec<_>>>()
             .context("encoding explore branch config")?;
         write_frame(
-            &mut self.stdin,
+            self.stdin
+                .as_mut()
+                .context("explore worker stdin closed")?,
             &ExploreReq::Run {
                 steps,
                 sample_ns,
@@ -981,7 +991,18 @@ impl WorkerHandle {
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        let _ = write_frame(&mut self.stdin, &ExploreReq::Shutdown);
+        if self.ready {
+            if let Some(mut stdin) = self.stdin.take() {
+                if write_frame(&mut stdin, &ExploreReq::Shutdown).is_err() {
+                    let _ = self.child.kill();
+                }
+            } else {
+                let _ = self.child.kill();
+            }
+        } else {
+            let _ = self.stdin.take();
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
     }
 }
@@ -1474,15 +1495,7 @@ impl<'a> Search<'a> {
 
     /// The branch a step runs under.
     fn branch(&self, step: &LineageStep) -> BranchConfig {
-        let mut b = self.cfg.template.clone();
-        b.seed = step.seed;
-        b.schedule = step.schedule;
-        b.buggify_enabled = step.buggify;
-        if !step.nemesis {
-            b.nemesis = None;
-        }
-        b.force_buggify = step.force_buggify.clone();
-        b
+        lineage_step_branch(&self.cfg.template, step)
     }
 
     fn steps(&self, lineage: &[LineageStep]) -> Vec<(u64, BranchConfig)> {
@@ -1944,43 +1957,96 @@ pub struct ExploreReport {
     pub outcomes: Vec<BranchOutcome>,
 }
 
-/// Builds `ClusterRunOptions` for `--record-failure` when a single-run
-/// recording can faithfully represent the failing branch, or `None` when the
-/// failure relied on overrides that `ClusterManifest` does not carry
-/// (multi-step lineage, per-site forced BUGGIFY, or branch-injected disk
-/// faults).
-fn failure_record_options(
-    fail: &BranchOutcome,
-    opts: &ExploreSpecOptions,
-    base_run_opts: &ClusterRunOptions,
-    root_until_ns: u64,
-) -> Option<ClusterRunOptions> {
-    if !opts.record_failure || fail.lineage.len() != 1 {
-        return None;
+/// Builds the exact [`BranchConfig`] for one [`LineageStep`] from `template`,
+/// shared by [`SearchState::branch`] and `--record-failure` lineage replay.
+fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchConfig {
+    let mut b = template.clone();
+    b.seed = step.seed;
+    b.schedule = step.schedule;
+    b.buggify_enabled = step.buggify;
+    if !step.nemesis {
+        b.nemesis = None;
     }
-    let step = &fail.lineage[0];
-    if !step.force_buggify.is_empty()
-        || opts.disk_faults.as_ref().is_some_and(DiskFaultConfig::is_active)
-    {
-        return None;
-    }
-    let mut rec_opts = base_run_opts.clone();
-    rec_opts.seed = step.seed;
-    rec_opts.schedule = step.schedule;
-    rec_opts.nemesis_enabled = step.nemesis;
-    rec_opts.buggify_enabled = step.buggify;
-    rec_opts.jitter_ns = opts.jitter_ns;
-    rec_opts.link_overrides = opts.link_overrides.clone();
-    rec_opts.fault_window_from_ns = root_until_ns;
-    rec_opts.keyframes = Keyframes::Take;
-    Some(rec_opts)
+    b.force_buggify = step.force_buggify.clone();
+    b
 }
 
-/// Publishes a recorded run's ID only when the recording actually failed, so
-/// `--record-failure` never reports a passing or unfinished run as a failure
-/// (#1362).
-fn select_recorded_run_id(verdict: &ClusterVerdict, id: &str) -> Option<String> {
-    verdict.failed().then(|| id.to_string())
+/// Returns `true` only when a recorded failure's verdict reproduces the exact
+/// failure observed during exploration (matching failing node set, assertions,
+/// exit statuses, and stop failure reasons rather than merely checking
+/// `verdict.failed()`, #1424).
+fn recorded_matches_failure(recorded: &ClusterVerdict, explored: &BranchOutcome) -> bool {
+    let ClusterVerdict::Failed { reasons } = recorded else {
+        return false;
+    };
+    if !explored.failed() || reasons.is_empty() || explored.failure_reasons.is_empty() {
+        return false;
+    }
+    reasons == &explored.failure_reasons
+}
+
+/// Replays a failing exploration lineage from the exact baseline warm prefix
+/// `[0, root_until_ns]` through every [`LineageStep`] (including multi-step
+/// lineages, forced BUGGIFY sites, and disk faults) via [`ClusterSession`],
+/// publishing the recorded run ID only when the recorded failure matches the
+/// explored failure (#1424).
+fn record_failing_lineage(
+    home: &Home,
+    template: &PreparedClusterTemplate,
+    branch_template: &BranchConfig,
+    seed: u64,
+    root_until_ns: u64,
+    wall_timeout: Option<Duration>,
+    fail: &BranchOutcome,
+) -> Result<Option<String>> {
+    if fail.lineage.is_empty() {
+        return Ok(None);
+    }
+    let base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
+    let mut session = crate::cluster_session::ClusterSession::start_prepared(
+        home.clone(),
+        base_prep,
+        Keyframes::Take,
+        false,
+    )?;
+    if root_until_ns > 0 {
+        session.advance(None, Some(root_until_ns), None)?;
+        if session.last_stop() != ClusterStop::Paused {
+            return Ok(None);
+        }
+    }
+    let started = Instant::now();
+    let deadline = wall_timeout.map(|d| started + d);
+    let remaining = |deadline: Option<Instant>| -> Option<Duration> {
+        deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
+    };
+    let mut stopped = false;
+    for step in &fail.lineage {
+        if step.from_ns > session.cluster_ns() {
+            session.advance(None, Some(step.from_ns), remaining(deadline))?;
+            if session.last_stop() != ClusterStop::Paused {
+                stopped = true;
+                break;
+            }
+        }
+        let branch = lineage_step_branch(branch_template, step);
+        session.branch_in_place(&branch)?;
+    }
+    if !stopped {
+        session.advance(None, None, remaining(deadline))?;
+    }
+    let run = session.finish(None, None)?;
+    let stop_matches = run
+        .manifest
+        .outcome
+        .as_ref()
+        .is_some_and(|o| o.stop == format!("{:?}", fail.stop));
+    if recorded_matches_failure(&run.manifest.verdict, fail) && stop_matches {
+        Ok(Some(run.manifest.id.as_str().to_string()))
+    } else {
+        let _ = std::fs::remove_dir_all(&run.dir);
+        Ok(None)
+    }
 }
 
 /// Warm multi-process exploration of a [`ClusterSpecFile`], flat or
@@ -2081,7 +2147,7 @@ pub fn explore_cluster_spec(
         max_branches: opts.branches.max(1),
         time_budget: opts.time_budget,
         base_seed: opts.seed,
-        template: branch_template,
+        template: branch_template.clone(),
         sample_ns: (opts.sample_ms > 0).then(|| opts.sample_ms.saturating_mul(1_000_000)),
         stop_on_failure: !opts.run_all,
         wall_timeout: opts.wall_timeout,
@@ -2109,29 +2175,26 @@ pub fn explore_cluster_spec(
     let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
     let first_error = found.outcomes.iter().find(|o| o.error.is_some()).cloned();
 
-    // A single-run recording boots under one seed and schedule with faults from
-    // `root_until_ns` on. Skip when the failure depended on a deeper lineage,
-    // per-site forced BUGGIFY states, or branch-injected disk faults (none of
-    // which a single-run `ClusterManifest` carries), propagate the failing
-    // step's exact flags and network overrides, and only publish `recorded_run_id`
-    // when the recorded run itself fails (#1362).
-    let recorded_run_id = match first_failure
-        .as_ref()
-        .and_then(|fail| failure_record_options(fail, opts, &run_opts, root_until_ns))
-    {
-        Some(rec_opts) => {
-            let prep = crate::cluster::prepare_cluster(
+    // Replay the exact failing lineage (baseline warm prefix `[0, root_until_ns]`
+    // followed by every `LineageStep` with its exact `BranchConfig`, including
+    // `force_buggify` and `disk_faults`) via `ClusterSession`, and publish
+    // `recorded_run_id` only when the recorded failure matches the explored
+    // failure (#1424).
+    let recorded_run_id = if opts.record_failure {
+        match first_failure.as_ref() {
+            Some(fail) => record_failing_lineage(
                 home,
-                guest,
-                spec,
-                spec_dir,
-                spec_source,
-                &rec_opts,
-            )?;
-            let run = ClusterRun::record(home, &prep, Keyframes::Take, false, opts.wall_timeout)?;
-            select_recorded_run_id(&run.manifest.verdict, run.manifest.id.as_str())
+                &template,
+                &branch_template,
+                opts.seed,
+                root_until_ns,
+                opts.wall_timeout,
+                fail,
+            )?,
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
 
     Ok(ExploreReport {
@@ -2932,27 +2995,82 @@ mod tests {
 
     /// Finding #1362: `--record-failure` skips lineages or branch overrides
     /// that single-run recording cannot represent, propagates the failing
-    /// step's flags and network overrides, and omits `recorded_run_id` when
-    /// the recorded run does not fail.
+    /// Finding #1424: failure recording must verify exact failure equivalence
+    /// (matching failing node, assertion/exit status, and stop failure reason)
+    /// rather than accepting any arbitrary failed verdict, and
+    /// `lineage_step_branch` must preserve every step override including
+    /// `force_buggify`, `jitter_ns`, `link_overrides`, and `disk_faults`.
     #[test]
-    fn record_failure_checks_overrides_and_recorded_verdict() {
-        let base_opts = ExploreSpecOptions {
-            mode: ExploreMode::Guided,
-            warm_ms: 50,
-            branches: 10,
-            time_budget: None,
-            sample_ms: 10,
+    fn recorded_matches_failure_requires_exact_failure_equivalence() {
+        let mut explored_assert = result(&[], 100_000_000).outcome;
+        explored_assert.passed = false;
+        explored_assert.failure_reasons =
+            vec!["node db: step 120: assertion 'linearizable' failed".into()];
+
+        // Exact same assertion failure matches.
+        assert!(recorded_matches_failure(
+            &ClusterVerdict::Failed {
+                reasons: vec!["node db: step 120: assertion 'linearizable' failed".into()],
+            },
+            &explored_assert,
+        ));
+
+        // Assertion failure vs. wall-clock timeout does NOT match.
+        assert!(!recorded_matches_failure(
+            &ClusterVerdict::Failed {
+                reasons: vec!["cluster timed out on host wall clock".into()],
+            },
+            &explored_assert,
+        ));
+
+        // Different failed assertion name does NOT match.
+        assert!(!recorded_matches_failure(
+            &ClusterVerdict::Failed {
+                reasons: vec!["node db: step 120: assertion 'other-invariant' failed".into()],
+            },
+            &explored_assert,
+        ));
+
+        // Node 0 nonzero exit vs. node 1 nonzero exit does NOT match.
+        let mut node0_exit = result(&[], 100_000_000).outcome;
+        node0_exit.passed = false;
+        node0_exit.failure_reasons = vec!["node n0: exited with code 1".into()];
+        assert!(!recorded_matches_failure(
+            &ClusterVerdict::Failed {
+                reasons: vec!["node n1: exited with code 1".into()],
+            },
+            &node0_exit,
+        ));
+        assert!(recorded_matches_failure(
+            &ClusterVerdict::Failed {
+                reasons: vec!["node n0: exited with code 1".into()],
+            },
+            &node0_exit,
+        ));
+
+        // Passing or unfinished verdicts never match.
+        assert!(!recorded_matches_failure(&ClusterVerdict::Passed, &explored_assert));
+        assert!(!recorded_matches_failure(&ClusterVerdict::Unfinished, &explored_assert));
+
+        // `lineage_step_branch` preserves forced BUGGIFY sites, disk faults,
+        // jitter, link overrides, and toggles nemesis/buggify per step.
+        let template = BranchConfig {
             seed: 1,
-            jobs: 1,
-            epoch: None,
-            cpu: CpuModel::Host,
-            clock: ClockSource::Exits,
-            mem_mib_override: None,
-            cores_override: None,
-            max_virtual_ms_override: None,
-            nemesis_enabled: true,
-            buggify_enabled: true,
+            schedule: 1,
+            fault_window: 50_000_000..u64::MAX,
             jitter_ns: Some(250_000),
+            nemesis: Some(NemesisConfig {
+                tick_ns: 100_000_000,
+                partition_prob_ppm: 150_000,
+                heal_prob_ppm: 250_000,
+                crash_prob_ppm: 100_000,
+                restart_prob_ppm: 300_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0],
+                clog_prob_ppm: 0,
+                pause_prob_ppm: 0,
+            }),
+            buggify_enabled: true,
             link_overrides: vec![LinkOverride {
                 from: 0,
                 to: 1,
@@ -2961,70 +3079,122 @@ mod tests {
                 drop_ppm: Some(10_000),
                 duplicate_ppm: None,
             }],
-            disk_faults: None,
-            run_all: false,
-            record_failure: true,
-            wall_timeout: None,
-            sites_from: Vec::new(),
+            disk_faults: Some(DiskFaultConfig {
+                io_error_ppm: 50_000,
+                ..DiskFaultConfig::default()
+            }),
+            force_buggify: Vec::new(),
         };
-        let run_opts = ClusterRunOptions::default();
-
-        // 1-step guided sibling that disabled buggify: eligible, and rec_opts
-        // must carry step.buggify=false, step.nemesis=true, jitter_ns, and link_overrides.
-        let mut fail = result(&[], 100_000_000).outcome;
-        fail.passed = false;
-        fail.lineage = vec![LineageStep {
-            from_ns: 50_000_000,
+        let step = LineageStep {
+            from_ns: 75_000_000,
             seed: 42,
             schedule: 7,
-            buggify: false,
-            nemesis: true,
-            force_buggify: Vec::new(),
-        }];
-        let rec = failure_record_options(&fail, &base_opts, &run_opts, 50_000_000)
-            .expect("clean 1-step failure is eligible");
-        assert_eq!(rec.seed, 42);
-        assert_eq!(rec.schedule, 7);
-        assert!(!rec.buggify_enabled);
-        assert!(rec.nemesis_enabled);
-        assert_eq!(rec.jitter_ns, Some(250_000));
-        assert_eq!(rec.link_overrides.len(), 1);
-        assert_eq!(rec.fault_window_from_ns, 50_000_000);
+            buggify: true,
+            nemesis: false,
+            force_buggify: vec![(0x1234, true)],
+        };
+        let branch = lineage_step_branch(&template, &step);
+        assert_eq!(branch.seed, 42);
+        assert_eq!(branch.schedule, 7);
+        assert!(branch.buggify_enabled);
+        assert!(branch.nemesis.is_none());
+        assert_eq!(branch.force_buggify, vec![(0x1234, true)]);
+        assert_eq!(branch.jitter_ns, Some(250_000));
+        assert_eq!(branch.link_overrides.len(), 1);
+        assert!(branch.disk_faults.as_ref().is_some_and(DiskFaultConfig::is_active));
+    }
 
-        // Forced BUGGIFY site on the 1-step sibling: not eligible.
-        let mut forced = fail.clone();
-        forced.lineage[0].force_buggify.push((0x1234, true));
-        assert!(failure_record_options(&forced, &base_opts, &run_opts, 50_000_000).is_none());
+    /// Finding #1426: failed worker startup (child exits with EOF or stays
+    /// alive without speaking `Ready`) must kill and reap the child process
+    /// before returning so zero zombies remain.
+    #[test]
+    fn failed_worker_startup_reaps_child_without_leaving_zombies() {
+        let true_bin = ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .expect("system `true` binary");
+        let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .expect("system `sleep` binary");
 
-        // Multi-step lineage: not eligible.
-        let mut deep = fail.clone();
-        deep.lineage.push(fail.lineage[0].clone());
-        assert!(failure_record_options(&deep, &base_opts, &run_opts, 50_000_000).is_none());
-
-        // Active disk faults: not eligible (ClusterManifest has no disk_faults).
-        let mut with_disk_faults = base_opts.clone();
-        with_disk_faults.disk_faults = Some(DiskFaultConfig {
-            io_error_ppm: 50_000,
-            ..DiskFaultConfig::default()
-        });
+        // Case 1: `WorkerHandle::spawn_and_init` against a process that exits
+        // immediately with EOF returns Err and leaves no unreaped handle.
+        let base_cfg = ClusterConfig {
+            nodes: Vec::new(),
+            network: NetSwitchConfig::default(),
+            stop_when: StopWhen::All,
+            max_virtual_ns: None,
+            stop_at_step: None,
+            slice_ns: 1_000_000,
+            parallel: false,
+        };
+        let err = WorkerHandle::spawn_and_init(&true_bin, &base_cfg, 0, None)
+            .err()
+            .expect("EOF worker must fail startup");
         assert!(
-            failure_record_options(&fail, &with_disk_faults, &run_opts, 50_000_000).is_none()
+            err.to_string().contains("exited unexpectedly during init")
+                || err.to_string().contains("Broken pipe"),
+            "unexpected error: {err:#}"
         );
 
-        // Passing or unfinished recorded runs must never be published as `recorded_run_id`.
-        assert_eq!(select_recorded_run_id(&ClusterVerdict::Passed, "run-1"), None);
-        assert_eq!(
-            select_recorded_run_id(&ClusterVerdict::Unfinished, "run-1"),
-            None
+        // Case 2: unready WorkerHandle holding a child that already exited
+        // (would become a zombie if dropped without `wait()`).
+        let mut child_eof = Command::new(&true_bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn true");
+        let pid_eof = child_eof.id();
+        let stdin_eof = child_eof.stdin.take().unwrap();
+        let stdout_eof = child_eof.stdout.take().unwrap();
+        let mut handle_eof = WorkerHandle {
+            child: child_eof,
+            stdin: Some(BufWriter::new(stdin_eof)),
+            stdout: BufReader::new(stdout_eof),
+            ready: false,
+            boot_ms: 0,
+            root_ns: 0,
+        };
+        assert!(read_frame::<_, ExploreResp>(&mut handle_eof.stdout).unwrap().is_none());
+        drop(handle_eof);
+        // `process_alive` stays true for unreaped zombies (both `/proc/<pid>` on
+        // Linux and `kill(pid, 0)` on macOS) and turns false only once reaped.
+        assert!(
+            !rewind_vmm::process_alive(pid_eof),
+            "exited worker child {pid_eof} was not reaped"
         );
-        assert_eq!(
-            select_recorded_run_id(
-                &ClusterVerdict::Failed {
-                    reasons: vec!["boom".into()]
-                },
-                "run-1"
-            ),
-            Some("run-1".to_string())
+
+        // Case 3: unready WorkerHandle holding a hung child (`sleep 60`) must
+        // kill and reap it promptly on Drop without hanging or leaving a zombie.
+        let mut child_hung = Command::new(&sleep_bin)
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let pid_hung = child_hung.id();
+        let stdin_hung = child_hung.stdin.take().unwrap();
+        let stdout_hung = child_hung.stdout.take().unwrap();
+        let handle_hung = WorkerHandle {
+            child: child_hung,
+            stdin: Some(BufWriter::new(stdin_hung)),
+            stdout: BufReader::new(stdout_hung),
+            ready: false,
+            boot_ms: 0,
+            root_ns: 0,
+        };
+        let t0 = Instant::now();
+        drop(handle_hung);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "dropping unready WorkerHandle hung waiting for child"
+        );
+        assert!(
+            !rewind_vmm::process_alive(pid_hung),
+            "hung worker child {pid_hung} was not killed/reaped"
         );
     }
 

@@ -89,10 +89,30 @@ pub fn process_alive(pid: u32) -> bool {
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 }
+
+/// Number of guest RAM pages for a machine configured with `mem_bytes` of RAM,
+/// matching [`Machine::create`] and [`Machine::restore`].
+pub fn ram_pages_for_mem_bytes(mem_bytes: u64) -> Result<usize> {
+    if !((64 << 20)..=MEM_MAX).contains(&mem_bytes) {
+        bail!(
+            "VM memory must be between 64 MiB and {} MiB",
+            MEM_MAX >> 20
+        );
+    }
+    let span = ram_span(mem_bytes);
+    #[cfg(target_arch = "aarch64")]
+    let ram_len = usize::try_from(span)
+        .ok()
+        .and_then(|n| n.checked_next_multiple_of(layout::HOST_PAGE_SIZE))
+        .context("guest RAM size overflow")?;
+    #[cfg(not(target_arch = "aarch64"))]
+    let ram_len = usize::try_from(span).context("guest RAM size overflow")?;
+    Ok(ram_len / PAGE_SIZE)
+}
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use layout::*;
 #[cfg(target_arch = "aarch64")]
-use layout::{PAGE_SIZE, RAM_BASE};
+use layout::{MEM_MAX, PAGE_SIZE, RAM_BASE, ram_span};
 use memory::Mapping;
 use pv::{Clock, GuestExit, Schedule};
 pub use rewind_trace::machine::{

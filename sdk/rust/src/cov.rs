@@ -456,6 +456,123 @@ macro_rules! buggify {
     }};
 }
 
+#[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Scans `/proc/self/maps` text to identify the owning DSO pathname and
+/// ASLR-invariant object offset of `addr` (including an anonymous `.bss` tail
+/// immediately following a file-backed `PT_LOAD` mapping), matching
+/// `sdk/c/rewind-cov.c` bit-for-bit.
+#[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
+fn resolve_dso_in_maps(maps: &str, addr: usize) -> Option<(&str, u64)> {
+    let addr = addr as u64;
+    let mut prev: Option<(u64, u64, u64, &str)> = None;
+
+    for raw_line in maps.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let Some((map_start, map_end, map_off, path)) = parse_maps_line(line) else {
+            prev = None;
+            continue;
+        };
+        if addr >= map_start && addr < map_end {
+            if path.starts_with('/') {
+                return Some((path, map_off.wrapping_add(addr - map_start)));
+            }
+            if path.is_empty() {
+                if let Some((prev_start, prev_end, prev_off, prev_path)) = prev {
+                    if map_start == prev_end {
+                        return Some((prev_path, prev_off.wrapping_add(addr - prev_start)));
+                    }
+                }
+            }
+            return None;
+        }
+        if path.starts_with('/') {
+            prev = Some((map_start, map_end, map_off, path));
+        } else {
+            prev = None;
+        }
+    }
+    None
+}
+
+#[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
+fn parse_maps_line(line: &str) -> Option<(u64, u64, u64, &str)> {
+    let bytes = line.as_bytes();
+    let (map_start, pos) = parse_hex_at(bytes, 0)?;
+    if bytes.get(pos) != Some(&b'-') {
+        return None;
+    }
+    let (map_end, pos) = parse_hex_at(bytes, pos + 1)?;
+    let pos = skip_ws_required(bytes, pos)?;
+    let pos = skip_token_required(bytes, pos)?; // perms
+    let pos = skip_ws_required(bytes, pos)?;
+    let (map_off, pos) = parse_hex_at(bytes, pos)?;
+    let pos = skip_ws_required(bytes, pos)?;
+    let pos = skip_token_required(bytes, pos)?; // dev
+    let pos = skip_ws_required(bytes, pos)?;
+    let pos = skip_token_required(bytes, pos)?; // inode
+    let mut pos = pos;
+    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+        pos += 1;
+    }
+    Some((map_start, map_end, map_off, &line[pos..]))
+}
+
+#[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
+fn parse_hex_at(bytes: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let start = pos;
+    let mut v: u64 = 0;
+    while pos < bytes.len() {
+        let d = match bytes[pos] {
+            b'0'..=b'9' => u64::from(bytes[pos] - b'0'),
+            b'a'..=b'f' => u64::from(bytes[pos] - b'a' + 10),
+            b'A'..=b'F' => u64::from(bytes[pos] - b'A' + 10),
+            _ => break,
+        };
+        v = (v << 4) | d;
+        pos += 1;
+    }
+    if pos == start { None } else { Some((v, pos)) }
+}
+
+#[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
+fn skip_ws_required(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let start = pos;
+    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+        pos += 1;
+    }
+    if pos == start { None } else { Some(pos) }
+}
+
+#[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
+fn skip_token_required(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let start = pos;
+    while pos < bytes.len() && bytes[pos] != b' ' && bytes[pos] != b'\t' {
+        pos += 1;
+    }
+    if pos == start { None } else { Some(pos) }
+}
+
+/// Computes the module table key for a counter section starting at `addr` of
+/// `len` bytes using `maps` (`/proc/self/maps`) and `exe` (`/proc/self/exe`),
+/// matching `rewind_cov_module_key` in `sdk/c/rewind-cov.c` bit-for-bit.
+#[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
+fn module_key_from_maps(maps: &str, exe: &[u8], addr: usize, len: u64, n: u64) -> u64 {
+    let key = match resolve_dso_in_maps(maps, addr) {
+        Some((dso_path, obj_off)) => draw(hash_bytes(dso_path.as_bytes()), len, obj_off),
+        None => draw(hash_bytes(exe), len, n),
+    };
+    if key == 0 { 1 } else { key }
+}
+
 /// Sanitizer coverage into the counter map, with the `sancov` feature: a
 /// program built with rustc's inline 8-bit edge counters
 /// (`-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3
@@ -485,19 +602,14 @@ mod sancov {
         map_section(start.cast(), stop.cast());
     }
 
-    /// The key of the `n`th counter section of `len` bytes this process
-    /// maps: the program's path, the length and `n`, hashed, as the C shim
-    /// (sdk/c/rewind-cov.c) makes it.
-    fn module_key(len: u64, n: u64) -> u64 {
-        let path = std::fs::read_link("/proc/self/exe").unwrap_or_default();
-        let path = path.as_os_str().as_encoded_bytes();
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in path {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let key = draw(if h == 0 { 1 } else { h }, len, n);
-        if key == 0 { 1 } else { key }
+    /// The key of a counter section starting at `start_addr` of `len` bytes:
+    /// resolves the owning DSO pathname and ASLR-invariant offset via
+    /// `/proc/self/maps` (including anonymous `.bss` tails), falling back to
+    /// `/proc/self/exe` and section ordinal `n`, matching `sdk/c/rewind-cov.c`.
+    fn module_key(start_addr: usize, len: u64, n: u64) -> u64 {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let exe = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+        module_key_from_maps(&maps, exe.as_os_str().as_encoded_bytes(), start_addr, len, n)
     }
 
     /// Serializes module table claims across processes with a POSIX write lock
@@ -624,7 +736,7 @@ mod sancov {
                 .ok()
                 .is_some_and(|file| {
                     let fd = file.as_raw_fd();
-                    module(r, fd, module_key(u64::from(len), n), len).is_some_and(|e| {
+                    module(r, fd, module_key(start, u64::from(len), n), len).is_some_and(|e| {
                         if r.u32(e + MOD_STATE).load(Ordering::Acquire) != MODULE_READY
                             || r.u32(e + MOD_LEN).load(Ordering::Relaxed) != len
                         {
@@ -742,5 +854,68 @@ mod tests {
         assert_eq!(r.u32(COUNTERS_USED).load(Ordering::Acquire), 4096);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Finding #1428: module keys identify the owning DSO pathname and
+    /// ASLR-invariant object offset (including `.bss` tails) rather than
+    /// colliding across different shared libraries loaded at the same ordinal.
+    #[test]
+    fn dso_module_key_distinguishes_plugins_and_is_aslr_invariant() {
+        let exe = b"/usr/bin/host-app";
+        let maps_a = "\
+550000000000-550000004000 r--p 00000000 08:01 101                        /usr/bin/host-app\n\
+7f1000000000-7f1000005000 rw-p 00002000 08:01 202                        /opt/plugins/libalpha.so\n\
+7f1000005000-7f1000008000 rw-p 00000000 00:00 0 \n\
+7f2000000000-7f2000004000 rw-p 00000000 00:00 0                          [stack]\n";
+
+        let maps_b = "\
+550000000000-550000004000 r--p 00000000 08:01 101                        /usr/bin/host-app\n\
+7f1000000000-7f1000005000 rw-p 00002000 08:01 303                        /opt/plugins/libbeta.so\n\
+7f1000005000-7f1000008000 rw-p 00000000 00:00 0 \n";
+
+        // Same libalpha.so loaded at a different ASLR base address and different registration ordinal.
+        let maps_a_reloc = "\
+560000000000-560000004000 r--p 00000000 08:01 101                        /usr/bin/host-app\n\
+7f9000100000-7f9000105000 rw-p 00002000 08:01 202                        /opt/plugins/libalpha.so\n\
+7f9000105000-7f9000108000 rw-p 00000000 00:00 0\n";
+
+        // (a) Different `.so` paths with identical len & ordinal produce different keys.
+        let key_alpha = module_key_from_maps(maps_a, exe, 0x7f10_0000_1000, 4096, 1);
+        let key_beta = module_key_from_maps(maps_b, exe, 0x7f10_0000_1000, 4096, 1);
+        assert_ne!(key_alpha, key_beta);
+        assert_eq!(
+            resolve_dso_in_maps(maps_a, 0x7f10_0000_1000),
+            Some(("/opt/plugins/libalpha.so", 0x3000))
+        );
+
+        // (b) Same `.so` at a different ASLR base and different ordinal produces the exact same key.
+        let key_alpha_reloc = module_key_from_maps(maps_a_reloc, exe, 0x7f90_0010_1000, 4096, 9);
+        assert_eq!(key_alpha, key_alpha_reloc);
+
+        // (c) Anonymous `.bss` tail immediately following a file-backed `.so` resolves to that `.so`
+        // with an ASLR-invariant offset (`prev_offset + (addr - prev_start)`).
+        assert_eq!(
+            resolve_dso_in_maps(maps_a, 0x7f10_0000_6000),
+            Some(("/opt/plugins/libalpha.so", 0x8000))
+        );
+        let key_bss = module_key_from_maps(maps_a, exe, 0x7f10_0000_6000, 4096, 2);
+        let key_bss_reloc = module_key_from_maps(maps_a_reloc, exe, 0x7f90_0010_6000, 4096, 7);
+        assert_eq!(key_bss, key_bss_reloc);
+        assert_ne!(key_bss, key_alpha);
+
+        // (d) Fallback to `/proc/self/exe` + ordinal for non-DSO mappings (`[stack]`, unmapped, or
+        // detached anonymous mapping whose start != prev_end).
+        let detached_anon = "\
+7f1000000000-7f1000005000 rw-p 00002000 08:01 202                        /opt/plugins/libalpha.so\n\
+7f1000009000-7f100000c000 rw-p 00000000 00:00 0\n";
+        assert_eq!(resolve_dso_in_maps(maps_a, 0x7f20_0000_1000), None);
+        assert_eq!(resolve_dso_in_maps(maps_a, 0xdead_beef), None);
+        assert_eq!(resolve_dso_in_maps(detached_anon, 0x7f10_0000_a000), None);
+
+        let fallback_stack = module_key_from_maps(maps_a, exe, 0x7f20_0000_1000, 4096, 3);
+        let fallback_unmapped = module_key_from_maps(maps_a, exe, 0xdead_beef, 4096, 3);
+        let fallback_other_ord = module_key_from_maps(maps_a, exe, 0xdead_beef, 4096, 4);
+        assert_eq!(fallback_stack, fallback_unmapped);
+        assert_ne!(fallback_stack, fallback_other_ord);
     }
 }

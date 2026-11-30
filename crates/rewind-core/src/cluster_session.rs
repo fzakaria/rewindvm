@@ -477,24 +477,34 @@ impl ClusterObserver for WaitExitObserver<'_> {
     }
 }
 
-/// Saved point-in-time snapshot of an interactive session, supporting
-/// multi-branch timeline exploration (`snapshot` -> branch A -> `restore` -> branch B).
+/// Branch-specific session metadata captured at a snapshot or checkpoint so
+/// rewinding across sibling branches restores the target branch's exact trace
+/// records, network log, keyframes, and recorder state instead of truncating
+/// whichever branch ran last (#1427).
 #[derive(Clone, Debug)]
-struct SessionSnapshot {
+struct SessionBranchState {
     keyframes: Vec<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
     node_kf_boots: Vec<u32>,
     next_kf_ns: u64,
     recorded_faults: Vec<ScheduledFault>,
-    node_records_lens: Vec<usize>,
-    net_events_len: usize,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events: Vec<NetEvent>,
     statuses: Vec<Option<i32>>,
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    last_stop: ClusterStop,
     cluster_ns: u64,
     cluster_step: u64,
+}
+
+/// Saved point-in-time snapshot of an interactive session, supporting
+/// multi-branch timeline exploration (`snapshot` -> branch A -> `restore` -> branch B).
+#[derive(Clone, Debug)]
+struct SessionSnapshot {
+    branch: SessionBranchState,
 }
 
 /// Fast in-RAM whole-cluster checkpoint for sub-millisecond in-place
@@ -502,20 +512,7 @@ struct SessionSnapshot {
 #[derive(Clone, Debug)]
 struct SessionCheckpoint {
     id: ClusterCheckpointId,
-    node_encoders: Vec<NodeEncoders>,
-    keyframes_len: usize,
-    node_kf_parents: Vec<Option<u64>>,
-    node_kf_boots: Vec<u32>,
-    next_kf_ns: u64,
-    recorded_faults: Vec<ScheduledFault>,
-    node_records_lens: Vec<usize>,
-    net_events_len: usize,
-    statuses: Vec<Option<i32>>,
-    buffers: Vec<NodeBuffers>,
-    signals: Vec<ControlSignal>,
-    consumed_signals: BTreeSet<u64>,
-    cluster_ns: u64,
-    cluster_step: u64,
+    branch: SessionBranchState,
 }
 
 pub(crate) const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
@@ -697,6 +694,7 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
                 }
                 crate::cluster::validate_keyframe(kf)?;
             }
+            crate::cluster::validate_cluster_keyframe_ram(kfs, &manifest)?;
         }
         DecodedSavedKeyframes::LegacyV3(kfs) => {
             if kfs.is_empty() {
@@ -711,6 +709,7 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
                 }
                 crate::cluster::validate_v3_keyframe(kf)?;
             }
+            crate::cluster::validate_v3_cluster_keyframe_ram(kfs, &manifest)?;
         }
     }
 
@@ -1132,6 +1131,17 @@ impl ClusterSession {
     ) -> Result<ClusterSession> {
         let spec_source = serde_json::to_string(spec_file)?;
         let prepared = prepare_cluster(&home, guest, spec_file, spec_dir, &spec_source, opts)?;
+        Self::start_prepared(home, prepared, opts.keyframes, opts.echo)
+    }
+
+    /// Boots a new interactive multi-node cluster directly from an already
+    /// prepared [`PreparedCluster`].
+    pub(crate) fn start_prepared(
+        home: Home,
+        prepared: PreparedCluster,
+        keyframes_mode: Keyframes,
+        echo: bool,
+    ) -> Result<ClusterSession> {
         // Always enable KVM dirty logging in interactive sessions so `snapshot()`
         // and periodic keyframes work seamlessly on demand.
         let dirty_log = DirtyLog::On;
@@ -1150,20 +1160,20 @@ impl ClusterSession {
             .collect();
         let n_count = node_names.len();
 
-        let store = if opts.keyframes == Keyframes::Take {
+        let store = if keyframes_mode == Keyframes::Take {
             Some(Store::open(&home.store())?)
         } else {
             None
         };
 
-        let recorder = SessionRecorder::new(node_names.clone(), opts.echo);
+        let recorder = SessionRecorder::new(node_names.clone(), echo);
 
         Ok(ClusterSession {
             home,
             prepared,
             cluster,
             store,
-            keyframes_mode: opts.keyframes,
+            keyframes_mode,
             started: Instant::now(),
             node_names,
             name_to_idx,
@@ -1180,6 +1190,22 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
         })
+    }
+
+    /// Current cluster virtual clock in nanoseconds.
+    pub(crate) fn cluster_ns(&self) -> u64 {
+        self.cluster.cluster_ns()
+    }
+
+    /// Stop reason from the most recent `advance`/`wait_*` call.
+    pub(crate) fn last_stop(&self) -> ClusterStop {
+        self.last_stop
+    }
+
+    /// Applies a fresh [`BranchConfig`] to the live cluster in place without
+    /// rewinding, matching `WarmCluster::run`'s multi-step lineage replay.
+    pub(crate) fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
+        self.cluster.branch_in_place(branch)
     }
 
     /// Starts a new independent interactive cluster session directly from a
@@ -2350,12 +2376,47 @@ impl ClusterSession {
         files_result_from_inspection(path, list_on_machine(&mut cloned, step, pid, path)?)
     }
 
+    fn capture_branch_state(&self) -> SessionBranchState {
+        SessionBranchState {
+            keyframes: self.keyframes.clone(),
+            node_encoders: self.cluster.node_encoders(),
+            node_kf_parents: self.node_kf_parents.clone(),
+            node_kf_boots: self.node_kf_boots.clone(),
+            next_kf_ns: self.next_kf_ns,
+            recorded_faults: self.recorded_faults.clone(),
+            node_records: self.recorder.node_records.clone(),
+            net_events: self.recorder.net_events.clone(),
+            statuses: self.recorder.statuses.clone(),
+            buffers: self.recorder.buffers.clone(),
+            signals: self.recorder.signals.clone(),
+            consumed_signals: self.recorder.consumed_signals.clone(),
+            last_stop: self.last_stop,
+            cluster_ns: self.cluster.cluster_ns(),
+            cluster_step: self.cluster.cluster_step(),
+        }
+    }
+
+    fn apply_branch_state(&mut self, branch: SessionBranchState) {
+        self.recorder.node_records = branch.node_records;
+        self.recorder.net_events = branch.net_events;
+        self.recorder.statuses = branch.statuses;
+        self.recorder.buffers = branch.buffers;
+        self.recorder.signals = branch.signals;
+        self.recorder.consumed_signals = branch.consumed_signals;
+        self.recorded_faults = branch.recorded_faults;
+        self.keyframes = branch.keyframes;
+        self.node_kf_parents = branch.node_kf_parents;
+        self.node_kf_boots = branch.node_kf_boots;
+        self.next_kf_ns = branch.next_kf_ns;
+        self.last_stop = branch.last_stop;
+    }
+
     /// Captures a named whole-cluster snapshot (VMs + switch + recorded faults
     /// + log buffers) that can be restored later to branch timelines.
     pub fn snapshot(&mut self, name: Option<String>) -> Result<(String, u64, u64)> {
         let (label, snap) = self.capture_session_snapshot(name)?;
-        let ns = snap.cluster_ns;
-        let step = snap.cluster_step;
+        let ns = snap.branch.cluster_ns;
+        let step = snap.branch.cluster_step;
         self.snapshots.insert(label.clone(), snap);
         Ok((label, ns, step))
     }
@@ -2368,20 +2429,7 @@ impl ClusterSession {
             format!("snap-{id}")
         });
         let snap = SessionSnapshot {
-            keyframes: self.keyframes.clone(),
-            node_encoders: self.cluster.node_encoders(),
-            node_kf_parents: self.node_kf_parents.clone(),
-            node_kf_boots: self.node_kf_boots.clone(),
-            next_kf_ns: self.next_kf_ns,
-            recorded_faults: self.recorded_faults.clone(),
-            node_records_lens: self.recorder.node_records.iter().map(Vec::len).collect(),
-            net_events_len: self.recorder.net_events.len(),
-            statuses: self.recorder.statuses.clone(),
-            buffers: self.recorder.buffers.clone(),
-            signals: self.recorder.signals.clone(),
-            consumed_signals: self.recorder.consumed_signals.clone(),
-            cluster_ns: self.cluster.cluster_ns(),
-            cluster_step: self.cluster.cluster_step(),
+            branch: self.capture_branch_state(),
         };
         Ok((label, snap))
     }
@@ -2427,32 +2475,23 @@ impl ClusterSession {
                 .get(&label)
                 .with_context(|| format!("unknown cluster snapshot {label:?}"))?,
         };
-        let cluster_ns = snap.cluster_ns;
-        let cluster_step = snap.cluster_step;
-        let node_records: Vec<Vec<(u64, Vec<u8>)>> = self
-            .recorder
-            .node_records
-            .iter()
-            .zip(snap.node_records_lens.iter())
-            .map(|(recs, &len)| recs[..len.min(recs.len())].to_vec())
-            .collect();
-        let net_events = self.recorder.net_events
-            [..snap.net_events_len.min(self.recorder.net_events.len())]
-            .to_vec();
+        let b = &snap.branch;
+        let cluster_ns = b.cluster_ns;
+        let cluster_step = b.cluster_step;
         let saved = SavedClusterSnapshot {
             manifest_json: serde_json::to_string(&self.prepared.manifest)?,
-            keyframes: snap.keyframes.clone(),
-            node_encoders: snap.node_encoders.clone(),
-            node_kf_parents: snap.node_kf_parents.clone(),
-            node_kf_boots: snap.node_kf_boots.clone(),
-            next_kf_ns: snap.next_kf_ns,
-            recorded_faults_json: serde_json::to_string(&snap.recorded_faults)?,
-            node_records,
-            net_events_json: serde_json::to_string(&net_events)?,
-            statuses: snap.statuses.clone(),
-            buffers: snap.buffers.clone(),
-            signals: snap.signals.clone(),
-            consumed_signals: snap.consumed_signals.clone(),
+            keyframes: b.keyframes.clone(),
+            node_encoders: b.node_encoders.clone(),
+            node_kf_parents: b.node_kf_parents.clone(),
+            node_kf_boots: b.node_kf_boots.clone(),
+            next_kf_ns: b.next_kf_ns,
+            recorded_faults_json: serde_json::to_string(&b.recorded_faults)?,
+            node_records: b.node_records.clone(),
+            net_events_json: serde_json::to_string(&b.net_events)?,
+            statuses: b.statuses.clone(),
+            buffers: b.buffers.clone(),
+            signals: b.signals.clone(),
+            consumed_signals: b.consumed_signals.clone(),
             cluster_ns,
             cluster_step,
         };
@@ -2489,42 +2528,24 @@ impl ClusterSession {
 
         // Roll back the live cluster in place (rewriting only pages dirtied
         // since the snapshot on nodes whose boot_count matches) BEFORE
-        // truncating the session recorder.
-        let truncated_records: Vec<Vec<(u64, Vec<u8>)>> = self
-            .recorder
-            .node_records
-            .iter()
-            .zip(snap.node_records_lens.iter())
-            .map(|(recs, &len)| recs[..len.min(recs.len())].to_vec())
-            .collect();
+        // replacing the session recorder.
         let pages = ReadPages(store);
         let _stats = self.cluster.restore_in_place(
-            &snap.keyframes,
+            &snap.branch.keyframes,
             &pages,
-            &truncated_records,
+            &snap.branch.node_records,
         )?;
-        self.cluster.set_node_encoders(&snap.node_encoders);
+        self.cluster.set_node_encoders(&snap.branch.node_encoders);
 
+        let ns = snap.branch.cluster_ns;
+        let step = snap.branch.cluster_step;
         // Commit the rewound session state only after restore succeeded.
-        for (i, &len) in snap.node_records_lens.iter().enumerate() {
-            self.recorder.node_records[i].truncate(len);
-        }
-        self.recorder.net_events.truncate(snap.net_events_len);
-        self.recorder.statuses = snap.statuses;
-        self.recorder.buffers = snap.buffers;
-        self.recorder.signals = snap.signals;
-        self.recorder.consumed_signals = snap.consumed_signals;
-        self.recorded_faults = snap.recorded_faults;
-        self.keyframes = snap.keyframes;
-        self.node_kf_parents = snap.node_kf_parents;
-        self.node_kf_boots = snap.node_kf_boots;
-        self.next_kf_ns = snap.next_kf_ns;
+        self.apply_branch_state(snap.branch);
         // Restoring a snapshot resets every machine's checkpoint tree; drop
         // pre-restore named checkpoint handles so rewind returns a recoverable
         // error instead of targeting an invalidated tree (#1163).
         self.checkpoints.clear();
-        self.last_stop = ClusterStop::Paused;
-        Ok((snap.cluster_ns, snap.cluster_step))
+        Ok((ns, step))
     }
 
     /// Captures a fast, zero-disk in-RAM checkpoint of the entire live cluster
@@ -2537,26 +2558,11 @@ impl ClusterSession {
             self.next_cp_id += 1;
             format!("cp-{id}")
         });
-        let cp = SessionCheckpoint {
-            id: cp_id,
-            node_encoders: self.cluster.node_encoders(),
-            keyframes_len: self.keyframes.len(),
-            node_kf_parents: self.node_kf_parents.clone(),
-            node_kf_boots: self.node_kf_boots.clone(),
-            next_kf_ns: self.next_kf_ns,
-            recorded_faults: self.recorded_faults.clone(),
-            node_records_lens: self.recorder.node_records.iter().map(Vec::len).collect(),
-            net_events_len: self.recorder.net_events.len(),
-            statuses: self.recorder.statuses.clone(),
-            buffers: self.recorder.buffers.clone(),
-            signals: self.recorder.signals.clone(),
-            consumed_signals: self.recorder.consumed_signals.clone(),
-            cluster_ns: self.cluster.cluster_ns(),
-            cluster_step: self.cluster.cluster_step(),
-        };
-        let ns = cp.cluster_ns;
-        let step = cp.cluster_step;
-        self.checkpoints.insert(label.clone(), cp);
+        let branch = self.capture_branch_state();
+        let ns = branch.cluster_ns;
+        let step = branch.cluster_step;
+        self.checkpoints
+            .insert(label.clone(), SessionCheckpoint { id: cp_id, branch });
         Ok((label, ns, step))
     }
 
@@ -2574,22 +2580,11 @@ impl ClusterSession {
             Some(b) => self.cluster.rewind_with_branch(cp.id, b)?,
             None => self.cluster.rewind(cp.id)?,
         };
-        self.cluster.set_node_encoders(&cp.node_encoders);
-        for (i, &len) in cp.node_records_lens.iter().enumerate() {
-            self.recorder.node_records[i].truncate(len);
-        }
-        self.recorder.net_events.truncate(cp.net_events_len);
-        self.recorder.statuses = cp.statuses;
-        self.recorder.buffers = cp.buffers;
-        self.recorder.signals = cp.signals;
-        self.recorder.consumed_signals = cp.consumed_signals;
-        self.recorded_faults = cp.recorded_faults;
-        self.keyframes.truncate(cp.keyframes_len);
-        self.node_kf_parents = cp.node_kf_parents;
-        self.node_kf_boots = cp.node_kf_boots;
-        self.next_kf_ns = cp.next_kf_ns;
-        self.last_stop = ClusterStop::Paused;
-        Ok((cp.cluster_ns, cp.cluster_step, stats.pages_rewritten))
+        self.cluster.set_node_encoders(&cp.branch.node_encoders);
+        let ns = cp.branch.cluster_ns;
+        let step = cp.branch.cluster_step;
+        self.apply_branch_state(cp.branch);
+        Ok((ns, step, stats.pages_rewritten))
     }
 
     /// Finalizes the session on disk as a standalone, bit-for-bit replayable
@@ -2671,6 +2666,7 @@ impl ClusterSession {
                 verdict: node_verdict,
             });
         }
+        crate::cluster::append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
 
         let verdict = match verdict_override {
             Some(true) => ClusterVerdict::Passed,
@@ -3539,7 +3535,231 @@ mod saved_snapshot_tests {
             "v3 dirty sector index >= cap_sectors",
         );
 
+        // Duplicate dirty sector index (#1423).
+        let mut bad = base_disk.clone();
+        bad.dirty = vec![
+            (2, vec![0x44u8; rewind_vmm::disk::SECTOR_SIZE]),
+            (2, vec![0x55u8; rewind_vmm::disk::SECTOR_SIZE]),
+        ];
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
+            &mut store,
+            "v3 duplicate dirty sector index",
+        );
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Finding #1422: saved snapshots (v8 and legacy v3) with out-of-bounds
+    /// guest RAM page indices or delta-only per-boot RAM chains must be
+    /// rejected identically by restore and `rewind gc`.
+    #[test]
+    fn saved_snapshot_ram_chain_validation_matches_between_restore_and_gc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-snap-ram-val-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut store = Store::open(&tmp.join("store")).expect("open store");
+
+        // Manifest nodes have 64 MiB RAM.
+        let ram_pages = rewind_vmm::ram_pages_for_mem_bytes(64 << 20).expect("64 MiB ram pages");
+        let non_zero_hash = [0xabu8; 32];
+
+        let make_node = |kf: Option<rewind_vmm::snapshot::Keyframe>, boot_count: u32| {
+            ClusterNodeKeyframe {
+                keyframe: kf,
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 10,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count,
+                step_base: 0,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: None,
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: None,
+                pending_rx: Vec::new(),
+                coverage_carry: None,
+            }
+        };
+
+        // Valid full keyframe with page index `ram_pages - 1` succeeds in both.
+        let mut good_kf = rewind_vmm::snapshot::Keyframe::default();
+        good_kf.parent = None;
+        good_kf.pages = vec![((ram_pages - 1) as u32, non_zero_hash)];
+        let good_snap = sample_snapshot(vec![make_node(Some(good_kf.clone()), 1)]);
+        let good_bytes = encode_saved_snapshot(&good_snap).expect("encode valid");
+        assert!(decode_saved_snapshot(&good_bytes, &mut store).is_ok());
+        assert!(decode_saved_snapshot_live_assets(&good_bytes).is_ok());
+
+        // Out-of-bounds page index (`ram_pages`) fails both restore and GC.
+        let mut oob_kf = rewind_vmm::snapshot::Keyframe::default();
+        oob_kf.parent = None;
+        oob_kf.pages = vec![(ram_pages as u32, non_zero_hash)];
+        let oob_snap = sample_snapshot(vec![make_node(Some(oob_kf.clone()), 1)]);
+        assert_both_reject(
+            &encode_saved_snapshot(&oob_snap).expect("encode oob"),
+            &mut store,
+            "v8 live node page index >= ram_pages",
+        );
+
+        // Delta-only live node chain (`parent: Some(...)`) fails both restore and GC.
+        let mut delta_kf = rewind_vmm::snapshot::Keyframe::default();
+        delta_kf.parent = Some(5);
+        delta_kf.pages = vec![(0, non_zero_hash)];
+        let delta_snap = sample_snapshot(vec![make_node(Some(delta_kf.clone()), 1)]);
+        assert_both_reject(
+            &encode_saved_snapshot(&delta_snap).expect("encode delta-only"),
+            &mut store,
+            "v8 delta-only node RAM chain",
+        );
+
+        // Multi-boot snapshot whose boot 2 starts with a delta also fails both.
+        let mut reboot_delta_snap = good_snap.clone();
+        let mut second_ckf = good_snap.keyframes[0].clone();
+        second_ckf.cluster_step = 20;
+        second_ckf.nodes[0] = make_node(Some(delta_kf.clone()), 2);
+        reboot_delta_snap.keyframes.push(second_ckf);
+        assert_both_reject(
+            &encode_saved_snapshot(&reboot_delta_snap).expect("encode boot-2 delta"),
+            &mut store,
+            "v8 boot-2 delta without full keyframe",
+        );
+
+        // Same RAM invariants enforced identically on legacy v3 saved snapshots.
+        let cap = (2 * rewind_vmm::disk::BLOCK_SIZE) as u64;
+        let base_disk = LegacyDiskSnapshotV3 {
+            capacity_bytes: cap,
+            committed: Vec::new(),
+            dirty: Vec::new(),
+            stats: LegacyDiskStatsV3 {
+                capacity_bytes: cap,
+                ..LegacyDiskStatsV3::default()
+            },
+            faults: DiskFaultConfig::default(),
+            rng_state: 0,
+        };
+        let mut v3_oob = sample_v3_snapshot(base_disk.clone());
+        v3_oob.keyframes[0].nodes[0].keyframe = Some(oob_kf);
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&v3_oob),
+            &mut store,
+            "v3 live node page index >= ram_pages",
+        );
+
+        let mut v3_delta = sample_v3_snapshot(base_disk);
+        v3_delta.keyframes[0].nodes[0].keyframe = Some(delta_kf);
+        assert_both_reject(
+            &encode_v3_saved_snapshot(&v3_delta),
+            &mut store,
+            "v3 delta-only node RAM chain",
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Finding #1427: `SessionBranchState` preserves exact per-branch trace
+    /// records, network events, and keyframes across sibling rewinds even when
+    /// branch B is shorter or longer than branch A.
+    #[test]
+    fn sibling_branch_state_preserves_exact_records_net_events_and_keyframes() {
+        let mut rec = SessionRecorder::new(vec!["n0".into()], false);
+        let base_kf = ClusterKeyframe {
+            cluster_step: 1,
+            cluster_ns: 10,
+            parent: None,
+            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
+            nodes: Vec::new(),
+            switch_config: None,
+        };
+        let make_state = |rec: &SessionRecorder, kfs: &[ClusterKeyframe], step: u64| {
+            SessionBranchState {
+                keyframes: kfs.to_vec(),
+                node_encoders: vec![None],
+                node_kf_parents: vec![None],
+                node_kf_boots: vec![1],
+                next_kf_ns: 500_000_000,
+                recorded_faults: Vec::new(),
+                node_records: rec.node_records.clone(),
+                net_events: rec.net_events.clone(),
+                statuses: rec.statuses.clone(),
+                buffers: rec.buffers.clone(),
+                signals: rec.signals.clone(),
+                consumed_signals: rec.consumed_signals.clone(),
+                last_stop: ClusterStop::Paused,
+                cluster_ns: step * 10,
+                cluster_step: step,
+            }
+        };
+
+        // Root state: 1 record, 1 net event, 1 keyframe.
+        rec.node_records[0].push((1, b"root-rec".to_vec()));
+        rec.net_events.push(NetEvent::Heal { ns: 10 });
+        let mut kfs = vec![base_kf.clone()];
+        let root = make_state(&rec, &kfs, 1);
+
+        // Branch A: adds 2 distinct records, 2 net events, 1 keyframe (step 20).
+        rec.node_records[0].push((2, b"branch-A-rec-1".to_vec()));
+        rec.node_records[0].push((3, b"branch-A-rec-2".to_vec()));
+        rec.net_events.push(NetEvent::NodePause { ns: 20, node: 0 });
+        rec.net_events.push(NetEvent::NodeResume { ns: 30, node: 0 });
+        let mut kf_a = base_kf.clone();
+        kf_a.cluster_step = 20;
+        kfs.push(kf_a);
+        let branch_a = make_state(&rec, &kfs, 20);
+
+        // Rewind to root, run LONGER branch B (4 records, 3 net events, 2 keyframes).
+        rec.node_records = root.node_records.clone();
+        rec.net_events = root.net_events.clone();
+        kfs = root.keyframes.clone();
+        for i in 0..4u64 {
+            rec.node_records[0].push((10 + i, format!("branch-B-long-{i}").into_bytes()));
+        }
+        for i in 0..3u64 {
+            rec.net_events.push(NetEvent::NodeCrash { ns: 100 + i, node: 0 });
+        }
+        let mut kf_b = base_kf.clone();
+        kf_b.cluster_step = 99;
+        kfs.push(kf_b.clone());
+        kfs.push(kf_b);
+
+        // Rewind to sibling A: must recover exact A contents, not truncated B!
+        rec.node_records = branch_a.node_records.clone();
+        rec.net_events = branch_a.net_events.clone();
+        kfs = branch_a.keyframes.clone();
+        assert_eq!(
+            rec.node_records[0],
+            vec![
+                (1, b"root-rec".to_vec()),
+                (2, b"branch-A-rec-1".to_vec()),
+                (3, b"branch-A-rec-2".to_vec()),
+            ]
+        );
+        assert_eq!(rec.net_events.len(), 3);
+        assert!(matches!(rec.net_events[1], NetEvent::NodePause { ns: 20, node: 0 }));
+        assert!(matches!(rec.net_events[2], NetEvent::NodeResume { ns: 30, node: 0 }));
+        assert_eq!(kfs.len(), 2);
+        assert_eq!(kfs[1].cluster_step, 20);
+
+        // Rewind to root, run SHORTER branch B (only 1 record, 0 extra net events, 0 extra kfs).
+        rec.node_records = root.node_records.clone();
+        rec.net_events = root.net_events.clone();
+        kfs = root.keyframes.clone();
+        rec.node_records[0].push((9, b"branch-B-short".to_vec()));
+        assert_eq!(kfs.len(), 1);
+
+        // Rewind to sibling A again: must still recover all 3 A records and 2 keyframes!
+        rec.node_records = branch_a.node_records.clone();
+        rec.net_events = branch_a.net_events.clone();
+        kfs = branch_a.keyframes.clone();
+        assert_eq!(rec.node_records[0].len(), 3);
+        assert_eq!(rec.node_records[0][2], (3, b"branch-A-rec-2".to_vec()));
+        assert_eq!(kfs.len(), 2);
+        assert_eq!(kfs[1].cluster_step, 20);
     }
 
     /// Finding #1421: v8 `rwcsnap` preserves per-keyframe `switch_config`
