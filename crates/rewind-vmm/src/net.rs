@@ -368,6 +368,174 @@ pub struct NetSwitchState {
     pub control: crate::control::ControlPlaneState,
 }
 
+/// Maximum distinct switch-level signatures recorded per run when black-box
+/// switch coverage is enabled.
+const MAX_SWITCH_COVERAGE_ENTRIES: usize = 2048;
+
+/// Zero-guest-cost black-box coverage collected inside [`NetSwitch`].
+///
+/// Hashes compact inter-node TCP/UDP exchange tuples `(src, dst, proto,
+/// normalized ports, tcp flags class, payload size bucket, outcome)` combined
+/// with active fault topology (`blocked`, `crashed`, `paused`, `clogged`), plus
+/// 2-gram transitions between consecutive distinct exchanges. Preserved across
+/// in-RAM cluster checkpoints and never serialized into on-disk `.ckf` files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetSwitchCoverage {
+    /// Distinct hashed signatures mapped to `(first_ns, focus_node)`.
+    entries: BTreeMap<u64, (u64, u16)>,
+    /// Previous non-control exchange signature for 2-gram transition hashing.
+    last_sig: Option<u64>,
+}
+
+impl NetSwitchCoverage {
+    /// Number of distinct switch signatures observed so far.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no switch signatures have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterates over recorded `(signature_hash, first_ns, focus_node)` tuples.
+    pub fn entries(&self) -> impl Iterator<Item = (u64, u64, u16)> + '_ {
+        self.entries
+            .iter()
+            .map(|(&sig, &(first_ns, node))| (sig, first_ns, node))
+    }
+
+    fn insert(&mut self, sig: u64, ns: u64, focus_node: u16) {
+        if let Some((first_ns, _)) = self.entries.get_mut(&sig) {
+            if ns < *first_ns {
+                *first_ns = ns;
+            }
+            return;
+        }
+        if self.entries.len() < MAX_SWITCH_COVERAGE_ENTRIES {
+            self.entries.insert(sig, (ns, focus_node));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "compact frame signature fields")]
+    fn record(
+        &mut self,
+        ns: u64,
+        src: usize,
+        dst: usize,
+        fk: FrameCoverageKey,
+        outcome: u8,
+        topo_sig: u64,
+    ) {
+        let mut h = mix64(0x5257_4e45_5431_0001 ^ topo_sig);
+        let packed_nodes = ((src as u64) << 16) ^ (dst as u64);
+        let packed_meta = (u64::from(fk.proto) << 40)
+            | (u64::from(fk.src_port) << 24)
+            | (u64::from(fk.dst_port) << 8)
+            | u64::from(fk.flags_class);
+        let packed_tail = (u64::from(fk.size_bucket) << 8) | u64::from(outcome);
+        h = mix64(h ^ packed_nodes.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        h = mix64(h ^ packed_meta.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        let sig = mix64(h ^ packed_tail.wrapping_mul(0x94d0_49bb_1331_11eb));
+        let focus = src as u16;
+        self.insert(sig, ns, focus);
+        if let Some(prev) = self.last_sig
+            && prev != sig
+        {
+            let ngram = mix64(
+                prev ^ 0x5257_4e45_5432_0002 ^ sig.rotate_left(17) ^ topo_sig.rotate_right(11),
+            );
+            self.insert(ngram, ns, focus);
+        }
+        self.last_sig = Some(sig);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameCoverageKey {
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+    flags_class: u8,
+    size_bucket: u8,
+}
+
+fn norm_port(port: u16) -> u16 {
+    if port >= 32_768 { 0 } else { port }
+}
+
+fn payload_size_bucket(len: usize) -> u8 {
+    match len {
+        0 => 0,
+        1..=32 => 1,
+        33..=128 => 2,
+        129..=512 => 3,
+        513..=2048 => 4,
+        _ => 5,
+    }
+}
+
+fn tcp_flags_class(flags: u8) -> u8 {
+    if flags & 0x04 != 0 {
+        3 // RST
+    } else if flags & 0x02 != 0 {
+        if flags & 0x10 != 0 { 2 } else { 1 } // SYN+ACK vs SYN
+    } else if flags & 0x01 != 0 {
+        4 // FIN
+    } else {
+        5 // ACK / PSH / data
+    }
+}
+
+/// Extracts a compact protocol key from an Ethernet frame for black-box switch
+/// coverage. Ignores ARP, ICMP, and malformed frames so background chatter does
+/// not pollute the switch feature set.
+fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let (proto, l4) = match ethertype {
+        0x0800 if frame.len() >= 34 => {
+            let ihl = usize::from(frame[14] & 0x0f) * 4;
+            if ihl < 20 {
+                return None;
+            }
+            (frame[23], 14 + ihl)
+        }
+        0x86dd if frame.len() >= 54 => (frame[20], 54),
+        _ => return None,
+    };
+    match proto {
+        6 if frame.len() >= l4 + 14 => {
+            let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
+            let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+            let data_off = usize::from(frame[l4 + 12] >> 4) * 4;
+            let payload_len = frame.len().saturating_sub(l4 + data_off.max(20));
+            Some(FrameCoverageKey {
+                proto,
+                src_port: norm_port(sp),
+                dst_port: norm_port(dp),
+                flags_class: tcp_flags_class(frame[l4 + 13]),
+                size_bucket: payload_size_bucket(payload_len),
+            })
+        }
+        17 if frame.len() >= l4 + 8 => {
+            let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
+            let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+            let payload_len = frame.len().saturating_sub(l4 + 8);
+            Some(FrameCoverageKey {
+                proto,
+                src_port: norm_port(sp),
+                dst_port: norm_port(dp),
+                flags_class: 0,
+                size_bucket: payload_size_bucket(payload_len),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Deterministic L2 Ethernet switch and fault injector.
 #[derive(Clone, Debug)]
 pub struct NetSwitch {
@@ -398,6 +566,8 @@ pub struct NetSwitch {
     control: crate::control::ControlPlane,
     last_control_released: usize,
     host_rx: Vec<(u64, usize, Vec<u8>)>,
+    /// Opt-in black-box switch coverage (enabled during guided exploration).
+    coverage: Option<NetSwitchCoverage>,
 }
 
 const PURPOSE_DROP: u64 = 1;
@@ -504,6 +674,7 @@ impl NetSwitch {
             control,
             last_control_released: 0,
             host_rx: Vec::new(),
+            coverage: None,
         }
     }
 
@@ -560,6 +731,7 @@ impl NetSwitch {
             control,
             last_control_released: 0,
             host_rx: Vec::new(),
+            coverage: None,
         }
     }
 
@@ -666,6 +838,64 @@ impl NetSwitch {
     /// Pending branch-scheduled dynamic faults `(at_ns, kind)` sorted by `at_ns`.
     pub fn dynamic_faults(&self) -> &[(u64, FaultKind)] {
         &self.dynamic_faults
+    }
+
+    /// Enables black-box switch coverage tracking on this switch.
+    pub fn enable_coverage(&mut self) {
+        self.coverage.get_or_insert_with(NetSwitchCoverage::default);
+    }
+
+    /// Current black-box switch coverage, if enabled.
+    pub fn coverage(&self) -> Option<&NetSwitchCoverage> {
+        self.coverage.as_ref()
+    }
+
+    /// Replaces the switch coverage state (used when rewinding in-RAM checkpoints).
+    pub fn set_coverage(&mut self, coverage: Option<NetSwitchCoverage>) {
+        self.coverage = coverage;
+    }
+
+    /// Canonical 64-bit hash of the active fault topology at `now_ns`
+    /// (`0` when no partition, crash, pause, or active clog is present).
+    fn topology_signature(&self, now_ns: u64) -> u64 {
+        let has_clog = self.clogged_links.values().any(|&u| u > now_ns)
+            || self.clogged_send.values().any(|&u| u > now_ns)
+            || self.clogged_recv.values().any(|&u| u > now_ns);
+        if self.blocked.is_empty()
+            && self.crashed.is_empty()
+            && self.paused.is_empty()
+            && !has_clog
+        {
+            return 0;
+        }
+        let mut h = 0x5257_544f_504f_0001u64;
+        for &(a, b) in &self.blocked {
+            h = mix64(h ^ (((a as u64) << 16) | (b as u64)) ^ 0x1001);
+        }
+        for &n in &self.crashed {
+            h = mix64(h ^ (n as u64) ^ 0x2002);
+        }
+        for &n in &self.paused {
+            h = mix64(h ^ (n as u64) ^ 0x3003);
+        }
+        if has_clog {
+            for (&(a, b), &u) in &self.clogged_links {
+                if u > now_ns {
+                    h = mix64(h ^ (((a as u64) << 16) | (b as u64)) ^ 0x4004);
+                }
+            }
+            for (&n, &u) in &self.clogged_send {
+                if u > now_ns {
+                    h = mix64(h ^ (n as u64) ^ 0x5005);
+                }
+            }
+            for (&n, &u) in &self.clogged_recv {
+                if u > now_ns {
+                    h = mix64(h ^ (n as u64) ^ 0x6006);
+                }
+            }
+        }
+        h
     }
 
     /// Replaces pending dynamic faults (used when rewinding an in-RAM checkpoint).
@@ -902,10 +1132,22 @@ impl NetSwitch {
 
         let in_window = self.config.fault_window.contains(&now_ns);
         let seed = self.config.seed;
+        let cov_key = self
+            .coverage
+            .as_ref()
+            .and_then(|_| parse_frame_coverage_key(&frame));
+        let topo_sig = if cov_key.is_some() {
+            self.topology_signature(now_ns)
+        } else {
+            0
+        };
 
         for dst in destinations {
             if self.crashed.contains(&dst) {
                 self.stats.dropped_frames += 1;
+                if let (Some(cov), Some(fk)) = (&mut self.coverage, cov_key) {
+                    cov.record(now_ns, src, dst, fk, 1, topo_sig);
+                }
                 events.push(NetEvent::Drop {
                     ns: now_ns,
                     src,
@@ -917,6 +1159,9 @@ impl NetSwitch {
             }
             if self.blocked.contains(&(src, dst)) {
                 self.stats.dropped_frames += 1;
+                if let (Some(cov), Some(fk)) = (&mut self.coverage, cov_key) {
+                    cov.record(now_ns, src, dst, fk, 2, topo_sig);
+                }
                 events.push(NetEvent::Drop {
                     ns: now_ns,
                     src,
@@ -956,6 +1201,9 @@ impl NetSwitch {
                     % u64::from(PPM_SCALE)) as u32;
                 if draw < drop_ppm {
                     self.stats.dropped_frames += 1;
+                    if let (Some(cov), Some(fk)) = (&mut self.coverage, cov_key) {
+                        cov.record(now_ns, src, dst, fk, 3, topo_sig);
+                    }
                     events.push(NetEvent::Drop {
                         ns: now_ns,
                         src,
@@ -972,10 +1220,15 @@ impl NetSwitch {
             } else {
                 0
             };
-            let deliver_at_ns = now_ns
+            let raw_deliver_ns = now_ns
                 .saturating_add(base_latency)
-                .saturating_add(jitter_draw)
-                .max(self.clog_until(src, dst));
+                .saturating_add(jitter_draw);
+            let clog_until = self.clog_until(src, dst);
+            let deliver_at_ns = raw_deliver_ns.max(clog_until);
+            if let (Some(cov), Some(fk)) = (&mut self.coverage, cov_key) {
+                let outcome = if clog_until > raw_deliver_ns { 4 } else { 0 };
+                cov.record(now_ns, src, dst, fk, outcome, topo_sig);
+            }
             self.in_flight[dst].push(Reverse(InFlightFrame {
                 deliver_at_ns,
                 tx_at_ns: now_ns,
@@ -2458,5 +2711,73 @@ mod tests {
         assert!(!sw.is_crashed(1));
         assert_eq!(sw.stats().crashes, 1);
         assert!(sw.dynamic_faults().is_empty());
+    }
+
+    fn udp_frame(src_node: usize, dst_node: usize, sp: u16, dp: u16, payload_len: usize) -> Vec<u8> {
+        let mut f = vec![0u8; 14 + 20 + 8 + payload_len];
+        f[0..6].copy_from_slice(&mac_for_node(dst_node));
+        f[6..12].copy_from_slice(&mac_for_node(src_node));
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[14] = 0x45; // IPv4, IHL=5 (20 bytes)
+        f[23] = 17; // UDP
+        f[34..36].copy_from_slice(&sp.to_be_bytes());
+        f[36..38].copy_from_slice(&dp.to_be_bytes());
+        f
+    }
+
+    #[test]
+    fn switch_coverage_tracks_topology_transitions_and_collapses_ephemeral_ports() {
+        let cfg = NetSwitchConfig {
+            node_count: 3,
+            latency_ns: 1_000_000,
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        assert!(sw.coverage().is_none(), "coverage is opt-in");
+        sw.enable_coverage();
+        let mut ev = Vec::new();
+
+        // Non-IPv4/ARP frame is ignored.
+        let mut arp = vec![0u8; 42];
+        arp[0..6].copy_from_slice(&mac_for_node(1));
+        arp[6..12].copy_from_slice(&mac_for_node(0));
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        sw.on_tx(1_000, 0, arp, &mut ev);
+        assert_eq!(sw.coverage().unwrap().len(), 0);
+
+        // Two frames with different ephemeral source ports collapse to the same signature.
+        sw.on_tx(2_000, 0, udp_frame(0, 1, 49_152, 5000, 16), &mut ev);
+        assert_eq!(sw.coverage().unwrap().len(), 1);
+        sw.on_tx(3_000, 0, udp_frame(0, 1, 51_000, 5000, 20), &mut ev);
+        assert_eq!(
+            sw.coverage().unwrap().len(),
+            1,
+            "ephemeral source port churn and same size bucket must not create new features"
+        );
+
+        // Reply from 1 -> 0 adds both a new exchange sig and a 2-gram transition.
+        sw.on_tx(4_000, 1, udp_frame(1, 0, 5000, 49_152, 200), &mut ev);
+        assert_eq!(sw.coverage().unwrap().len(), 3);
+
+        // Partitioning node 2 changes topology signature and records Partitioned drop.
+        sw.apply_immediate_fault(
+            5_000,
+            &FaultKind::Partition {
+                groups: vec![vec![2], vec![0, 1]],
+            },
+            &mut ev,
+        );
+        let before = sw.coverage().unwrap().len();
+        sw.on_tx(6_000, 0, udp_frame(0, 1, 49_152, 5000, 16), &mut ev);
+        assert!(
+            sw.coverage().unwrap().len() > before,
+            "same exchange under a new fault topology must produce new coverage"
+        );
+        let before_drop = sw.coverage().unwrap().len();
+        sw.on_tx(7_000, 0, udp_frame(0, 2, 49_152, 5000, 16), &mut ev);
+        assert!(
+            sw.coverage().unwrap().len() > before_drop,
+            "partitioned drop must be recorded as distinct switch coverage"
+        );
     }
 }

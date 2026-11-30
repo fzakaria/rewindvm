@@ -3306,6 +3306,7 @@ struct ClusterCheckpoint {
     switch_config: NetSwitchConfig,
     switch: NetSwitchState,
     dynamic_faults: Vec<(u64, FaultKind)>,
+    switch_coverage: Option<crate::net::NetSwitchCoverage>,
     cluster_ns: u64,
     cluster_step: u64,
     nodes: Vec<NodeCheckpointState>,
@@ -5163,6 +5164,7 @@ impl Cluster {
                 switch_config: self.switch.config().clone(),
                 switch: self.switch.snapshot(),
                 dynamic_faults: self.switch.dynamic_faults().to_vec(),
+                switch_coverage: self.switch.coverage().cloned(),
                 cluster_ns: self.cluster_ns,
                 cluster_step: self.cluster_step,
                 nodes: node_states,
@@ -5582,6 +5584,7 @@ impl Cluster {
         let cp_switch_config = cp.switch_config.clone();
         let cp_switch = cp.switch.clone();
         let cp_dynamic_faults = cp.dynamic_faults.clone();
+        let cp_switch_coverage = cp.switch_coverage.clone();
         let node_count = self.nodes.len();
 
         // Per-node branch schedules, seeds and disk faults, from the steps
@@ -6044,6 +6047,7 @@ impl Cluster {
 
         self.switch = NetSwitch::restore(cp_switch_config, cp_switch);
         self.switch.set_dynamic_faults(cp_dynamic_faults);
+        self.switch.set_coverage(cp_switch_coverage);
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
         if let Some(b) = branch
@@ -7541,6 +7545,16 @@ impl Cluster {
 
     pub fn switch_stats(&self) -> NetStats {
         self.switch.stats()
+    }
+
+    /// Enables opt-in black-box switch coverage tracking on the virtual switch.
+    pub fn enable_switch_coverage(&mut self) {
+        self.switch.enable_coverage();
+    }
+
+    /// Returns black-box switch coverage recorded so far, if enabled.
+    pub fn switch_coverage(&self) -> Option<&crate::net::NetSwitchCoverage> {
+        self.switch.coverage()
     }
 
     pub fn active_partitions(&self) -> Vec<(usize, usize)> {

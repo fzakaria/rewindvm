@@ -1164,6 +1164,12 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 .collect();
             println!("  max probes: {}", pairs.join(", "));
         }
+        if report.cross_node_pairs > 0 || report.switch_features > 0 {
+            println!(
+                "  cluster signals: {} cross-node probe pairs, {} switch topology features",
+                report.cross_node_pairs, report.switch_features
+            );
+        }
         if !report.unreached_probes.is_empty() {
             println!("  never reached: {}", report.unreached_probes.join(", "));
         }
