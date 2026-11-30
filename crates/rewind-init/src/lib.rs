@@ -397,6 +397,12 @@ pub struct Job {
     /// run, stays as it was before sandboxes existed.
     #[serde(default, skip_serializing_if = "Sandbox::is_shared")]
     pub sandbox: Sandbox,
+    /// How many store layers the job has: erofs images on the persistent
+    /// memory devices after the input image, each one a lower layer of
+    /// the overlay under the image. Left out when there are none, so a
+    /// job without layers keeps the run id it had.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub layers: u32,
 }
 
 /// The namespaces a job runs in.
@@ -1184,6 +1190,7 @@ mod tests {
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox,
+            layers: 0,
         }
     }
 
@@ -1322,4 +1329,8 @@ mod tests {
         answer.extend(b"short");
         assert_eq!(sections(&answer), None);
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }

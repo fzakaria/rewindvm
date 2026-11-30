@@ -96,6 +96,9 @@ impl SpecExt for Spec {
     fn id(&self) -> RunId {
         let mut inputs = self.clone();
         inputs.image = None;
+        for layer in &mut inputs.layers {
+            layer.path = PathBuf::new();
+        }
         inputs.kernel_debug = None;
         let content =
             |p: &Path| crate::image::hash_file(p).unwrap_or_else(|_| p.display().to_string());
@@ -117,6 +120,13 @@ impl SpecExt for Spec {
     }
 
     fn config(&self) -> Result<Config> {
+        if self.job.layers as usize != self.layers.len() {
+            bail!(
+                "the job mounts {} store layers, and the run has {}",
+                self.job.layers,
+                self.layers.len()
+            );
+        }
         let mut initrd =
             fs::read(&self.initrd).with_context(|| format!("reading {}", self.initrd.display()))?;
         initrd.extend_from_slice(&job_archive(&self.job)?);
@@ -124,6 +134,7 @@ impl SpecExt for Spec {
             kernel: self.kernel.clone(),
             initrd,
             image: self.image.clone(),
+            layers: self.layers.iter().map(|l| l.path.clone()).collect(),
             mem_bytes: self.mem_mib << 20,
             cmdline: self.boot_cmdline(),
             seed: self.rng_seed(),
@@ -2993,6 +3004,7 @@ pub(crate) mod tests {
             kernel_debug: None,
             image: None,
             image_hash: None,
+            layers: Vec::new(),
             mem_mib: 1024,
             cores: DEFAULT_CORES,
             seed: 0,
@@ -3023,6 +3035,7 @@ pub(crate) mod tests {
                 outputs: Vec::new(),
                 output: rewind_init::Output::Plain,
                 sandbox: rewind_init::Sandbox::Shared,
+                layers: 0,
             },
         }
     }

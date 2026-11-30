@@ -159,6 +159,14 @@ pub struct Parent {
     pub step: u64,
 }
 
+/// A store layer: an image of store paths and its BLAKE3 hash, which is
+/// what makes the run's id, since the path can be reused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layer {
+    pub path: PathBuf,
+    pub hash: String,
+}
+
 /// Everything that determines a run. Two equal specs make equal runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spec {
@@ -172,6 +180,12 @@ pub struct Spec {
     /// run's id, since the path can be reused.
     pub image: Option<PathBuf>,
     pub image_hash: Option<String>,
+    /// Images of more store paths under the image, each as a device of
+    /// its own, which the guest's store stacks under the image's. Left
+    /// out when there are none, so a run made without layers keeps the id
+    /// and the manifest it always had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
     pub mem_mib: u64,
     /// The CPUs the guest tells user space it has, through the affinity
     /// system calls, sysfs and /proc/cpuinfo, and a Nix build's
@@ -417,6 +431,14 @@ impl Spec {
             inherited_schedules: Vec::new(),
             reseeds: Vec::new(),
             image: None,
+            layers: self
+                .layers
+                .iter()
+                .map(|l| Layer {
+                    path: PathBuf::new(),
+                    hash: l.hash.clone(),
+                })
+                .collect(),
             kernel_debug: None,
             ..self.clone()
         }

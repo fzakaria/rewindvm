@@ -50,6 +50,32 @@ so `REWIND_KERNEL` and `REWIND_INITRD` overrides cannot change a pinned
 build. Those overrides still work for interactive commands such as
 `rewind run`.
 
+## Store layers
+
+Each build packs its input closure into an image. Builds that share most
+of a closure, such as checks of one project, can share it as a store
+layer. `storeLayer name rootPaths` packs the closure of `rootPaths` into
+an image with `rewind layer`, which packs it as `rewind` packs a run's own
+image:
+
+```nix
+let
+  base = rewindLib.storeLayer "base" [ pkgs.python3 pkgs.coreutils ];
+in
+rewindLib.inRewind { epoch = 1790985600; layers = [ base ]; } drv
+```
+
+Both functions put the layers in `rewindLayers`, separated by spaces. The
+layers are not machine settings, so they are not in `rewindFlags`.
+`rewind build` mounts each layer below the build's own image, and the
+build's image then holds only the paths that no layer holds. The first
+layer is the uppermost. `rewind nix --layer IMAGE` does the same for a
+`rewind nix` run.
+
+A layer is part of the run: the run's identity includes the hash of each
+layer, and `rewind export` packs the layers with the run's image.
+A derivation with no layers has no `rewindLayers` attribute.
+
 ## Containers
 
 A derivation that names `uid-range` in `requiredSystemFeatures` gets the

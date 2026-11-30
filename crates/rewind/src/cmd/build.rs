@@ -46,6 +46,9 @@ pub(crate) struct BuildArgs {
 /// run` takes for one, and --vendor, separated by spaces.
 const FLAGS_ATTRIBUTE: &str = "rewindFlags";
 
+/// The attribute that names the store layers a build mounts.
+const LAYERS_ATTRIBUTE: &str = "rewindLayers";
+
 /// The package pinned by the derivation, and the identity the Nix wrapper
 /// sets for the running package. The wrapper always replaces this value.
 const RUNTIME_ATTRIBUTE: &str = "rewindRuntime";
@@ -150,6 +153,7 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
     let workload = Workload::Described {
         description: Box::new(description.clone()),
         path,
+        layers: layers_of(&description),
     };
     let machine = flags.machine.read_at_exit();
     let run = record::run_workload(&home, &guest, &workload, &machine, Report::Text)?;
@@ -194,6 +198,16 @@ fn machine_flags(description: &Description) -> Result<MachineFlags> {
         );
     }
     Ok(flags)
+}
+
+/// The store layers `description`'s derivation mounts, from its
+/// `rewindLayers` attribute: image paths separated by white space. The
+/// images must be inputs of the derivation, so that its hash covers them.
+fn layers_of(description: &Description) -> Vec<PathBuf> {
+    description
+        .attribute(LAYERS_ATTRIBUTE)
+        .map(|words| words.split_whitespace().map(PathBuf::from).collect())
+        .unwrap_or_default()
 }
 
 /// Refuses a build whose runtime differs from the package the Nix wrapper
@@ -300,6 +314,34 @@ fn copy_outputs(home: &Home, run: &Run, description: &Description) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// The arguments of `rewind layer`.
+#[derive(clap::Args)]
+pub(crate) struct LayerArgs {
+    /// The image to write.
+    pub(crate) out: PathBuf,
+    /// The store paths to pack. The layer holds only these paths, not
+    /// their closure: give the closure to have it all.
+    pub(crate) paths: Vec<PathBuf>,
+    /// A file that names more store paths, one on each line, as the
+    /// `store-paths` file of Nix's `closureInfo` does.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) paths_from: Option<PathBuf>,
+}
+
+pub(crate) fn layer(args: &LayerArgs) -> Result<ExitCode> {
+    let mut paths = args.paths.clone();
+    if let Some(file) = &args.paths_from {
+        let text =
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        paths.extend(text.lines().filter(|l| !l.is_empty()).map(PathBuf::from));
+    }
+    if paths.is_empty() {
+        bail!("a layer needs at least one store path");
+    }
+    rewind_core::image::from_store_paths(std::path::Path::new("/nix/store"), &paths, &args.out)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

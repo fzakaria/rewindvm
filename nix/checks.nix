@@ -2615,6 +2615,33 @@ in
     assert wrapped.rewindSandbox == "uid-range";
     inRewindForCI { inherit machine flags; } derivation;
 
+  # checks.in-rewind-layers: a derivation with a store layer builds in
+  # `inRewind`. The layer holds the closure of `hello`, and the builder
+  # runs `hello` from it. The layer goes into `rewindLayers` and not into
+  # `rewindFlags`. Boots the VM, so it needs /dev/kvm.
+  in-rewind-layers =
+    let
+      layer = rewindLib.storeLayer "rewind-in-rewind-layer" [ pkgs.hello ];
+      machine = {
+        epoch = 1790985600;
+        clock = "exits";
+        layers = [ layer ];
+      };
+      flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 1 --mem 1024";
+      greeted = inRewindForCI { inherit machine flags; } (
+        pkgs.runCommand "rewind-in-rewind-layers" { } ''
+          ${pkgs.lib.getExe pkgs.hello} > $out
+        ''
+      );
+    in
+    assert greeted.rewindLayers == toString layer;
+    pkgs.runCommand "rewind-in-rewind-layers-check" { } ''
+      test "$(cat ${greeted})" = "Hello, world!"
+      ${pkgs.erofs-utils}/bin/dump.erofs --ls --path=/ ${layer} \
+        | grep " ${builtins.baseNameOf pkgs.hello}$" > /dev/null
+      touch $out
+    '';
+
   # checks.in-rewind-cores: a derivation that asks for nothing builds in
   # `inRewind` with 4 cores, and a user namespace inside the build, as
   # rootless podman or bubblewrap makes, mounts a proc and a sysfs of its

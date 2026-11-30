@@ -177,6 +177,51 @@ fn pack_store_paths(store: &Path, paths: &[PathBuf], list: &Path, out: &Path) ->
     Ok(())
 }
 
+/// The store paths an image of store paths holds, as
+/// [`from_store_paths`] lays them out: each name in the image's root is a
+/// path under /nix/store. A run that mounts the image as a store layer
+/// leaves these paths out of its own image.
+pub fn store_paths_of(image: &Path) -> Result<Vec<PathBuf>> {
+    let out = Command::new("dump.erofs")
+        .args(["--ls", "--path=/"])
+        .arg(image)
+        .stderr(Stdio::inherit())
+        .output()
+        .context("running dump.erofs; is erofs-utils on PATH?")?;
+    if !out.status.success() {
+        bail!("dump.erofs could not list {}", image.display());
+    }
+    root_names(&String::from_utf8_lossy(&out.stdout))
+        .with_context(|| format!("reading the root of {}", image.display()))
+        .map(|names| {
+            names
+                .into_iter()
+                .map(|n| Path::new("/nix/store").join(n))
+                .collect()
+        })
+}
+
+/// The names in the table `dump.erofs --ls` prints, which follows a
+/// `NID TYPE FILENAME` header with one `<nid> <type> <name>` line for each
+/// entry, `.` and `..` included.
+fn root_names(listing: &str) -> Result<Vec<String>> {
+    let mut lines = listing.lines();
+    if !lines.any(|l| l.split_whitespace().eq(["NID", "TYPE", "FILENAME"])) {
+        bail!("dump.erofs printed no table of entries");
+    }
+    let mut names = Vec::new();
+    for line in lines {
+        // A store path's name has no white space.
+        if let [_nid, _kind, name] = line.split_whitespace().collect::<Vec<_>>()[..]
+            && name != "."
+            && name != ".."
+        {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
 /// A scratch file for building the image at `out`, named after all of
 /// `out`'s name. Replacing the extension instead would drop the writer's
 /// process id and count from a `temp_beside` name, and writers of one image
@@ -381,6 +426,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn root_names_reads_the_table_of_dump_erofs() {
+        let listing = "Path : /\nSize: 61  On-disk size: 61  directory\n\n       NID TYPE  FILENAME\n        36    2  .\n        36    2  ..\n        39    2  aaa-x\n        42    1  bbb-y\n";
+        assert_eq!(root_names(listing).unwrap(), ["aaa-x", "bbb-y"]);
+        assert!(root_names("Path : /\n").is_err());
+    }
+
     // Temporary names beside a file: two writers of the same file, in one
     // process or two, never share one.
     use super::*;
