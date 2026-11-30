@@ -632,11 +632,6 @@ impl NetSwitch {
         }
     }
 
-    /// Active switch configuration (including any branch-applied overrides).
-    pub fn config(&self) -> &NetSwitchConfig {
-        &self.config
-    }
-
     pub fn control_enabled(&self) -> bool {
         self.control.enabled()
     }

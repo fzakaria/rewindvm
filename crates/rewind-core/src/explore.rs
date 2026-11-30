@@ -645,31 +645,51 @@ impl<C: Copy> ForkCache<C> {
 
     /// Inserts `fork` as MRU and, while above `max_kept`, releases the oldest
     /// releasable leaf checkpoint BEFORE removing it so a failed release never
-    /// orphans the evicted entry (#1353). On release failure, marks the entry
-    /// `releasing = true` so lookups never rewind to it while future evictions
-    /// retry releasing it and drain back down to `max_kept`.
+    /// orphans the evicted entry (#1353). `try_release(cp, force)` returns
+    /// `None` if `cp` is currently non-releasable (and `!force`), or
+    /// `Some(result)` after attempting release. On release failure, marks the
+    /// entry `releasing = true` so lookups never rewind to it while future
+    /// evictions retry releasing it and drain back down to `max_kept`.
     fn insert_and_evict(
         &mut self,
         fork: Fork<C>,
         max_kept: usize,
-        mut can_release: impl FnMut(C) -> bool,
-        mut release: impl FnMut(C) -> Result<()>,
+        mut try_release: impl FnMut(C, bool) -> Option<Result<()>>,
     ) -> Result<()> {
         self.entries.push(fork);
         while self.entries.len() > max_kept {
-            let Some(evict_idx) = self
-                .entries
-                .iter()
-                .position(|f| f.releasing)
-                .or_else(|| self.entries.iter().position(|f| can_release(f.checkpoint)))
-            else {
+            let mut released_idx = None;
+            // Retry any previously failed eviction first.
+            if let Some(evict_idx) = self.entries.iter().position(|f| f.releasing) {
+                let old_cp = self.entries[evict_idx].checkpoint;
+                match try_release(old_cp, true) {
+                    Some(Ok(())) => released_idx = Some(evict_idx),
+                    Some(Err(err)) => {
+                        self.entries[evict_idx].releasing = true;
+                        return Err(err);
+                    }
+                    None => break,
+                }
+            } else {
+                for evict_idx in 0..self.entries.len() {
+                    let old_cp = self.entries[evict_idx].checkpoint;
+                    if let Some(res) = try_release(old_cp, false) {
+                        match res {
+                            Ok(()) => {
+                                released_idx = Some(evict_idx);
+                                break;
+                            }
+                            Err(err) => {
+                                self.entries[evict_idx].releasing = true;
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(evict_idx) = released_idx else {
                 break;
             };
-            let old_cp = self.entries[evict_idx].checkpoint;
-            if let Err(err) = release(old_cp) {
-                self.entries[evict_idx].releasing = true;
-                return Err(err);
-            }
             self.entries.remove(evict_idx);
         }
         Ok(())
@@ -928,12 +948,12 @@ impl WarmCluster {
             releasing: false,
         };
         let cluster = &mut self.cluster;
-        self.forks.insert_and_evict(
-            fork,
-            KEPT_FORKS,
-            |old| cluster.can_release_checkpoint(old),
-            |old| cluster.release_checkpoint(old),
-        )
+        self.forks.insert_and_evict(fork, KEPT_FORKS, |old, force| {
+            if !force && !cluster.can_release_checkpoint(old) {
+                return None;
+            }
+            Some(cluster.release_checkpoint(old))
+        })
     }
 }
 
@@ -1798,8 +1818,14 @@ impl<'a> Search<'a> {
                 && mf.runs_at_best * 4 <= completed.max(4)
         });
         let has_rare_feature = self.earliest.keys().any(|f| {
+            let inherited = self
+                .inherited_point_runs
+                .get(&f.point)
+                .copied()
+                .unwrap_or(0);
             let organic = self.organic_point_runs.get(&f.point).copied().unwrap_or(1);
-            organic * 4 <= completed.max(4)
+            let eligible = completed.saturating_sub(inherited).max(organic);
+            organic * 4 <= eligible.max(4)
         });
         let pick_max = match (has_features, has_max) {
             (false, true) => true,
@@ -3685,7 +3711,7 @@ mod tests {
     #[test]
     fn organic_rarity_uses_point_first_hit_not_final_bucket_time() {
         let cfg = config(ExploreMode::Guided);
-        let mut s = Search::new(&cfg, 0, 1);
+        let mut s = Search::new(&cfg, 0, 1, 1);
         let parent_job = s.next_job().expect("root job");
 
         let p = Point::Probe(1);
@@ -3701,7 +3727,7 @@ mod tests {
         assert_eq!(s.organic_point_runs.get(&p), Some(&1));
 
         // Child forks parent at 50ms and also finishes with probe `p` in bucket 7.
-        let child_job = s.fork_from(0, 50_000_000);
+        let child_job = s.fork_from(0, 50_000_000, 0);
         assert_eq!(child_job.lineage.last().unwrap().from_ns, 50_000_000);
         let mut child_res = result(&[(final_bucket, 90_000_000)], 100_000_000);
         child_res.coverage.point_first_ns = vec![(p, 10_000_000)];
@@ -3719,7 +3745,7 @@ mod tests {
     #[test]
     fn fork_only_forces_buggify_sites_present_at_fork_time() {
         let cfg = config(ExploreMode::Guided);
-        let mut s = Search::new(&cfg, 0, 2);
+        let mut s = Search::new(&cfg, 0, 2, 1);
 
         // Entry 0: early site at 10ms (active), late site at 80ms (active).
         let j0 = s.next_job().expect("j0");
@@ -3756,7 +3782,7 @@ mod tests {
         // must NEVER appear in `force_buggify`.
         let mut saw_early = false;
         for _ in 0..200 {
-            let child = s.fork_from(0, 30);
+            let child = s.fork_from(0, 30, 0);
             let step = child.lineage.last().unwrap();
             for &(hash, _active) in &step.force_buggify {
                 assert_eq!(
@@ -4064,10 +4090,10 @@ mod tests {
         };
         let mut cache: ForkCache<u64> = ForkCache::default();
         cache
-            .insert_and_evict(mk_fork(10, 100), 2, |_| true, |_| Ok(()))
+            .insert_and_evict(mk_fork(10, 100), 2, |_, _| Some(Ok(())))
             .unwrap();
         cache
-            .insert_and_evict(mk_fork(20, 200), 2, |_| true, |_| Ok(()))
+            .insert_and_evict(mk_fork(20, 200), 2, |_, _| Some(Ok(())))
             .unwrap();
         assert_eq!(cache.entries.len(), 2);
 
@@ -4089,15 +4115,10 @@ mod tests {
         // must mark it releasing so lookups skip it, and subsequent evictions
         // must retry releasing it and drain back down to `max_kept`.
         let mut seen_evict = None;
-        let err = cache.insert_and_evict(
-            mk_fork(30, 300),
-            2,
-            |_| true,
-            |old| {
-                seen_evict = Some(old);
-                bail!("injected release failure")
-            },
-        );
+        let err = cache.insert_and_evict(mk_fork(30, 300), 2, |old, _| {
+            seen_evict = Some(old);
+            Some(Err(anyhow!("injected release failure")))
+        });
         assert!(err.is_err());
         assert_eq!(seen_evict, Some(200));
         assert_eq!(
@@ -4112,15 +4133,10 @@ mod tests {
 
         let mut released_order = Vec::new();
         cache
-            .insert_and_evict(
-                mk_fork(40, 400),
-                2,
-                |_| true,
-                |old| {
-                    released_order.push(old);
-                    Ok(())
-                },
-            )
+            .insert_and_evict(mk_fork(40, 400), 2, |old, _| {
+                released_order.push(old);
+                Some(Ok(()))
+            })
             .expect("retry eviction drains both 200 and 100");
         assert_eq!(released_order, vec![200, 100]);
         assert_eq!(
@@ -4186,7 +4202,7 @@ mod tests {
         );
 
         let cfg = config(ExploreMode::Guided);
-        let mut s = Search::new(&cfg, 0, 1);
+        let mut s = Search::new(&cfg, 0, 1, 1);
         let j0 = s.next_job().expect("j0");
         let mut r0 = result(&[(feature(1), 20_000_000)], 60_000_000);
         r0.coverage.buggify_sites = drawn;
@@ -4195,7 +4211,7 @@ mod tests {
         // Forking at t=20ms (boot 1) can select site_b1 and never site_b2.
         let mut saw_b1_at_20 = false;
         for _ in 0..200 {
-            let child = s.fork_from(0, 20_000_000);
+            let child = s.fork_from(0, 20_000_000, 0);
             for &(h, _) in &child.lineage.last().unwrap().force_buggify {
                 assert_eq!(h, site_b1);
                 saw_b1_at_20 = true;
@@ -4205,7 +4221,7 @@ mod tests {
 
         // Forking at t=40ms (boot 2, before site_b2) must NEVER force any site.
         for _ in 0..200 {
-            let child = s.fork_from(0, 40_000_000);
+            let child = s.fork_from(0, 40_000_000, 0);
             assert!(
                 child.lineage.last().unwrap().force_buggify.is_empty(),
                 "dead boot 1 site must never be forced at t=40ms: {:?}",
@@ -4216,7 +4232,7 @@ mod tests {
         // Forking at t=55ms (boot 2, after site_b2) selects only site_b2.
         let mut saw_b2_at_55 = false;
         for _ in 0..200 {
-            let child = s.fork_from(0, 55_000_000);
+            let child = s.fork_from(0, 55_000_000, 0);
             for &(h, _) in &child.lineage.last().unwrap().force_buggify {
                 assert_eq!(h, site_b2);
                 saw_b2_at_55 = true;
@@ -4316,6 +4332,8 @@ mod tests {
                 ..DiskFaultConfig::default()
             }),
             force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
         };
         let step = LineageStep {
             from_ns: 75_000_000,
@@ -4324,6 +4342,8 @@ mod tests {
             buggify: true,
             nemesis: false,
             force_buggify: vec![(0x1234, true)],
+            faults: vec![BranchFault::Heal],
+            delayed_faults: vec![(50_000_000, BranchFault::Resume { node: 0 })],
         };
         let branch = lineage_step_branch(&template, &step);
         assert_eq!(branch.seed, 42);
@@ -4331,6 +4351,11 @@ mod tests {
         assert!(branch.buggify_enabled);
         assert!(branch.nemesis.is_none());
         assert_eq!(branch.force_buggify, vec![(0x1234, true)]);
+        assert_eq!(branch.faults, vec![FaultKind::Heal]);
+        assert_eq!(
+            branch.delayed_faults,
+            vec![(50_000_000, FaultKind::Resume { node: 0 })]
+        );
         assert_eq!(branch.jitter_ns, Some(250_000));
         assert_eq!(branch.link_overrides.len(), 1);
         assert!(branch.disk_faults.as_ref().is_some_and(DiskFaultConfig::is_active));
