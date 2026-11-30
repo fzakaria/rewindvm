@@ -1444,13 +1444,16 @@ fn debugged_process(
     };
 
     // A Nix run's store, or a run's root filesystem, was mounted from its
-    // input image, so a file this machine lacks is read from there.
-    let mount = run
-        .manifest
-        .spec
-        .image
-        .as_deref()
-        .and_then(|image| ImageMount::of(image, run.manifest.spec.job.root));
+    // input image and its layers, so a file this machine lacks is read
+    // from there.
+    let spec = &run.manifest.spec;
+    let mount = spec.image.as_deref().and_then(|image| {
+        let layers = spec.layers.iter().map(|layer| layer.path.as_path());
+        ImageMount::of(
+            std::iter::once(image).chain(layers).collect(),
+            spec.job.root,
+        )
+    });
     let files = match running.symbol_files(dir, mount) {
         Ok(files) => files,
         Err(e) => {

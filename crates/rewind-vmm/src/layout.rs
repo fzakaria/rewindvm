@@ -85,6 +85,26 @@ pub const fn pmem_start(span: u64) -> u64 {
     }
 }
 
+/// Where each persistent memory region goes, for RAM of span `span` and
+/// regions of lengths `lens`: the first at [`pmem_start`], each next one
+/// a [`PMEM_GAP`] after the end of the one before. Linux merges adjacent
+/// memory map entries of one type into one region, and so into one
+/// `/dev/pmemN`; the gap keeps one device for each region, in the order
+/// of `lens`.
+pub fn pmem_starts(span: u64, lens: &[u64]) -> Vec<u64> {
+    let mut at = pmem_start(span);
+    lens.iter()
+        .map(|len| {
+            let start = at;
+            at = (start + len).next_multiple_of(PMEM_GAP) + PMEM_GAP;
+            start
+        })
+        .collect()
+}
+
+/// The unmapped space between two persistent memory regions.
+pub const PMEM_GAP: u64 = 2 << 20;
+
 /// The extras slot: persistent memory a run reserves at boot, empty, which
 /// `rewind shell --with` fills in a fork with an image of more Nix
 /// packages. Far above any input image, and inside the 39 physical address
@@ -138,5 +158,18 @@ mod tests {
     #[test]
     fn the_most_memory_stays_below_the_extras_slot() {
         assert!(pmem_start(ram_span(MEM_MAX)) + MEM_MAX <= EXTRAS_START);
+    }
+
+    /// Regions follow one another with a gap between them, so no two are
+    /// adjacent, and the first is where a single image goes.
+    #[test]
+    fn pmem_regions_have_a_gap_between_them() {
+        let span = ram_span(1 << 30);
+        let lens = [4 << 20, (6 << 20) + 4096, 2 << 20];
+        let starts = pmem_starts(span, &lens);
+        assert_eq!(starts[0], pmem_start(span));
+        assert_eq!(starts[1], starts[0] + (4 << 20) + PMEM_GAP);
+        assert_eq!(starts[2], starts[1] + (8 << 20) + PMEM_GAP);
+        assert!(pmem_starts(span, &[]).is_empty());
     }
 }

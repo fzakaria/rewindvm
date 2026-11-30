@@ -501,6 +501,7 @@ fn selftest_spec(guest: &Guest) -> Spec {
         kernel_debug: None,
         image: None,
         image_hash: None,
+        layers: Vec::new(),
         mem_mib: 256,
         cores: DEFAULT_CORES,
         seed: 0,
@@ -530,6 +531,7 @@ fn selftest_spec(guest: &Guest) -> Spec {
             outputs: Vec::new(),
             output: rewind_init::Output::Plain,
             sandbox: rewind_init::Sandbox::Shared,
+            layers: 0,
         },
     }
 }

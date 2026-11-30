@@ -90,10 +90,9 @@ const TOOLS_IN_IMAGE: &str = "/.rewind-tools";
 const SHELL_TERM: &str = "xterm-256color";
 
 /// The extras slot's device, filled by Rewind for `rewind shell --with`:
-/// the second persistent memory device when the job has an input image,
-/// the first when it has none. Mounted here, then each store path in it is
-/// bind-mounted into the view's /nix/store.
-const EXTRAS_DEVICE_AFTER_IMAGE: &str = "/dev/pmem1";
+/// the device after the input image and its layers when the job has an
+/// input image, the first when it has none. Mounted here, then each store
+/// path in it is bind-mounted into the view's /nix/store.
 const EXTRAS_DEVICE_ALONE: &str = "/dev/pmem0";
 const EXTRAS_MOUNT: &str = "/rewind/extras";
 
@@ -145,6 +144,9 @@ fn run() -> Result<()> {
 
     if job.root != Root::Initramfs {
         wait_for(IMAGE_DEVICE)?;
+        for i in 1..=job.layers {
+            wait_for(&layer_device(i))?;
+        }
     }
     // The job's root. Only the job is chrooted into an image, never init:
     // init shares its root with the kernel's threads, and the kernel starts
@@ -155,7 +157,7 @@ fn run() -> Result<()> {
             "/"
         }
         Root::Image => {
-            image_root()?;
+            image_root(&job)?;
             IMAGE_ROOT
         }
         Root::Initramfs => "/",
@@ -191,11 +193,34 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// Nix mode: the store image read-only under a writable overlay at
-/// /nix/store, and /build owned by the builder, as in the build sandbox.
+/// The persistent memory device of store layer `i`, counted from 1: the
+/// devices follow the input image in the order of their addresses.
+fn layer_device(i: u32) -> String {
+    format!("/dev/pmem{i}")
+}
+
+/// Mounts the input image read-only at `image_at`, and each store layer
+/// read-only next to it. Gives the `lowerdir` of an overlay over them:
+/// the image on top, then the layers in their order.
+fn mount_lower(job: &Job, image_at: &str) -> Result<String> {
+    mkdir(image_at)?;
+    mount(IMAGE_DEVICE, image_at, "erofs", libc::MS_RDONLY, "")?;
+    let mut lower = image_at.to_string();
+    for i in 1..=job.layers {
+        let at = format!("{image_at}-layer-{i}");
+        mkdir(&at)?;
+        mount(&layer_device(i), &at, "erofs", libc::MS_RDONLY, "")?;
+        lower.push(':');
+        lower.push_str(&at);
+    }
+    Ok(lower)
+}
+
+/// Nix mode: the store image and its layers read-only under a writable
+/// overlay at /nix/store, and /build owned by the builder, as in the build
+/// sandbox.
 fn store_root(job: &Job) -> Result<()> {
-    mkdir("/nix/.ro-store")?;
-    mount(IMAGE_DEVICE, "/nix/.ro-store", "erofs", libc::MS_RDONLY, "")?;
+    let lower = mount_lower(job, "/nix/.ro-store")?;
     mkdir("/nix/.rw-store")?;
     mount("tmpfs", "/nix/.rw-store", "tmpfs", 0, "mode=0755")?;
     mkdir("/nix/.rw-store/upper")?;
@@ -206,7 +231,7 @@ fn store_root(job: &Job) -> Result<()> {
         "/nix/store",
         "overlay",
         0,
-        "lowerdir=/nix/.ro-store,upperdir=/nix/.rw-store/upper,workdir=/nix/.rw-store/work",
+        &format!("lowerdir={lower},upperdir=/nix/.rw-store/upper,workdir=/nix/.rw-store/work"),
     )?;
 
     // The builder writes its outputs straight into the store, as it does
@@ -226,12 +251,11 @@ fn within(root: &str, path: &str) -> PathBuf {
     Path::new(root).join(path.trim_start_matches('/'))
 }
 
-/// Image mode: the image is a root filesystem; overlay it writable at
-/// IMAGE_ROOT, with /dev, /proc and /sys bound into it, for the job to be
-/// chrooted into.
-fn image_root() -> Result<()> {
-    mkdir(IMAGE_LOWER)?;
-    mount(IMAGE_DEVICE, IMAGE_LOWER, "erofs", libc::MS_RDONLY, "")?;
+/// Image mode: the image is a root filesystem; overlay it and its layers
+/// writable at IMAGE_ROOT, with /dev, /proc and /sys bound into it, for
+/// the job to be chrooted into.
+fn image_root(job: &Job) -> Result<()> {
+    let lower = mount_lower(job, IMAGE_LOWER)?;
     mkdir("/rw")?;
     mount("tmpfs", "/rw", "tmpfs", 0, "mode=0755")?;
     mkdir("/rw/upper")?;
@@ -242,7 +266,7 @@ fn image_root() -> Result<()> {
         "/newroot",
         "overlay",
         0,
-        &format!("lowerdir={IMAGE_LOWER},upperdir=/rw/upper,workdir=/rw/work"),
+        &format!("lowerdir={lower},upperdir=/rw/upper,workdir=/rw/work"),
     )?;
     default_hosts(Path::new(IMAGE_LOWER), Path::new(IMAGE_ROOT))?;
     for dir in ["/dev", "/proc", "/sys"] {
@@ -1434,24 +1458,24 @@ fn main_process() -> Option<i32> {
 
 /// Mounts the extras slot's image, filled by Rewind for `--with`, and makes
 /// each store path in it appear in the store of the view at `root`. The
-/// slot is the second persistent memory device when the job has an input
-/// image, the first otherwise. The boot's partition scan read the empty
+/// slot is the persistent memory device after the input image and its
+/// layers when the job has an input image, the first otherwise. The boot's partition scan read the empty
 /// slot through the block device's cache, so that cache is dropped first.
 fn mount_extras(root: &str, job: &Job) -> Result<()> {
     use std::os::fd::AsRawFd;
 
     let device = if job.root == Root::Initramfs {
-        EXTRAS_DEVICE_ALONE
+        EXTRAS_DEVICE_ALONE.to_string()
     } else {
-        EXTRAS_DEVICE_AFTER_IMAGE
+        layer_device(1 + job.layers)
     };
-    let dev = File::open(device).map_err(|e| format!("opening {device}: {e}"))?;
+    let dev = File::open(&device).map_err(|e| format!("opening {device}: {e}"))?;
     // SAFETY: an ioctl without arguments on an open block device.
     unsafe { libc::ioctl(dev.as_raw_fd(), BLKFLSBUF as libc::Ioctl, 0) };
     drop(dev);
 
     mkdir(EXTRAS_MOUNT)?;
-    mount(device, EXTRAS_MOUNT, "erofs", libc::MS_RDONLY, "")?;
+    mount(&device, EXTRAS_MOUNT, "erofs", libc::MS_RDONLY, "")?;
     let store = within(root, "/nix/store");
     for entry in fs::read_dir(EXTRAS_MOUNT).map_err(|e| format!("reading {EXTRAS_MOUNT}: {e}"))? {
         let name = entry.map_err(|e| e.to_string())?.file_name();
@@ -1946,6 +1970,7 @@ mod tests {
             outputs: vec![],
             output: Output::Terminal,
             sandbox: Sandbox::Shared,
+            layers: 0,
         };
         assert_eq!(
             resolve(&job, "/").unwrap(),

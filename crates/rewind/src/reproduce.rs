@@ -235,6 +235,7 @@ pub(crate) mod tests {
             kernel_debug: None,
             image: Some("/images/x.erofs".into()),
             image_hash: Some("ab".into()),
+            layers: Vec::new(),
             mem_mib: crate::cmd::record::DEFAULT_MEM_MIB,
             cores: DEFAULT_CORES,
             seed: 0,
@@ -272,6 +273,7 @@ pub(crate) mod tests {
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: rewind_init::Sandbox::Shared,
+            layers: 0,
         }
     }
 

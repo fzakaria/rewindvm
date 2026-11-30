@@ -49,6 +49,8 @@ const SLOT_RAM: u32 = 0;
 const SLOT_PMEM: u32 = 1;
 const SLOT_EXTRAS: u32 = 2;
 const SLOT_RAM_HIGH: u32 = 3;
+/// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
+const SLOT_LAYERS: u32 = 4;
 
 /// The KVM slots of guest RAM of span `span` ([`ram_span`]), as (slot,
 /// (start, length)) pairs, without the high slot when it is empty.
@@ -133,6 +135,10 @@ pub struct Config {
     pub kernel: PathBuf,
     pub initrd: Vec<u8>,
     pub image: Option<PathBuf>,
+    /// Images of more store paths, which the guest sees as persistent
+    /// memory after the image, one device each, in order. Only with an
+    /// image.
+    pub layers: Vec<PathBuf>,
     pub mem_bytes: u64,
     pub cmdline: String,
     pub seed: [u8; 32],
@@ -373,7 +379,8 @@ pub struct Machine {
     pub(crate) vm: VmFd,
     pub(crate) vcpu: VcpuFd,
     pub(crate) dev: Devices,
-    pub(crate) pmem: Option<Mapping>,
+    /// The image, then each layer, as persistent memory.
+    pub(crate) pmem: Vec<Mapping>,
     /// The extras slot's memory, when the machine reserves one.
     pub(crate) extras: Option<Mapping>,
     pub(crate) config: Config,
@@ -492,28 +499,38 @@ impl Machine {
             }
         }
 
-        let pmem = match &config.image {
-            Some(path) => {
-                let image = Mapping::file(path, PMEM_ALIGN)?;
-                let start = pmem_start(ram.len() as u64);
-                if start + image.len() as u64 > EXTRAS_START {
-                    bail!("the image does not fit below the extras slot");
-                }
-                // SAFETY: as above; the slot is read-only, so guest writes
-                // arrive as MMIO exits instead of reaching the file.
-                unsafe {
-                    vm.set_user_memory_region(kvm_userspace_memory_region {
-                        slot: SLOT_PMEM,
-                        flags: KVM_MEM_READONLY,
-                        guest_phys_addr: start,
-                        memory_size: image.len() as u64,
-                        userspace_addr: image.host_addr(),
-                    })?;
-                }
-                Some(image)
+        if config.image.is_none() && !config.layers.is_empty() {
+            bail!("store layers need an image");
+        }
+        let pmem = config
+            .image
+            .iter()
+            .chain(&config.layers)
+            .map(|path| Mapping::file(path, PMEM_ALIGN))
+            .collect::<Result<Vec<_>>>()?;
+        let lens: Vec<u64> = pmem.iter().map(|m| m.len() as u64).collect();
+        let starts = pmem_starts(ram.len() as u64, &lens);
+        for (i, (image, &start)) in pmem.iter().zip(&starts).enumerate() {
+            if start + image.len() as u64 > EXTRAS_START {
+                bail!("the image and its layers do not fit below the extras slot");
             }
-            None => None,
-        };
+            let slot = if i == 0 {
+                SLOT_PMEM
+            } else {
+                SLOT_LAYERS + i as u32 - 1
+            };
+            // SAFETY: as above; the slot is read-only, so guest writes
+            // arrive as MMIO exits instead of reaching the file.
+            unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot,
+                    flags: KVM_MEM_READONLY,
+                    guest_phys_addr: start,
+                    memory_size: image.len() as u64,
+                    userspace_addr: image.host_addr(),
+                })?;
+            }
+        }
 
         // The extras slot, empty: anonymous memory reads as zeros and costs
         // nothing until a fork maps an image over it.
@@ -619,12 +636,17 @@ impl Machine {
     pub(crate) fn write_boot(&mut self, into: BootInto) -> Result<u64> {
         let kernel = std::fs::read(&self.config.kernel)
             .with_context(|| format!("reading {}", self.config.kernel.display()))?;
+        let lens: Vec<u64> = self.pmem.iter().map(|p| p.len() as u64).collect();
+        let pmem: Vec<(u64, u64)> = pmem_starts(self.dev.ram.len() as u64, &lens)
+            .into_iter()
+            .zip(lens)
+            .collect();
         let spec = boot::BootSpec {
             kernel: &kernel,
             initrd: &self.config.initrd,
             cmdline: &self.config.cmdline,
             seed: self.config.seed,
-            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
+            pmem: &pmem,
             extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
         };
         let write = |ram: &mut Mapping| -> Result<u64> {
@@ -2004,6 +2026,7 @@ mod machine_tests {
             kernel: PathBuf::new(),
             initrd: Vec::new(),
             image: None,
+            layers: Vec::new(),
             mem_bytes: 64 << 20,
             cmdline: String::new(),
             seed: [0; 32],

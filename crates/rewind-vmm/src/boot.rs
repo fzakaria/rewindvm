@@ -100,6 +100,9 @@ pub enum E820 {
     Pram = 12,
 }
 
+/// The memory map entries the zero page has room for.
+const E820_MAX: usize = 128;
+
 /// Everything the boot protocol needs from the monitor.
 #[derive(Debug)]
 pub struct BootSpec<'a> {
@@ -107,7 +110,9 @@ pub struct BootSpec<'a> {
     pub initrd: &'a [u8],
     pub cmdline: &'a str,
     pub seed: [u8; 32],
-    pub pmem_len: u64,
+    /// The persistent memory regions, the image and its layers, as
+    /// (start, length) pairs ([`pmem_starts`]).
+    pub pmem: &'a [(u64, u64)],
     /// The extras slot's length, or 0 for a machine without one.
     pub extras_len: u64,
 }
@@ -289,7 +294,7 @@ pub fn load(ram: &mut Mapping, spec: &BootSpec) -> Result<u64> {
 
     // The memory map: conventional memory, RAM from 1 MiB up to the MMIO
     // hole and from 4 GiB on past it, and the input image as persistent
-    // memory after that (`pmem_start`).
+    // memory after that, followed by its layers (`pmem_starts`).
     let [(_, low), (high_start, high)] = ram_parts(ram.len() as u64);
     let mut e820 = vec![
         (0, EBDA_START, E820::Ram),
@@ -299,11 +304,17 @@ pub fn load(ram: &mut Mapping, spec: &BootSpec) -> Result<u64> {
     if high > 0 {
         e820.push((high_start, high, E820::Ram));
     }
-    if spec.pmem_len > 0 {
-        e820.push((pmem_start(ram.len() as u64), spec.pmem_len, E820::Pram));
+    for &(start, len) in spec.pmem {
+        e820.push((start, len, E820::Pram));
     }
     if spec.extras_len > 0 {
         e820.push((EXTRAS_START, spec.extras_len, E820::Pram));
+    }
+    if e820.len() > E820_MAX {
+        bail!(
+            "{} memory map entries, past the {E820_MAX} of the boot protocol",
+            e820.len()
+        );
     }
     for (i, (addr, size, kind)) in e820.iter().enumerate() {
         let at = bp::E820_TABLE + i * 20;
@@ -413,7 +424,7 @@ mod tests {
             initrd,
             cmdline: "console=ttyS0",
             seed: [0; 32],
-            pmem_len: 0,
+            pmem: &[],
             extras_len: 0,
         }
     }
@@ -513,7 +524,8 @@ mod tests {
         let mut ram = Mapping::anonymous(span as usize).unwrap();
         let kernel = kernel();
         let mut spec = spec(&kernel, &[]);
-        spec.pmem_len = 2 << 20;
+        let pmem = [(pmem_start(span), 2 << 20)];
+        spec.pmem = &pmem;
         load(&mut ram, &spec).unwrap();
         let entries = e820_entries(&ram);
         assert_eq!(

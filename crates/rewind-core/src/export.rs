@@ -41,6 +41,7 @@ use rewind_trace::answers::{ANSWERS, Packed};
 pub use rewind_trace::export::Contents;
 use rewind_trace::export::{
     COMPRESSION_LEVEL, Flow, IMAGE, INITRD, INPUTS_DIR, KERNEL, MAX_BOOKMARKS, Member, PAGES_DIR,
+    layer_name,
 };
 use rewind_trace::summary::{self, Recording, SUMMARY};
 
@@ -151,6 +152,10 @@ fn write_export(
         if let Some(image) = &spec.image {
             tar.append_path_with_name(image, IMAGE)
                 .with_context(|| format!("adding the image {}", image.display()))?;
+        }
+        for (i, layer) in spec.layers.iter().enumerate() {
+            tar.append_path_with_name(&layer.path, layer_name(i))
+                .with_context(|| format!("adding the layer {}", layer.path.display()))?;
         }
 
         // The keyframes the run's recording took or starts from, wherever
@@ -394,10 +399,15 @@ fn write_manifest(home: &Home, dir: &Path, manifest: &Manifest) -> Result<()> {
 fn has_inputs(manifest: &Manifest) -> bool {
     let spec = &manifest.spec;
     let image_here = spec.image.as_ref().is_none_or(|image| image.is_file());
-    spec.kernel.is_file() && spec.initrd.is_file() && image_here && spec.id() == manifest.id
+    let layers_here = spec.layers.iter().all(|layer| layer.path.is_file());
+    spec.kernel.is_file()
+        && spec.initrd.is_file()
+        && image_here
+        && layers_here
+        && spec.id() == manifest.id
 }
 
-/// Moves the kernel, initramfs and image staged in `staging` into the
+/// Moves the kernel, initramfs, image and layers staged in `staging` into the
 /// home's inputs, where replays will look for them, and makes `manifest`
 /// name them there.
 fn place_inputs(home: &Home, staging: &Path, manifest: &mut Manifest) -> Result<()> {
@@ -421,13 +431,18 @@ fn place_inputs(home: &Home, staging: &Path, manifest: &mut Manifest) -> Result<
     if let Some(image) = place(IMAGE)? {
         manifest.spec.image = Some(image);
     }
+    for i in 0..manifest.spec.layers.len() {
+        if let Some(layer) = place(&layer_name(i))? {
+            manifest.spec.layers[i].path = layer;
+        }
+    }
     Ok(())
 }
 
-/// Checks that the kernel, initramfs and image staged in `staging` are
-/// the inputs of the run `manifest` names: with them the manifest's spec
-/// hashes to the manifest's run id, and the image has the hash the spec
-/// names. An export whose inputs were changed after it was written, or
+/// Checks that the kernel, initramfs, image and layers staged in
+/// `staging` are the inputs of the run `manifest` names: with them the
+/// manifest's spec hashes to the manifest's run id, and the image and
+/// each layer have the hash the spec names. An export whose inputs were changed after it was written, or
 /// that lacks one, is refused, so no replay here boots other inputs under
 /// the run's id. `source` names the export in errors.
 fn verify_inputs(manifest: &Manifest, staging: &Path, source: &str) -> Result<()> {
@@ -450,19 +465,34 @@ fn verify_inputs(manifest: &Manifest, staging: &Path, source: &str) -> Result<()
         );
     }
 
-    // The image counts by the hash the spec names.
+    // The image and the layers count by the hashes the spec names.
     let image = staging.join(IMAGE);
     match (&manifest.spec.image_hash, image.is_file()) {
-        (None, false) => Ok(()),
+        (None, false) => {}
         (Some(_), false) => bail!("{source} carries inputs for run {id} without its image"),
         (None, true) => bail!("{source} carries an image, and run {id} booted none"),
         (Some(hash), true) => {
             if crate::image::hash_file(&image)? != *hash {
                 bail!("the image {source} carries is not the one run {id} booted");
             }
-            Ok(())
         }
     }
+    for (i, layer) in manifest.spec.layers.iter().enumerate() {
+        let staged = staging.join(layer_name(i));
+        if !staged.is_file() {
+            bail!("{source} carries inputs for run {id} without its layer {i}");
+        }
+        if crate::image::hash_file(&staged)? != layer.hash {
+            bail!("the layer {i} {source} carries is not the one run {id} booted");
+        }
+    }
+    if staging
+        .join(layer_name(manifest.spec.layers.len()))
+        .exists()
+    {
+        bail!("{source} carries more layers than run {id} booted");
+    }
+    Ok(())
 }
 
 /// Moves the keyframes staged in `staging` into the run directory `dir`,

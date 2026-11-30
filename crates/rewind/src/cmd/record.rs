@@ -3,6 +3,7 @@
 //! ends, and a fork of a run at a step. A build nix-daemon described is
 //! recorded here too, for `rewind build` (see [`super::build`]).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
@@ -20,6 +21,7 @@ use rewind_core::{
 use rewind_init::{Job, Output, Root};
 use rewind_trace::compare::Comparison;
 use rewind_trace::located::Located;
+use rewind_trace::manifest::Layer;
 use rewind_trace::schedule::{Reseed, StallMax};
 
 use crate::color::{self, Paint, Same, Style};
@@ -73,6 +75,13 @@ pub(crate) struct NixArgs {
     /// binary cache.
     #[arg(long)]
     pub(crate) no_compare: bool,
+    /// A store layer: an image of store paths that the VM mounts below
+    /// the run's own image, which then leaves those paths out. Builds that
+    /// share a large closure pack it once, into a layer they all mount.
+    ///
+    /// Repeatable; the first layer given is the uppermost.
+    #[arg(long = "layer", value_name = "IMAGE")]
+    pub(crate) layers: Vec<PathBuf>,
     /// Print the run as one JSON object on standard output once it
     /// ends, for programs, instead of its output and summary: as `run
     /// --json` does, with what each store and cache said of each output.
@@ -87,11 +96,15 @@ pub(crate) fn nix(home: &Home, args: NixArgs) -> Result<ExitCode> {
         installable,
         compare_with,
         no_compare,
+        layers,
         json,
         machine,
     } = args;
     let guest = Guest::from_env()?;
-    let workload = Workload::Nix(installable);
+    let workload = Workload::Nix {
+        installable,
+        layers,
+    };
     let run = run_workload(home, &guest, &workload, &machine, Report::of(json))?;
     let lookup = if no_compare {
         compare::Lookup::Off
@@ -554,7 +567,10 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
             // one that crosses midnight.
             machine.epoch = Some(machine.epoch.unwrap_or_else(default_epoch));
             let workload = match installable {
-                Some(i) => Workload::Nix(i),
+                Some(installable) => Workload::Nix {
+                    installable,
+                    layers: Vec::new(),
+                },
                 None => Workload::Image(image),
             };
             prepared = prepare(home, &guest, &workload, &mut machine)?;
@@ -2235,12 +2251,18 @@ pub(crate) struct ImageArgs {
 
 /// What a run runs.
 pub(super) enum Workload {
-    Nix(String),
+    /// A derivation's builder, and the store layers it mounts.
+    Nix {
+        installable: String,
+        layers: Vec<PathBuf>,
+    },
     Image(ImageArgs),
-    /// A build nix-daemon described, and the file the description is in.
+    /// A build nix-daemon described, the file the description is in, and
+    /// the store layers the build mounts.
     Described {
         description: Box<nix::Description>,
         path: PathBuf,
+        layers: Vec<PathBuf>,
     },
 }
 
@@ -2312,6 +2334,8 @@ struct Prepared {
     source: Source,
     image: Option<PathBuf>,
     image_hash: Option<String>,
+    /// The store layers below the image, each with its hash.
+    layers: Vec<Layer>,
     job: Job,
 }
 
@@ -2378,11 +2402,28 @@ fn prepare(
         machine.resolved_clock = Some(resolve_clock(home, guest, machine.clock)?);
     }
     let (name, source, image, job) = match workload {
-        Workload::Nix(installable) => prepare_nix(home, installable, machine.cores)?,
-        Workload::Described { description, path } => {
-            prepare_described(home, description, path, machine.cores)?
-        }
+        Workload::Nix {
+            installable,
+            layers,
+        } => prepare_nix(home, installable, layers, machine.cores)?,
+        Workload::Described {
+            description,
+            path,
+            layers,
+        } => prepare_described(home, description, path, layers, machine.cores)?,
         Workload::Image(args) => prepare_image(home, args)?,
+    };
+    let layers = match workload {
+        Workload::Nix { layers, .. } | Workload::Described { layers, .. } => layers
+            .iter()
+            .map(|path| {
+                Ok(Layer {
+                    path: path.clone(),
+                    hash: image::hash_file(path)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Workload::Image(_) => Vec::new(),
     };
     let image_hash = match &image {
         Some(path) => Some(image::hash_file(path)?),
@@ -2393,6 +2434,7 @@ fn prepare(
         source,
         image,
         image_hash,
+        layers,
         job,
     })
 }
@@ -2424,6 +2466,7 @@ fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Optio
             Output::Plain
         },
         sandbox: rewind_init::Sandbox::Shared,
+        layers: 0,
     };
     let source = Source::Image {
         root: root.display().to_string(),
@@ -2435,6 +2478,7 @@ fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Optio
 fn prepare_nix(
     home: &Home,
     installable: &str,
+    layers: &[PathBuf],
     cores: u32,
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
     let drv_path = nix::resolve(installable)?;
@@ -2451,7 +2495,7 @@ fn prepare_nix(
             .map(|(_, p)| p.display().to_string())
             .collect(),
     };
-    prepare_build(home, &build, Path::new(nix::STORE), source)
+    prepare_build(home, &build, Path::new(nix::STORE), source, layers)
 }
 
 /// The builder of a build nix-daemon described in the file at `path`,
@@ -2461,6 +2505,7 @@ fn prepare_described(
     home: &Home,
     description: &nix::Description,
     path: &Path,
+    layers: &[PathBuf],
     cores: u32,
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
     let mut build = description.build.clone();
@@ -2473,23 +2518,39 @@ fn prepare_described(
             .map(|(_, p)| p.display().to_string())
             .collect(),
     };
-    prepare_build(home, &build, &description.real_store, source)
+    prepare_build(home, &build, &description.real_store, source, layers)
 }
 
 /// A described build's builder, with the build's inputs as the image.
-/// `store` is where this machine has the inputs' files.
+/// `store` is where this machine has the inputs' files. The image leaves
+/// out the inputs that the store layers `layers` hold, and the layer
+/// files themselves, which the builder does not read.
 fn prepare_build(
     home: &Home,
     build: &nix::Build,
     store: &Path,
     source: Source,
+    layers: &[PathBuf],
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
+    let mut layered: HashSet<PathBuf> = HashSet::new();
+    for layer in layers {
+        layered.extend(image::store_paths_of(layer)?);
+        if let Some(own) = store_path_of(layer) {
+            layered.insert(own);
+        }
+    }
+    let inputs: Vec<PathBuf> = build
+        .inputs
+        .iter()
+        .filter(|p| !layered.contains(*p))
+        .cloned()
+        .collect();
+
     // Images of store paths are named by the paths, which already name
     // their contents in one store. A store kept somewhere else may hold
     // other contents under a path's name, so its images are named by
     // where the store is as well.
-    let mut names: Vec<String> = build
-        .inputs
+    let mut names: Vec<String> = inputs
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
@@ -2502,15 +2563,24 @@ fn prepare_build(
         eprintln!(
             "{} packing {} store paths for {}",
             color::stderr().prefix(),
-            build.inputs.len(),
+            inputs.len(),
             build.name
         );
         let tmp = image::temp_beside(&image);
-        image::from_store_paths(store, &build.inputs, &tmp)?;
+        image::from_store_paths(store, &inputs, &tmp)?;
         image::place(&tmp, &image)?;
     }
 
-    Ok((build.name.clone(), source, Some(image), build.job()))
+    let mut job = build.job();
+    job.layers = u32::try_from(layers.len()).context("too many store layers")?;
+    Ok((build.name.clone(), source, Some(image), job))
+}
+
+/// The store path a file is in, as /nix/store/<name> of
+/// /nix/store/<name>/<more>; nothing for a file outside the store.
+fn store_path_of(file: &Path) -> Option<PathBuf> {
+    let name = file.strip_prefix(nix::STORE).ok()?.components().next()?;
+    Some(Path::new(nix::STORE).join(name))
 }
 
 /// Whether a run prints its one-line summary when it ends.
@@ -2561,6 +2631,7 @@ fn execute(
         kernel_debug: guest.kernel_debug.clone(),
         image: prepared.image.clone(),
         image_hash: prepared.image_hash.clone(),
+        layers: prepared.layers.clone(),
         mem_mib: machine.mem,
         cores: machine.cores,
         seed: machine.seed,

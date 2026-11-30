@@ -10,6 +10,10 @@
 #
 #   inRewind { epoch = 1790985600; } pkgs.hello
 #
+# A `layers` list in the first argument names store layers (`storeLayer`)
+# for the VM to mount below the build's own image. It is not part of the
+# machine: the layers go into `rewindLayers`, not `rewindFlags`.
+#
 # Import the file with another `pkgs` to take bash, jq and closureInfo
 # from that nixpkgs instead of this flake's.
 { pkgs, rewind }:
@@ -94,6 +98,20 @@ let
     path = ./in-rewind.sh;
   };
 
+  # The machine and the layers of a function's first argument.
+  split = args: {
+    machine = machineOf (removeAttrs args [ "layers" ]);
+    layers = args.layers or [ ];
+  };
+
+  # The layers as `rewind build` reads them, or no attribute at all, so a
+  # derivation with no layers keeps the hash it had before layers.
+  layersAttr =
+    layers:
+    lib.optionalAttrs (layers != [ ]) {
+      rewindLayers = lib.concatMapStringsSep " " toString layers;
+    };
+
   # A machine as the options `rewind run` takes for one. Every option is
   # written out, so a default that changes in rewind changes no build.
   flagsOf =
@@ -109,6 +127,21 @@ let
     ];
 in
 {
+  # `storeLayer name rootPaths` is an image of the closure of `rootPaths`,
+  # packed as `rewind` packs a run's own image. Give it in `layers` to the
+  # builds that share the closure: each build then packs only the paths
+  # that the layer does not hold. Paths that change often belong in the
+  # build's own image, not in a layer that many builds share.
+  storeLayer =
+    name: rootPaths:
+    pkgs.runCommand name
+      {
+        closure = pkgs.closureInfo { inherit rootPaths; };
+      }
+      ''
+        ${lib.getExe rewind} layer --paths-from "$closure/store-paths" "$out"
+      '';
+
   # The function route: `inRewind machine drv` is `drv` with a builder that
   # starts the VM inside Nix's sandbox and runs `drv`'s own builder there.
   # The result is an ordinary x86_64-linux derivation, which a stock
@@ -118,7 +151,7 @@ in
   inRewind =
     args: drv:
     let
-      machine = machineOf args;
+      inherit (split args) machine layers;
 
       # Every store path `drv` names, in one file, so the file's closure
       # is the closure `drv`'s builder may read.
@@ -128,34 +161,38 @@ in
     assert lib.assertMsg (!(drv.drvAttrs ? outputHash)) ''
       inRewind: ${drv.name} is a fixed-output derivation, which Nix builds with the network, and a build in Rewind has none.
     '';
-    lib.overrideDerivation drv (_: {
-      # `drv`'s own builder and arguments become the job the VM runs.
-      builder = pkgs.runtimeShell;
-      args = [
-        script
-        (lib.getExe rewind)
-        (lib.getExe pkgs.jq)
-        "${closure}/store-paths"
-        "${inputs}"
-        drv.drvAttrs.builder
-      ]
-      ++ (drv.drvAttrs.args or [ ]);
+    lib.overrideDerivation drv (
+      _:
+      {
+        # `drv`'s own builder and arguments become the job the VM runs.
+        builder = pkgs.runtimeShell;
+        args = [
+          script
+          (lib.getExe rewind)
+          (lib.getExe pkgs.jq)
+          "${closure}/store-paths"
+          "${inputs}"
+          drv.drvAttrs.builder
+        ]
+        ++ (drv.drvAttrs.args or [ ]);
 
-      # A builder with KVM whose Nix says its CPU is this vendor's
-      # (`programs.rewind.systemFeature` in the NixOS module). The VM gives
-      # `drv`'s builder the uid-range sandbox, so the host needs no
-      # uid-range of its own: `rewindSandbox` asks the VM for the sandbox.
-      requiredSystemFeatures = hostFeatures drv ++ [
-        "kvm"
-        "rewind-${machine.vendor}"
-      ];
-      ${if uidRangeAsked drv then "rewindSandbox" else null} = uidRange;
+        # A builder with KVM whose Nix says its CPU is this vendor's
+        # (`programs.rewind.systemFeature` in the NixOS module). The VM gives
+        # `drv`'s builder the uid-range sandbox, so the host needs no
+        # uid-range of its own: `rewindSandbox` asks the VM for the sandbox.
+        requiredSystemFeatures = hostFeatures drv ++ [
+          "kvm"
+          "rewind-${machine.vendor}"
+        ];
+        ${if uidRangeAsked drv then "rewindSandbox" else null} = uidRange;
 
-      # The machine, and the vendor for `rewind build` to hold the builder
-      # to, whatever its Nix says.
-      rewindFlags = "${flagsOf machine} --vendor ${machine.vendor}";
-      rewindRuntime = toString rewind;
-    });
+        # The machine, and the vendor for `rewind build` to hold the builder
+        # to, whatever its Nix says.
+        rewindFlags = "${flagsOf machine} --vendor ${machine.vendor}";
+        rewindRuntime = toString rewind;
+      }
+      // layersAttr layers
+    );
 
   # The platform route: `onRewind machine drv` is `drv` asking for the
   # platform x86_64-rewind-<vendor> in place of x86_64-linux. Nix hands a
@@ -169,13 +206,17 @@ in
   onRewind =
     args: drv:
     let
-      machine = machineOf args;
+      inherit (split args) machine layers;
     in
-    lib.overrideDerivation drv (_: {
-      system = "x86_64-rewind-${machine.vendor}";
-      rewindFlags = flagsOf machine;
-      rewindRuntime = toString rewind;
-      ${if uidRangeAsked drv then "requiredSystemFeatures" else null} = hostFeatures drv;
-      ${if uidRangeAsked drv then "rewindSandbox" else null} = uidRange;
-    });
+    lib.overrideDerivation drv (
+      _:
+      {
+        system = "x86_64-rewind-${machine.vendor}";
+        rewindFlags = flagsOf machine;
+        rewindRuntime = toString rewind;
+        ${if uidRangeAsked drv then "requiredSystemFeatures" else null} = hostFeatures drv;
+        ${if uidRangeAsked drv then "rewindSandbox" else null} = uidRange;
+      }
+      // layersAttr layers
+    );
 }

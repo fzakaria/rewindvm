@@ -605,6 +605,7 @@ impl Build {
                 .map(|(_, p)| p.to_string_lossy().into_owned())
                 .collect(),
             sandbox: self.sandbox,
+            layers: 0,
         }
     }
 }

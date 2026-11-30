@@ -242,9 +242,7 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
     // the same file, which also matches a home reached through a symlink.
     let mut named: HashSet<PathBuf> = HashSet::new();
     for dir in run_dirs(home)? {
-        if let Some(image) = named_image(&dir)? {
-            named.insert(image);
-        }
+        named.extend(named_images(&dir)?);
     }
     let used: HashSet<(u64, u64)> = named
         .iter()
@@ -284,7 +282,7 @@ fn run_dirs(home: &Home) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// The one field of a manifest that names the run's image.
+/// The fields of a manifest that name the run's image and its layers.
 #[derive(Deserialize)]
 struct Uses {
     spec: UsesSpec,
@@ -293,16 +291,23 @@ struct Uses {
 #[derive(Deserialize)]
 struct UsesSpec {
     image: Option<PathBuf>,
+    #[serde(default)]
+    layers: Vec<UsesLayer>,
 }
 
-/// The image the run in `dir` boots, if it has one. A directory with no
-/// manifest names none. A manifest that does not say is an error, since
+#[derive(Deserialize)]
+struct UsesLayer {
+    path: PathBuf,
+}
+
+/// The images the run in `dir` boots, its image and its layers. A
+/// directory with no manifest names none. A manifest that does not say is an error, since
 /// collecting could otherwise remove the image the run needs.
-fn named_image(dir: &Path) -> Result<Option<PathBuf>> {
+fn named_images(dir: &Path) -> Result<Vec<PathBuf>> {
     let path = dir.join(crate::run::MANIFEST);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let uses: Uses = serde_json::from_slice(&bytes).with_context(|| {
@@ -311,7 +316,8 @@ fn named_image(dir: &Path) -> Result<Option<PathBuf>> {
             path.display()
         )
     })?;
-    Ok(uses.spec.image)
+    let layers = uses.spec.layers.into_iter().map(|l| l.path);
+    Ok(uses.spec.image.into_iter().chain(layers).collect())
 }
 
 /// Where Linux lists the processes that are alive, each under its id.
