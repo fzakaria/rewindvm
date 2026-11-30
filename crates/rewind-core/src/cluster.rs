@@ -3321,12 +3321,164 @@ pub(crate) fn append_cluster_stop_failure(
     }
 }
 
-/// Zero-I/O observer that tracks only exit statuses and failed SDK assertions
-/// on the fly for fast in-memory exploration trials.
+const MAX_TRACED_NET_EVENTS: usize = 2048;
+const MAX_TRACED_LOG_LINES: usize = 1024;
+const MAX_TRACED_LINE_BYTES: usize = 512;
+
+/// Compact network or fault event captured after a shared fork checkpoint for
+/// passing-vs-failing divergence diffing.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TracedNetEvent {
+    pub ns: u64,
+    pub summary: String,
+    pub frame_hash: Option<u64>,
+}
+
+/// One console/serial log line captured after a shared fork checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TracedLogLine {
+    pub node: usize,
+    pub line: String,
+}
+
+#[derive(Clone)]
+struct DivergenceTraceCapture {
+    from_ns: u64,
+    net_events: Vec<TracedNetEvent>,
+    console_lines: Vec<TracedLogLine>,
+    partial_lines: Vec<Vec<u8>>,
+}
+
+impl DivergenceTraceCapture {
+    fn new(nodes: usize, from_ns: u64) -> Self {
+        Self {
+            from_ns,
+            net_events: Vec::new(),
+            console_lines: Vec::new(),
+            partial_lines: vec![Vec::new(); nodes],
+        }
+    }
+
+    fn flush_partial(&mut self) {
+        for (node, buf) in self.partial_lines.iter_mut().enumerate() {
+            if buf.is_empty() || self.console_lines.len() >= MAX_TRACED_LOG_LINES {
+                continue;
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            if !line.is_empty() {
+                self.console_lines.push(TracedLogLine { node, line });
+            }
+        }
+    }
+}
+
+fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
+    match event {
+        NetEvent::Tx {
+            src,
+            len,
+            frame_hash,
+            summary,
+            ..
+        } => (
+            format!("tx node{src} ({len}B): {summary}"),
+            Some(*frame_hash),
+        ),
+        NetEvent::Deliver {
+            src,
+            dst,
+            len,
+            latency_ns,
+            ..
+        } => (
+            format!(
+                "deliver node{src}->node{dst} ({len}B, +{:.2}ms)",
+                *latency_ns as f64 / 1e6
+            ),
+            None,
+        ),
+        NetEvent::Drop {
+            src,
+            dst,
+            len,
+            reason,
+            ..
+        } => (
+            format!("drop node{src}->node{dst} ({len}B, {reason:?})"),
+            None,
+        ),
+        NetEvent::Duplicate {
+            src,
+            dst,
+            len,
+            extra_delay_ns,
+            ..
+        } => (
+            format!(
+                "duplicate node{src}->node{dst} ({len}B, +{:.2}ms)",
+                *extra_delay_ns as f64 / 1e6
+            ),
+            None,
+        ),
+        NetEvent::Partition {
+            blocked_pairs,
+            asymmetric,
+            ..
+        } => (
+            format!("partition (blocked={blocked_pairs}, asymmetric={asymmetric})"),
+            None,
+        ),
+        NetEvent::Heal { .. } => ("heal".into(), None),
+        NetEvent::NodeCrash { node, .. } => (format!("crash node{node}"), None),
+        NetEvent::NodeRestart {
+            node, boot_count, ..
+        } => (format!("restart node{node} (boot {boot_count})"), None),
+        NetEvent::LinkUpdated {
+            from,
+            to,
+            latency_ns,
+            drop_ppm,
+            ..
+        } => (
+            format!("link node{from}->node{to} (lat={latency_ns}ns, drop={drop_ppm}ppm)"),
+            None,
+        ),
+        NetEvent::Clog {
+            from,
+            to,
+            until_ns,
+            mode,
+            ..
+        } => (
+            format!("clog {from:?}->{to:?} ({mode:?}, until={until_ns}ns)"),
+            None,
+        ),
+        NetEvent::Unclog { from, to, .. } => (format!("unclog {from:?}->{to:?}"), None),
+        NetEvent::NodePause { node, .. } => (format!("pause node{node}"), None),
+        NetEvent::NodeResume { node, .. } => (format!("resume node{node}"), None),
+        NetEvent::ClockStep { node, delta_ns, .. } => {
+            (format!("clock_step node{node} (+{delta_ns}ns)"), None)
+        }
+        NetEvent::ClockDrift {
+            node, drift_ppm, ..
+        } => (format!("clock_drift node{node} ({drift_ppm}ppm)"), None),
+        NetEvent::NemesisToggled { enabled, .. } => (format!("nemesis={enabled}"), None),
+        NetEvent::BuggifyToggled { enabled, .. } => (format!("buggify={enabled}"), None),
+    }
+}
+
+/// Zero-I/O observer that tracks exit statuses and failed SDK assertions
+/// on the fly for fast in-memory exploration trials, plus optional post-fork
+/// network and console trace capture for divergence diffing.
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
+    trace: Option<DivergenceTraceCapture>,
 }
 
 impl InMemoryJudgeObserver {
@@ -3334,7 +3486,18 @@ impl InMemoryJudgeObserver {
         Self {
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],
+            trace: None,
         }
+    }
+
+    pub(crate) fn enable_trace(&mut self, from_ns: u64) {
+        self.trace = Some(DivergenceTraceCapture::new(self.statuses.len(), from_ns));
+    }
+
+    pub(crate) fn take_trace(&mut self) -> Option<(Vec<TracedNetEvent>, Vec<TracedLogLine>)> {
+        let mut tr = self.trace.take()?;
+        tr.flush_partial();
+        Some((tr.net_events, tr.console_lines))
     }
 }
 
@@ -3358,6 +3521,43 @@ impl ClusterObserver for InMemoryJudgeObserver {
                 });
             }
         }
+    }
+
+    fn node_serial(&mut self, node: usize, _step: u64, byte: u8) {
+        let Some(tr) = &mut self.trace else {
+            return;
+        };
+        if tr.console_lines.len() >= MAX_TRACED_LOG_LINES {
+            return;
+        }
+        let Some(buf) = tr.partial_lines.get_mut(node) else {
+            return;
+        };
+        if byte == b'\n' {
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            tr.console_lines.push(TracedLogLine { node, line });
+        } else if buf.len() < MAX_TRACED_LINE_BYTES {
+            buf.push(byte);
+        }
+    }
+
+    fn net_event(&mut self, event: &NetEvent) {
+        let Some(tr) = &mut self.trace else {
+            return;
+        };
+        if event.ns() < tr.from_ns || tr.net_events.len() >= MAX_TRACED_NET_EVENTS {
+            return;
+        }
+        let (summary, frame_hash) = format_net_event_compact(event);
+        tr.net_events.push(TracedNetEvent {
+            ns: event.ns(),
+            summary,
+            frame_hash,
+        });
     }
 }
 

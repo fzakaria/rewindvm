@@ -1883,6 +1883,8 @@ class Cluster:
         disk_faults: Optional[Union[DiskFaults, Dict[str, Any]]] = None,
         all: bool = False,
         record_failure: bool = False,
+        minimize: bool = False,
+        minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
         wall_timeout_ms: Optional[int] = None,
         sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
     ) -> Dict[str, Any]:
@@ -1913,6 +1915,7 @@ class Cluster:
             "buggify": bool(buggify),
             "all": bool(all),
             "record_failure": bool(record_failure),
+            "minimize": bool(minimize),
         }
         if spec_path is not None:
             params["spec_path"] = self._host_path(spec_path)
@@ -1963,6 +1966,8 @@ class Cluster:
                 if isinstance(disk_faults, DiskFaults)
                 else dict(disk_faults)
             )
+        if minimize_out is not None:
+            params["minimize_out"] = self._host_path(minimize_out)
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:

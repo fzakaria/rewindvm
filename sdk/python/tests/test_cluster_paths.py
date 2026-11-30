@@ -70,7 +70,14 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             else:
                 sys.modules[name] = prev
 
-    def _run_explore_capture(self, is_local: bool, sites_from):
+    def _run_explore_capture(
+        self,
+        is_local: bool,
+        sites_from,
+        *,
+        minimize: bool = False,
+        minimize_out=None,
+    ):
         captured = {}
 
         class _FakeStub:
@@ -93,6 +100,8 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             c.explore(
                 spec_path="cluster.json",
                 sites_from=sites_from,
+                minimize=minimize,
+                minimize_out=minimize_out,
             )
         )
         return captured["params"]
@@ -101,6 +110,8 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         params = self._run_explore_capture(
             True,
             ["build/quorum", Path("other/bin"), "/abs/path/bin"],
+            minimize=True,
+            minimize_out="out/repro.json",
         )
         cwd = os.getcwd()
         self.assertEqual(
@@ -111,16 +122,22 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 "/abs/path/bin",
             ],
         )
+        self.assertTrue(params["minimize"])
+        self.assertEqual(params["minimize_out"], os.path.join(cwd, "out/repro.json"))
 
     def test_remote_target_keeps_relative_sites_from_for_server_workdir(self) -> None:
         params = self._run_explore_capture(
             False,
             ["build/quorum", Path("other/bin"), "/abs/path/bin"],
+            minimize=True,
+            minimize_out=Path("out/repro.json"),
         )
         self.assertEqual(
             params["sites_from"],
             ["build/quorum", "other/bin", "/abs/path/bin"],
         )
+        self.assertTrue(params["minimize"])
+        self.assertEqual(params["minimize_out"], "out/repro.json")
 
 
 if __name__ == "__main__":

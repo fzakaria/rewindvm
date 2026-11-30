@@ -45,8 +45,9 @@ use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{
-    ClusterRunOptions, InMemoryJudgeObserver, PreparedClusterTemplate,
-    append_cluster_stop_failure, format_reason, judge_cluster_node_with_assertions,
+    ClusterRunOptions, InMemoryJudgeObserver, PreparedClusterTemplate, TracedLogLine,
+    TracedNetEvent, append_cluster_stop_failure, format_reason,
+    judge_cluster_node_with_assertions,
 };
 use crate::coverage::{Feature, Point, Virgin, cluster_features};
 use crate::home::{Guest, Home};
@@ -293,10 +294,25 @@ fn extract_cross_node_pairs(
         .collect()
 }
 
+/// Post-fork execution streams captured for passing-vs-failing divergence diff.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RunTrace {
+    /// Probe crossings at `time_ns >= from_ns`: `(time_ns, node, label, bucket)`.
+    probes: Vec<(u64, u16, String, u8)>,
+    /// Reached sanitizer edge keys `(node, module, index)`.
+    edges: Vec<(u16, u64, u32)>,
+    /// Network and fault events observed at `ns >= from_ns`.
+    net_events: Vec<TracedNetEvent>,
+    /// Console/serial lines emitted after `from_ns`.
+    console_lines: Vec<TracedLogLine>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RunResult {
     outcome: BranchOutcome,
     coverage: RunCoverage,
+    #[serde(default)]
+    trace: Option<RunTrace>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -317,6 +333,10 @@ enum ExploreReq {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        /// When set, captures post-fork probe, edge, network, and console
+        /// traces starting at this cluster virtual timestamp.
+        #[serde(default)]
+        capture_trace_from_ns: Option<u64>,
     },
     Shutdown,
 }
@@ -817,6 +837,49 @@ fn select_best_fork(
     best.map(|(idx, m, _)| (idx, m))
 }
 
+fn build_run_trace(
+    cluster: &Cluster,
+    from_ns: u64,
+    observer: &mut InMemoryJudgeObserver,
+) -> Result<RunTrace> {
+    let (net_events, console_lines) = observer.take_trace().unwrap_or_default();
+    let coverage = cluster.coverage()?;
+    let mut probes: Vec<(u64, u16, String, u8)> = Vec::new();
+    let mut edges: Vec<(u16, u64, u32)> = Vec::new();
+    for (node, cov) in coverage.iter().enumerate() {
+        let Some(cov) = cov else {
+            continue;
+        };
+        let node16 = node as u16;
+        for ev in &cov.events {
+            if ev.time_ns < from_ns {
+                continue;
+            }
+            let label = cov
+                .sites
+                .get(&ev.hash)
+                .map(|s| s.label())
+                .unwrap_or_else(|| format!("#{:016x}", ev.hash));
+            probes.push((ev.time_ns, node16, label, ev.bucket));
+        }
+        for (&module, counters) in &cov.edges {
+            for (idx, &c) in counters.iter().enumerate() {
+                if c != 0 {
+                    edges.push((node16, module, idx as u32));
+                }
+            }
+        }
+    }
+    probes.sort_unstable();
+    edges.sort_unstable();
+    Ok(RunTrace {
+        probes,
+        edges,
+        net_events,
+        console_lines,
+    })
+}
+
 impl WarmCluster {
     fn has_exact_fork(&self, prefix: &[(u64, String)], requested_at_ns: u64) -> bool {
         self.forks.has_exact(prefix, requested_at_ns)
@@ -832,6 +895,7 @@ impl WarmCluster {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        capture_trace_from_ns: Option<u64>,
     ) -> Result<RunResult> {
         let steps: Vec<(u64, BranchConfig)> = raw_steps
             .iter()
@@ -840,7 +904,11 @@ impl WarmCluster {
             .context("decoding explore branch config")?;
         let kept = (steps.len() > 1)
             .then(|| self.best_fork(raw_steps))
-            .flatten();
+            .flatten()
+            .filter(|&(i, _)| {
+                capture_trace_from_ns
+                    .is_none_or(|t| self.forks.entries[i].cluster_ns <= t)
+            });
 
         let started = Instant::now();
         let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
@@ -864,9 +932,36 @@ impl WarmCluster {
             .sancov_sampling
             .effective_sample_ns(sample_ns, sancov_seen);
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
+        let mut trace_enabled = false;
         let mut outcome = None;
         for (step_idx, (at_ns, branch)) in steps.iter().enumerate().skip(start_idx) {
+            if let Some(trace_ns) = capture_trace_from_ns
+                && !trace_enabled
+                && self.cluster.cluster_ns() >= trace_ns
+            {
+                observer.enable_trace(trace_ns);
+                trace_enabled = true;
+            }
             if *at_ns > self.cluster.cluster_ns() {
+                if let Some(trace_ns) = capture_trace_from_ns
+                    && !trace_enabled
+                    && trace_ns < *at_ns
+                {
+                    let pre = run_sampled(
+                        &mut self.cluster,
+                        &mut observer,
+                        &mut sampler,
+                        effective_sample_ns,
+                        Some(trace_ns),
+                        deadline,
+                    )?;
+                    if pre.stop != ClusterStop::Paused {
+                        outcome = Some(pre);
+                        break;
+                    }
+                    observer.enable_trace(trace_ns);
+                    trace_enabled = true;
+                }
                 let out = run_sampled(
                     &mut self.cluster,
                     &mut observer,
@@ -880,7 +975,10 @@ impl WarmCluster {
                     break;
                 }
             }
-            if step_idx >= 1 && !self.has_exact_fork(&raw_steps[..step_idx], *at_ns) {
+            if capture_trace_from_ns.is_none()
+                && step_idx >= 1
+                && !self.has_exact_fork(&raw_steps[..step_idx], *at_ns)
+            {
                 self.keep_fork(
                     raw_steps[..step_idx].to_vec(),
                     *at_ns,
@@ -889,18 +987,50 @@ impl WarmCluster {
                     &sampler,
                 )?;
             }
+            if let Some(trace_ns) = capture_trace_from_ns
+                && !trace_enabled
+                && self.cluster.cluster_ns() >= trace_ns
+            {
+                observer.enable_trace(trace_ns);
+                trace_enabled = true;
+            }
             self.cluster.branch_in_place(branch)?;
         }
         let outcome = match outcome {
             Some(o) => o,
-            None => run_sampled(
-                &mut self.cluster,
-                &mut observer,
-                &mut sampler,
-                effective_sample_ns,
-                None,
-                deadline,
-            )?,
+            None => {
+                if let Some(trace_ns) = capture_trace_from_ns
+                    && !trace_enabled
+                {
+                    if trace_ns > self.cluster.cluster_ns() {
+                        let pre = run_sampled(
+                            &mut self.cluster,
+                            &mut observer,
+                            &mut sampler,
+                            effective_sample_ns,
+                            Some(trace_ns),
+                            deadline,
+                        )?;
+                        if pre.stop != ClusterStop::Paused {
+                            outcome = Some(pre);
+                        }
+                    }
+                    if outcome.is_none() {
+                        observer.enable_trace(trace_ns);
+                    }
+                }
+                match outcome {
+                    Some(o) => o,
+                    None => run_sampled(
+                        &mut self.cluster,
+                        &mut observer,
+                        &mut sampler,
+                        effective_sample_ns,
+                        None,
+                        deadline,
+                    )?,
+                }
+            }
         };
         let wall_ms = started.elapsed().as_millis() as u64;
 
@@ -922,6 +1052,10 @@ impl WarmCluster {
             }
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
+        let trace = match capture_trace_from_ns {
+            Some(trace_ns) => Some(build_run_trace(&self.cluster, trace_ns, &mut observer)?),
+            None => None,
+        };
         let coverage = sampler.finish(&self.cluster)?;
         self.sancov_sampling.record_run(&coverage.stats);
         let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
@@ -946,6 +1080,7 @@ impl WarmCluster {
                 error: None,
             },
             coverage,
+            trace,
         })
     }
 }
@@ -1102,9 +1237,16 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 sample_ns,
                 sancov_seen,
                 wall_timeout_ms,
+                capture_trace_from_ns,
             } => {
                 let res = warm
-                    .run(&steps, sample_ns, sancov_seen, wall_timeout_ms)
+                    .run(
+                        &steps,
+                        sample_ns,
+                        sancov_seen,
+                        wall_timeout_ms,
+                        capture_trace_from_ns,
+                    )
                     .map_err(|e| format!("{e:#}"));
                 write_frame(&mut stdout, &ExploreResp::Run(Box::new(res)))?;
             }
@@ -1213,6 +1355,17 @@ impl WorkerHandle {
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
+        self.run_with_trace(steps, sample_ns, sancov_seen, wall_timeout_ms, None)
+    }
+
+    fn run_with_trace(
+        &mut self,
+        steps: &[(u64, BranchConfig)],
+        sample_ns: Option<u64>,
+        sancov_seen: bool,
+        wall_timeout_ms: Option<u64>,
+        capture_trace_from_ns: Option<u64>,
+    ) -> Result<std::result::Result<RunResult, String>> {
         let steps = steps
             .iter()
             .map(|(at, b)| Ok((*at, serde_json::to_string(b)?)))
@@ -1227,6 +1380,7 @@ impl WorkerHandle {
                 sample_ns,
                 sancov_seen,
                 wall_timeout_ms,
+                capture_trace_from_ns,
             },
         )?;
         match read_frame::<_, ExploreResp>(&mut self.stdout)? {
@@ -1394,9 +1548,11 @@ struct SecondaryPoint {
     picks: u32,
 }
 
-/// Maximum entries retained in the secondary frontier pool so derived cross-node
-/// pairs and switch n-grams never crowd out primary single-node probes/edges.
-const MAX_SECONDARY_FRONTIER: usize = 256;
+/// Maximum entries retained in the secondary frontier pool on instrumented
+/// clusters (rare cross-node concurrent probe pairs) and uninstrumented
+/// clusters (black-box `NetSwitch` exchange/topology signatures).
+const MAX_SECONDARY_FRONTIER_INSTRUMENTED: usize = 64;
+const MAX_SECONDARY_FRONTIER_BLACKBOX: usize = 256;
 
 /// Which frontier signal a fork job targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1983,10 +2139,11 @@ impl<'a> Search<'a> {
         } else {
             match (has_features, has_secondary) {
                 (false, true) => true,
-                (true, true) => match (has_rare_feature, has_fresh_secondary) {
-                    (false, _) => self.chance(2),
-                    (true, true) => self.chance(8),
-                    (true, false) => self.chance(16),
+                (true, true) => match (has_rare_feature || has_fresh_max, has_fresh_secondary) {
+                    (false, true) => self.chance(4),
+                    (false, false) => self.chance(8),
+                    (true, true) => self.chance(16),
+                    (true, false) => self.chance(32),
                 },
                 _ => false,
             }
@@ -2543,6 +2700,7 @@ impl<'a> Search<'a> {
         let RunResult {
             mut outcome,
             coverage,
+            trace: _,
         } = result;
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
@@ -2632,10 +2790,36 @@ impl<'a> Search<'a> {
             brand_new_point = true;
         }
         // Track concurrent cross-node probe pairs and black-box NetSwitch
-        // signatures in the capped secondary frontier pool. Never let them
-        // preempt active single-node bursts when primary probes/edges exist,
-        // while granting full reactive preemption on completely uninstrumented
-        // clusters.
+        // signatures in the capped secondary frontier pool. On instrumented
+        // clusters (primary probes/edges present), only cross-node pairs where
+        // BOTH probes are genuinely rare enter `secondary_frontier`, avoiding
+        // corpus bloat from common background probes and noisy packet n-grams.
+        // On completely uninstrumented clusters, black-box `SwitchSig` features
+        // drive the entire frontier with full reactive burst preemption.
+        let primary_absent = self.earliest.is_empty()
+            && self.max_frontier.is_empty()
+            && coverage.features.is_empty()
+            && max_updates.is_empty();
+        if !primary_absent {
+            self.secondary_frontier
+                .retain(|k, _| !matches!(k, SecondaryKey::SwitchSig(_)));
+        }
+        let secondary_cap = if primary_absent {
+            MAX_SECONDARY_FRONTIER_BLACKBOX
+        } else {
+            MAX_SECONDARY_FRONTIER_INSTRUMENTED
+        };
+        let completed_for_rarity = self.completed_runs.max(4);
+        let probe_is_rare = |hash: u64,
+                             organic_runs: &HashMap<Point, u64>,
+                             inherited_runs: &HashMap<Point, u64>|
+         -> bool {
+            let pt = Point::Probe(hash);
+            let inherited = inherited_runs.get(&pt).copied().unwrap_or(0);
+            let organic = organic_runs.get(&pt).copied().unwrap_or(1);
+            let eligible = completed_for_rarity.saturating_sub(inherited).max(organic);
+            organic * 4 <= eligible.max(4)
+        };
         let mut secondary_updates: Vec<(SecondaryKey, u64, u16)> = Vec::new();
         let mut new_secondary_count = 0usize;
         let run_secondary = coverage
@@ -2652,6 +2836,21 @@ impl<'a> Search<'a> {
             let count = self.secondary_runs.entry(key).or_insert(0);
             let is_new = *count == 0;
             *count += 1;
+            let frontier_eligible = match key {
+                SecondaryKey::SwitchSig(_) => primary_absent,
+                SecondaryKey::CrossNodePair { lo, hi } => {
+                    primary_absent
+                        || (probe_is_rare(lo, &self.organic_point_runs, &self.inherited_point_runs)
+                            && probe_is_rare(
+                                hi,
+                                &self.organic_point_runs,
+                                &self.inherited_point_runs,
+                            ))
+                }
+            };
+            if !frontier_eligible {
+                continue;
+            }
             if is_new {
                 new_secondary_count += 1;
                 secondary_updates.push((key, at_ns, node));
@@ -2664,21 +2863,16 @@ impl<'a> Search<'a> {
                 secondary_updates.push((key, at_ns, node));
             }
         }
-        let primary_absent = self.earliest.is_empty()
-            && self.max_frontier.is_empty()
-            && coverage.features.is_empty()
-            && max_updates.is_empty();
         if primary_absent && new_secondary_count > 0 {
             brand_new_point = true;
         }
-        let secondary_admits = !secondary_updates.is_empty()
-            && (self.secondary_frontier.len() < MAX_SECONDARY_FRONTIER
-                || secondary_updates
-                    .iter()
-                    .any(|(k, _, _)| self.secondary_frontier.contains_key(k))
-                || self.secondary_frontier.keys().any(|k| {
-                    self.secondary_runs.get(k).copied().unwrap_or(1) > 1
-                }));
+        let secondary_admits = new_secondary_count > 0
+            && (self.secondary_frontier.len() < secondary_cap
+                || (primary_absent
+                    && self
+                        .secondary_frontier
+                        .keys()
+                        .any(|k| self.secondary_runs.get(k).copied().unwrap_or(1) > 1)));
         let features: Vec<Feature> = coverage.features.iter().map(|(f, _)| *f).collect();
         for (hash, name) in coverage.names {
             self.names.entry(hash).or_insert(name);
@@ -2766,8 +2960,10 @@ impl<'a> Search<'a> {
             }
             let id = self.corpus.len();
             outcome.corpus_entry = Some(id);
-            for &(f, t) in &earlier {
-                self.earliest.insert(f, (id, t));
+            if !novelty.is_empty() || rare_earlier {
+                for &(f, t) in &earlier {
+                    self.earliest.insert(f, (id, t));
+                }
             }
             for &(hash, val, at_ns, node, _, _) in &max_updates {
                 match self.max_frontier.get_mut(&hash) {
@@ -2798,7 +2994,7 @@ impl<'a> Search<'a> {
                     existing.node = node;
                     continue;
                 }
-                if self.secondary_frontier.len() >= MAX_SECONDARY_FRONTIER {
+                if self.secondary_frontier.len() >= secondary_cap {
                     let cand_runs = self.secondary_runs.get(&key).copied().unwrap_or(1);
                     let victim = self
                         .secondary_frontier
@@ -3136,6 +3332,777 @@ impl ExplorePool {
             .map_err(|_| anyhow!("explore search lock poisoned"))?
             .finish())
     }
+
+    /// Evaluates a batch of candidate multi-step lineages across the warm worker
+    /// pool, returning outcomes in the exact input order.
+    fn run_lineages(
+        &mut self,
+        lineages: &[Vec<LineageStep>],
+        template: &BranchConfig,
+        wall_timeout: Option<Duration>,
+    ) -> Result<Vec<BranchOutcome>> {
+        if lineages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let next_idx = AtomicUsize::new(0);
+        let stop_flag = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel::<Result<(usize, BranchOutcome)>>();
+        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
+        let mut results: Vec<Option<BranchOutcome>> = vec![None; lineages.len()];
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            for worker in &mut self.workers {
+                let tx = tx.clone();
+                let (next_ref, stop_ref) = (&next_idx, &stop_flag);
+                s.spawn(move || {
+                    while !stop_ref.load(Ordering::Acquire) {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(lineage) = lineages.get(idx) else {
+                            break;
+                        };
+                        let steps: Vec<(u64, BranchConfig)> = lineage
+                            .iter()
+                            .map(|st| (st.from_ns, lineage_step_branch(template, st)))
+                            .collect();
+                        let res = worker
+                            .run(&steps, None, false, timeout_ms)
+                            .map(|r| {
+                                let mut outcome = match r {
+                                    Ok(r) => r.outcome,
+                                    Err(e) => BranchOutcome::errored(lineage.clone(), e),
+                                };
+                                outcome.lineage = lineage.clone();
+                                outcome.depth = lineage.len().saturating_sub(1);
+                                (idx, outcome)
+                            });
+                        if res.is_err() {
+                            stop_ref.store(true, Ordering::Release);
+                        }
+                        if tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for msg in rx {
+                match msg {
+                    Ok((idx, o)) => results[idx] = Some(o),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        stop_flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, o)| o.ok_or_else(|| anyhow!("missing lineage result for candidate {idx}")))
+            .collect()
+    }
+
+    /// Replays a single lineage on worker 0 while capturing post-fork probe,
+    /// edge, network, and console traces starting at `fork_at_ns`.
+    fn run_traced_lineage(
+        &mut self,
+        lineage: &[LineageStep],
+        fork_at_ns: u64,
+        template: &BranchConfig,
+        wall_timeout: Option<Duration>,
+    ) -> Result<std::result::Result<RunResult, String>> {
+        let steps: Vec<(u64, BranchConfig)> = lineage
+            .iter()
+            .map(|st| (st.from_ns, lineage_step_branch(template, st)))
+            .collect();
+        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
+        let worker = self
+            .workers
+            .first_mut()
+            .context("explore pool has no workers")?;
+        let mut res = worker.run_with_trace(&steps, None, false, timeout_ms, Some(fork_at_ns))?;
+        if let Ok(run) = &mut res {
+            run.outcome.lineage = lineage.to_vec();
+            run.outcome.depth = lineage.len().saturating_sub(1);
+        }
+        Ok(res)
+    }
+
+    /// Minimizes `fail` on the warm worker pool using delta debugging over
+    /// `LineageStep`s, immediate/delayed faults, forced BUGGIFY sites, and step
+    /// flags while verifying exact failure equivalence.
+    fn minimize_failure(
+        &mut self,
+        fail: &BranchOutcome,
+        template: &BranchConfig,
+        wall_timeout: Option<Duration>,
+        max_trials: usize,
+    ) -> Result<(BranchOutcome, usize)> {
+        let root_ns = self.root_ns();
+        minimize_lineage_with(root_ns, fail, max_trials, &mut |batch| {
+            self.run_lineages(batch, template, wall_timeout)
+        })
+    }
+
+    /// Finds the closest passing parent/counterfactual/sibling for `fail`,
+    /// replays both runs from their shared fork timestamp `fork_at_ns` on the
+    /// warm worker pool, and computes their earliest probe/network/log
+    /// divergence.
+    fn diff_failure_divergence(
+        &mut self,
+        fail: &BranchOutcome,
+        outcomes: &[BranchOutcome],
+        node_names: &[String],
+        template: &BranchConfig,
+        wall_timeout: Option<Duration>,
+    ) -> Result<Option<DivergenceDiff>> {
+        if fail.lineage.is_empty() {
+            return Ok(None);
+        }
+        let root_ns = self.root_ns();
+        let candidates = select_passing_sibling_candidates(&fail.lineage, outcomes, root_ns);
+        for (passing_lineage, fork_at_ns) in candidates {
+            let Ok(pass_run) =
+                self.run_traced_lineage(&passing_lineage, fork_at_ns, template, wall_timeout)?
+            else {
+                continue;
+            };
+            if !pass_run.outcome.passed {
+                continue;
+            }
+            let Ok(fail_run) =
+                self.run_traced_lineage(&fail.lineage, fork_at_ns, template, wall_timeout)?
+            else {
+                continue;
+            };
+            if !outcome_matches_failure(&fail_run.outcome, fail) {
+                continue;
+            }
+            let (Some(pass_trace), Some(fail_trace)) = (pass_run.trace, fail_run.trace) else {
+                continue;
+            };
+            return Ok(Some(compute_divergence_diff(
+                fork_at_ns,
+                node_names,
+                passing_lineage,
+                &pass_trace,
+                &fail_trace,
+            )));
+        }
+        Ok(None)
+    }
+}
+
+/// Default cap on candidate replays during automatic failure minimization.
+const MAX_MINIMIZE_TRIALS: usize = 64;
+
+/// Earliest coverage probe crossing where passing and failing sibling runs
+/// diverged after their shared fork checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeDivergence {
+    pub at_ns: u64,
+    pub node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<String>,
+}
+
+/// Earliest switch network or fault event where passing and failing sibling
+/// runs diverged after their shared fork checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetDivergence {
+    pub at_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<String>,
+}
+
+/// Earliest console/kmsg log line where passing and failing sibling runs
+/// diverged after their shared fork checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogDivergence {
+    pub node: String,
+    pub line_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<String>,
+}
+
+/// Side-by-side divergence summary between the minimized failing run and its
+/// closest passing parent/sibling from their shared fork checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DivergenceDiff {
+    pub fork_at_ns: u64,
+    pub passing_lineage: Vec<LineageStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_probe: Option<ProbeDivergence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_only_probes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passing_only_probes: Vec<String>,
+    #[serde(default)]
+    pub divergent_edges: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_net_event: Option<NetDivergence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_log: Option<LogDivergence>,
+}
+
+/// Summary of automatic failure minimization and divergence diffing attached to
+/// [`ExploreReport`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinimizedFailure {
+    pub original_steps: usize,
+    pub minimized_steps: usize,
+    pub original_mutations: usize,
+    pub minimized_mutations: usize,
+    pub trials: usize,
+    pub elapsed_ms: u64,
+    pub outcome: BranchOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<DivergenceDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducer_path: Option<String>,
+}
+
+/// Standalone JSON reproducer artifact exported when `minimize_out` is set.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinimizedReproducer {
+    pub name: String,
+    pub warm_ms: u64,
+    pub root_ns: u64,
+    pub seed: u64,
+    pub lineage: Vec<LineageStep>,
+    pub stop: ClusterStop,
+    pub failure_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<DivergenceDiff>,
+}
+
+/// Single authority for exact failure equivalence during minimization and
+/// divergence diffing.
+fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) -> bool {
+    candidate.failed()
+        && candidate.stop == target.stop
+        && !candidate.failure_reasons.is_empty()
+        && candidate.failure_reasons == target.failure_reasons
+}
+
+fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
+    lineage
+        .iter()
+        .map(|s| {
+            s.faults.len()
+                + s.delayed_faults.len()
+                + s.force_buggify.len()
+                + usize::from(s.nemesis)
+                + usize::from(s.buggify)
+        })
+        .sum()
+}
+
+/// Pure delta-debugging minimizer over a failing lineage. Strips redundant
+/// `LineageStep`s, immediate `faults`, `delayed_faults`, `force_buggify`
+/// overrides, unnecessary `nemesis`/`buggify` flags, and redundant pre-step
+/// baseline waits while verifying exact failure equivalence via `eval_batch`.
+fn minimize_lineage_with(
+    root_ns: u64,
+    fail: &BranchOutcome,
+    max_trials: usize,
+    eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> Result<Vec<BranchOutcome>>,
+) -> Result<(BranchOutcome, usize)> {
+    let mut best_outcome = fail.clone();
+    let mut best = fail.lineage.clone();
+    if best.is_empty() || max_trials == 0 {
+        return Ok((best_outcome, 0));
+    }
+    let mut trials = 0usize;
+
+    let mut run_candidates =
+        |cands: Vec<Vec<LineageStep>>,
+         best: &mut Vec<LineageStep>,
+         best_outcome: &mut BranchOutcome,
+         trials: &mut usize|
+         -> Result<bool> {
+            let budget = max_trials.saturating_sub(*trials);
+            if budget == 0 || cands.is_empty() {
+                return Ok(false);
+            }
+            let mut deduped: Vec<Vec<LineageStep>> = Vec::new();
+            for c in cands {
+                if c.is_empty() || c == *best || deduped.contains(&c) {
+                    continue;
+                }
+                deduped.push(c);
+                if deduped.len() >= budget {
+                    break;
+                }
+            }
+            if deduped.is_empty() {
+                return Ok(false);
+            }
+            *trials += deduped.len();
+            let outcomes = eval_batch(&deduped)?;
+            let mut picked: Option<(Vec<LineageStep>, BranchOutcome)> = None;
+            for (cand, mut out) in deduped.into_iter().zip(outcomes) {
+                if !outcome_matches_failure(&out, fail) {
+                    continue;
+                }
+                out.lineage = cand.clone();
+                out.depth = cand.len().saturating_sub(1);
+                let cand_score = (cand.len(), lineage_mutation_count(&cand), cand[0].from_ns);
+                let better = match &picked {
+                    None => true,
+                    Some((cur, _)) => {
+                        cand_score < (cur.len(), lineage_mutation_count(cur), cur[0].from_ns)
+                    }
+                };
+                if better {
+                    picked = Some((cand, out));
+                }
+            }
+            if let Some((cand, out)) = picked {
+                *best = cand;
+                *best_outcome = out;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        };
+
+    // Pass 1: drop redundant LineageSteps (jumping straight to the last step
+    // first, then dropping any individual step while length > 1).
+    while best.len() > 1 && trials < max_trials {
+        let mut cands = Vec::new();
+        if let Some(last) = best.last() {
+            cands.push(vec![last.clone()]);
+            if last.from_ns > root_ns {
+                let mut at_root = last.clone();
+                at_root.from_ns = root_ns;
+                cands.push(vec![at_root]);
+            }
+        }
+        for i in 0..best.len() {
+            let mut reduced = best.clone();
+            reduced.remove(i);
+            cands.push(reduced);
+        }
+        if !run_candidates(cands, &mut best, &mut best_outcome, &mut trials)? {
+            break;
+        }
+    }
+
+    // Pass 2a: coarse clear of entire faults / delayed_faults / force_buggify
+    // vectors on each remaining step.
+    while trials < max_trials {
+        let mut cands = Vec::new();
+        for i in 0..best.len() {
+            let s = &best[i];
+            if !s.faults.is_empty() && !s.delayed_faults.is_empty() {
+                let mut c = best.clone();
+                c[i].faults.clear();
+                c[i].delayed_faults.clear();
+                c[i].force_buggify.clear();
+                cands.push(c);
+            }
+            if !s.faults.is_empty() {
+                let mut c = best.clone();
+                c[i].faults.clear();
+                cands.push(c);
+            }
+            if !s.delayed_faults.is_empty() {
+                let mut c = best.clone();
+                c[i].delayed_faults.clear();
+                cands.push(c);
+            }
+            if !s.force_buggify.is_empty() {
+                let mut c = best.clone();
+                c[i].force_buggify.clear();
+                cands.push(c);
+            }
+        }
+        if !run_candidates(cands, &mut best, &mut best_outcome, &mut trials)? {
+            break;
+        }
+    }
+
+    // Pass 2b: fine element-wise removal for any remaining vector with > 1 item.
+    while trials < max_trials {
+        let mut cands = Vec::new();
+        for i in 0..best.len() {
+            if best[i].faults.len() > 1 {
+                for j in 0..best[i].faults.len() {
+                    let mut c = best.clone();
+                    c[i].faults.remove(j);
+                    cands.push(c);
+                }
+            }
+            if best[i].delayed_faults.len() > 1 {
+                for j in 0..best[i].delayed_faults.len() {
+                    let mut c = best.clone();
+                    c[i].delayed_faults.remove(j);
+                    cands.push(c);
+                }
+            }
+            if best[i].force_buggify.len() > 1 {
+                for j in 0..best[i].force_buggify.len() {
+                    let mut c = best.clone();
+                    c[i].force_buggify.remove(j);
+                    cands.push(c);
+                }
+            }
+        }
+        if !run_candidates(cands, &mut best, &mut best_outcome, &mut trials)? {
+            break;
+        }
+    }
+
+    // Pass 3: turn off unnecessary nemesis / buggify flags on remaining steps.
+    while trials < max_trials {
+        let mut cands = Vec::new();
+        for i in 0..best.len() {
+            if best[i].nemesis {
+                let mut c = best.clone();
+                c[i].nemesis = false;
+                cands.push(c);
+            }
+            if best[i].buggify && best[i].force_buggify.is_empty() {
+                let mut c = best.clone();
+                c[i].buggify = false;
+                cands.push(c);
+            }
+        }
+        if !run_candidates(cands, &mut best, &mut best_outcome, &mut trials)? {
+            break;
+        }
+    }
+
+    // Pass 4: tighten first step's from_ns back to root_ns if baseline wait is unused.
+    if best[0].from_ns > root_ns && trials < max_trials {
+        let mut c = best.clone();
+        c[0].from_ns = root_ns;
+        let _ = run_candidates(vec![c], &mut best, &mut best_outcome, &mut trials)?;
+    }
+
+    best_outcome.lineage = best.clone();
+    best_outcome.depth = best.len().saturating_sub(1);
+    Ok((best_outcome, trials))
+}
+
+/// Ordered candidate `(passing_lineage, shared_fork_at_ns)` pairs for
+/// passing-vs-failing divergence diffing: exact parent prefix first, then
+/// fault-stripped counterfactual, then closest passing branch from the search.
+fn select_passing_sibling_candidates(
+    failing: &[LineageStep],
+    outcomes: &[BranchOutcome],
+    root_ns: u64,
+) -> Vec<(Vec<LineageStep>, u64)> {
+    let mut out: Vec<(Vec<LineageStep>, u64)> = Vec::new();
+    let Some(last) = failing.last() else {
+        return out;
+    };
+    let last_from = last.from_ns;
+
+    // 1. Exact parent lineage (continuing past the fork without the failing step).
+    if failing.len() >= 2 {
+        out.push((failing[..failing.len() - 1].to_vec(), last_from));
+    }
+
+    // 2. Same seed/prefix with explicit faults & forced BUGGIFY stripped.
+    if !last.faults.is_empty() || !last.delayed_faults.is_empty() || !last.force_buggify.is_empty()
+    {
+        let mut stripped = failing.to_vec();
+        let tail = stripped.last_mut().expect("non-empty");
+        tail.faults.clear();
+        tail.delayed_faults.clear();
+        tail.force_buggify.clear();
+        out.push((stripped, last_from));
+    }
+
+    // 3. Same seed/prefix with all stochastic fault mechanisms disabled on tail.
+    if last.nemesis || last.buggify {
+        let mut quiet = failing.to_vec();
+        let tail = quiet.last_mut().expect("non-empty");
+        tail.faults.clear();
+        tail.delayed_faults.clear();
+        tail.force_buggify.clear();
+        tail.nemesis = false;
+        tail.buggify = false;
+        if !out.iter().any(|(l, _)| l == &quiet) {
+            out.push((quiet, last_from));
+        }
+    }
+
+    // 4. Closest passing branch recorded during exploration (longest shared prefix).
+    let mut best_passing: Option<(usize, Vec<LineageStep>, u64)> = None;
+    for o in outcomes {
+        if !o.passed || o.lineage.is_empty() {
+            continue;
+        }
+        let shared = failing
+            .iter()
+            .zip(o.lineage.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let fork_at = if shared > 0 {
+            failing
+                .get(shared)
+                .map(|s| s.from_ns)
+                .or_else(|| o.lineage.get(shared).map(|s| s.from_ns))
+                .unwrap_or(root_ns)
+        } else {
+            root_ns
+        };
+        let replace = match &best_passing {
+            None => true,
+            Some((best_shared, _, _)) => shared > *best_shared,
+        };
+        if replace {
+            best_passing = Some((shared, o.lineage.clone(), fork_at));
+        }
+    }
+    if let Some((_, lin, fork_at)) = best_passing
+        && !out.iter().any(|(l, _)| l == &lin)
+    {
+        out.push((lin, fork_at));
+    }
+    out
+}
+
+fn node_label(node_names: &[String], idx: usize) -> String {
+    node_names
+        .get(idx)
+        .cloned()
+        .unwrap_or_else(|| format!("node{idx}"))
+}
+
+/// Compares post-fork probe crossings, sanitizer edges, network events, and
+/// console log lines between a passing sibling and a failing run.
+fn compute_divergence_diff(
+    fork_at_ns: u64,
+    node_names: &[String],
+    passing_lineage: Vec<LineageStep>,
+    passing: &RunTrace,
+    failing: &RunTrace,
+) -> DivergenceDiff {
+    // 1. Earliest divergent probe crossing (sorted by time_ns, node, label, bucket).
+    let first_probe = {
+        let max_len = passing.probes.len().max(failing.probes.len());
+        let mut found = None;
+        for i in 0..max_len {
+            let p = passing.probes.get(i);
+            let f = failing.probes.get(i);
+            if p == f {
+                continue;
+            }
+            let fmt = |(t, n, label, b): &(u64, u16, String, u8)| {
+                format!(
+                    "{}:{label} (bucket {b}) @ {:.1}ms",
+                    node_label(node_names, *n as usize),
+                    *t as f64 / 1e6
+                )
+            };
+            found = Some(match (p, f) {
+                (Some(pe), Some(fe)) => {
+                    let (at_ns, node_idx) = if pe.0 <= fe.0 {
+                        (pe.0, pe.1 as usize)
+                    } else {
+                        (fe.0, fe.1 as usize)
+                    };
+                    ProbeDivergence {
+                        at_ns,
+                        node: node_label(node_names, node_idx),
+                        passing: Some(fmt(pe)),
+                        failing: Some(fmt(fe)),
+                    }
+                }
+                (Some(pe), None) => ProbeDivergence {
+                    at_ns: pe.0,
+                    node: node_label(node_names, pe.1 as usize),
+                    passing: Some(fmt(pe)),
+                    failing: None,
+                },
+                (None, Some(fe)) => ProbeDivergence {
+                    at_ns: fe.0,
+                    node: node_label(node_names, fe.1 as usize),
+                    passing: None,
+                    failing: Some(fmt(fe)),
+                },
+                (None, None) => unreachable!(),
+            });
+            break;
+        }
+        found
+    };
+
+    let pass_probe_set: BTreeSet<String> = passing
+        .probes
+        .iter()
+        .map(|(_, n, label, _)| format!("{}:{label}", node_label(node_names, *n as usize)))
+        .collect();
+    let fail_probe_set: BTreeSet<String> = failing
+        .probes
+        .iter()
+        .map(|(_, n, label, _)| format!("{}:{label}", node_label(node_names, *n as usize)))
+        .collect();
+    let failing_only_probes: Vec<String> = fail_probe_set
+        .difference(&pass_probe_set)
+        .cloned()
+        .collect();
+    let passing_only_probes: Vec<String> = pass_probe_set
+        .difference(&fail_probe_set)
+        .cloned()
+        .collect();
+
+    // 2. Sanitizer edge symmetric difference count.
+    let pass_edges: BTreeSet<(u16, u64, u32)> = passing.edges.iter().copied().collect();
+    let fail_edges: BTreeSet<(u16, u64, u32)> = failing.edges.iter().copied().collect();
+    let divergent_edges = pass_edges.symmetric_difference(&fail_edges).count();
+
+    // 3. Earliest divergent network/fault event.
+    let first_net_event = {
+        let max_len = passing.net_events.len().max(failing.net_events.len());
+        let mut found = None;
+        for i in 0..max_len {
+            let p = passing.net_events.get(i);
+            let f = failing.net_events.get(i);
+            if p == f {
+                continue;
+            }
+            let fmt = |ev: &TracedNetEvent| match ev.frame_hash {
+                Some(h) => format!("{} [hash={h:016x}] @ {:.1}ms", ev.summary, ev.ns as f64 / 1e6),
+                None => format!("{} @ {:.1}ms", ev.summary, ev.ns as f64 / 1e6),
+            };
+            found = Some(match (p, f) {
+                (Some(pe), Some(fe)) => NetDivergence {
+                    at_ns: pe.ns.min(fe.ns),
+                    passing: Some(fmt(pe)),
+                    failing: Some(fmt(fe)),
+                },
+                (Some(pe), None) => NetDivergence {
+                    at_ns: pe.ns,
+                    passing: Some(fmt(pe)),
+                    failing: None,
+                },
+                (None, Some(fe)) => NetDivergence {
+                    at_ns: fe.ns,
+                    passing: None,
+                    failing: Some(fmt(fe)),
+                },
+                (None, None) => unreachable!(),
+            });
+            break;
+        }
+        found
+    };
+
+    // 4. Earliest divergent console/kmsg line.
+    let first_log = {
+        let max_len = passing.console_lines.len().max(failing.console_lines.len());
+        let mut found = None;
+        for i in 0..max_len {
+            let p = passing.console_lines.get(i);
+            let f = failing.console_lines.get(i);
+            if p == f {
+                continue;
+            }
+            found = Some(match (p, f) {
+                (Some(pl), Some(fl)) => LogDivergence {
+                    node: node_label(node_names, fl.node),
+                    line_index: i,
+                    passing: Some(format!("{}: {}", node_label(node_names, pl.node), pl.line)),
+                    failing: Some(format!("{}: {}", node_label(node_names, fl.node), fl.line)),
+                },
+                (Some(pl), None) => LogDivergence {
+                    node: node_label(node_names, pl.node),
+                    line_index: i,
+                    passing: Some(pl.line.clone()),
+                    failing: None,
+                },
+                (None, Some(fl)) => LogDivergence {
+                    node: node_label(node_names, fl.node),
+                    line_index: i,
+                    passing: None,
+                    failing: Some(fl.line.clone()),
+                },
+                (None, None) => unreachable!(),
+            });
+            break;
+        }
+        found
+    };
+
+    let (earliest_kind, earliest_ns) = match (&first_probe, &first_net_event) {
+        (Some(p), Some(n)) => {
+            if p.at_ns <= n.at_ns {
+                (Some("probe".into()), Some(p.at_ns))
+            } else {
+                (Some("network".into()), Some(n.at_ns))
+            }
+        }
+        (Some(p), None) => (Some("probe".into()), Some(p.at_ns)),
+        (None, Some(n)) => (Some("network".into()), Some(n.at_ns)),
+        (None, None) if first_log.is_some() => (Some("log".into()), None),
+        (None, None) if divergent_edges > 0 => (Some("edge".into()), None),
+        (None, None) => (None, None),
+    };
+
+    DivergenceDiff {
+        fork_at_ns,
+        passing_lineage,
+        earliest_kind,
+        earliest_ns,
+        first_probe,
+        failing_only_probes,
+        passing_only_probes,
+        divergent_edges,
+        first_net_event,
+        first_log,
+    }
+}
+
+/// Atomically writes a standalone [`MinimizedReproducer`] JSON artifact via a
+/// staged temporary file in the destination directory followed by `rename`.
+fn write_reproducer_atomic(path: &Path, repro: &MinimizedReproducer) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory {}", parent.display()))?;
+    }
+    let bytes =
+        serde_json::to_vec_pretty(repro).context("serializing minimized reproducer JSON")?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("reproducer.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("creating temporary reproducer {}", tmp.display()))?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("committing reproducer to {}", path.display()));
+    }
+    Ok(())
 }
 
 /// High-level options for [`explore_cluster_spec`] (shared by CLI
@@ -3164,6 +4131,11 @@ pub struct ExploreSpecOptions {
     pub disk_faults: Option<DiskFaultConfig>,
     pub run_all: bool,
     pub record_failure: bool,
+    /// Minimize the first failing lineage on the warm worker pool and compute
+    /// its passing-sibling divergence diff.
+    pub minimize: bool,
+    /// Optional host path to atomically export the minimized reproducer JSON.
+    pub minimize_out: Option<PathBuf>,
     pub wall_timeout: Option<Duration>,
     /// Guest binaries (host paths) whose `rewind_sites` sections list every
     /// probe they have, so the report can name the ones no run reached.
@@ -3206,6 +4178,10 @@ pub struct ExploreReport {
     pub first_failure: Option<BranchOutcome>,
     /// Milliseconds into the search the first failure ended.
     pub first_failure_ms: Option<u64>,
+    /// Automatic minimization + passing-sibling divergence diff for the first
+    /// failing branch (populated when `--minimize` / `minimize=True` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimized_failure: Option<MinimizedFailure>,
     /// Runs Rewind failed to make, and the first of them, with its lineage.
     pub errors: usize,
     pub first_error: Option<BranchOutcome>,
@@ -3421,6 +4397,63 @@ pub fn explore_cluster_spec(
     let started = Instant::now();
     let found = pool.search(&cfg, on_outcome)?;
     let elapsed = started.elapsed();
+
+    let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
+    let first_error = found.outcomes.iter().find(|o| o.error.is_some()).cloned();
+
+    let do_minimize = opts.minimize || opts.minimize_out.is_some();
+    let minimized_failure = if do_minimize {
+        if let Some(fail) = first_failure.as_ref() {
+            let min_started = Instant::now();
+            let orig_steps = fail.lineage.len();
+            let orig_mutations = lineage_mutation_count(&fail.lineage);
+            let (min_outcome, trials) = pool.minimize_failure(
+                fail,
+                &branch_template,
+                opts.wall_timeout,
+                MAX_MINIMIZE_TRIALS,
+            )?;
+            let node_names: Vec<String> = base_cfg.nodes.iter().map(|n| n.name.clone()).collect();
+            let divergence = pool.diff_failure_divergence(
+                &min_outcome,
+                &found.outcomes,
+                &node_names,
+                &branch_template,
+                opts.wall_timeout,
+            )?;
+            let reproducer_path = if let Some(out_path) = opts.minimize_out.as_ref() {
+                let repro = MinimizedReproducer {
+                    name: spec.name.clone(),
+                    warm_ms: opts.warm_ms,
+                    root_ns: pool.root_ns(),
+                    seed: opts.seed,
+                    lineage: min_outcome.lineage.clone(),
+                    stop: min_outcome.stop,
+                    failure_reasons: min_outcome.failure_reasons.clone(),
+                    divergence: divergence.clone(),
+                };
+                write_reproducer_atomic(out_path, &repro)?;
+                Some(out_path.display().to_string())
+            } else {
+                None
+            };
+            Some(MinimizedFailure {
+                original_steps: orig_steps,
+                minimized_steps: min_outcome.lineage.len(),
+                original_mutations: orig_mutations,
+                minimized_mutations: lineage_mutation_count(&min_outcome.lineage),
+                trials,
+                elapsed_ms: min_started.elapsed().as_millis() as u64,
+                outcome: min_outcome,
+                divergence,
+                reproducer_path,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     drop(pool);
 
     let total_branches = found.outcomes.len();
@@ -3438,16 +4471,17 @@ pub fn explore_cluster_spec(
     } else {
         0.0
     };
-    let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
-    let first_error = found.outcomes.iter().find(|o| o.error.is_some()).cloned();
 
-    // Replay the exact failing lineage (baseline warm prefix `[0, root_until_ns]`
-    // followed by every `LineageStep` with its exact `BranchConfig`, including
-    // `force_buggify` and `disk_faults`) via `ClusterSession`, and publish
-    // `recorded_run_id` only when the recorded failure matches the explored
-    // failure (#1424).
+    // Replay the exact failing lineage (preferring the minimized lineage when
+    // `--minimize` ran) from the baseline warm prefix `[0, root_until_ns]`
+    // through every `LineageStep` via `ClusterSession`, publishing
+    // `recorded_run_id` only when the recorded failure matches (#1424).
+    let failure_to_record = minimized_failure
+        .as_ref()
+        .map(|m| &m.outcome)
+        .or(first_failure.as_ref());
     let recorded_run_id = if opts.record_failure {
-        match first_failure.as_ref() {
+        match failure_to_record {
             Some(fail) => record_failing_lineage(
                 home,
                 &template,
@@ -3489,6 +4523,7 @@ pub fn explore_cluster_spec(
         avg_rewind_ms,
         first_failure_ms: first_failure.as_ref().map(|f| f.at_ms),
         first_failure,
+        minimized_failure,
         errors,
         first_error,
         recorded_run_id,
@@ -3580,10 +4615,31 @@ mod tests {
                 (100_000_000, BranchFault::Resume { node: 1 }),
             ],
         }];
+        forced.trace = Some(RunTrace {
+            probes: vec![(10_000_000, 0, "p".into(), 1)],
+            edges: vec![(0, 1, 2)],
+            net_events: vec![
+                TracedNetEvent {
+                    ns: 10_000_000,
+                    summary: "partition".into(),
+                    frame_hash: None,
+                },
+                TracedNetEvent {
+                    ns: 11_000_000,
+                    summary: "tx".into(),
+                    frame_hash: Some(0xdeadbeef),
+                },
+            ],
+            console_lines: vec![TracedLogLine {
+                node: 0,
+                line: "hello".into(),
+            }],
+        });
         for run in [
             RunResult {
                 outcome: errored,
                 coverage: RunCoverage::default(),
+                trace: None,
             },
             forced,
         ] {
@@ -3600,6 +4656,10 @@ mod tests {
             assert_eq!(back.outcome.error, run.outcome.error);
             assert_eq!(back.coverage.features, run.coverage.features);
             assert_eq!(back.coverage.max_values, run.coverage.max_values);
+            assert_eq!(
+                back.trace.as_ref().map(|t| &t.net_events),
+                run.trace.as_ref().map(|t| &t.net_events)
+            );
         }
     }
 
@@ -3644,6 +4704,7 @@ mod tests {
                 features: features.to_vec(),
                 ..RunCoverage::default()
             },
+            trace: None,
         }
     }
 
@@ -4950,7 +6011,9 @@ mod tests {
                 ..BranchConfig::default()
             };
             let raw = vec![(warm.root_ns, serde_json::to_string(&b).unwrap())];
-            let res = warm.run(&raw, None, false, Some(30_000)).expect("branch run");
+            let res = warm
+                .run(&raw, None, false, Some(30_000), None)
+                .expect("branch run");
             assert!(
                 !res.outcome.passed,
                 "branch with seed {seed} must fail due to warm-up assertion"
@@ -5055,17 +6118,26 @@ mod tests {
         cfg.max_branches = 400;
         let mut s = Search::new(&cfg, 0, 1, 3);
 
-        // Seed 1 rare primary probe + 1 common primary probe + > MAX_SECONDARY_FRONTIER switch sigs.
+        // Seed 1 rare primary probe + 1 common primary probe + > MAX_SECONDARY_FRONTIER_INSTRUMENTED
+        // cross-node pairs + switch sigs (switch sigs must stay out of secondary_frontier
+        // once primary probes exist).
         let j0 = s.next_job().expect("j0");
         let mut r0 = result(&[(feature(1), 10_000_000), (feature(2), 15_000_000)], 100_000_000);
-        for i in 0..(MAX_SECONDARY_FRONTIER as u64 + 64) {
+        for i in 0..(MAX_SECONDARY_FRONTIER_INSTRUMENTED as u64 + 64) {
+            r0.coverage.cross_node_pairs.push((10, 20 + i, 20_000_000, 0));
             r0.coverage.switch_sigs.push((i + 1, 20_000_000, 0));
         }
         s.take(j0, r0);
         assert_eq!(
             s.secondary_frontier.len(),
-            MAX_SECONDARY_FRONTIER,
-            "secondary frontier must respect MAX_SECONDARY_FRONTIER cap"
+            MAX_SECONDARY_FRONTIER_INSTRUMENTED,
+            "secondary frontier must respect MAX_SECONDARY_FRONTIER_INSTRUMENTED cap"
+        );
+        assert!(
+            s.secondary_frontier
+                .keys()
+                .all(|k| matches!(k, SecondaryKey::CrossNodePair { .. })),
+            "raw SwitchSig entries must not enter secondary_frontier when primary probes exist"
         );
 
         // Make feature(1) common across 10 runs while feature(2) stays rare,
@@ -5099,5 +6171,308 @@ mod tests {
             primary_picks >= 120,
             "rare primary probes must retain >= 75% share (primary={primary_picks}, secondary={secondary_picks})"
         );
+    }
+
+    #[test]
+    fn minimize_lineage_strips_steps_faults_delayed_buggify_and_flags() {
+        let essential_fault = BranchFault::Crash { node: 1 };
+        let essential_delayed = (50_000_000u64, BranchFault::Heal);
+        let target_reason = "node driver: assertion failed: linearizability".to_string();
+
+        let original = vec![
+            LineageStep {
+                from_ns: 50_000_000,
+                seed: 1,
+                schedule: 1,
+                buggify: true,
+                nemesis: true,
+                force_buggify: vec![(0x1111, true)],
+                faults: vec![BranchFault::Pause { node: 0 }],
+                delayed_faults: Vec::new(),
+            },
+            LineageStep {
+                from_ns: 90_000_000,
+                seed: 2,
+                schedule: 2,
+                buggify: true,
+                nemesis: true,
+                force_buggify: Vec::new(),
+                faults: vec![BranchFault::Heal],
+                delayed_faults: Vec::new(),
+            },
+            LineageStep {
+                from_ns: 140_000_000,
+                seed: 3,
+                schedule: 3,
+                buggify: true,
+                nemesis: true,
+                force_buggify: vec![(0x2222, true), (0x3333, false)],
+                faults: vec![BranchFault::Pause { node: 2 }, essential_fault.clone()],
+                delayed_faults: vec![
+                    (10_000_000, BranchFault::Resume { node: 2 }),
+                    essential_delayed.clone(),
+                ],
+            },
+        ];
+
+        let mk_outcome = |lineage: &[LineageStep], failed: bool, reason: &str| BranchOutcome {
+            seed: lineage.last().map_or(0, |s| s.seed),
+            schedule: lineage.last().map_or(0, |s| s.schedule),
+            passed: !failed,
+            stop: ClusterStop::Completed,
+            cluster_ns: 300_000_000,
+            cluster_step: 100,
+            wall_ms: 5,
+            rewind_us: 100,
+            pages_rewritten: 0,
+            failure_reasons: if failed { vec![reason.into()] } else { Vec::new() },
+            depth: lineage.len().saturating_sub(1),
+            lineage: lineage.to_vec(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 0,
+            error: None,
+        };
+
+        let fail = mk_outcome(&original, true, &target_reason);
+        let (min, trials) = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
+            Ok(batch
+                .iter()
+                .map(|lin| {
+                    let has_fault = lin
+                        .iter()
+                        .any(|s| s.faults.contains(&essential_fault));
+                    let has_delayed = lin
+                        .iter()
+                        .any(|s| s.delayed_faults.contains(&essential_delayed));
+                    mk_outcome(lin, has_fault && has_delayed, &target_reason)
+                })
+                .collect())
+        })
+        .expect("minimize");
+
+        assert!(trials > 0 && trials <= 64);
+        assert_eq!(min.lineage.len(), 1, "redundant prefix steps must be stripped");
+        let step = &min.lineage[0];
+        assert_eq!(step.from_ns, 50_000_000, "unused baseline wait collapses to root_ns");
+        assert_eq!(step.faults, vec![essential_fault]);
+        assert_eq!(step.delayed_faults, vec![essential_delayed]);
+        assert!(step.force_buggify.is_empty());
+        assert!(!step.nemesis);
+        assert!(!step.buggify);
+        assert_eq!(min.failure_reasons, vec![target_reason]);
+    }
+
+    #[test]
+    fn minimize_lineage_rejects_different_failure_reason_and_respects_budget() {
+        let mk_step = |from_ns: u64, seed: u64| LineageStep {
+            from_ns,
+            seed,
+            schedule: seed,
+            buggify: false,
+            nemesis: true,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::Heal],
+            delayed_faults: Vec::new(),
+        };
+        let original = vec![mk_step(50_000_000, 1), mk_step(100_000_000, 2)];
+        let fail = BranchOutcome {
+            seed: 2,
+            schedule: 2,
+            passed: false,
+            stop: ClusterStop::Completed,
+            cluster_ns: 200_000_000,
+            cluster_step: 50,
+            wall_ms: 1,
+            rewind_us: 1,
+            pages_rewritten: 0,
+            failure_reasons: vec!["node driver: bug A".into()],
+            depth: 1,
+            lineage: original.clone(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 0,
+            error: None,
+        };
+
+        // Any shrunk candidate triggers a different failure ("bug B"), so the
+        // minimizer must reject it and keep the original 2-step lineage.
+        let (kept, _) = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
+            Ok(batch
+                .iter()
+                .map(|lin| {
+                    let mut out = fail.clone();
+                    out.lineage = lin.clone();
+                    out.failure_reasons = vec!["node driver: bug B".into()];
+                    out
+                })
+                .collect())
+        })
+        .expect("minimize");
+        assert_eq!(kept.lineage, original);
+
+        // Hard trial cap must never be exceeded.
+        let mut evaluated = 0usize;
+        let (_, trials) = minimize_lineage_with(50_000_000, &fail, 2, &mut |batch| {
+            evaluated += batch.len();
+            Ok(batch
+                .iter()
+                .map(|lin| {
+                    let mut out = fail.clone();
+                    out.passed = true;
+                    out.failure_reasons.clear();
+                    out.lineage = lin.clone();
+                    out
+                })
+                .collect())
+        })
+        .expect("budgeted minimize");
+        assert!(trials <= 2 && evaluated <= 2);
+    }
+
+    #[test]
+    fn compute_divergence_diff_reports_earliest_probe_network_and_log() {
+        let node_names = vec!["node0".into(), "node1".into()];
+        let passing = RunTrace {
+            probes: vec![
+                (110_000_000, 0, "heartbeat".into(), 1),
+                (140_000_000, 0, "commit-ok".into(), 1),
+            ],
+            edges: vec![(0, 1, 10), (0, 1, 11)],
+            net_events: vec![
+                TracedNetEvent {
+                    ns: 105_000_000,
+                    summary: "tx node0 (64B): UDP 10.0.0.1:7000 -> 10.0.0.2:7001".into(),
+                    frame_hash: Some(0xaaaa),
+                },
+                TracedNetEvent {
+                    ns: 125_000_000,
+                    summary: "tx node1 (64B): UDP 10.0.0.2:7001 -> 10.0.0.1:7000".into(),
+                    frame_hash: Some(0xbbbb),
+                },
+            ],
+            console_lines: vec![
+                TracedLogLine {
+                    node: 0,
+                    line: "leader steady".into(),
+                },
+                TracedLogLine {
+                    node: 0,
+                    line: "write committed".into(),
+                },
+            ],
+        };
+        let failing = RunTrace {
+            probes: vec![
+                (110_000_000, 0, "heartbeat".into(), 1),
+                (131_000_000, 1, "election-started".into(), 1),
+            ],
+            edges: vec![(0, 1, 10), (1, 1, 42)],
+            net_events: vec![
+                TracedNetEvent {
+                    ns: 105_000_000,
+                    summary: "tx node0 (64B): UDP 10.0.0.1:7000 -> 10.0.0.2:7001".into(),
+                    frame_hash: Some(0xaaaa),
+                },
+                TracedNetEvent {
+                    ns: 120_000_000,
+                    summary: "partition (blocked=2, asymmetric=false)".into(),
+                    frame_hash: None,
+                },
+            ],
+            console_lines: vec![
+                TracedLogLine {
+                    node: 0,
+                    line: "leader steady".into(),
+                },
+                TracedLogLine {
+                    node: 1,
+                    line: "split-brain elected".into(),
+                },
+            ],
+        };
+
+        let diff = compute_divergence_diff(
+            100_000_000,
+            &node_names,
+            Vec::new(),
+            &passing,
+            &failing,
+        );
+        assert_eq!(diff.earliest_kind.as_deref(), Some("network"));
+        assert_eq!(diff.earliest_ns, Some(120_000_000));
+        let p = diff.first_probe.expect("probe divergence");
+        assert_eq!(p.at_ns, 131_000_000);
+        assert_eq!(p.node, "node1");
+        assert_eq!(diff.failing_only_probes, vec!["node1:election-started"]);
+        assert_eq!(diff.passing_only_probes, vec!["node0:commit-ok"]);
+        assert_eq!(diff.divergent_edges, 2);
+        let n = diff.first_net_event.expect("net divergence");
+        assert_eq!(n.at_ns, 120_000_000);
+        assert!(n.failing.as_deref().unwrap().contains("partition"));
+        let l = diff.first_log.expect("log divergence");
+        assert_eq!(l.line_index, 1);
+        assert_eq!(l.node, "node1");
+    }
+
+    #[test]
+    fn select_passing_siblings_and_atomic_reproducer_roundtrip() {
+        let s0 = LineageStep {
+            from_ns: 50_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: true,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        };
+        let s1 = LineageStep {
+            from_ns: 120_000_000,
+            seed: 2,
+            schedule: 2,
+            buggify: true,
+            nemesis: true,
+            force_buggify: vec![(0x99, true)],
+            faults: vec![BranchFault::Crash { node: 0 }],
+            delayed_faults: Vec::new(),
+        };
+        let cands = select_passing_sibling_candidates(&[s0.clone(), s1.clone()], &[], 50_000_000);
+        assert_eq!(cands[0], (vec![s0.clone()], 120_000_000));
+        assert_eq!(cands[1].1, 120_000_000);
+        assert!(cands[1].0[1].faults.is_empty());
+        assert!(cands[1].0[1].force_buggify.is_empty());
+        assert!(!cands[2].0[1].nemesis && !cands[2].0[1].buggify);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-repro-atomic-{}",
+            std::process::id()
+        ));
+        let out_path = dir.join("nested/reproducer.json");
+        let repro = MinimizedReproducer {
+            name: "demo".into(),
+            warm_ms: 50,
+            root_ns: 50_000_000,
+            seed: 7,
+            lineage: vec![s0, s1],
+            stop: ClusterStop::Completed,
+            failure_reasons: vec!["node driver: failed".into()],
+            divergence: None,
+        };
+        write_reproducer_atomic(&out_path, &repro).expect("atomic write");
+        let decoded: MinimizedReproducer =
+            serde_json::from_slice(&std::fs::read(&out_path).expect("read back"))
+                .expect("decode reproducer");
+        assert_eq!(decoded.name, "demo");
+        assert_eq!(decoded.lineage.len(), 2);
+        let leftovers: Vec<_> = std::fs::read_dir(out_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["reproducer.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

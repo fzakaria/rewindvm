@@ -370,7 +370,7 @@ pub struct NetSwitchState {
 
 /// Maximum distinct switch-level signatures recorded per run when black-box
 /// switch coverage is enabled.
-const MAX_SWITCH_COVERAGE_ENTRIES: usize = 2048;
+const MAX_SWITCH_COVERAGE_ENTRIES: usize = 512;
 
 /// Zero-guest-cost black-box coverage collected inside [`NetSwitch`].
 ///
@@ -427,6 +427,9 @@ impl NetSwitchCoverage {
         outcome: u8,
         topo_sig: u64,
     ) {
+        if self.entries.len() >= MAX_SWITCH_COVERAGE_ENTRIES {
+            return;
+        }
         let mut h = mix64(0x5257_4e45_5431_0001 ^ topo_sig);
         let packed_nodes = ((src as u64) << 16) ^ (dst as u64);
         let packed_meta = (u64::from(fk.proto) << 40)
@@ -439,15 +442,24 @@ impl NetSwitchCoverage {
         let sig = mix64(h ^ packed_tail.wrapping_mul(0x94d0_49bb_1331_11eb));
         let focus = src as u16;
         self.insert(sig, ns, focus);
+        // Coarse transition key `(src, dst, proto, outcome, topo_sig)` avoids
+        // quadratic 2-gram explosion from payload size variations while still
+        // capturing cross-node protocol exchange transitions under faults.
+        let coarse = mix64(
+            0x5257_4e45_5433_0003
+                ^ topo_sig
+                ^ packed_nodes.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ ((u64::from(fk.proto) << 8) | u64::from(outcome)),
+        );
         if let Some(prev) = self.last_sig
-            && prev != sig
+            && prev != coarse
         {
             let ngram = mix64(
-                prev ^ 0x5257_4e45_5432_0002 ^ sig.rotate_left(17) ^ topo_sig.rotate_right(11),
+                prev ^ 0x5257_4e45_5432_0002 ^ coarse.rotate_left(17) ^ topo_sig.rotate_right(11),
             );
             self.insert(ngram, ns, focus);
         }
-        self.last_sig = Some(sig);
+        self.last_sig = Some(coarse);
     }
 }
 
