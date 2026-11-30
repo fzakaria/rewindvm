@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rewind_sdk::{buggify, probe};
+use rewind_sdk::{buggify, probe, probe_max};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
@@ -403,14 +403,8 @@ impl Node {
                 } else {
                     0
                 };
-                if behind > BATCH as u64 {
-                    probe!("follower-more-than-a-batch-behind");
-                }
-                // It needs a snapshot if this leader compacts again before
-                // it catches up.
-                let held = self.last_index() - self.log.base();
-                if held >= COMPACT_EVERY && behind > held / 2 {
-                    probe!("follower-behind-half-the-log");
+                if behind > 0 {
+                    probe_max!("follower-lag", behind);
                 }
                 self.send_append(p, now);
             }

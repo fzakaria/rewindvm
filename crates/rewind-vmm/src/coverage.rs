@@ -162,6 +162,14 @@ pub const SITE_HITS: usize = 24;
 /// Bits of a site's kind byte.
 pub const KIND_PROBE: u8 = 1 << 0;
 pub const KIND_BUGGIFY: u8 = 1 << 1;
+/// A continuous progress probe (`probe_max` / `probe_min`): `SITE_HITS` holds
+/// the highest `u64` value observed, `SITE_CALLS` the virtual timestamp when
+/// that peak was reached, and `SITE_STATE` is 1 once any value is recorded.
+pub const KIND_MAX: u8 = 1 << 2;
+
+/// Domain-separation salt XORed onto [`name_hash`] for [`KIND_MAX`] sites so
+/// a max-probe and a regular probe sharing a name never alias a table entry.
+pub const MAX_HASH_SALT: u64 = 0x4d41_585f_5052_4f42;
 
 /// A site's BUGGIFY activation: not yet drawn, drawn inactive, drawn
 /// active. The monitor may write the last two itself to force a site.
@@ -195,6 +203,13 @@ pub const fn name_hash(name: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
         i += 1;
     }
+    if h == 0 { 1 } else { h }
+}
+
+/// A [`KIND_MAX`] site's table hash: [`name_hash`] XORed with
+/// [`MAX_HASH_SALT`], with 0 moved to 1.
+pub const fn max_hash(name: &[u8]) -> u64 {
+    let h = name_hash(name) ^ MAX_HASH_SALT;
     if h == 0 { 1 } else { h }
 }
 
@@ -509,10 +524,22 @@ impl Coverage {
             });
             entry.name = entry.name.take().or_else(|| site.name.clone());
             entry.kind |= site.kind;
-            entry.calls = entry.calls.saturating_add(site.calls);
-            entry.hits = entry.hits.saturating_add(site.hits);
-            if entry.state == STATE_UNDRAWN {
-                entry.state = site.state;
+            if entry.kind & KIND_MAX != 0 {
+                if site.state != 0 {
+                    if entry.state == 0 || site.hits > entry.hits {
+                        entry.hits = site.hits;
+                        entry.calls = site.calls;
+                        entry.state = 1;
+                    } else if site.hits == entry.hits {
+                        entry.calls = entry.calls.min(site.calls);
+                    }
+                }
+            } else {
+                entry.calls = entry.calls.saturating_add(site.calls);
+                entry.hits = entry.hits.saturating_add(site.hits);
+                if entry.state == STATE_UNDRAWN {
+                    entry.state = site.state;
+                }
             }
         }
         self.stats.add(&other.stats);
@@ -572,6 +599,15 @@ impl Coverage {
         self.sites
             .values()
             .filter(|s| s.kind & KIND_PROBE != 0 && s.hits > 0)
+            .map(|s| (s.label(), s.hits))
+            .collect()
+    }
+
+    /// The continuous max-probes recorded, by name, with their peak values.
+    pub fn max_probes(&self) -> BTreeMap<String, u64> {
+        self.sites
+            .values()
+            .filter(|s| s.kind & KIND_MAX != 0 && s.state != 0)
             .map(|s| (s.label(), s.hits))
             .collect()
     }
@@ -820,8 +856,7 @@ mod tests {
             Guest(r)
         }
 
-        fn site(&mut self, name: &str, kind: u8) -> usize {
-            let hash = name_hash(name.as_bytes());
+        fn site_with_hash(&mut self, hash: u64, name: &str, kind: u8) -> usize {
             let start = first_site(hash);
             for i in 0..SITES {
                 let off = SITES_OFFSET + ((start + i) % SITES) * SITE_SIZE;
@@ -846,6 +881,22 @@ mod tests {
                 }
             }
             panic!("table full");
+        }
+
+        fn site(&mut self, name: &str, kind: u8) -> usize {
+            self.site_with_hash(name_hash(name.as_bytes()), name, kind)
+        }
+
+        fn probe_max(&mut self, name: &str, val: u64, now_ns: u64) {
+            let off = self.site_with_hash(max_hash(name.as_bytes()), name, KIND_MAX);
+            let cur = u64_at(&self.0, off + SITE_HITS);
+            let set = self.0[off + SITE_STATE] != 0;
+            if !set || val > cur {
+                self.0[off + SITE_HITS..off + SITE_HITS + 8].copy_from_slice(&val.to_le_bytes());
+                self.0[off + SITE_CALLS..off + SITE_CALLS + 8]
+                    .copy_from_slice(&now_ns.to_le_bytes());
+                self.0[off + SITE_STATE] = 1;
+            }
         }
 
         fn probe(&mut self, name: &str) {
@@ -1098,6 +1149,36 @@ mod tests {
     fn name_hash_is_fnv1a() {
         assert_eq!(name_hash(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(name_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(max_hash(b"a"), 0xaf63_dc4c_8601_ec8c ^ MAX_HASH_SALT);
+    }
+
+    #[test]
+    fn max_probes_parse_separate_from_probes_and_absorb_takes_peak() {
+        let mut before = Guest::booted();
+        before.probe("lag");
+        before.probe_max("lag", 0, 100);
+        before.probe_max("lag", 12, 200);
+        before.probe_max("lag", 5, 300);
+        before.probe_max("zero-only", 0, 150);
+
+        let mut after = Guest::booted();
+        after.probe_max("lag", 12, 900);
+        after.probe_max("other", 40, 950);
+
+        let mut cov = Coverage::parse(&after.0).expect("valid region");
+        cov.absorb(&Coverage::parse(&before.0).expect("valid region"));
+        assert_eq!(cov.probes(), BTreeMap::from([("lag".to_string(), 1)]));
+        assert_eq!(
+            cov.max_probes(),
+            BTreeMap::from([
+                ("lag".to_string(), 12),
+                ("other".to_string(), 40),
+                ("zero-only".to_string(), 0),
+            ])
+        );
+        // Tie keeps the earlier timestamp (200 vs 900).
+        let lag_site = &cov.sites[&max_hash(b"lag")];
+        assert_eq!((lag_site.hits, lag_site.calls), (12, 200));
     }
 
     #[test]

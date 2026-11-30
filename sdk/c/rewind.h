@@ -252,6 +252,8 @@ static inline void rewind_test_end(const char *name, enum rewind_result result)
 #define REWIND_SITE_HITS 24
 #define REWIND_KIND_PROBE 1u
 #define REWIND_KIND_BUGGIFY 2u
+#define REWIND_KIND_MAX 4u
+#define REWIND_MAX_HASH_SALT 0x4d41585f50524f42ull
 #define REWIND_STATE_UNDRAWN 0u
 #define REWIND_STATE_INACTIVE 1u
 #define REWIND_STATE_ACTIVE 2u
@@ -306,6 +308,14 @@ static inline uint64_t rewind_hash(const char *name)
 		h ^= (unsigned char)*name;
 		h *= 0x100000001b3ull;
 	}
+	return h ? h : 1;
+}
+
+/* Domain-separated hash for a REWIND_KIND_MAX site, matching the monitor. */
+static inline uint64_t rewind_max_hash(const char *name)
+{
+	uint64_t h = rewind_hash(name) ^ REWIND_MAX_HASH_SALT;
+
 	return h ? h : 1;
 }
 
@@ -467,6 +477,48 @@ static inline void rewind_probe_at(unsigned char **cached, const char *name, uin
 }
 
 /*
+ * Records the maximum u64 value observed at a continuous progress probe,
+ * stamping the virtual time when a new peak is reached. No exit.
+ */
+static inline void rewind_probe_max_at(unsigned char **cached, const char *name, uint64_t hash,
+				       uint64_t value)
+{
+	unsigned char *cov = rewind_cov();
+
+	if (!cov)
+		return;
+	unsigned char *e = rewind_site_cached(cov, cached, hash, name, REWIND_KIND_MAX);
+
+	if (!e)
+		return;
+	uint64_t *hits = rewind_cov_u64(e, REWIND_SITE_HITS);
+	uint64_t cur = __atomic_load_n(hits, __ATOMIC_RELAXED);
+
+	while (value > cur) {
+		if (__atomic_compare_exchange_n(hits, &cur, value, 0, __ATOMIC_RELAXED,
+						__ATOMIC_RELAXED)) {
+			uint64_t now = __atomic_load_n(rewind_cov_u64(cov, REWIND_COV_NOW_NS),
+						       __ATOMIC_RELAXED);
+			__atomic_store_n(rewind_cov_u64(e, REWIND_SITE_CALLS), now,
+					 __ATOMIC_RELAXED);
+			__atomic_store_n(e + REWIND_SITE_STATE, 1u, __ATOMIC_RELEASE);
+			return;
+		}
+	}
+	if (cur == 0 && __atomic_load_n(e + REWIND_SITE_STATE, __ATOMIC_ACQUIRE) == 0) {
+		unsigned char zero = 0;
+
+		if (__atomic_compare_exchange_n(e + REWIND_SITE_STATE, &zero, 1u, 0,
+						__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			uint64_t now = __atomic_load_n(rewind_cov_u64(cov, REWIND_COV_NOW_NS),
+						       __ATOMIC_RELAXED);
+			__atomic_store_n(rewind_cov_u64(e, REWIND_SITE_CALLS), now,
+					 __ATOMIC_RELAXED);
+		}
+	}
+}
+
+/*
  * Whether the BUGGIFY site named `name` fires on this call: never unless
  * the host turned BUGGIFY on, and then only at a site active in this
  * branch, on `ppm` parts per million of its calls (the host's default
@@ -532,6 +584,18 @@ static inline int rewind_buggify_at(unsigned char **cached, const char *name, ui
 		static unsigned char *rewind_site_;                                    \
 		rewind_probe_at(&rewind_site_, id, rewind_hash(id));                   \
 	} while (0)
+
+/* Tracks the maximum u64 value reached at probe `id`, a string literal. No exit. */
+#define REWIND_PROBE_MAX(id, val)                                                      \
+	do {                                                                           \
+		REWIND_SITE_RECORD("\x04", id);                                        \
+		static unsigned char *rewind_site_;                                    \
+		rewind_probe_max_at(&rewind_site_, id, rewind_max_hash(id),            \
+				    (uint64_t)(val));                                  \
+	} while (0)
+
+/* Tracks the minimum u64 value reached at probe `id`, a string literal. No exit. */
+#define REWIND_PROBE_MIN(id, val) REWIND_PROBE_MAX(id, UINT64_MAX - (uint64_t)(val))
 
 /*
  * Whether the BUGGIFY site named `id`, a string literal, fires here, with

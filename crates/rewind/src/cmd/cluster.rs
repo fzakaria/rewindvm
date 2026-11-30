@@ -1156,6 +1156,14 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         if !report.probes.is_empty() {
             println!("  probes: {}", report.probes.join(", "));
         }
+        if !report.max_probes.is_empty() {
+            let pairs: Vec<String> = report
+                .max_probes
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            println!("  max probes: {}", pairs.join(", "));
+        }
         if !report.unreached_probes.is_empty() {
             println!("  never reached: {}", report.unreached_probes.join(", "));
         }
@@ -1178,12 +1186,18 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                     .lineage
                     .iter()
                     .map(|s| {
-                        format!(
+                        let base = format!(
                             "{:.1}ms:{}:{}",
                             s.from_ns as f64 / 1_000_000.0,
                             s.seed,
                             s.schedule
-                        )
+                        );
+                        let fault_count = s.faults.len() + s.delayed_faults.len();
+                        if fault_count == 0 {
+                            base
+                        } else {
+                            format!("{base}[{fault_count}f]")
+                        }
                     })
                     .collect();
                 println!("  lineage: {}", path.join(" -> "));

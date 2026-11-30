@@ -3198,6 +3198,14 @@ pub struct BranchConfig {
     /// guests have already drawn them, after the branch's seed applies.
     #[serde(default)]
     pub force_buggify: Vec<(u64, bool)>,
+    /// Immediate cluster faults applied at the branch moment (partition, heal,
+    /// pause, clog, crash, clock step) after the switch is reconfigured.
+    #[serde(default)]
+    pub faults: Vec<FaultKind>,
+    /// Delayed cluster faults scheduled relative to the branch moment as
+    /// `(delay_ns, kind)` and fired at `cluster_ns + delay_ns`.
+    #[serde(default)]
+    pub delayed_faults: Vec<(u64, FaultKind)>,
 }
 
 impl Default for BranchConfig {
@@ -3212,6 +3220,8 @@ impl Default for BranchConfig {
             link_overrides: Vec::new(),
             disk_faults: None,
             force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
         }
     }
 }
@@ -3295,6 +3305,7 @@ struct NodeCheckpointState {
 struct ClusterCheckpoint {
     switch_config: NetSwitchConfig,
     switch: NetSwitchState,
+    dynamic_faults: Vec<(u64, FaultKind)>,
     cluster_ns: u64,
     cluster_step: u64,
     nodes: Vec<NodeCheckpointState>,
@@ -5151,6 +5162,7 @@ impl Cluster {
             ClusterCheckpoint {
                 switch_config: self.switch.config().clone(),
                 switch: self.switch.snapshot(),
+                dynamic_faults: self.switch.dynamic_faults().to_vec(),
                 cluster_ns: self.cluster_ns,
                 cluster_step: self.cluster_step,
                 nodes: node_states,
@@ -5158,6 +5170,37 @@ impl Cluster {
             },
         );
         Ok(id)
+    }
+
+    /// Whether [`Cluster::release_checkpoint`] can free `id` right now without
+    /// error on a sequential cluster: `id` is live (not releasing), and every
+    /// local node's active or parked machine checkpoint is a releasable leaf.
+    pub fn can_release_checkpoint(&self, id: ClusterCheckpointId) -> bool {
+        let Some(cp) = self.checkpoints.get(&id) else {
+            return false;
+        };
+        if cp.releasing {
+            return false;
+        }
+        self.nodes.iter().zip(&cp.nodes).all(|(node, ncp)| {
+            let Some(cp_id) = ncp.machine_cp else {
+                return true;
+            };
+            match &node.backend {
+                NodeBackend::Local(opt) => {
+                    if node.vm_gen == ncp.vm_gen
+                        && let Some(m) = opt.as_deref()
+                    {
+                        m.can_release_checkpoint(cp_id).is_ok()
+                    } else if let Some(parked) = node.parked_machines.get(&ncp.vm_gen) {
+                        parked.can_release_parked_checkpoint(cp_id).is_ok()
+                    } else {
+                        true
+                    }
+                }
+                NodeBackend::Worker(_) => true,
+            }
+        })
     }
 
     /// Frees checkpoint `id`'s entire payload on every node, for good. Only a
@@ -5271,7 +5314,6 @@ impl Cluster {
                 }
             }
         }
-
         // Drain EVERY dispatched preflight reply unconditionally.
         #[cfg(not(target_os = "macos"))]
         for idx in preflight_pending {
@@ -5539,6 +5581,7 @@ impl Cluster {
         let cp_cluster_step = cp.cluster_step;
         let cp_switch_config = cp.switch_config.clone();
         let cp_switch = cp.switch.clone();
+        let cp_dynamic_faults = cp.dynamic_faults.clone();
         let node_count = self.nodes.len();
 
         // Per-node branch schedules, seeds and disk faults, from the steps
@@ -6000,6 +6043,7 @@ impl Cluster {
         }
 
         self.switch = NetSwitch::restore(cp_switch_config, cp_switch);
+        self.switch.set_dynamic_faults(cp_dynamic_faults);
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
         if let Some(b) = branch
@@ -6055,6 +6099,66 @@ impl Cluster {
         self.push_buggify()?;
         for &(hash, active) in &b.force_buggify {
             self.force_buggify_site(hash, active)?;
+        }
+        if !b.faults.is_empty() || !b.delayed_faults.is_empty() {
+            let mut net_events = Vec::new();
+            let at_ns = self.cluster_ns;
+            let max_crashed = b.nemesis.as_ref().map(|n| n.max_crashed);
+            let mut applied_immediate = false;
+            for kind in &b.faults {
+                if matches!(kind, FaultKind::Crash { .. })
+                    && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                {
+                    continue;
+                }
+                let mut hooks = ClusterFaultHooks {
+                    nodes: &mut self.nodes,
+                    cluster_ns: self.cluster_ns,
+                    min_skew_ns: self.min_skew_ns,
+                    dirty_log: self.dirty_log,
+                };
+                let actions = self.switch.apply_immediate_fault_with(
+                    at_ns,
+                    kind,
+                    &mut net_events,
+                    &mut hooks,
+                )?;
+                for action in actions {
+                    self.apply_fault_action(action, at_ns, &mut net_events)?;
+                }
+                applied_immediate = true;
+            }
+            for &(delay_ns, ref kind) in &b.delayed_faults {
+                if delay_ns == 0 {
+                    if matches!(kind, FaultKind::Crash { .. })
+                        && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                    {
+                        continue;
+                    }
+                    let mut hooks = ClusterFaultHooks {
+                        nodes: &mut self.nodes,
+                        cluster_ns: self.cluster_ns,
+                        min_skew_ns: self.min_skew_ns,
+                        dirty_log: self.dirty_log,
+                    };
+                    let actions = self.switch.apply_immediate_fault_with(
+                        at_ns,
+                        kind,
+                        &mut net_events,
+                        &mut hooks,
+                    )?;
+                    for action in actions {
+                        self.apply_fault_action(action, at_ns, &mut net_events)?;
+                    }
+                    applied_immediate = true;
+                } else {
+                    self.switch
+                        .schedule_dynamic_fault(at_ns.saturating_add(delay_ns), kind.clone());
+                }
+            }
+            if applied_immediate {
+                self.cluster_step += 1;
+            }
         }
         Ok(())
     }
@@ -8097,9 +8201,13 @@ impl Cluster {
             // 3b. Purge in-flight frames addressed to dead (!is_alive) nodes
             //     whose delivery timestamp <= gvt so they cannot pin GVT, and
             //     move due frames for paused nodes into their `pending_rx` queue.
+            let mut pre_progress = false;
             for idx in 0..n {
                 if !self.nodes[idx].is_alive() {
                     let due = self.switch.pop_due_frames_for(idx, gvt);
+                    if !due.is_empty() {
+                        pre_progress = true;
+                    }
                     for frame in due {
                         self.switch.note_dropped(
                             frame.deliver_at_ns,
@@ -8108,8 +8216,10 @@ impl Cluster {
                             &mut net_events,
                         );
                     }
-                } else if self.nodes[idx].paused {
-                    self.deliver_due_frames_for(idx, gvt, &mut net_events)?;
+                } else if self.nodes[idx].paused
+                    && self.deliver_due_frames_for(idx, gvt, &mut net_events)? > 0
+                {
+                    pre_progress = true;
                 }
             }
             self.flush_net_events(&mut net_events, obs);
@@ -8140,7 +8250,9 @@ impl Cluster {
                     let local_safe = bound.min(next_fault).min(max_frontier);
                     if self.nodes[idx].is_runnable() {
                         let deliver_up_to = self.nodes[idx].cluster_ns.min(local_safe);
-                        self.deliver_due_frames_for(idx, deliver_up_to, &mut net_events)?;
+                        if self.deliver_due_frames_for(idx, deliver_up_to, &mut net_events)? > 0 {
+                            pre_progress = true;
+                        }
                         self.drain_pending_rx(idx, &mut net_events)?;
                     } else {
                         let t_timer = self.nodes[idx].next_timer_cluster_ns();
@@ -8154,10 +8266,13 @@ impl Cluster {
                                 let wake = w.max(self.nodes[idx].cluster_ns);
                                 self.advance_idle_node_to(idx, wake)?;
                             }
-                            self.deliver_due_frames_for(idx, w, &mut net_events)?;
+                            if self.deliver_due_frames_for(idx, w, &mut net_events)? > 0 {
+                                pre_progress = true;
+                            }
                             self.drain_pending_rx(idx, &mut net_events)?;
                             if self.nodes[idx].is_runnable() {
                                 woke_any = true;
+                                pre_progress = true;
                             }
                         }
                     }
@@ -8204,6 +8319,12 @@ impl Cluster {
             }
 
             if batch.is_empty() {
+                if pre_progress {
+                    // Step 3b/3c purged or dropped in-flight frames (e.g. for a
+                    // partitioned idle node) that were pinning GVT below
+                    // `next_fault`; loop to recompute GVT and fire due faults.
+                    continue;
+                }
                 if obs.stop() {
                     return Ok(self.outcome(ClusterStop::Paused));
                 }
@@ -8710,12 +8831,13 @@ impl Cluster {
         dst: usize,
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let due = self.switch.pop_due_frames_for(dst, up_to_ns);
+        let count = due.len();
         for frame in due {
             self.deliver_single_frame(frame, events)?;
         }
-        Ok(())
+        Ok(count)
     }
 
     fn deliver_single_frame(

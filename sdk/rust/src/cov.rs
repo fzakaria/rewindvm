@@ -76,6 +76,8 @@ const SITE_HITS: usize = 24;
 /// A site's kind, as its table entry and its `rewind_sites` record say.
 pub const KIND_PROBE: u8 = 1;
 pub const KIND_BUGGIFY: u8 = 2;
+pub const KIND_MAX: u8 = 4;
+const MAX_HASH_SALT: u64 = 0x4d41_585f_5052_4f42;
 const STATE_UNDRAWN: u8 = 0;
 const STATE_INACTIVE: u8 = 1;
 const STATE_ACTIVE: u8 = 2;
@@ -92,6 +94,12 @@ pub const fn name_hash(name: &str) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
         i += 1;
     }
+    if h == 0 { 1 } else { h }
+}
+
+/// Domain-separated hash for a [`KIND_MAX`] site, matching the monitor.
+pub const fn max_hash(name: &str) -> u64 {
+    let h = name_hash(name) ^ MAX_HASH_SALT;
     if h == 0 { 1 } else { h }
 }
 
@@ -284,6 +292,15 @@ impl Site {
         }
     }
 
+    pub const fn new_max(name: &'static str) -> Site {
+        Site {
+            name,
+            hash: max_hash(name),
+            kind: KIND_MAX,
+            entry: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
     fn entry(&self, r: Region) -> Option<usize> {
         let mut e = self.entry.load(Ordering::Acquire);
         if e.is_null() {
@@ -309,6 +326,37 @@ impl Site {
         let b = bucket(was + 1);
         if b != bucket(was) {
             log_event(r, self.hash, b);
+        }
+    }
+
+    /// Records the maximum `u64` value observed at this continuous progress
+    /// probe, stamping the virtual time when a new peak is reached. No exit.
+    pub fn probe_max(&self, value: u64) {
+        let Some(r) = region() else {
+            return;
+        };
+        let Some(e) = self.entry(r) else {
+            return;
+        };
+        let hits = r.u64(e + SITE_HITS);
+        let cur = hits.load(Ordering::Relaxed);
+        if value > cur {
+            let prev = hits.fetch_max(value, Ordering::Relaxed);
+            if value > prev {
+                let now = r.u64(NOW_NS).load(Ordering::Relaxed);
+                r.u64(e + SITE_CALLS).store(now, Ordering::Relaxed);
+                r.u8(e + SITE_STATE).store(1, Ordering::Release);
+            }
+        } else if cur == 0 {
+            let state = r.u8(e + SITE_STATE);
+            if state.load(Ordering::Acquire) == 0
+                && state
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let now = r.u64(NOW_NS).load(Ordering::Relaxed);
+                r.u64(e + SITE_CALLS).store(now, Ordering::Relaxed);
+            }
         }
     }
 
@@ -424,6 +472,32 @@ macro_rules! probe {
         // Referenced, so a linker that drops unreferenced sections keeps it.
         ::core::hint::black_box(&RECORD);
         SITE.probe()
+    }};
+}
+
+/// `probe_max!("id", value)`: tracks the maximum `u64` value reached at this
+/// continuous progress probe so guided exploration can climb toward larger
+/// values (lag, queue depth, streak length) without hand-coded threshold
+/// probes. No exit.
+#[macro_export]
+macro_rules! probe_max {
+    ($id:literal, $val:expr $(,)?) => {{
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
+        #[used]
+        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_MAX, $id);
+        static SITE: $crate::cov::Site = $crate::cov::Site::new_max($id);
+        ::core::hint::black_box(&RECORD);
+        SITE.probe_max($val)
+    }};
+}
+
+/// `probe_min!("id", value)`: tracks the minimum `u64` value reached at this
+/// continuous progress probe (stored as `u64::MAX - value`). No exit.
+#[macro_export]
+macro_rules! probe_min {
+    ($id:literal, $val:expr $(,)?) => {{
+        $crate::probe_max!($id, ::core::primitive::u64::MAX - ($val))
     }};
 }
 
@@ -783,18 +857,23 @@ mod tests {
     fn hash_matches_the_monitor() {
         assert_eq!(name_hash(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(name_hash("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(max_hash("a"), 0xaf63_dc4c_8601_ec8c ^ MAX_HASH_SALT);
     }
 
     #[test]
     fn a_site_record_is_kind_name_nul() {
         let r: [u8; 5] = site_record(KIND_PROBE, "abc");
         assert_eq!(r, [1, b'a', b'b', b'c', 0]);
+        let m: [u8; 5] = site_record(KIND_MAX, "abc");
+        assert_eq!(m, [4, b'a', b'b', b'c', 0]);
     }
 
     /// Outside Rewind every call does nothing.
     #[test]
     fn outside_rewind_nothing_fires() {
         crate::probe!("unit-test-probe");
+        crate::probe_max!("unit-test-max", 42);
+        crate::probe_min!("unit-test-min", 7);
         assert!(!crate::buggify!("unit-test-site"));
         assert!(!crate::buggify!("unit-test-site-p", 1.0));
     }

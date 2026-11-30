@@ -31,10 +31,19 @@ import json
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
-from .cov import buggify, probe
+from .cov import buggify, probe, probe_max, probe_min
 from .types import ClusterError
 
-__all__ = ["GuestClient", "barrier", "buggify", "meta", "probe", "signal"]
+__all__ = [
+    "GuestClient",
+    "barrier",
+    "buggify",
+    "meta",
+    "probe",
+    "probe_max",
+    "probe_min",
+    "signal",
+]
 
 DEFAULT_CONTROL_URL = "http://rewind"
 

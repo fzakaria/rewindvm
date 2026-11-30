@@ -552,6 +552,42 @@ fn a_lineage_branched_in_place_repeats_exactly() {
     c.branch_in_place(&b2).expect("second step");
     let out = run_to_end(&mut c);
     assert_eq!((out.nodes, out.cluster_ns, node_coverage(&c)), first);
+
+    // Prefix checkpoint reuse: rewind to an earlier mid-branch checkpoint
+    // (`fork_early` at 100 ms) without re-branching, advance to 150 ms, take a
+    // nested child checkpoint (`fork_mid`), and verify both bit-identical
+    // execution and leaf-only checkpoint release.
+    c.rewind(cp).expect("rewind to root");
+    c.branch_in_place(&b1).expect("first step");
+    c.run(&mut Noop, Some(100_000_000), None)
+        .expect("run to 100 ms");
+    let fork_early = c.checkpoint().expect("checkpoint at 100 ms");
+
+    c.rewind(fork_early).expect("rewind to 100 ms");
+    c.run(&mut Noop, Some(150_000_000), None)
+        .expect("advance from 100 ms to 150 ms");
+    let fork_mid = c.checkpoint().expect("nested checkpoint at 150 ms");
+    assert!(
+        !c.can_release_checkpoint(fork_early),
+        "parent checkpoint under fork_mid cannot be released"
+    );
+    assert!(
+        !c.can_release_checkpoint(fork_mid),
+        "anchor checkpoint cannot be released"
+    );
+    c.branch_in_place(&b2).expect("second step");
+    let resumed = run_to_end(&mut c);
+    assert_eq!((resumed.nodes, resumed.cluster_ns, node_coverage(&c)), first);
+
+    // Rewinding back to root makes the leaf `fork_mid` releasable first, and
+    // once `fork_mid` is gone its parent `fork_early` becomes releasable too.
+    c.rewind(cp).expect("rewind to root");
+    assert!(c.can_release_checkpoint(fork_mid));
+    assert!(!c.can_release_checkpoint(fork_early));
+    c.release_checkpoint(fork_mid).expect("release child leaf");
+    assert!(c.can_release_checkpoint(fork_early));
+    c.release_checkpoint(fork_early)
+        .expect("release former parent leaf");
 }
 
 /// Finding #1282 & #1291: every backend stamps cluster virtual time directly
@@ -847,6 +883,42 @@ fn sparse_checkpoint_tables_stay_bounded_over_500_cycles() {
     c.rewind(root_cp).expect("root remains rewindable");
 }
 
+/// `REWIND_PROBE_MAX` makes zero exits beyond opening `/dev/rewind-cov`,
+/// tracks the exact peak value, and stays separate from a regular probe of the
+/// same name.
+#[test]
+fn max_probes_make_no_exits_and_track_peak() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root");
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+
+    let mut big = boot(&home, &guest, cpu, &root.0, &["max", "100000"]);
+    let big_out = run_to_end(&mut big);
+    let mut one = boot(&home, &guest, cpu, &root.0, &["max", "1"]);
+    let one_out = run_to_end(&mut one);
+
+    assert_eq!(big_out.nodes[0].steps, one_out.nodes[0].steps);
+    assert_eq!(big_out.cluster_ns, one_out.cluster_ns);
+
+    let cov = node_coverage(&big);
+    assert_eq!(cov.probes(), BTreeMap::from([("loop".to_string(), 1)]));
+    assert_eq!(
+        cov.max_probes(),
+        BTreeMap::from([("loop".to_string(), 99_999)])
+    );
+    let site = &cov.sites[&coverage::max_hash(b"loop")];
+    assert!(site.calls > 0, "max probe must stamp slice time");
+    assert_eq!(site.calls, cov.events[0].time_ns);
+}
+
 /// A program built with the C SDK names every site it has in its
 /// `rewind_sites` section, so the host can list them without running it.
 /// (Guest programs are Linux ELF; the host's compiler makes one only there.)
@@ -864,6 +936,7 @@ fn the_binary_names_its_sites() {
     let mut expect: Vec<(u8, String)> = ["loop", "phase-a", "phase-b", "phase-c", "seven"]
         .iter()
         .map(|n| (coverage::KIND_PROBE, n.to_string()))
+        .chain([(coverage::KIND_MAX, "loop".to_string())])
         .chain((0..16).map(|i| (coverage::KIND_BUGGIFY, format!("site-{i}"))))
         .collect();
     expect.sort();
