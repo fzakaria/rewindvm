@@ -6053,13 +6053,14 @@ impl Cluster {
         self.switch.set_coverage(cp_switch_coverage);
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
-        if let Some(b) = branch
-            && let Err(err) = self.branch_switch(b, None)
-        {
-            self.poisoned = Some(format!(
-                "mid-commit branch_switch failure during rewind: {err:#}"
-            ));
-            return Err(err);
+        if let Some(b) = branch {
+            let mut any_irreversible = true;
+            if let Err(err) = self.branch_switch(b, None, &mut any_irreversible) {
+                self.poisoned = Some(format!(
+                    "mid-commit branch_switch failure during rewind: {err:#}"
+                ));
+                return Err(err);
+            }
         }
         Ok(stats)
     }
@@ -6090,13 +6091,56 @@ impl Cluster {
         obs: Option<&mut dyn ClusterObserver>,
     ) -> Result<()> {
         self.ensure_not_poisoned()?;
-        for (idx, node) in self.nodes.iter_mut().enumerate() {
-            let at_step = node.meta.as_ref().map_or(0, |m| m.step);
-            let nb = NodeBranch::new(branch, idx, at_step, node.cfg.base_seed);
-            node.cfg.base_seed = nb.base_seed;
-            node.set_branch(nb.schedule, nb.disk_faults)?;
+        let prev_base_seeds: Vec<u64> = self.nodes.iter().map(|n| n.cfg.base_seed).collect();
+        let prev_switch_cfg = self.switch.config().clone();
+        let prev_switch = self.switch.snapshot();
+        let prev_dynamic_faults = self.switch.dynamic_faults().to_vec();
+        let prev_switch_cov = self.switch.coverage().cloned();
+        let prev_cluster_step = self.cluster_step;
+        let prev_node_state: Vec<(bool, u64, i32)> = self
+            .nodes
+            .iter()
+            .map(|n| (n.paused, n.local_base_ns, n.clock_drift_ppm))
+            .collect();
+
+        let mut any_irreversible = false;
+        let res = (|| -> Result<()> {
+            for (idx, node) in self.nodes.iter_mut().enumerate() {
+                let at_step = node.meta.as_ref().map_or(0, |m| m.step);
+                let nb = NodeBranch::new(branch, idx, at_step, node.cfg.base_seed);
+                let has_live_vm = match &node.backend {
+                    NodeBackend::Local(opt) => opt.is_some(),
+                    NodeBackend::Worker(_) => true,
+                };
+                node.cfg.base_seed = nb.base_seed;
+                node.set_branch(nb.schedule, nb.disk_faults)?;
+                if has_live_vm {
+                    any_irreversible = true;
+                }
+            }
+            self.branch_switch(branch, obs, &mut any_irreversible)
+        })();
+        if let Err(err) = res {
+            // Always restore switch and reversible per-node state so an
+            // earlier immediate fault (e.g. Pause) never remains active
+            // without its event reaching the observer (#1572).
+            self.switch = NetSwitch::restore(prev_switch_cfg, prev_switch);
+            self.switch.set_dynamic_faults(prev_dynamic_faults);
+            self.switch.set_coverage(prev_switch_cov);
+            self.cluster_step = prev_cluster_step;
+            for (idx, node) in self.nodes.iter_mut().enumerate() {
+                node.cfg.base_seed = prev_base_seeds[idx];
+                let (paused, local_base_ns, clock_drift_ppm) = prev_node_state[idx];
+                node.paused = paused;
+                node.local_base_ns = local_base_ns;
+                node.clock_drift_ppm = clock_drift_ppm;
+            }
+            if any_irreversible {
+                self.poisoned = Some(format!("mid-commit branch_in_place failure: {err:#}"));
+            }
+            return Err(err);
         }
-        self.branch_switch(branch, obs)
+        Ok(())
     }
 
     /// The switch's part of a branch, at the cluster's time now.
@@ -6104,6 +6148,7 @@ impl Cluster {
         &mut self,
         b: &BranchConfig,
         obs: Option<&mut dyn ClusterObserver>,
+        any_irreversible: &mut bool,
     ) -> Result<()> {
         let switch_seed = mix64(b.seed ^ b.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let effective_jitter = b.jitter_ns.or(
@@ -6122,12 +6167,24 @@ impl Cluster {
             b.buggify_enabled,
             &b.link_overrides,
         );
+        let any_live_vm = self.nodes.iter().any(|n| match &n.backend {
+            NodeBackend::Local(opt) => opt.is_some(),
+            NodeBackend::Worker(_) => true,
+        });
         if b.buggify_enabled {
             self.reset_buggify_sites()?;
+            if any_live_vm {
+                *any_irreversible = true;
+            }
         }
         self.push_buggify()?;
+        if any_live_vm {
+            *any_irreversible = true;
+        }
         for &(hash, active) in &b.force_buggify {
-            self.force_buggify_site(hash, active)?;
+            if self.force_buggify_site(hash, active)? > 0 {
+                *any_irreversible = true;
+            }
         }
         if !b.faults.is_empty() || !b.delayed_faults.is_empty() {
             let mut net_events = Vec::new();
@@ -6152,6 +6209,9 @@ impl Cluster {
                     &mut net_events,
                     &mut hooks,
                 )?;
+                if matches!(kind, FaultKind::Crash { .. } | FaultKind::Restart { .. }) {
+                    *any_irreversible = true;
+                }
                 for action in actions {
                     self.apply_fault_action(action, at_ns, &mut net_events)?;
                 }
@@ -6176,6 +6236,9 @@ impl Cluster {
                         &mut net_events,
                         &mut hooks,
                     )?;
+                    if matches!(kind, FaultKind::Crash { .. } | FaultKind::Restart { .. }) {
+                        *any_irreversible = true;
+                    }
                     for action in actions {
                         self.apply_fault_action(action, at_ns, &mut net_events)?;
                     }
@@ -7663,6 +7726,27 @@ impl Cluster {
             };
             for off in crate::coverage::drawn_buggify_state_offsets(&region) {
                 node.write_coverage_region(off, &[crate::coverage::STATE_UNDRAWN])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Zeroes active sanitizer edge counters in every live node's coverage
+    /// region and clears carried pre-fork edges so a post-fork divergence trace
+    /// detects every subsequent hit even on wrapping 8-bit or already-set
+    /// Boolean counters (#1573).
+    pub fn clear_edge_counters_for_trace(&mut self) -> Result<()> {
+        for node in &mut self.nodes {
+            if let Some(carry) = node.coverage_carry.as_deref_mut() {
+                carry.edges.clear();
+            }
+            let Some(region) = node.read_coverage_region()? else {
+                continue;
+            };
+            let len = crate::coverage::active_counters_len(&region);
+            if len > 0 {
+                let zeros = vec![0u8; len];
+                node.write_coverage_region(crate::coverage::COUNTERS_OFFSET, &zeros)?;
             }
         }
         Ok(())
@@ -9280,6 +9364,64 @@ mod tests {
         assert_eq!(
             cluster.nodes[0].coverage_carry.as_deref(),
             Some(&initial_carry)
+        );
+    }
+
+    /// Finding #1572: when a branch applies a reversible fault (Pause) and a
+    /// subsequent fault (Crash) fails, the entire branch must roll back cleanly
+    /// with zero events emitted to the observer and no unobserved paused state.
+    #[test]
+    fn failed_observed_branch_rolls_back_prior_fault_and_emits_no_events() {
+        struct RecordingObs(Vec<NetEvent>);
+        impl ClusterObserver for RecordingObs {
+            fn net_event(&mut self, event: &NetEvent) {
+                self.0.push(event.clone());
+            }
+        }
+
+        let disk = Arc::new(Mutex::new(crate::disk::VirtualDisk::new(1)));
+        let disk_poison = Arc::clone(&disk);
+        let _ = std::thread::spawn(move || {
+            let _guard = disk_poison.lock().unwrap();
+            panic!("poison virtual disk mutex for adversarial branch test");
+        })
+        .join();
+        assert!(disk.is_poisoned());
+
+        let mut cluster = dummy_local_cluster(Some(disk));
+        cluster.nodes[0].paused = false;
+        let orig_seed = cluster.nodes[0].cfg.base_seed;
+        let orig_step = cluster.cluster_step;
+
+        let branch = BranchConfig {
+            seed: 99,
+            schedule: 7,
+            faults: vec![
+                FaultKind::Pause { node: 0 },
+                FaultKind::Crash { node: 0 },
+            ],
+            ..BranchConfig::default()
+        };
+        let mut obs = RecordingObs(Vec::new());
+        assert!(
+            cluster.branch_in_place_observed(&branch, &mut obs).is_err(),
+            "poisoned disk crash must fail observed branch"
+        );
+        assert!(
+            !cluster.switch.is_paused(0),
+            "prior Pause must be rolled back in switch"
+        );
+        assert!(
+            !cluster.nodes[0].paused,
+            "prior Pause must be rolled back on node"
+        );
+        assert!(!cluster.switch.is_crashed(0));
+        assert_eq!(cluster.nodes[0].cfg.base_seed, orig_seed);
+        assert_eq!(cluster.cluster_step, orig_step);
+        assert!(
+            obs.0.is_empty(),
+            "failed branch must not emit partial events: {:?}",
+            obs.0
         );
     }
 

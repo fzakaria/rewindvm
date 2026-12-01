@@ -1025,6 +1025,16 @@ impl PreparedClusterTemplate {
         })
     }
 
+    /// Prepared base manifest (resolved epoch, node image hashes, and run ID).
+    pub fn base_manifest(&self) -> &ClusterManifest {
+        &self.base.manifest
+    }
+
+    /// Prepared base cluster ID hashing all resolved node specs and images.
+    pub fn base_id(&self) -> &RunId {
+        &self.base.id
+    }
+
     fn effective_nemesis(&self, schedule: u64, nemesis_enabled: bool) -> Option<NemesisConfig> {
         if let Some(n) = &self.spec_nemesis {
             if schedule != 0 || nemesis_enabled {
@@ -3384,6 +3394,10 @@ struct PartialLineState {
     hash: u64,
     total_len: usize,
     truncated: bool,
+    /// Virtual cluster timestamp when the most recent byte of this partial
+    /// line was emitted, so flushing an unterminated line at end-of-run does
+    /// not inherit a later silent slice's timestamp (#1578).
+    last_byte_ns: u64,
 }
 
 impl Default for PartialLineState {
@@ -3393,15 +3407,17 @@ impl Default for PartialLineState {
             hash: FNV_OFFSET,
             total_len: 0,
             truncated: false,
+            last_byte_ns: 0,
         }
     }
 }
 
 impl PartialLineState {
-    fn push_byte(&mut self, b: u8) {
+    fn push_byte(&mut self, b: u8, at_ns: u64) {
         self.hash ^= u64::from(b);
         self.hash = self.hash.wrapping_mul(FNV_PRIME);
         self.total_len += 1;
+        self.last_byte_ns = at_ns;
         if self.buf.len() < MAX_TRACED_LINE_BYTES {
             self.buf.push(b);
         } else {
@@ -3420,6 +3436,7 @@ impl PartialLineState {
         self.hash = FNV_OFFSET;
         self.total_len = 0;
         self.truncated = false;
+        self.last_byte_ns = 0;
         TracedLogLine {
             at_ns,
             node,
@@ -3465,12 +3482,12 @@ impl DivergenceTraceCapture {
                 let line = st.finish_line(node, at_ns);
                 self.console_lines.push(line);
             } else {
-                st.push_byte(byte);
+                st.push_byte(byte, at_ns);
             }
         }
     }
 
-    fn flush_partial(&mut self, node_slice_ns: &[u64]) {
+    fn flush_partial(&mut self) {
         for (node, st) in self.partial_lines.iter_mut().enumerate() {
             if st.total_len == 0 {
                 continue;
@@ -3479,7 +3496,7 @@ impl DivergenceTraceCapture {
                 self.log_truncated = true;
                 continue;
             }
-            let at_ns = node_slice_ns.get(node).copied().unwrap_or(self.from_ns);
+            let at_ns = st.last_byte_ns;
             let line = st.finish_line(node, at_ns);
             if !line.line.is_empty() || line.truncated {
                 self.console_lines.push(line);
@@ -3752,6 +3769,14 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
     }
 }
 
+/// Lifecycle transition recorded on a node for boot-scoped cross-node pair
+/// extraction (#1560, #1574).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleResetKind {
+    Crash,
+    Restart,
+}
+
 /// Zero-I/O observer that tracks exit statuses, failed SDK assertions, and
 /// node crash/restart lifecycle boundaries on the fly for fast in-memory
 /// exploration trials, plus optional post-fork network and console trace
@@ -3760,9 +3785,10 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
 pub(crate) struct InMemoryJudgeObserver {
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
-    /// Crash/restart lifecycle boundaries `(ns, node)` so cross-node pair
-    /// extraction invalidates dead node phases (#1560).
-    pub(crate) lifecycle_resets: Vec<(u64, usize)>,
+    /// Crash/restart lifecycle boundaries `(ns, node, kind)` so cross-node pair
+    /// extraction orders crashes after equal-time pre-crash probes and restarts
+    /// before equal-time post-restart probes (#1560, #1574).
+    pub(crate) lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
     node_slice_ns: Vec<u64>,
     trace: Option<DivergenceTraceCapture>,
 }
@@ -3787,7 +3813,7 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn take_trace(&mut self) -> Option<CapturedTrace> {
         let mut tr = self.trace.take()?;
-        tr.flush_partial(&self.node_slice_ns);
+        tr.flush_partial();
         Some(CapturedTrace {
             net_events: tr.net_events,
             console_lines: tr.console_lines,
@@ -3852,8 +3878,13 @@ impl ClusterObserver for InMemoryJudgeObserver {
 
     fn net_event(&mut self, event: &NetEvent) {
         match event {
-            NetEvent::NodeCrash { ns, node } | NetEvent::NodeRestart { ns, node, .. } => {
-                self.lifecycle_resets.push((*ns, *node));
+            NetEvent::NodeCrash { ns, node } => {
+                self.lifecycle_resets
+                    .push((*ns, *node, LifecycleResetKind::Crash));
+            }
+            NetEvent::NodeRestart { ns, node, .. } => {
+                self.lifecycle_resets
+                    .push((*ns, *node, LifecycleResetKind::Restart));
             }
             _ => {}
         }

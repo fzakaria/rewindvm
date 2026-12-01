@@ -1348,8 +1348,9 @@ fn branch_in_place_observed_delivers_immediate_fault_to_trace_observer() {
 
 #[test]
 fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
+    use rewind_core::cluster::PreparedClusterTemplate;
     use rewind_core::explore::{
-        LineageStep, MINIMIZED_REPRODUCER_VERSION, MinimizedReproducer,
+        LineageStep, MINIMIZED_REPRODUCER_VERSION, MinimizedReproducer, ReproducerNodeInput,
         replay_minimized_reproducer,
     };
 
@@ -1365,6 +1366,37 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
 
     let cluster_spec = spec(&root, &["sibling-branch"]);
     let spec_source = serde_json::to_string(&cluster_spec).expect("spec json");
+    let base_opts = ClusterRunOptions {
+        seed: 1,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        max_virtual_ms_override: Some(5_000),
+        keyframes: Keyframes::Skip,
+        ..ClusterRunOptions::default()
+    };
+    let prepared = PreparedClusterTemplate::prepare(
+        &home,
+        &guest,
+        &cluster_spec,
+        &dir.0,
+        &spec_source,
+        &base_opts,
+    )
+    .expect("prepare base template");
+    let manifest = prepared.base_manifest();
+    let node_inputs: Vec<ReproducerNodeInput> = manifest
+        .nodes
+        .iter()
+        .map(|n| ReproducerNodeInput {
+            name: n.name.clone(),
+            root_image: n.spec.image.as_ref().map(|p| p.display().to_string()),
+            root_image_hash: n.spec.image_hash.clone(),
+            disk_image: n.disk_image.as_ref().map(|p| p.display().to_string()),
+            disk_image_hash: n.disk_image_hash.clone(),
+        })
+        .collect();
     let branch_template = BranchConfig {
         seed: 1,
         schedule: 1,
@@ -1382,12 +1414,15 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         warm_ms: 10,
         root_ns: 10_000_000,
         seed: 1,
-        epoch: Some(1_700_000_000),
+        epoch: manifest.epoch,
         cpu,
         clock: ClockSource::Exits,
         mem_mib_override: None,
         cores_override: None,
         max_virtual_ms_override: Some(5_000),
+        wall_timeout_ms: Some(30_000),
+        base_cluster_id: prepared.base_id().as_str().to_string(),
+        node_inputs,
         branch_template,
         lineage: vec![LineageStep {
             from_ns: 10_000_000,
@@ -1427,15 +1462,111 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         outcome.failure_reasons
     );
 
+    // Mutating the root directory after export must fail closed on hash check (#1570).
+    fs::write(root.join("tampered.txt"), b"mutated").expect("tamper root");
+    let err = replay_minimized_reproducer(&home, &guest, &loaded, None)
+        .expect_err("mutated root input must fail closed on replay");
+    assert!(
+        err.to_string().contains("hash mismatch"),
+        "expected root image hash mismatch error, got: {err:#}"
+    );
+
+    // Removing the original source root directory while the pinned prepared
+    // `.erofs` image still exists in `home` must fall back cleanly and verify
+    // the exact hash (#1570).
+    fs::remove_dir_all(&root).expect("remove source root dir");
+    let fallback_outcome = replay_minimized_reproducer(&home, &guest, &loaded, None)
+        .expect("replay via pinned prepared image after source removal");
+    assert!(
+        !fallback_outcome.passed
+            && fallback_outcome
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("branch-a-invariant")),
+        "pinned image fallback must reproduce exact failure: {fallback_outcome:?}"
+    );
+
     // Effective overrides carried in the artifact (e.g. max_virtual_ms_override)
-    // must be honored on replay.
+    // must be honored on replay (re-pinning base_cluster_id cleared to test
+    // override application explicitly).
     let mut capped = loaded;
     capped.max_virtual_ms_override = Some(15);
+    capped.base_cluster_id.clear();
     let capped_outcome = replay_minimized_reproducer(&home, &guest, &capped, None)
         .expect("replay capped reproducer");
     assert_eq!(
         capped_outcome.stop,
         ClusterStop::MaxVirtualTime,
         "max_virtual_ms_override from reproducer must take effect during replay"
+    );
+}
+
+#[test]
+fn clear_edge_counters_for_trace_detects_repeated_post_fork_edges() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".into());
+    if Command::new(&clang).arg("--version").output().is_err() {
+        eprintln!("skipped: {clang} unavailable");
+        return;
+    }
+    let dir = TempDir::new("clear-edges");
+    let home = Home::at(dir.0.join("home")).expect("home");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let ld = repo().join("sdk/c/rewind-cov.ld");
+    let ld_arg = format!("-Wl,-T,{}", ld.display());
+    build_program(
+        &root,
+        &clang,
+        &[
+            "-fsanitize-coverage=inline-bool-flag,pc-table",
+            "-fno-sanitize-link-runtime",
+            &ld_arg,
+        ],
+    );
+
+    let mut cluster = boot(&home, &guest, cpu, &root, &["paced", "4", "20"]);
+    let warm = cluster
+        .run(&mut Noop, Some(30_000_000), None)
+        .expect("warm run");
+    assert_eq!(warm.stop, ClusterStop::Paused);
+    let pre = node_coverage(&cluster);
+    let pre_nonzero: usize = pre
+        .edges
+        .values()
+        .map(|v| v.iter().filter(|&&c| c != 0).count())
+        .sum();
+    assert!(
+        pre_nonzero > 0,
+        "guest must record non-zero sanitizer edges before fork"
+    );
+
+    cluster
+        .clear_edge_counters_for_trace()
+        .expect("clear edge counters");
+    let cleared = node_coverage(&cluster);
+    let cleared_nonzero: usize = cleared
+        .edges
+        .values()
+        .map(|v| v.iter().filter(|&&c| c != 0).count())
+        .sum();
+    assert_eq!(
+        cleared_nonzero, 0,
+        "clear_edge_counters_for_trace must zero all active edge counters"
+    );
+
+    let end = run_to_end(&mut cluster);
+    assert_eq!(end.stop, ClusterStop::Completed);
+    let post = node_coverage(&cluster);
+    let post_nonzero: usize = post
+        .edges
+        .values()
+        .map(|v| v.iter().filter(|&&c| c != 0).count())
+        .sum();
+    assert!(
+        post_nonzero > 0,
+        "subsequent post-fork loop iterations must freshly trigger zeroed edge counters"
     );
 }

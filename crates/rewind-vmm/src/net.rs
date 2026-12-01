@@ -615,9 +615,10 @@ pub struct NetSwitch {
     host_rx: Vec<(u64, usize, Vec<u8>)>,
     /// Opt-in black-box switch coverage (enabled during guided exploration).
     coverage: Option<NetSwitchCoverage>,
-    /// Cached `(valid_until_ns, topo_sig)` invalidated whenever fault topology
-    /// mutates or an active clog expires, avoiding per-packet rescans (#1566).
-    cached_topo: Option<(u64, u64)>,
+    /// Cached `(valid_from_ns, valid_until_ns, topo_sig)` invalidated whenever
+    /// fault topology mutates or a query falls outside `[valid_from_ns, valid_until_ns)`
+    /// (#1566, #1580).
+    cached_topo: Option<(u64, u64, u64)>,
 }
 
 const PURPOSE_DROP: u64 = 1;
@@ -909,14 +910,16 @@ impl NetSwitch {
 
     /// Canonical 64-bit hash of the active fault topology at `now_ns`
     /// (`0` when no partition, crash, pause, or active clog is present),
-    /// cached across unchanged packets until a fault mutates or a clog expires.
+    /// cached across unchanged packets within `[valid_from_ns, valid_until_ns)`.
     fn topology_signature(&mut self, now_ns: u64) -> u64 {
-        if let Some((valid_until, sig)) = self.cached_topo
+        if let Some((valid_from, valid_until, sig)) = self.cached_topo
+            && now_ns >= valid_from
             && now_ns < valid_until
         {
             return sig;
         }
-        let mut next_expiry = u64::MAX;
+        let mut valid_from = 0u64;
+        let mut valid_until = u64::MAX;
         let mut has_clog = false;
         for &u in self
             .clogged_links
@@ -926,7 +929,9 @@ impl NetSwitch {
         {
             if u > now_ns {
                 has_clog = true;
-                next_expiry = next_expiry.min(u);
+                valid_until = valid_until.min(u);
+            } else {
+                valid_from = valid_from.max(u);
             }
         }
         let sig = if self.blocked.is_empty()
@@ -965,7 +970,7 @@ impl NetSwitch {
             }
             h
         };
-        self.cached_topo = Some((next_expiry, sig));
+        self.cached_topo = Some((valid_from, valid_until, sig));
         sig
     }
 
@@ -2939,5 +2944,34 @@ mod tests {
             .find(|&(sig, _, _)| sig == first_sig)
             .expect("first key retained");
         assert_eq!(updated.1, 10_000);
+    }
+
+    #[test]
+    fn topology_signature_cache_respects_both_sides_of_clog_expiry() {
+        let mut sw = NetSwitch::new(NetSwitchConfig {
+            node_count: 2,
+            ..NetSwitchConfig::default()
+        });
+        let mut evs = Vec::new();
+        sw.apply_immediate_fault(
+            50,
+            &FaultKind::ClogLink {
+                from: 0,
+                to: 1,
+                until_ns: 100,
+            },
+            &mut evs,
+        );
+        // Querying after expiry caches unclogged [100, u64::MAX).
+        let after = sw.topology_signature(110);
+        assert_eq!(after, 0);
+        // Querying earlier than expiry must miss the cache and see the active clog.
+        let before = sw.topology_signature(90);
+        assert_ne!(
+            before, 0,
+            "clog active at t=90 must not reuse t=110 unclogged cache"
+        );
+        // Querying back at t=100 (expiry boundary) must return unclogged again.
+        assert_eq!(sw.topology_signature(100), 0);
     }
 }

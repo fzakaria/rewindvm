@@ -1234,6 +1234,9 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 min.trials,
                 min.elapsed_ms
             );
+            if let Some(ref err) = min.error {
+                println!("  minimization error (partial reduction preserved): {err}");
+            }
             if let Some(ref path) = min.reproducer_path {
                 println!("  reproducer: {path}");
             }

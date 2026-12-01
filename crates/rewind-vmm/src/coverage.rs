@@ -667,6 +667,18 @@ pub fn drawn_buggify_state_offsets(region: &[u8]) -> Vec<usize> {
     out
 }
 
+/// Number of active sanitizer edge counter bytes currently mapped in `region`
+/// (`0` when `region` is uninitialized or has no counters).
+pub fn active_counters_len(region: &[u8]) -> usize {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return 0;
+    }
+    (u32_at(region, HDR_COUNTERS_USED) as usize).min(COUNTERS_LEN)
+}
+
 /// Seeds carried probe sites from `carry` into a freshly booted coverage
 /// `region` so subsequent guest increments cross cumulative AFL hit-count
 /// buckets at their exact slice timestamps.
