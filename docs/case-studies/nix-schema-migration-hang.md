@@ -50,87 +50,92 @@ VM's clock, which seeds its randomness, so these are the runs you get:
 ```console
 $ rewind check --epoch 1791936000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds-15693-gdb'
 rewind: packing 260 store paths for nix-functional-concurrent-builds-gdb-2.35.0pre20260414_a94dee9
-schedule   0: exited:0            26507 steps  a50a5ab6d992  run 362c2d1c38de4272
-schedule   1: exited:0            45104 steps  a50a5ab6d992  run 1446e8f9bb77fe33
+schedule   0: exited:0            32513 steps  a50a5ab6d992  run b7ea5b62b074239f
+schedule   1: exited:0            43095 steps  a50a5ab6d992  run a121372d1de214c4
 ...
-schedule   9: exited:1           446347 steps    run 3d0a28b5924960cf
+schedule  45: exited:1           445499 steps    run 8e6b4a32d3698a11
 ...
-schedule  29: exited:1           442196 steps    run 992c0739667aa813
+schedule  54: exited:1           595286 steps    run 9b780797f1c98c8f
 ...
-schedule  37: exited:1           448138 steps    run 037f1491fe286cc3
+schedule  85: exited:1           447164 steps    run 72eb9ebe6b82fd8f
 ...
-schedule  44: exited:1           444720 steps    run 6a51bb095b506bdb
+schedule  94: exited:1           595430 steps    run 9a4c9e4b3ae0fdd1
 ...
-schedule  59: exited:1           447070 steps    run 0547f3997a0087e5
+schedule 125: exited:1           449608 steps    run 632589109c09fc95
 ...
-schedule  89: exited:1           444006 steps    run 6b8a60e10033ccae
+schedule 128: exited:1           594165 steps    run 6ebffad43494ceb4
 ...
-schedule  94: exited:1           448442 steps    run e854022a09f469a2
+schedule 130: exited:1           448319 steps    run 1a9a2e2bfc810bb1
 ...
-schedule 131: exited:1           600492 steps    run ad422fb94e49d35f
+schedule 159: exited:1           447942 steps    run 4ce521809e05d314
 ...
-schedule 133: exited:1           447881 steps    run 566d03b2c324e3d0
+schedule 191: exited:1           598117 steps    run b5acc2e35bb1ab9b
 ...
-schedule 154: exited:1           444436 steps    run 7acaf6b83cd28114
+schedule 209: exited:1           600787 steps    run 066ad743c5dd1c00
 ...
-schedule 171: exited:1           447323 steps    run f5bc3d18063bced9
+schedule 211: exited:1           443826 steps    run f767f70bcb89d76c
 ...
-11 of 256 other schedules ended differently
+schedule 213: exited:1           445906 steps    run 2f9f12a9928b8abb
+...
+schedule 215: exited:1           446562 steps    run 74383778f24e718a
+...
+schedule 223: exited:1           446183 steps    run e46e67bd7cd56865
+...
+schedule 240: exited:1           447968 steps    run b7f3a374a7c56bda
+...
+15 of 256 other schedules ended differently
 
-schedule 9 ends differently from schedule 0; finding the step that decides it
-schedule 9 limited to steps 1896..28417 still ends differently
-step 28416 decides it: a request to switch threads there makes the run fail
+schedule 45 ends differently from schedule 0; finding the step that decides it
+schedule 45 limited to steps 1448..28127 still ends differently
+step 28126 decides it: a request to switch threads there makes the run fail
 
-passing: run 1541a7ff04c19695, schedule 9 over steps 1896..28416
-failing: run 1340d548fca9360f, schedule 9 over steps 1896..28417
-the two are the same run until step 28416
+passing: run 1320aafa1ce36790, schedule 45 over steps 1448..28126
+failing: run 39e700132f40c7d9, schedule 45 over steps 1448..28127
+the two are the same run until step 28126
 
 where /nix/store/...-bash-5.3p3/bin/bash -x -e -u -o pipefail concurrent-builds.sh first behaves differently:
-  both          22567   188/188   fork() = 224
-  both          22570   188/188   fork() = 225
-  both          22573   188/188   fork() = 226
-  failing      271281   188/188   SIGTERM code=0 addr=0x0
-  failing      271282   188/188   exit_group(bash) killed:SIGTERM
-  passing       34895   188/188   SIGCHLD code=1 addr=0x0
-  passing       36245   188/188   SIGCHLD code=1 addr=0x0
-  passing       36370   188/188   SIGCHLD code=1 addr=0x0
-  passing       36371   188/188   exit_group(bash) exited:0
+  both          22406   188/188   fork() = 225
+  both          22409   188/188   fork() = 226
+  both          38781   188/188   SIGCHLD code=1 addr=0x0
+  failing      271102   188/188   SIGTERM code=0 addr=0x0
+  failing      271103   188/188   exit_group(bash) killed:SIGTERM
+  passing       37600   188/188   exit_group(bash) exited:0
 
-open both in the desktop app: rewind open 1340d548fca9360f 271281 --compare 1541a7ff04c19695
+open both in the desktop app: rewind open 39e700132f40c7d9 271102 --compare 1320aafa1ce36790
 ```
 
-Schedule 0 passes and 11 of the other 256 fail. The step that decides
-schedule 9, 28416, falls inside the race, after the test
-starts its first `nix build` at step 22535: one `nix` process is
+Schedule 0 passes and 15 of the other 256 fail. The step that decides
+schedule 45, 28126, falls inside the race, after the test
+starts its first `nix build` at step 22341: one `nix` process is
 executing an SQLite statement there, and a single switch at that moment
 decides whether all six get through the migrations. On the host the test
 passed 51 of 51 runs.
 
 ## What the failing run shows
 
-Schedule 9 ends with meson's 300 second timeout, reached in seconds
+Schedule 130 ends with meson's 300 second timeout, reached in seconds
 of wall time since the VM skips ahead while it sleeps:
 
 ```console
-$ rewind log 3d0a28b5 | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
-      1 1/1 nix-functional-tests:ca / concurrent-builds TIMEOUT        300.03s   killed by signal 15 SIGTERM
-      1 1/1 nix-functional-tests:ca / concurrent-builds        TIMEOUT        300.03s   killed by signal 15 SIGTERM
+$ rewind log 1a9a2e2b | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
+      1 1/1 nix-functional-tests:ca / concurrent-builds TIMEOUT        300.02s   killed by signal 15 SIGTERM
+      1 1/1 nix-functional-tests:ca / concurrent-builds        TIMEOUT        300.02s   killed by signal 15 SIGTERM
       2        insert into SchemaMigrations values('20251017-ca-derivations')': constraint failed, UNIQUE constraint failed: SchemaMigrations.migration (in '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite')
      28 warning: SQLite database '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite' is busy
 
-$ rewind events 3d0a28b5 | grep -E 'exit_group\(nix\)'
-     27007   225/235   exit_group(nix) exited:1
-     27351   226/236   exit_group(nix) exited:1
-     32414   239/239   exit_group(nix) killed:SIGTERM
-     37351   222/232   exit_group(nix) exited:0
-     40752   224/231   exit_group(nix) exited:0
-     41041   223/228   exit_group(nix) exited:0
-    446180   221/227   exit_group(nix) exited:1
+$ rewind events 1a9a2e2b | grep -E 'exit_group\(nix\)'
+     28665   224/230   exit_group(nix) exited:1
+     29410   225/234   exit_group(nix) exited:1
+     33835   239/239   exit_group(nix) killed:SIGTERM
+     38762   226/235   exit_group(nix) exited:0
+     42006   223/228   exit_group(nix) exited:0
+     49443   222/227   exit_group(nix) exited:0
+    448122   221/229   exit_group(nix) exited:1
 ```
 
-Both failures from the issue are in this run. 225 and 226 lost the race to
+Both failures from the issue are in this run. 224 and 225 lost the race to
 record a migration and exited with the UNIQUE error. 221 hung until meson
-killed the test at step 446180. (239 is the build hook, which often
+killed the test at step 448122. (239 is the build hook, which often
 ends with SIGTERM in passing runs too.)
 
 ## Where the hung process is
@@ -139,16 +144,16 @@ At step 200000, with the VM idle while 221 sleeps between two
 retries, only 221 is left, and it holds every lock:
 
 ```console
-$ rewind ps 3d0a28b5 200000
+$ rewind ps 1a9a2e2b 200000
      1 /init
     34   bash -e /nix/store/...-source-stdenv.sh /nix/store/...-default-builder.sh
    187     /nix/store/...-python3-3.13.11/bin/python3.13 /nix/store/...-meson-1.9.1/bin/meson test --no-rebuild --print-errorlogs concurrent-builds
    188       /nix/store/...-bash-5.3p3/bin/bash -x -e -u -o pipefail concurrent-builds.sh
    221         nix build --no-link --file ./racy.nix
-   227           (thread)
+   229           (thread)
 
-$ rewind cat 3d0a28b5 200000 /proc/locks
-1: POSIX  ADVISORY  READ 221 00:03:1812 125 125
+$ rewind cat 1a9a2e2b 200000 /proc/locks
+1: POSIX  ADVISORY  READ 221 00:03:1812 124 124
 2: POSIX  ADVISORY  READ 221 00:03:1812 128 128
 3: POSIX  ADVISORY  READ 221 00:03:1809 1073741826 1073742335
 4: FLOCK  ADVISORY  READ 221 00:03:1808 0 EOF
@@ -166,8 +171,9 @@ answer, and catches the retry after that. The shell reads these
 lines from [gdb.sh](../templates/nix-schema-migration-hang-gdb.sh); typed in, they do the same:
 
 ```console
-$ rewind shell 3d0a28b5 200000 --pid 221 < gdb.sh
-rewind: a shell at step 200000 of 3d0a28b5924960cf; exit it to leave
+$ rewind shell 1a9a2e2b 200000 --pid 221 < gdb.sh
+rewind: a shell at step 200000 of 1a9a2e2bfc810bb1; exit it to leave
+...
 [rewind] /build/source/tests/functional/ca # cat > /tmp/g.cmd <<'END'
 > set pagination off
 > handle SIGSTOP nostop noprint nopass
@@ -188,21 +194,21 @@ rewind: a shell at step 200000 of 3d0a28b5924960cf; exit it to leave
 > detach
 > END
 [rewind] /build/source/tests/functional/ca # gdb -p 221 -batch -x /tmp/g.cmd 2>&1 | grep -vE "^warning|auto-load|add-auto-load|line to your|To (enable|completely)|set auto-load|For more information|info .\(gdb\)|^$"
-[New LWP 227]
+[New LWP 229]
 ...
-Breakpoint 1 at 0x7fa3cea39b76
-Thread 1 "nix" hit Breakpoint 1, 0x00007fa3cea39b76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&, long&) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#0  0x00007fa3cea39b76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&, long&) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#1  0x00007fa3ce8e28d5 in void nix::retrySQLite<void, nix::SQLite::exec(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)::{lambda()#1}>(nix::SQLite::exec(std::__cxx11::basic_string< ...
-#2  0x00007fa3ce9e037e in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&)::{lambda(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::c ...
-#3  0x00007fa3ce9e28a9 in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#4  0x00007fa3ce9e3605 in nix::LocalStore::LocalStore(nix::ref<nix::LocalStoreConfig const>) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#5  0x00007fa3ce9dd046 in nix::LocalStoreConfig::openStore() const () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#6  0x00007fa3ce123ddc in nix::StoreCommand::createStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
-#7  0x00007fa3ce123edc in nix::StoreCommand::getStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
+Breakpoint 1 at 0x7ff740d84b76
+Thread 1 "nix" hit Breakpoint 1, 0x00007ff740d84b76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&, long&) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#0  0x00007ff740d84b76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&, long&) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#1  0x00007ff740c2d8d5 in void nix::retrySQLite<void, nix::SQLite::exec(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)::{lambda()#1}>(nix::SQLite::exec(std::__cxx11::basic_string< ...
+#2  0x00007ff740d2b37e in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&)::{lambda(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::c ...
+#3  0x00007ff740d2d8a9 in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#4  0x00007ff740d2e605 in nix::LocalStore::LocalStore(nix::ref<nix::LocalStoreConfig const>) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#5  0x00007ff740d28046 in nix::LocalStoreConfig::openStore() const () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#6  0x00007ff74046eddc in nix::StoreCommand::createStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
+#7  0x00007ff74046eedc in nix::StoreCommand::getStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
 ...
-Breakpoint 2 at 0x7fa3ccef9a68
-Thread 1 "nix" hit Breakpoint 2, 0x00007fa3ccef9a68 in sqlite3_exec () from /nix/store/...-sqlite-3.50.4/lib/libsqlite3.so
+Breakpoint 2 at 0x7ff73f244a68
+Thread 1 "nix" hit Breakpoint 2, 0x00007ff73f244a68 in sqlite3_exec () from /nix/store/...-sqlite-3.50.4/lib/libsqlite3.so
 statement: drop index if exists IndexReferrer;
 insert into SchemaMigrations values('20260309-drop-redundant-indexreferrer')
 ...
@@ -241,49 +247,57 @@ At its merge commit
 ```console
 $ rewind check --epoch 1791936000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds-15694'
 rewind: packing 216 store paths for nix-functional-concurrent-builds-2.35.0pre20260416_c390460
-schedule   0: exited:0            33398 steps  a50a5ab6d992  run 09ad29e03cd63ffa
+schedule   0: exited:0            33681 steps  a50a5ab6d992  run 8779b7d68183768a
 ...
-schedule  42: exited:1           599402 steps    run 80467f8adb93bc71
+schedule   2: exited:1           446660 steps    run 82f87b887afe6b44
 ...
-schedule  45: exited:1           447260 steps    run a62d682efd9861cb
+schedule   5: exited:1           452062 steps    run 45c2195f0eebb4d8
+schedule   6: exited:1           448811 steps    run 4b3cf6087dcd2bdd
 ...
-schedule  65: exited:1           448205 steps    run 4ea66f7cd357947d
+schedule  10: exited:1           447296 steps    run 5ebf0f9aaea81810
 ...
-schedule  74: exited:1           453073 steps    run 5d6332f68a5f728d
+schedule  23: exited:1           448799 steps    run eb0047dfe7b666bc
 ...
-schedule  91: exited:1           447935 steps    run 251ba6ae151c8084
+schedule  25: exited:1           451131 steps    run a654949ee3e78e7f
 ...
-schedule 101: exited:1           446546 steps    run d38ae69d8c315cd3
+schedule  51: exited:1           451432 steps    run 3759af1cefb5507e
 ...
-schedule 119: exited:1           596798 steps    run 786445ae6b36fd83
+schedule  54: exited:1           448360 steps    run 45e582d8db2b1550
 ...
-schedule 141: exited:1           451235 steps    run 4c8000c7b3e240fd
-schedule 142: exited:1           450899 steps    run 35d505c140b018a6
+schedule  56: exited:1           447107 steps    run 4496fa6850345ac2
 ...
-schedule 155: exited:1           446874 steps    run 536d8149d88b65cf
+schedule 102: exited:1           448341 steps    run 9fbaf733e771a488
 ...
-schedule 196: exited:1           450741 steps    run b7bdbab43729ea82
+schedule 104: exited:1           449252 steps    run 6cedede37fba1f7d
 ...
-schedule 219: exited:1           449751 steps    run 39391a8d4ac8ec47
+schedule 125: exited:1           451894 steps    run 7f43665b6446448d
 ...
-schedule 240: exited:1           450642 steps    run 7d87c15b9b0ae3ee
+schedule 128: exited:1           451796 steps    run 798c4b26b81b54df
 ...
-schedule 242: exited:1           445958 steps    run 1eb4b55cb33f1872
+schedule 152: exited:1           450160 steps    run 23a3aaf6987995de
 ...
-schedule 247: exited:1           451698 steps    run 0e294f11cee0d8a0
+schedule 182: exited:1           449558 steps    run f6a53a5299cd4399
 ...
-15 of 256 other schedules ended differently
+schedule 205: exited:1           451694 steps    run 1d62ba839e8d6e9a
+...
+schedule 208: exited:1           452081 steps    run c20f15936672c8bc
+...
+schedule 241: exited:1           448624 steps    run 8a182cd184288100
+...
+schedule 246: exited:1           451859 steps    run e3e2ffca1e95baaf
+...
+19 of 256 other schedules ended differently
 ...
 ```
 
 ```console
-$ rewind log 80467f8a | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
-      1 1/1 nix-functional-tests:ca / concurrent-builds TIMEOUT        300.06s   killed by signal 15 SIGTERM
-      1 1/1 nix-functional-tests:ca / concurrent-builds        TIMEOUT        300.06s   killed by signal 15 SIGTERM
-     56 warning: SQLite database '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite' is busy
+$ rewind log 82f87b88 | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
+      1 1/1 nix-functional-tests:ca / concurrent-builds TIMEOUT        300.03s   killed by signal 15 SIGTERM
+      1 1/1 nix-functional-tests:ca / concurrent-builds        TIMEOUT        300.03s   killed by signal 15 SIGTERM
+     28 warning: SQLite database '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite' is busy
 ```
 
-All 15 failing runs hang the same way, with no UNIQUE error.
+All 19 failing runs hang the same way, with no UNIQUE error.
 [#15967](https://github.com/NixOS/nix/pull/15967) takes the big lock
 exclusively while a migration runs, so no other process can commit during its
 transaction. Nix 2.35.2 from nixpkgs has both fixes and passes every schedule:
@@ -291,7 +305,7 @@ transaction. Nix 2.35.2 from nixpkgs has both fixes and passes every schedule:
 ```console
 $ rewind check --epoch 1791936000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds'
 rewind: packing 217 store paths for nix-functional-concurrent-builds-2.35.2
-schedule   0: exited:0            36371 steps  a50a5ab6d992  run 2e00d261c8f42380
+schedule   0: exited:0            36497 steps  a50a5ab6d992  run 3751b34375d1413c
 ...
 0 of 256 other schedules ended differently
 same result under all 257 schedules
@@ -303,15 +317,15 @@ Both files are in the
 [case-studies release](https://github.com/fzakaria/rewindvm/releases/tag/case-studies):
 
 - [nix-schema-migration-hang.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang.rwd)
-  (223.0 KB), the trace, for `rewind events`, `rewind log` and the app; the
+  (223.1 KB), the trace, for `rewind events`, `rewind log` and the app; the
   [viewer](https://rewindvm.dev/viewer/?url=examples/nix-schema-migration-hang.rwd) opens it in a browser.
 - [nix-schema-migration-hang-replayable.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang-replayable.rwd)
-  (526.5 MB), with the kernel, input image and keyframes, for `rewind replay`
+  (526.4 MB), with the kernel, input image and keyframes, for `rewind replay`
   and `rewind shell` on an AMD Zen 2 or later.
 
 ```console
 $ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang-replayable.rwd
-$ rewind replay 3d0a28b5
-$ rewind shell 3d0a28b5 <step>
+$ rewind replay 1a9a2e2b
+$ rewind shell 1a9a2e2b <step>
 $ rewind-app https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang.rwd
 ```

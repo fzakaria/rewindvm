@@ -33,42 +33,42 @@ unperturbed run passes. `rewind check` runs the test under other thread
 schedules and stops at the first that ends differently:
 
 ```console
-$ rewind check --epoch 1793318400 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'
+$ rewind check --epoch 1793664000 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'
 rewind: packing 217 store paths for nix-functional-gc-closure-2.36pre20260912_203f85b2
 ...
-schedule  37: exited:1            64518 steps    run f7284fdbab2fd66f
+schedule  38: exited:1            64395 steps    run 10541c83a7215120
 ...
 
-schedule 37 ends differently from schedule 0; finding the step that decides it
-schedule 37 limited to steps 723..64293 still ends differently
-step 64292 decides it: a request to switch threads there makes the run fail
+schedule 38 ends differently from schedule 0; finding the step that decides it
+schedule 38 limited to steps 1560..64391 still ends differently
+step 64390 decides it: a request to switch threads there makes the run fail
 
-passing: run 0f230238b8df849f, schedule 37 over steps 723..64292
-failing: run ca143a58325125d2, schedule 37 over steps 723..64293
-the two are the same run until step 64292
+passing: run 98515113b420f6be, schedule 38 over steps 1560..64390
+failing: run 8c158ae8607c232f, schedule 38 over steps 1560..64391
+the two are the same run until step 64390
 
 where /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh first behaves differently:
-  both          64283   359/359   fork() = 478
-  both          64287   478/478   fork() = 479
-  both          64290   478/478   fork() = 480
-  failing       64328   479/479   SIGPIPE code=0 addr=0x0
-  failing       64329   479/479   exit_group(bash) killed:SIGPIPE
-  failing       64332   478/478   SIGCHLD code=1 addr=0x0
-  failing       64333   478/478   exit_group(bash) exited:141
-  passing       64293   479/479   exit_group(bash) exited:0
-  passing       64322   478/478   SIGCHLD code=1 addr=0x0
-  passing       64323   478/478   exit_group(bash) exited:0
-  passing       64328   359/359   SIGCHLD code=1 addr=0x0
+  both          81609   359/359   fork() = 535
+  both          81613   535/535   fork() = 536
+  both          81616   535/535   fork() = 537
+  failing       81672   536/536   SIGPIPE code=0 addr=0x0
+  failing       81673   536/536   exit_group(bash) killed:SIGPIPE
+  failing       81676   535/535   SIGCHLD code=1 addr=0x0
+  failing       81677   535/535   exit_group(bash) exited:141
+  passing       81724   536/536   exit_group(bash) exited:0
+  passing       81761   535/535   SIGCHLD code=1 addr=0x0
+  passing       81762   535/535   exit_group(bash) exited:0
+  passing       81764   359/359   SIGCHLD code=1 addr=0x0
 
-open both in the desktop app: rewind open ca143a58325125d2 64328 --compare 0f230238b8df849f
+open both in the desktop app: rewind open 8c158ae8607c232f 81672 --compare 98515113b420f6be
 ```
 
-Schedule 37 fails, and `check` narrows its perturbations to the one
-step that decides it, 64292. The failing run's log has the test's last
+Schedule 38 fails, and `check` narrows its perturbations to the one
+step that decides it, 64390. The failing run's log has the test's last
 lines:
 
 ```console
-$ rewind log ca143a58
+$ rewind log 8c158ae8
 ...
 ++(gc-closure.sh:14) nix build -f dependencies2.nix input2_drv --no-link --print-out-paths
 ...
@@ -80,17 +80,17 @@ $ rewind log ca143a58
 ++(gc-closure.sh:14) nix build -f dependencies2.nix input2_drv --no-link --print-out-paths
 ...
 +(gc-closure.sh:14) input2=$'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\n/build/nix-test/main/gc-closure/store/hw6dm6rpyn ...
-++(gc-closure.sh:15) head -n1
 ++(gc-closure.sh:15) printf %s $'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\n/build/nix-test/main/gc-closure/store/hw6dm6 ...
+++(gc-closure.sh:15) head -n1
 +(gc-closure.sh:15) input2_out=/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2
 ...
-1/1 main - nix-functional-tests:gc-closure FAIL             0.69s   (exit status 141 or signal 13 SIGPIPE)
+1/1 main - nix-functional-tests:gc-closure FAIL             1.01s   (exit status 141 or signal 13 SIGPIPE)
 ...
 ```
 
 ```console
-$ rewind replay ca143a58
-identical to the recording: 10281 events, 9915 context switches and 18611 read and write records over 64502 steps, and the whole machine at its 11 keyframes
+$ rewind replay 8c158ae8
+identical to the recording: 10721 events, 10397 context switches and 20155 read and write records over 81849 steps, and the whole machine at its 12 keyframes
 ```
 
 `input2_out` got the right value, and the test still died of signal 13.
@@ -100,35 +100,31 @@ identical to the recording: 10281 events, 9915 context switches and 18611 read a
 The events around the failure, and the processes just before it:
 
 ```console
-$ rewind events ca143a58 --from 64253 --to 64353
-     64254   470/470   close("/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2.lock")
-     64264   470/470   thread exit(nix) exited:0
-     64268   470/471   exit_group(nix) exited:0
-     64270   359/359   SIGCHLD code=1 addr=0x0
-     64283   359/359   fork() = 478
-     64287   478/478   fork() = 479
-     64290   478/478   fork() = 480
-     64295   480/480   execve("/nix/store/2gfxiwls9hbgwdwcy43mprchwsq36mg6-coreutils-9.11/bin/head", ["head", "-n1"])
-     64309   480/480   exit_group(head) exited:0
-     64328   479/479   SIGPIPE code=0 addr=0x0
-     64329   479/479   exit_group(bash) killed:SIGPIPE
-     64332   478/478   SIGCHLD code=1 addr=0x0
-     64333   478/478   exit_group(bash) exited:141
-     64337   359/359   SIGCHLD code=1 addr=0x0
-     64351   359/359   exit_group(bash) exited:141
+$ rewind events 8c158ae8 --from 81597 --to 81697
+     81609   359/359   fork() = 535
+     81613   535/535   fork() = 536
+     81616   535/535   fork() = 537
+     81650   537/537   execve("/nix/store/2gfxiwls9hbgwdwcy43mprchwsq36mg6-coreutils-9.11/bin/head", ["head", "-n1"])
+     81665   537/537   exit_group(head) exited:0
+     81672   536/536   SIGPIPE code=0 addr=0x0
+     81673   536/536   exit_group(bash) killed:SIGPIPE
+     81676   535/535   SIGCHLD code=1 addr=0x0
+     81677   535/535   exit_group(bash) exited:141
+     81681   359/359   SIGCHLD code=1 addr=0x0
+     81695   359/359   exit_group(bash) exited:141
 
-$ rewind ps ca143a58 64301
+$ rewind ps 8c158ae8 81656
      1 /init
     34   bash -e /nix/store/l622p70vy8k5sh7y5wizi5f2mic6ynpg-source-stdenv.sh /nix/store/shkw4qm9qcw5sc5n1k5jznc83ny02r39-default-builder.sh
    358     /nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7/bin/python3.14 /nix/store/r72868g8znkk4m8pmwsn3cf8v3h84mr0-meson-1.12.1/bin/meson test --no-rebuild --print-errorlogs gc-closure
    359       /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh
-   478         /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh (fork)
-   479           /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh (fork)
-   480           head -n1
+   535         /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh (fork)
+   536           /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh (fork)
+   537           head -n1
 ```
 
-478 is the command substitution, 479 runs `printf` and 480
-runs `head`. `head` exits 0, then 479 dies of SIGPIPE and the test
+535 is the command substitution, 536 runs `printf` and 537
+runs `head`. `head` exits 0, then 536 dies of SIGPIPE and the test
 exits 141.
 
 ## Count the writes
@@ -137,29 +133,29 @@ exits 141.
 counts each process's writes:
 
 ```console
-$ for step in 64306 64308 64328; do echo "step $step"; rewind cat ca143a58 $step /proc/479/io | grep -E '^(wchar|syscw)' | sed 's/^/  479 /'; rewind cat ca143a58 $step /proc/480/io | grep -E '^(wchar|syscw)' | sed 's/^/  480 /'; done
-step 64306
-  479 wchar: 0
-  479 syscw: 0
-  480 wchar: 30
-  480 syscw: 1
-step 64308
-  479 wchar: 316
-  479 syscw: 2
-  480 wchar: 30
-  480 syscw: 1
-step 64328
-  479 wchar: 316
-  479 syscw: 3
-rewind: /proc/480/io: no such file at this step
+$ for step in 81661 81664 81672; do echo "step $step"; rewind cat 8c158ae8 $step /proc/536/io | grep -E '^(wchar|syscw)' | sed 's/^/  536 /'; rewind cat 8c158ae8 $step /proc/537/io | grep -E '^(wchar|syscw)' | sed 's/^/  537 /'; done
+step 81661
+  536 wchar: 224
+  536 syscw: 1
+  537 wchar: 30
+  537 syscw: 1
+step 81664
+  536 wchar: 316
+  536 syscw: 2
+  537 wchar: 30
+  537 syscw: 1
+step 81672
+  536 wchar: 316
+  536 syscw: 3
+rewind: /proc/537/io: no such file at this step
 ```
 
-The first write of each is its `bash -x` trace line. At 64306 only
-`head`'s has been made; `printf` has written nothing yet. By 64308
-`printf` has made its trace line and written the first store path. In the
-next step, 64309, `head` echoes that store path, the
+The first write of each is its `bash -x` trace line. At 81661 both
+have made theirs, and `printf` has written no store path yet. By
+81664 `printf` has written the first store path. In the
+next step, 81665, `head` echoes that store path, the
 92 bytes `input2_out` holds with its newline, and exits, so no
-step shows its count after the echo. At 64328 `printf`'s third write
+step shows its count after the echo. At 81672 `printf`'s third write
 adds no bytes: the pipe has no reader left.
 
 ## Root cause
@@ -186,92 +182,106 @@ and `-e` ends the test.
 steps:
 
 ```console
-$ rewind threads ca143a58 --from 64295 --to 64333
-     64295      64306       480/480  head
-     64307      64307       479/479  bash
-     64308      64309       480/480  head
-     64310      64321       358/358  meson
-     64322      64322     kernel 11  ksoftirqd/0
-     64323      64324       359/359  bash
-     64325      64325       478/478  bash
-     64326      64326     kernel 11  ksoftirqd/0
-     64327      64329       479/479  bash
-     64330      64330     kernel 11  ksoftirqd/0
-     64331      64333       478/478  bash
+$ rewind threads 8c158ae8 --from 81650 --to 81677
+     81650      81661       537/537  head
+     81662      81662       536/536  bash
+     81663      81663     kernel 11  ksoftirqd/0
+     81664      81665       537/537  head
+     81666      81666     kernel 11  ksoftirqd/0
+     81667      81668       359/359  bash
+     81669      81669       535/535  bash
+     81670      81670     kernel 11  ksoftirqd/0
+     81671      81673       536/536  bash
+     81674      81674     kernel 11  ksoftirqd/0
+     81675      81677       535/535  bash
 ```
 
-`head` blocks in `read` by 64306. `printf` writes its trace line
-and the first store path at 64307, which wakes `head`. `head` runs at 64308 and exits,
-and `printf` only gets the CPU back at 64327; its next write, at
-64328, raises the SIGPIPE.
+`head` blocks in `read` by 81661. `printf` writes the first store
+path at 81662, which wakes `head`. `head` runs at 81664 and exits,
+and `printf` only gets the CPU back at 81671; its next write, at
+81672, raises the SIGPIPE.
 
 ## How often it fails
 
 ```console
-$ rewind check --epoch 1793318400 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'
-schedule   0: exited:0            79875 steps  a50a5ab6d992  run 5658330d0941ceae
-schedule   1: exited:0            94435 steps  a50a5ab6d992  run 5a1439405f1b0ce2
+$ rewind check --epoch 1793664000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'
+schedule   0: exited:0            79650 steps  a50a5ab6d992  run d2b1b04250dea053
+schedule   1: exited:0            94537 steps  a50a5ab6d992  run a900750e4fcc9464
 ...
-schedule  37: exited:1            64518 steps    run f7284fdbab2fd66f
+schedule  38: exited:1            64395 steps    run 10541c83a7215120
 ...
-1 of 256 other schedules ended differently
+schedule 100: exited:1            64985 steps    run 9cc44e09ef787f28
+...
+schedule 144: exited:1            44022 steps    run c2a127db762da6b1
+...
+3 of 256 other schedules ended differently
 
-schedule 37 ends differently from schedule 0; finding the step that decides it
-schedule 37 limited to steps 723..64293 still ends differently
-step 64292 decides it: a request to switch threads there makes the run fail
+schedule 38 ends differently from schedule 0; finding the step that decides it
+schedule 38 limited to steps 1560..64391 still ends differently
+step 64390 decides it: a request to switch threads there makes the run fail
 
-passing: run 0f230238b8df849f, schedule 37 over steps 723..64292
-failing: run ca143a58325125d2, schedule 37 over steps 723..64293
-the two are the same run until step 64292
+passing: run 98515113b420f6be, schedule 38 over steps 1560..64390
+failing: run 8c158ae8607c232f, schedule 38 over steps 1560..64391
+the two are the same run until step 64390
 
 where /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh first behaves differently:
-  both          64283   359/359   fork() = 478
-  both          64287   478/478   fork() = 479
-  both          64290   478/478   fork() = 480
-  failing       64328   479/479   SIGPIPE code=0 addr=0x0
-  failing       64329   479/479   exit_group(bash) killed:SIGPIPE
-  failing       64332   478/478   SIGCHLD code=1 addr=0x0
-  failing       64333   478/478   exit_group(bash) exited:141
-  passing       64293   479/479   exit_group(bash) exited:0
-  passing       64322   478/478   SIGCHLD code=1 addr=0x0
-  passing       64323   478/478   exit_group(bash) exited:0
-  passing       64328   359/359   SIGCHLD code=1 addr=0x0
+  both          81609   359/359   fork() = 535
+  both          81613   535/535   fork() = 536
+  both          81616   535/535   fork() = 537
+  failing       81672   536/536   SIGPIPE code=0 addr=0x0
+  failing       81673   536/536   exit_group(bash) killed:SIGPIPE
+  failing       81676   535/535   SIGCHLD code=1 addr=0x0
+  failing       81677   535/535   exit_group(bash) exited:141
+  passing       81724   536/536   exit_group(bash) exited:0
+  passing       81761   535/535   SIGCHLD code=1 addr=0x0
+  passing       81762   535/535   exit_group(bash) exited:0
+  passing       81764   359/359   SIGCHLD code=1 addr=0x0
 
-open both in the desktop app: rewind open ca143a58325125d2 64328 --compare 0f230238b8df849f
+open both in the desktop app: rewind open 8c158ae8607c232f 81672 --compare 98515113b420f6be
 ```
 
-Only schedule 37 of the 257 fails; the other 256 pass, the unperturbed one among them.
+3 of the 257 schedules fail, 38, 100 and 144; the other 254 pass, the unperturbed one among them.
 
 ```console
-$ rewind check --run ca143a58 --schedule-from 64287 --schedules 64 --all --no-narrow
-schedule   0: exited:1            64502 steps    run ca143a58325125d2
-schedule   1: exited:0            93684 steps  a50a5ab6d992  run 05a809a96a687c11
-schedule   2: exited:0            93718 steps  a50a5ab6d992  run 2adbc7531d27f545
+$ rewind check --run 8c158ae8 --schedule-from 81613 --schedules 1024 --all --no-narrow
+schedule   0: exited:1            81849 steps    run 8c158ae8607c232f
+schedule   1: exited:0            91911 steps  a50a5ab6d992  run abbbb421ad9ec635
+schedule   2: exited:0            91809 steps  a50a5ab6d992  run fb63e16b220f9ab8
 ...
-schedule  37: exited:1            64518 steps    run 4e9e0537fc2ed3b9
+schedule 263: exited:1            81878 steps    run 9deccc97cb3c3b4b
 ...
-schedule  64: exited:0            94086 steps  a50a5ab6d992  run dba32f4c5a48242a
-run ca143a58325125d2 failed; 63 of 64 other schedules ended differently
+schedule 408: exited:1            81860 steps    run 4b5d74831393de73
+...
+schedule 538: exited:1            81906 steps    run 90c7ed9b886b262f
+...
+schedule 809: exited:1            81865 steps    run c899d7746a88b820
+...
+schedule 912: exited:1            81854 steps    run 605bed335540ad29
+...
+schedule 963: exited:1            81876 steps    run 484fba3ef399afcd
+...
+schedule 1024: exited:0            91845 steps  a50a5ab6d992  run 8355257f0d730c68
+run 8c158ae8607c232f failed; 1018 of 1024 other schedules ended differently
 ```
 
-Perturbing only from step 64287, where the pipeline forks `printf`,
-moves 63 of 64 schedules off the failing order. Schedule
-37 fails the same way: `head` exits between `printf`'s two
-writes, and `printf`, process 479, dies of SIGPIPE.
+Perturbing only from step 81613, where the pipeline forks `printf`,
+moves 1018 of 1024 schedules off the failing order. Schedule
+263 fails the same way: `head` exits between `printf`'s two
+writes, and `printf`, process 536, dies of SIGPIPE.
 
 ```console
-$ rewind check --epoch 1793318400 --all --schedules 1024 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-gc-closure'
+$ rewind check --epoch 1793664000 --all --schedules 1024 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-gc-closure'
 rewind: packing 217 store paths for nix-functional-gc-closure-2.35.2
 ...
-schedule 196: exited:1            82660 steps    run a03d37e0a716aefa
+schedule  55: exited:1            82600 steps    run 92e3a8b9c2476eb4
 ...
-schedule 650: exited:1            62884 steps    run 2a4579dc8e14fd70
+schedule 193: exited:1            42591 steps    run 7eb6133262ff644e
 ...
-schedule 741: exited:1            82209 steps    run 7e7ff2067ad9d371
+schedule 401: exited:1            82210 steps    run fa908f758a83deb3
 ...
-schedule 904: exited:1            82121 steps    run cb695778aee3c5ad
+schedule 781: exited:1            63183 steps    run 9a1ddd78a5b944bb
 ...
-schedule 935: exited:1            82500 steps    run 87be2b02f02e12a6
+schedule 921: exited:1            43075 steps    run 2d5949953482ab79
 ...
 5 of 1024 other schedules ended differently
 ...
@@ -305,9 +315,9 @@ Line 16 needs no change: `tail` reads to the end. With the fix, all 65
 schedules pass:
 
 ```console
-$ rewind check --epoch 1793318400 --all 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure-fixed'
-schedule   0: exited:0            79680 steps  a50a5ab6d992  run f015240c164ff130
-schedule   1: exited:0            94146 steps  a50a5ab6d992  run 28db6f952bb16e0a
+$ rewind check --epoch 1793664000 --all 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure-fixed'
+schedule   0: exited:0            79608 steps  a50a5ab6d992  run d03a5f42e9ce7a31
+schedule   1: exited:0            94102 steps  a50a5ab6d992  run 103ff1af4ad550e8
 ...
 0 of 64 other schedules ended differently
 same result under all 65 schedules
@@ -319,16 +329,16 @@ Both files are in the
 [case-studies release](https://github.com/fzakaria/rewindvm/releases/tag/case-studies):
 
 - [nix-gc-closure-sigpipe.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-gc-closure-sigpipe.rwd)
-  (320.8 KB), the trace, for `rewind events`, `rewind log` and the app; the
+  (330.7 KB), the trace, for `rewind events`, `rewind log` and the app; the
   [viewer](https://rewindvm.dev/viewer/?url=examples/nix-gc-closure.rwd) opens it in a browser.
 - [nix-gc-closure-sigpipe-replayable.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.rwd)
-  (608.2 MB), with the kernel, input image and keyframes, for `rewind replay`
+  (612.2 MB), with the kernel, input image and keyframes, for `rewind replay`
   and `rewind shell` on an AMD Zen 2 or later.
 
 ```console
 $ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.rwd
-$ rewind replay ca143a58
-$ rewind shell ca143a58 <step>
+$ rewind replay 8c158ae8
+$ rewind shell 8c158ae8 <step>
 $ rewind-app https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-gc-closure-sigpipe.rwd
 ```
 
