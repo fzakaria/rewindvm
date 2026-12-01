@@ -2535,7 +2535,7 @@ fn prepare_build(
     let mut layered: HashSet<PathBuf> = HashSet::new();
     for layer in layers {
         layered.extend(image::store_paths_of(layer)?);
-        if let Some(own) = store_path_of(layer) {
+        if let Some(own) = store_path_of(store, layer) {
             layered.insert(own);
         }
     }
@@ -2577,9 +2577,10 @@ fn prepare_build(
 }
 
 /// The store path a file is in, as /nix/store/<name> of
-/// /nix/store/<name>/<more>; nothing for a file outside the store.
-fn store_path_of(file: &Path) -> Option<PathBuf> {
-    let name = file.strip_prefix(nix::STORE).ok()?.components().next()?;
+/// <store>/<name>/<more>, where `store` is the directory this machine
+/// keeps the store in; nothing for a file outside the store.
+fn store_path_of(store: &Path, file: &Path) -> Option<PathBuf> {
+    let name = file.strip_prefix(store).ok()?.components().next()?;
     Some(Path::new(nix::STORE).join(name))
 }
 
@@ -2977,6 +2978,32 @@ pub(super) fn exit_status(run: &Run) -> ExitCode {
 mod tests {
     // How a run echoes, from its flags and where its output goes.
     use super::*;
+
+    #[test]
+    fn a_layer_file_names_the_store_path_that_holds_it() {
+        // A layer that is a store path, a layer file inside one, and the
+        // same two in a store kept in another directory: each names the
+        // path under /nix/store that a build's inputs list, which the
+        // build's image then leaves out. A file outside the store names
+        // none.
+        let store = Path::new(nix::STORE);
+        let elsewhere = Path::new("/elsewhere/nix/store");
+        let own = Some(PathBuf::from("/nix/store/aaa-base"));
+        assert_eq!(store_path_of(store, Path::new("/nix/store/aaa-base")), own);
+        assert_eq!(
+            store_path_of(store, Path::new("/nix/store/aaa-base/layer.erofs")),
+            own
+        );
+        assert_eq!(
+            store_path_of(elsewhere, Path::new("/elsewhere/nix/store/aaa-base")),
+            own
+        );
+        assert_eq!(
+            store_path_of(elsewhere, Path::new("/nix/store/aaa-base")),
+            None
+        );
+        assert_eq!(store_path_of(store, Path::new("/tmp/layer.erofs")), None);
+    }
 
     #[test]
     fn the_v3_compat_notice_names_what_this_cpu_lacks() {
