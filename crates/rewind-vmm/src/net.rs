@@ -270,6 +270,9 @@ pub struct InFlightFrame {
 }
 
 /// Action the switch instructs the cluster coordinator to perform on a VM.
+/// Result of dispatching a `virtio-vsock` HTTP request on [`NetSwitch`].
+pub type VsockHttpOutcome = (Vec<crate::control::ControlSignal>, Vec<(usize, u64, Vec<u8>)>);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FaultAction {
     Pause(usize),
@@ -281,6 +284,8 @@ pub enum FaultAction {
     /// BUGGIFY was turned on or off: every node's coverage region takes
     /// the switch's new settings (see [`NetSwitch::buggify`]).
     Buggify,
+    /// Deliver an HTTP response over `virtio-vsock` to `(node, conn_id)`.
+    VsockResponse(usize, u64, Vec<u8>),
 }
 
 /// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
@@ -1151,6 +1156,21 @@ impl NetSwitch {
         }
     }
 
+    /// Dispatches one HTTP request received over `virtio-vsock` from `src`.
+    pub fn on_vsock_http(
+        &mut self,
+        now_ns: u64,
+        src: usize,
+        conn_id: u64,
+        req_bytes: &[u8],
+    ) -> VsockHttpOutcome {
+        if src >= self.config.node_count {
+            return (Vec::new(), Vec::new());
+        }
+        let ctrl_out = self.control.on_vsock_http(now_ns, src, conn_id, req_bytes);
+        (ctrl_out.signals, ctrl_out.vsock_responses)
+    }
+
     /// Routes one frame transmitted by `src` at cluster time `now_ns`, returning
     /// any guest signals emitted to the switch's virtual `http://rewind` control
     /// endpoint.
@@ -1972,6 +1992,9 @@ impl NetSwitch {
                     .release_barrier(at_ns, name, *node, *status, ctype, body);
                 self.last_control_released = out.released;
                 self.enqueue_control_frames(out.frames);
+                for (target, conn_id, resp) in out.vsock_responses {
+                    actions.push(FaultAction::VsockResponse(target, conn_id, resp));
+                }
             }
         }
         Ok(())

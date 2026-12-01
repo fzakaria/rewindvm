@@ -91,6 +91,10 @@ pub(crate) struct DeviceState {
     pub(crate) epoch: u64,
     pub(crate) step: u64,
     pub(crate) branches: u64,
+    #[serde(default)]
+    pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
+    #[serde(default)]
+    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
 }
 
 #[cfg(not(test))]
@@ -390,8 +394,13 @@ impl Machine {
             epoch: self.dev.epoch,
             step: self.dev.step,
             branches: self.branches(),
+            virtio_fs: self.virtio_fs.clone(),
+            virtio_vsock: self
+                .virtio_vsock
+                .as_ref()
+                .map(crate::virtio_vsock::VirtioVsock::snapshot),
         };
-        let irqchips = if self.vm.el2_enabled() {
+        let irqchips = if self.vm.gic_enabled() {
             vec![self.vm.capture_gic_state()?]
         } else {
             Vec::new()
@@ -425,11 +434,6 @@ impl Machine {
                     sys_regs.push((id, val));
                 }
             }
-            for &(id, _) in SAVED_GIC_ICC_REGS {
-                if let Ok(val) = self.vcpu.get_icc_reg(id) {
-                    gic_icc_regs.push((id, val));
-                }
-            }
             for &(id, _) in SAVED_GIC_ICH_REGS {
                 if let Ok(val) = self.vcpu.get_ich_reg(id) {
                     gic_ich_regs.push((id, val));
@@ -438,6 +442,13 @@ impl Machine {
             for &(id, _) in SAVED_GIC_ICV_REGS {
                 if let Ok(val) = self.vcpu.get_icv_reg(id) {
                     gic_icv_regs.push((id, val));
+                }
+            }
+        }
+        if self.vm.gic_enabled() {
+            for &(id, _) in SAVED_GIC_ICC_REGS {
+                if let Ok(val) = self.vcpu.get_icc_reg(id) {
+                    gic_icc_regs.push((id, val));
                 }
             }
         }
@@ -539,7 +550,7 @@ impl Machine {
                 cpu.simd.len()
             );
         }
-        if self.vm.el2_enabled()
+        if self.vm.gic_enabled()
             && let Some(blob) = irqchips.first()
             && !blob.is_empty()
         {
@@ -556,10 +567,12 @@ impl Machine {
                 .set_sys_reg(id, val)
                 .with_context(|| format!("restoring {}", crate::hvf::state::sys_reg_name(id)))?;
         }
-        if self.vm.el2_enabled() {
+        if self.vm.gic_enabled() {
             for &(id, val) in &cpu.gic_icc_regs {
                 let _ = self.vcpu.set_icc_reg(id, val);
             }
+        }
+        if self.vm.el2_enabled() {
             for &(id, val) in &cpu.gic_ich_regs {
                 let _ = self.vcpu.set_ich_reg(id, val);
             }
@@ -603,6 +616,14 @@ impl Machine {
         self.dev.net_rx_pending = false;
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
+        if let Some(vfs) = d.virtio_fs.clone() {
+            self.virtio_fs = Some(vfs);
+        }
+        if let Some(snap) = d.virtio_vsock.as_ref() {
+            let mut vsock = self.virtio_vsock.take().unwrap_or_default();
+            vsock.restore(snap);
+            self.virtio_vsock = Some(vsock);
+        }
         self.dev.monitor_dirty_pages.clear();
         self.dev.record_buffer.clear();
         self.dev.event_buffer.clear();

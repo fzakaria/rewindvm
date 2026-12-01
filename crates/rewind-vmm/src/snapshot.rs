@@ -105,6 +105,10 @@ pub(crate) struct DeviceState {
     pub(crate) step: u64,
     /// Guest branches counted so far, when virtual time follows them.
     pub(crate) branches: u64,
+    #[serde(default)]
+    pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
+    #[serde(default)]
+    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
 }
 
 /// XSTATE_BV, the XSAVE header's bitmap of the parts the area holds: the
@@ -426,6 +430,11 @@ impl Machine {
             epoch: self.dev.epoch,
             step: self.dev.step,
             branches: self.branches(),
+            virtio_fs: self.virtio_fs.clone(),
+            virtio_vsock: self
+                .virtio_vsock
+                .as_ref()
+                .map(crate::virtio_vsock::VirtioVsock::snapshot),
         };
         Ok((self.cpu_state()?, irqchips, devices))
     }
@@ -638,6 +647,14 @@ impl Machine {
         self.dev.input_sent = false;
         self.dev.timer_armed_at = None;
         self.work = None;
+        if let Some(vfs) = d.virtio_fs.clone() {
+            self.virtio_fs = Some(vfs);
+        }
+        if let Some(snap) = d.virtio_vsock.as_ref() {
+            let mut vsock = self.virtio_vsock.take().unwrap_or_default();
+            vsock.restore(snap);
+            self.virtio_vsock = Some(vsock);
+        }
         self.work_base = d.branches;
         self.branch_stop = None;
         self.crossing = None;

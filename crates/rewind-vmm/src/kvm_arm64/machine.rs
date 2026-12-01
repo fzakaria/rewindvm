@@ -6,11 +6,14 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
 use kvm_bindings::{
-    KVM_ARM_IRQ_CPU_IRQ, KVM_ARM_IRQ_TYPE_CPU, KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_VCPU_SHIFT,
-    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_VM_TYPE_ARM_IPA_SIZE_MASK, kvm_vcpu_init,
-    kvm_userspace_memory_region,
+    KVM_ARM_IRQ_CPU_IRQ, KVM_ARM_IRQ_TYPE_CPU, KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI,
+    KVM_ARM_IRQ_VCPU_SHIFT, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
+    KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+    KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST, KVM_VM_TYPE_ARM_IPA_SIZE_MASK,
+    kvm_create_device, kvm_device_attr, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
+    kvm_userspace_memory_region, kvm_vcpu_init,
 };
-use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
+use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 
 use crate::arm64::boot::{self, BootSpec};
 use crate::arm64::debug::{
@@ -78,6 +81,9 @@ pub struct Machine {
     pub(crate) origin: Origin,
     pub(crate) checkpoints: checkpoint::Checkpoints,
     pub(crate) interrupt: Arc<interrupt::Shared>,
+    pub(crate) gic: Option<DeviceFd>,
+    pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
+    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
 }
 
 impl Drop for Machine {
@@ -190,7 +196,19 @@ impl Machine {
         let immediate_exit = &raw mut vcpu.get_kvm_run().immediate_exit;
         let interrupt = interrupt::Shared::new(immediate_exit);
 
+        let gic = if config.coverage {
+            Some(create_gic_v3(&vm)?)
+        } else {
+            None
+        };
         let top = crate::top_of_ram(RAM_BASE, ram.len() as u64, config.fb, config.coverage)?;
+        let virtio_fs = top
+            .coverage
+            .filter(|_| gic.is_some())
+            .map(|(info, _)| crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
+        let virtio_vsock = gic
+            .is_some()
+            .then(crate::virtio_vsock::VirtioVsock::default);
 
         Ok(Machine {
             vcpu,
@@ -252,7 +270,24 @@ impl Machine {
             origin: Origin::Boot,
             checkpoints: checkpoint::Checkpoints::default(),
             interrupt,
+            gic,
+            virtio_fs,
+            virtio_vsock,
         })
+    }
+
+    pub(crate) fn gic_layout(&self) -> Option<(u64, u64, u64, u64)> {
+        self.gic
+            .as_ref()
+            .map(|_| (GIC_DIST_BASE, GIC_DIST_SIZE, GIC_REDIST_BASE, 0x2_0000))
+    }
+
+    pub(crate) fn rewind_irq_line(&self) -> u32 {
+        if self.gic.is_some() {
+            (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | REWIND_GIC_SPI_INTID
+        } else {
+            ARM_CPU_IRQ
+        }
     }
 
     /// Boots an ARM64 Linux kernel `Image` on Linux KVM at step 0.
@@ -275,6 +310,7 @@ impl Machine {
         kernel: &'a [u8],
         pmem: Option<&Mapping>,
         extras: Option<&Mapping>,
+        gic: Option<(u64, u64, u64, u64)>,
     ) -> BootSpec<'a> {
         BootSpec {
             kernel,
@@ -285,19 +321,19 @@ impl Machine {
             extras_len: extras.map_or(0, |e| e.len() as u64),
             fb: config.fb,
             coverage: config.coverage,
-            gic: None,
+            gic,
         }
     }
 
     fn write_boot_ram(&mut self) -> Result<boot::BootAddresses> {
         let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
-        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref());
+        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref(), self.gic_layout());
         boot::load_into(&mut self.dev.ram, &spec)
     }
 
     pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
         let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
-        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref());
+        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref(), self.gic_layout());
         let mut target = crate::memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
         boot::load_into(&mut target, &spec)?;
         Ok(())
@@ -450,6 +486,29 @@ impl Machine {
 
     pub fn take_tx_frames(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.dev.tx_queue.drain(..).collect()
+    }
+
+    pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
+        self.virtio_vsock
+            .as_mut()
+            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_http_requests)
+    }
+
+    pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
+        let Some(vsock) = self.virtio_vsock.as_mut() else {
+            return Ok(());
+        };
+        let outcome = vsock.push_http_response(conn_id, resp_bytes, RAM_BASE, &mut self.dev.ram)?;
+        if self.dev.dirty_log_enabled {
+            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+        }
+        if outcome.irq_level {
+            let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_VSOCK_SPI_INTID;
+            self.vm
+                .set_irq_line(spi, true)
+                .context("setting ARM64 virtio-vsock SPI")?;
+        }
+        Ok(())
     }
 
     pub fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
@@ -674,7 +733,7 @@ impl Machine {
                         if port == pv::HVC_IRQ_ACK {
                             self.irq_pending = false;
                             self.vm
-                                .set_irq_line(ARM_CPU_IRQ, false)
+                                .set_irq_line(self.rewind_irq_line(), false)
                                 .context("deasserting ARM64 virtual IRQ")?;
                             None
                         } else {
@@ -688,6 +747,46 @@ impl Machine {
                             }
                             Some(port)
                         }
+                    } else if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(vfs) = self.virtio_fs.as_mut()
+                    {
+                        let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
+                        let val = read_le_u64(data);
+                        let outcome = vfs.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        if let Some(level) = outcome.irq_level {
+                            let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                                | VIRTIO_FS_SPI_INTID;
+                            self.vm
+                                .set_irq_line(spi, level)
+                                .context("setting ARM64 virtio-fs SPI")?;
+                        }
+                        if !outcome.dax_remaps.is_empty() {
+                            bail!("non-identity virtio-fs DAX remap is not supported on ARM64 KVM");
+                        }
+                        None
+                    } else if (VIRTIO_VSOCK_MMIO_BASE
+                        ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(vsock) = self.virtio_vsock.as_mut()
+                    {
+                        let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
+                        let val = read_le_u64(data);
+                        let now_ns = self.dev.clock.now;
+                        let outcome =
+                            vsock.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                            | VIRTIO_VSOCK_SPI_INTID;
+                        self.vm
+                            .set_irq_line(spi, outcome.irq_level)
+                            .context("setting ARM64 virtio-vsock SPI")?;
+                        None
                     } else {
                         // Unmapped MMIO write: ignore.
                         self.dev.step += 1;
@@ -720,6 +819,27 @@ impl Machine {
                             data.fill(0);
                         }
                         Some(port)
+                    } else if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(vfs) = self.virtio_fs.as_ref()
+                    {
+                        let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
+                        let val = vfs.read(offset, data.len());
+                        let bytes = val.to_le_bytes();
+                        let n = data.len().min(bytes.len());
+                        data[..n].copy_from_slice(&bytes[..n]);
+                        None
+                    } else if (VIRTIO_VSOCK_MMIO_BASE
+                        ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(vsock) = self.virtio_vsock.as_ref()
+                    {
+                        let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
+                        let val = vsock.read(offset, data.len());
+                        let bytes = val.to_le_bytes();
+                        let n = data.len().min(bytes.len());
+                        data[..n].copy_from_slice(&bytes[..n]);
+                        None
                     } else {
                         data.fill(0);
                         self.dev.step += 1;
@@ -1021,12 +1141,47 @@ impl Machine {
         let pending = u32::from_le_bytes(pending) | reasons;
         self.dev.ram_write(at, &pending.to_le_bytes())?;
         self.vm
-            .set_irq_line(ARM_CPU_IRQ, true)
+            .set_irq_line(self.rewind_irq_line(), true)
             .context("asserting ARM64 virtual IRQ")?;
         self.irq_pending = true;
         self.dev.idle = false;
         Ok(true)
     }
+}
+
+fn create_gic_v3(vm: &VmFd) -> Result<DeviceFd> {
+    let mut create = kvm_create_device {
+        type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
+        fd: 0,
+        flags: 0,
+    };
+    let gic = vm
+        .create_device(&mut create)
+        .context("creating ARM64 KVM GICv3 device")?;
+    let dist = GIC_DIST_BASE;
+    gic.set_device_attr(&kvm_device_attr {
+        group: KVM_DEV_ARM_VGIC_GRP_ADDR,
+        attr: u64::from(KVM_VGIC_V3_ADDR_TYPE_DIST),
+        addr: (&raw const dist) as u64,
+        flags: 0,
+    })
+    .context("setting GICv3 distributor base")?;
+    let redist = GIC_REDIST_BASE;
+    gic.set_device_attr(&kvm_device_attr {
+        group: KVM_DEV_ARM_VGIC_GRP_ADDR,
+        attr: u64::from(KVM_VGIC_V3_ADDR_TYPE_REDIST),
+        addr: (&raw const redist) as u64,
+        flags: 0,
+    })
+    .context("setting GICv3 redistributor base")?;
+    gic.set_device_attr(&kvm_device_attr {
+        group: KVM_DEV_ARM_VGIC_GRP_CTRL,
+        attr: u64::from(KVM_DEV_ARM_VGIC_CTRL_INIT),
+        addr: 0,
+        flags: 0,
+    })
+    .context("initializing GICv3 device")?;
+    Ok(gic)
 }
 
 fn read_le_u64(data: &[u8]) -> u64 {

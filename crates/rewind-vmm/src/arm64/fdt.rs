@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use crate::arm64::layout::{REWIND_GIC_SPI, REWIND_MMIO_BASE, REWIND_MMIO_SIZE};
+use crate::arm64::layout::{
+    REWIND_GIC_SPI, REWIND_MMIO_BASE, REWIND_MMIO_SIZE, VIRTIO_FS_MMIO_BASE, VIRTIO_FS_MMIO_SIZE,
+    VIRTIO_FS_SPI, VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_MMIO_SIZE, VIRTIO_VSOCK_SPI,
+};
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_VERSION: u32 = 17;
@@ -160,6 +163,8 @@ pub struct FdtConfig<'a> {
     /// Optional ARM GICv3 regions `(dist_base, dist_size, redist_base, redist_size)`
     /// for EL2 nested virtualization / KVM inside the guest.
     pub gic: Option<(u64, u64, u64, u64)>,
+    /// Whether to expose the `virtio-mmio` `virtio-fs` coverage DAX device.
+    pub virtio_fs: bool,
 }
 
 /// GIC FDT interrupt specifier constants (from `arm,gic-v3.yaml`).
@@ -292,8 +297,38 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
         fdt.end_node();
     }
 
+    if cfg.virtio_fs && cfg.gic.is_some() {
+        emit_virtio_mmio_node(
+            &mut fdt,
+            VIRTIO_FS_MMIO_BASE,
+            VIRTIO_FS_MMIO_SIZE,
+            VIRTIO_FS_SPI,
+        );
+    }
+    if cfg.gic.is_some() {
+        emit_virtio_mmio_node(
+            &mut fdt,
+            VIRTIO_VSOCK_MMIO_BASE,
+            VIRTIO_VSOCK_MMIO_SIZE,
+            VIRTIO_VSOCK_SPI,
+        );
+    }
+
     fdt.end_node();
     fdt.finish()
+}
+
+fn emit_virtio_mmio_node(fdt: &mut FdtBuilder, base: u64, size: u64, spi: u32) {
+    fdt.begin_node(&format!("virtio_mmio@{base:x}"));
+    fdt.prop_str("compatible", "virtio,mmio");
+    fdt.prop_u64_pair("reg", base, size);
+    fdt.prop_u32("interrupt-parent", GIC_PHANDLE);
+    fdt.prop_u32_slice(
+        "interrupts",
+        &[GIC_FDT_IRQ_TYPE_SPI, spi, GIC_FDT_IRQ_FLAGS_LEVEL_HI],
+    );
+    fdt.prop_bytes("dma-coherent", &[]);
+    fdt.end_node();
 }
 
 #[cfg(test)]
@@ -313,6 +348,7 @@ mod tests {
             extras: None,
             framebuffer: Some((0x4fc0_0000, 4 << 20, 1280, 720, 1280 * 4)),
             gic: None,
+            virtio_fs: false,
         };
         let a = build(&cfg);
         let b = build(&cfg);

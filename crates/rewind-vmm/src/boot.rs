@@ -277,10 +277,21 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
 
     // The command line, NUL terminated. A guest with RAM past 4 GiB is
     // told, ahead of the spec's arguments, to reserve no bounce buffer.
-    let cmdline = match ram_parts(ram.len() as u64) {
+    let mut cmdline = match ram_parts(ram.len() as u64) {
         [_, (_, 0)] => spec.cmdline.to_owned(),
         _ => format!("{NO_BOUNCE_BUFFER} {}", spec.cmdline),
     };
+    if spec.coverage {
+        cmdline = format!(
+            "noapic virtio_mmio.device=4K@{:#x}:{} virtio_mmio.device=4K@{:#x}:{} {cmdline}",
+            VIRTIO_FS_MMIO_BASE, VIRTIO_FS_IRQ, VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_IRQ
+        );
+    } else {
+        cmdline = format!(
+            "noapic virtio_mmio.device=4K@{:#x}:{} {cmdline}",
+            VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_IRQ
+        );
+    }
     if cmdline.len() >= CMDLINE_MAX {
         bail!("kernel command line is longer than {CMDLINE_MAX} bytes");
     }

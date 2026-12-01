@@ -140,6 +140,7 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         extras,
         framebuffer,
         gic: spec.gic,
+        virtio_fs: spec.coverage && spec.gic.is_some(),
     });
 
     // Place the DTB directly below the initrd, aligned to FDT_ALIGN.

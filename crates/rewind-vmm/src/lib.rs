@@ -20,6 +20,8 @@ pub mod checkpoint;
 pub mod cluster;
 pub mod control;
 pub mod coverage;
+pub mod virtio_fs;
+pub mod virtio_vsock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -309,10 +311,11 @@ pub(crate) fn top_of_ram(
     let fb = fb.map(|fb| framebuffer_layout(ram_base, top, fb)).transpose()?;
     let below_fb = fb.map_or(top, |(_, off, _)| off);
     let coverage = if coverage {
-        // 64 KiB aligned, which suits 4, 16 and 64 KiB pages alike.
+        // 2 MiB aligned so virtio-fs DAX (`FUSE_DAX_SZ = 2 MiB`) and 4/16/64 KiB
+        // guest pages all align cleanly.
         let off = below_fb
             .checked_sub(coverage::REGION_SIZE)
-            .map(|off| off & !((64 << 10) - 1))
+            .map(|off| off & !((2 << 20) - 1))
             .filter(|&off| off >= 32 << 20)
             .with_context(|| {
                 format!(
@@ -698,6 +701,8 @@ pub struct Machine {
     /// What an [`Interrupter`] of this machine shares with it
     /// (interrupt.rs).
     pub(crate) interrupt: std::sync::Arc<interrupt::Shared>,
+    pub(crate) virtio_fs: Option<virtio_fs::VirtioFs>,
+    pub(crate) virtio_vsock: Option<virtio_vsock::VirtioVsock>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -831,6 +836,10 @@ impl Machine {
             config.fb,
             config.coverage,
         )?;
+        let virtio_fs = top
+            .coverage
+            .map(|(info, _)| virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
+        let virtio_vsock = Some(virtio_vsock::VirtioVsock::default());
 
         Ok(Machine {
             kvm,
@@ -894,6 +903,8 @@ impl Machine {
             stepped_from: 0,
             skipped: Vec::new(),
             interrupt: interrupt::Shared::new(immediate_exit),
+            virtio_fs,
+            virtio_vsock,
         })
     }
 
@@ -1123,6 +1134,28 @@ impl Machine {
     /// last call, each paired with its guest virtual clock timestamp (`now`).
     pub fn take_tx_frames(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.dev.tx_queue.drain(..).collect()
+    }
+
+    pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
+        self.virtio_vsock
+            .as_mut()
+            .map_or_else(Vec::new, virtio_vsock::VirtioVsock::take_http_requests)
+    }
+
+    pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
+        let Some(vsock) = self.virtio_vsock.as_mut() else {
+            return Ok(());
+        };
+        let outcome = vsock.push_http_response(conn_id, resp_bytes, 0, &mut self.dev.ram)?;
+        if self.dev.dirty_log_enabled {
+            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+        }
+        if outcome.irq_level {
+            self.vm
+                .set_irq_line(VIRTIO_VSOCK_IRQ, true)
+                .context("setting virtio-vsock IRQ line")?;
+        }
+        Ok(())
     }
 
     /// Delivers one inbound Ethernet frame to the guest's RX ring and raises
@@ -1427,16 +1460,83 @@ impl Machine {
                         self.dev.io_in(port, data)?;
                         Some(port)
                     }
-                    VcpuExit::MmioRead(_, data) => {
-                        self.dev.step += 1;
-                        self.dev.drain_io(obs)?;
-                        data.fill(0xff);
-                        Some(MMIO_PORT)
+                    VcpuExit::MmioRead(addr, data) => {
+                        if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(vfs) = self.virtio_fs.as_ref()
+                        {
+                            let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
+                            let val = vfs.read(offset, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
+                        } else if (VIRTIO_VSOCK_MMIO_BASE
+                            ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(vsock) = self.virtio_vsock.as_ref()
+                        {
+                            let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
+                            let val = vsock.read(offset, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
+                        } else {
+                            self.dev.step += 1;
+                            self.dev.drain_io(obs)?;
+                            data.fill(0xff);
+                            Some(MMIO_PORT)
+                        }
                     }
-                    VcpuExit::MmioWrite(..) => {
-                        self.dev.step += 1;
-                        self.dev.drain_io(obs)?;
-                        Some(MMIO_PORT)
+                    VcpuExit::MmioWrite(addr, data) => {
+                        if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(vfs) = self.virtio_fs.as_mut()
+                        {
+                            let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
+                            let mut buf = [0u8; 8];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u64::from_le_bytes(buf);
+                            let outcome = vfs.write(offset, val, 0, &mut self.dev.ram)?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            if let Some(level) = outcome.irq_level {
+                                self.vm
+                                    .set_irq_line(VIRTIO_FS_IRQ, level)
+                                    .context("setting virtio-fs IRQ line")?;
+                            }
+                            if !outcome.dax_remaps.is_empty() {
+                                bail!("non-identity virtio-fs DAX remap is not supported on x86_64 KVM");
+                            }
+                            None
+                        } else if (VIRTIO_VSOCK_MMIO_BASE
+                            ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(vsock) = self.virtio_vsock.as_mut()
+                        {
+                            let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
+                            let mut buf = [0u8; 8];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u64::from_le_bytes(buf);
+                            let now_ns = self.dev.clock.now;
+                            let outcome =
+                                vsock.write(offset, val, now_ns, 0, &mut self.dev.ram)?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_VSOCK_IRQ, outcome.irq_level)
+                                .context("setting virtio-vsock IRQ line")?;
+                            None
+                        } else {
+                            self.dev.step += 1;
+                            self.dev.drain_io(obs)?;
+                            Some(MMIO_PORT)
+                        }
                     }
                     VcpuExit::Shutdown => {
                         self.dev.stop = Some(Stop::TripleFault);

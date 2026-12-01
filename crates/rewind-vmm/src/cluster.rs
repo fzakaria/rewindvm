@@ -349,6 +349,7 @@ struct SliceReply {
     meta: NodeMeta,
     events: SliceEvents,
     tx_frames: Vec<(u64, Vec<u8>)>,
+    vsock_requests: Vec<(u64, u64, Vec<u8>)>,
 }
 
 type EncodersPair = (
@@ -817,6 +818,10 @@ enum WorkerReq {
     DeliverRx {
         frame: Vec<u8>,
     },
+    DeliverVsock {
+        conn_id: u64,
+        resp: Vec<u8>,
+    },
     AdvanceIdleTo {
         target_local: u64,
     },
@@ -918,6 +923,7 @@ enum WorkerResp {
     RestoredInPlace(Result<(NodeMeta, usize)>),
     Slice(Box<Result<SliceReply>>),
     DeliverRx(Result<(bool, NodeMeta)>),
+    DeliverVsock(Result<NodeMeta>),
     Keyframe(Box<Result<Option<(Keyframe, bool)>>>),
     NeededHashes(Result<Vec<[u8; 32]>>),
     PreparedKeyframe(Box<Result<Option<PreparedKeyframe>>>),
@@ -1264,12 +1270,14 @@ fn worker_loop(
                             .and_then(|outcome| {
                                 let outcome = SliceOutcome::from_outcome(outcome)?;
                                 let tx_frames = m.take_tx_frames();
+                                let vsock_requests = m.take_vsock_requests();
                                 let meta = NodeMeta::from_machine(m);
                                 Ok(SliceReply {
                                     outcome,
                                     meta,
                                     events: obs.events,
                                     tx_frames,
+                                    vsock_requests,
                                 })
                             })
                     }
@@ -1285,6 +1293,15 @@ fn worker_loop(
                     None => Err(anyhow!("worker has no live Machine for DeliverRx")),
                 };
                 WorkerResp::DeliverRx(res)
+            }
+            WorkerReq::DeliverVsock { conn_id, resp } => {
+                let res = match machine.as_mut() {
+                    Some(m) => m
+                        .deliver_vsock_response(conn_id, resp)
+                        .map(|()| NodeMeta::from_machine(m)),
+                    None => Err(anyhow!("worker has no live Machine for DeliverVsock")),
+                };
+                WorkerResp::DeliverVsock(res)
             }
             WorkerReq::AdvanceIdleTo { target_local } => {
                 let res = match machine.as_mut() {
@@ -1805,6 +1822,10 @@ mod proc_worker {
         DeliverRx {
             frame: Vec<u8>,
         },
+        DeliverVsock {
+            conn_id: u64,
+            resp: Vec<u8>,
+        },
         AdvanceIdleTo {
             target_local: u64,
         },
@@ -1897,6 +1918,7 @@ mod proc_worker {
         RestoredInPlace(std::result::Result<(NodeMeta, usize), String>),
         Slice(Box<std::result::Result<SliceReply, String>>),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
+        DeliverVsock(std::result::Result<NodeMeta, String>),
         Keyframe(Box<std::result::Result<Option<(Keyframe, bool)>, String>>),
         NeededHashes(std::result::Result<Vec<[u8; 32]>, String>),
         PreparedKeyframe(Box<std::result::Result<Option<PreparedKeyframe>, String>>),
@@ -2017,6 +2039,9 @@ mod proc_worker {
                                     }
                                     WireResp::DeliverRx(r) => {
                                         WorkerResp::DeliverRx(r.map_err(|e| anyhow!(e)))
+                                    }
+                                    WireResp::DeliverVsock(r) => {
+                                        WorkerResp::DeliverVsock(r.map_err(|e| anyhow!(e)))
                                     }
                                     WireResp::Keyframe(r) => {
                                         WorkerResp::Keyframe(Box::new((*r).map_err(|e| anyhow!(e))))
@@ -2152,6 +2177,9 @@ mod proc_worker {
                     allow_idle_skip,
                 },
                 WorkerReq::DeliverRx { frame } => WireReq::DeliverRx { frame },
+                WorkerReq::DeliverVsock { conn_id, resp } => {
+                    WireReq::DeliverVsock { conn_id, resp }
+                }
                 WorkerReq::AdvanceIdleTo { target_local } => {
                     WireReq::AdvanceIdleTo { target_local }
                 }
@@ -2572,12 +2600,14 @@ mod proc_worker {
                                 .and_then(|outcome| {
                                     let outcome = SliceOutcome::from_outcome(outcome)?;
                                     let tx_frames = m.take_tx_frames();
+                                    let vsock_requests = m.take_vsock_requests();
                                     let meta = NodeMeta::from_machine(m);
                                     Ok(SliceReply {
                                         outcome,
                                         meta,
                                         events: obs.events,
                                         tx_frames,
+                                        vsock_requests,
                                     })
                                 })
                         }
@@ -2593,6 +2623,15 @@ mod proc_worker {
                         None => Err(anyhow!("worker has no live Machine for DeliverRx")),
                     };
                     WireResp::DeliverRx(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::DeliverVsock { conn_id, resp } => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m
+                            .deliver_vsock_response(conn_id, resp)
+                            .map(|()| NodeMeta::from_machine(m)),
+                        None => Err(anyhow!("worker has no live Machine for DeliverVsock")),
+                    };
+                    WireResp::DeliverVsock(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::AdvanceIdleTo { target_local } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -3516,6 +3555,35 @@ impl LiveNode {
                         Ok(ok)
                     }
                     _ => bail!("unexpected response to DeliverRx from node {}", self.cfg.name),
+                }
+            }
+        }
+    }
+
+    fn deliver_vsock_response(&mut self, conn_id: u64, resp: Vec<u8>) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(opt) => {
+                let Some(m) = opt.as_mut() else {
+                    return Ok(());
+                };
+                m.deliver_vsock_response(conn_id, resp)?;
+                self.meta = Some(NodeMeta::from_machine(m));
+                Ok(())
+            }
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(());
+                }
+                w.send(WorkerReq::DeliverVsock { conn_id, resp })?;
+                match w.recv()? {
+                    WorkerResp::DeliverVsock(res) => {
+                        self.meta = Some(res?);
+                        Ok(())
+                    }
+                    _ => bail!(
+                        "unexpected response to DeliverVsock from node {}",
+                        self.cfg.name
+                    ),
                 }
             }
         }
@@ -8510,6 +8578,7 @@ impl Cluster {
 
             // 5. Commit round outputs in strict deterministic order.
             let mut all_tx: Vec<(u64, usize, usize, Vec<u8>)> = Vec::new();
+            let mut all_vsock: Vec<(u64, usize, usize, u64, Vec<u8>)> = Vec::new();
             let mut made_progress = false;
 
             for (idx, reply) in replies {
@@ -8556,6 +8625,12 @@ impl Cluster {
                     let tx_cns = self.nodes[idx].local_to_cluster_ns(tx_local_ns);
                     all_tx.push((tx_cns, idx, seq, frame));
                 }
+                for (seq, (vs_local_ns, conn_id, req)) in
+                    reply.vsock_requests.into_iter().enumerate()
+                {
+                    let vs_cns = self.nodes[idx].local_to_cluster_ns(vs_local_ns);
+                    all_vsock.push((vs_cns, idx, seq, conn_id, req));
+                }
 
                 // Drain queued RX frames for EVERY node that ran, including
                 // nodes that freed ring slots and went idle in the same slice.
@@ -8575,6 +8650,16 @@ impl Cluster {
                 let signals = self.switch.on_tx(tx_cns, src, frame, &mut net_events);
                 for sig in &signals {
                     obs.control_signal(sig);
+                }
+            }
+            all_vsock.sort_by_key(|&(vs_cns, src, seq, conn_id, _)| (vs_cns, src, seq, conn_id));
+            for (vs_cns, src, _seq, conn_id, req) in all_vsock {
+                let (signals, resps) = self.switch.on_vsock_http(vs_cns, src, conn_id, &req);
+                for sig in &signals {
+                    obs.control_signal(sig);
+                }
+                for (dst, cid, resp) in resps {
+                    self.nodes[dst].deliver_vsock_response(cid, resp)?;
                 }
             }
             self.flush_net_events(&mut net_events, obs);
@@ -8634,6 +8719,7 @@ impl Cluster {
                         &mut buf,
                     )?)?;
                     let tx_frames = m.take_tx_frames();
+                    let vsock_requests = m.take_vsock_requests();
                     let meta = NodeMeta::from_machine(m);
                     results.insert(
                         idx,
@@ -8642,6 +8728,7 @@ impl Cluster {
                             meta,
                             events: buf.events,
                             tx_frames,
+                            vsock_requests,
                         },
                     );
                 }
@@ -8708,12 +8795,14 @@ impl Cluster {
                             &mut buf,
                         )?)?;
                         let tx_frames = m.take_tx_frames();
+                        let vsock_requests = m.take_vsock_requests();
                         let meta = NodeMeta::from_machine(m);
                         SliceReply {
                             outcome,
                             meta,
                             events: buf.events,
                             tx_frames,
+                            vsock_requests,
                         }
                     }
                     NodeBackend::Worker(w) => {
@@ -8965,6 +9054,11 @@ impl Cluster {
                 }
             }
             FaultAction::Buggify => self.push_buggify()?,
+            FaultAction::VsockResponse(idx, conn_id, resp) => {
+                if self.nodes[idx].is_alive() {
+                    self.nodes[idx].deliver_vsock_response(conn_id, resp)?;
+                }
+            }
         }
         Ok(())
     }

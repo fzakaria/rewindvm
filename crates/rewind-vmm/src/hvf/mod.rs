@@ -75,12 +75,12 @@ impl HvfVm {
     /// Creates the HVF VM with the widest supported IPA space (up to 40 bits),
     /// without EL2 or GICv3.
     pub fn create() -> Result<Self> {
-        Self::create_with_options(false)
+        Self::create_with_options(false, false)
     }
 
     /// Creates the HVF VM, optionally enabling EL2 nested virtualization and
     /// Apple's platform GICv3 device (`hv_gic_create`).
-    pub fn create_with_options(nested_kvm: bool) -> Result<Self> {
+    pub fn create_with_options(nested_kvm: bool, enable_gic: bool) -> Result<Self> {
         if VM_LIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -128,7 +128,7 @@ impl HvfVm {
             unsafe { sys::os_release(cfg) };
             check_hv(ret, "hv_vm_create")?;
 
-            let gic_layout = if nested_kvm {
+            let gic_layout = if nested_kvm || enable_gic {
                 let mut dist_size = layout::GIC_DIST_SIZE as usize;
                 let mut redist_region_size = 0x2_0000usize;
                 // SAFETY: valid out pointers.
@@ -202,6 +202,10 @@ impl HvfVm {
 
     pub fn el2_enabled(&self) -> bool {
         self.el2_enabled
+    }
+
+    pub fn gic_enabled(&self) -> bool {
+        self.gic_layout.is_some()
     }
 
     pub fn gic_layout(&self) -> Option<(u64, u64, u64, u64)> {

@@ -88,6 +88,8 @@ pub struct Machine {
     pub(crate) origin: Origin,
     pub(crate) checkpoints: checkpoint::Checkpoints,
     pub(crate) interrupt: Arc<interrupt::Shared>,
+    pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
+    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
 }
 
 impl Drop for Machine {
@@ -120,7 +122,7 @@ impl Machine {
             bail!("branch-count preemption is not supported on macOS Hypervisor.framework");
         }
 
-        let vm = HvfVm::create_with_options(config.nested_kvm)?;
+        let vm = HvfVm::create_with_options(config.nested_kvm, config.coverage)?;
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
         let ram = Mapping::anonymous(ram_len)?;
         let _advice = ram.prefer_huge_pages();
@@ -173,6 +175,13 @@ impl Machine {
         let dirty = DirtyTracker::new(ram.len(), dirty_log == DirtyLog::On);
 
         let top = crate::top_of_ram(RAM_BASE, ram.len() as u64, config.fb, config.coverage)?;
+        let virtio_fs = top
+            .coverage
+            .filter(|_| vm.gic_enabled())
+            .map(|(info, _)| crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
+        let virtio_vsock = vm
+            .gic_enabled()
+            .then(crate::virtio_vsock::VirtioVsock::default);
 
         Ok(Machine {
             vcpu,
@@ -233,6 +242,8 @@ impl Machine {
             origin: Origin::Boot,
             checkpoints: checkpoint::Checkpoints::default(),
             interrupt,
+            virtio_fs,
+            virtio_vsock,
         })
     }
 
@@ -247,6 +258,11 @@ impl Machine {
             addrs.dtb_gpa,
             config.nested_kvm,
         )?;
+        if m.vm.gic_enabled() && !config.nested_kvm {
+            m.vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, 0x8000_0000)?;
+            let _ = m.vcpu.set_icc_reg(sys::HV_GIC_ICC_REG_SRE_EL2, 0x9);
+            let _ = m.vcpu.set_icc_reg(sys::HV_GIC_ICC_REG_SRE_EL1, 0x1);
+        }
         if m.dirty.is_enabled() {
             m.dirty.arm_all(&m.vm)?;
         }
@@ -409,6 +425,26 @@ impl Machine {
 
     pub fn take_tx_frames(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.dev.tx_queue.drain(..).collect()
+    }
+
+    pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
+        self.virtio_vsock
+            .as_mut()
+            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_http_requests)
+    }
+
+    pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
+        let Some(vsock) = self.virtio_vsock.as_mut() else {
+            return Ok(());
+        };
+        let outcome = vsock.push_http_response(conn_id, resp_bytes, RAM_BASE, &mut self.dev.ram)?;
+        if self.dev.dirty_log_enabled {
+            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+        }
+        if outcome.irq_level {
+            self.vm.set_gic_spi(VIRTIO_VSOCK_SPI_INTID, true)?;
+        }
+        Ok(())
     }
 
     pub fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
@@ -615,7 +651,7 @@ impl Machine {
             // When GICv3 is disabled, HVF clears the raw pending interrupt level
             // on every `hv_vcpu_run` return, so re-assert it before entry.
             // When GICv3/EL2 is enabled, interrupts are delivered via `hv_gic_set_spi`.
-            if !self.vm.el2_enabled() {
+            if !self.vm.gic_enabled() {
                 self.vcpu.set_pending_irq(self.irq_pending)?;
             }
             self.arm_single_step_if_needed()?;
@@ -778,7 +814,7 @@ impl Machine {
                     self.advance_pc()?;
                     if is_write && port == HVC_IRQ_ACK {
                         self.irq_pending = false;
-                        if self.vm.el2_enabled() {
+                        if self.vm.gic_enabled() {
                             self.vm.set_gic_spi(REWIND_GIC_SPI_INTID, false)?;
                         }
                         return Ok(ExitAction::Continue);
@@ -825,6 +861,94 @@ impl Machine {
                         self.vcpu.set_reg(srt, 0)?;
                     }
                     return Ok(ExitAction::Counted(port));
+                }
+                if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE).contains(&ipa)
+                    && self.virtio_fs.is_some()
+                {
+                    if !isv {
+                        bail!(
+                            "VirtIO-FS MMIO access at {ipa:#x} without valid syndrome (ESR={:#x})",
+                            ex.syndrome
+                        );
+                    }
+                    let offset = (ipa - VIRTIO_FS_MMIO_BASE) as u16;
+                    let size = 1usize << ((ex.syndrome >> 22) & 3);
+                    self.advance_pc()?;
+                    if is_write {
+                        let val = if srt < 31 { self.vcpu.get_reg(srt)? } else { 0 };
+                        let Some(vfs) = self.virtio_fs.as_mut() else {
+                            unreachable!()
+                        };
+                        let outcome = vfs.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        if let Some(level) = outcome.irq_level {
+                            self.vm.set_gic_spi(VIRTIO_FS_SPI_INTID, level)?;
+                        }
+                        if !outcome.dax_remaps.is_empty()
+                            && let Some(cov) = self.dev.cov_region
+                        {
+                            let cov_off = (cov.addr - RAM_BASE) as usize;
+                            let flags = sys::HV_MEMORY_READ
+                                | sys::HV_MEMORY_WRITE
+                                | sys::HV_MEMORY_EXEC;
+                            for remap in outcome.dax_remaps {
+                                let ipa_dst = cov.addr + remap.moffset;
+                                let len = remap.len as usize;
+                                // SAFETY: `dev.ram` outlives `vm`, and `foffset + len <= cov.size`.
+                                unsafe {
+                                    self.vm.unmap(ipa_dst, len)?;
+                                    let host_src = self.dev.ram.host_addr()
+                                        + (cov_off as u64)
+                                        + remap.foffset;
+                                    self.vm.map(host_src, ipa_dst, len, flags)?;
+                                }
+                            }
+                            if self.dirty.is_enabled() {
+                                self.dirty.arm_all(&self.vm)?;
+                            }
+                        }
+                    } else if srt < 31
+                        && let Some(vfs) = self.virtio_fs.as_ref()
+                    {
+                        let val = vfs.read(offset, size);
+                        self.vcpu.set_reg(srt, val)?;
+                    }
+                    return Ok(ExitAction::Continue);
+                }
+                if (VIRTIO_VSOCK_MMIO_BASE..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                    .contains(&ipa)
+                    && self.virtio_vsock.is_some()
+                {
+                    if !isv {
+                        bail!(
+                            "VirtIO-VSOCK MMIO access at {ipa:#x} without valid syndrome (ESR={:#x})",
+                            ex.syndrome
+                        );
+                    }
+                    let offset = (ipa - VIRTIO_VSOCK_MMIO_BASE) as u16;
+                    let size = 1usize << ((ex.syndrome >> 22) & 3);
+                    self.advance_pc()?;
+                    if is_write {
+                        let val = if srt < 31 { self.vcpu.get_reg(srt)? } else { 0 };
+                        let now_ns = self.dev.clock.now;
+                        let Some(vsock) = self.virtio_vsock.as_mut() else {
+                            unreachable!()
+                        };
+                        let outcome =
+                            vsock.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        self.vm.set_gic_spi(VIRTIO_VSOCK_SPI_INTID, outcome.irq_level)?;
+                    } else if srt < 31
+                        && let Some(vsock) = self.virtio_vsock.as_ref()
+                    {
+                        let val = vsock.read(offset, size);
+                        self.vcpu.set_reg(srt, val)?;
+                    }
+                    return Ok(ExitAction::Continue);
                 }
                 // Unmapped MMIO or write to read-only pmem/extras: emulate RAZ/WI and advance PC.
                 if !is_write && isv && srt < 31 {
@@ -1127,7 +1251,7 @@ impl Machine {
         let pending = u32::from_le_bytes(pending) | reasons;
         self.dev.ram_write(at, &pending.to_le_bytes())?;
         self.irq_pending = true;
-        if self.vm.el2_enabled() {
+        if self.vm.gic_enabled() {
             self.vm.set_gic_spi(REWIND_GIC_SPI_INTID, true)?;
         }
         self.dev.idle = false;

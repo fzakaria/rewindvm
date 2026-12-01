@@ -63,9 +63,6 @@ let
     ../guest/linux/rewind-net.patch
     # Paravirtual framebuffer (/dev/fb0) for deterministic desktop screencasts
     ../guest/linux/rewind-fb.patch
-    # /dev/rewind-cov: the coverage region probes, BUGGIFY sites and
-    # sanitizer counters write with plain stores, no exits
-    ../guest/linux/rewind-cov.patch
   ];
 
   # Only the guest/linux/ subtree is needed to patch the ARM64 kernel, keeping

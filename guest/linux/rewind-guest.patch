@@ -907,7 +907,7 @@ diff -ruN a/arch/x86/kernel/cpu/rewind.c b/arch/x86/kernel/cpu/rewind.c
 +
 +	sysvec_install(HYPERVISOR_CALLBACK_VECTOR, sysvec_rewind_callback);
 +
-+	x86_init.irqs.pre_vector_init		= x86_init_noop;
++	/* Keep pre_vector_init (init_ISA_irqs) so virtio_mmio GSI 5 works. */
 +	x86_init.timers.timer_init		= rewind_timer_init;
 +	x86_init.mpparse.find_mptable		= x86_init_noop;
 +	x86_init.mpparse.early_parse_smp_cfg	= x86_init_noop;
@@ -919,7 +919,7 @@ diff -ruN a/arch/x86/kernel/cpu/rewind.c b/arch/x86/kernel/cpu/rewind.c
 +	x86_platform.legacy.warm_reset		= 0;
 +	x86_platform.legacy.i8042		= X86_LEGACY_I8042_PLATFORM_ABSENT;
 +
-+	legacy_pic				= &null_legacy_pic;
++	/* Keep legacy_pic enabled so virtio_mmio GSI 5 has an IRQ domain. */
 +
 +	pm_power_off				= rewind_power_off;
 +	machine_ops.power_off			= rewind_power_off;
@@ -1942,3 +1942,24 @@ diff -ruN a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.
  	gc_work->exiting = false;
  }
  
+diff -ruN a/drivers/nvdimm/pmem.c b/drivers/nvdimm/pmem.c
+--- a/drivers/nvdimm/pmem.c	2026-09-25 07:37:14.000000000 -0700
++++ b/drivers/nvdimm/pmem.c	2026-11-10 00:00:00.000000000 -0700
+@@ -506,7 +506,7 @@
+ 	}
+ 	if (fua)
+ 		lim.features |= BLK_FEAT_FUA;
+-	if (is_nd_pfn(dev) || pmem_should_map_pages(dev))
++	if (is_nd_pfn(dev) || (!IS_ENABLED(CONFIG_REWIND_GUEST) && pmem_should_map_pages(dev)))
+ 		lim.features |= BLK_FEAT_DAX;
+ 
+ 	if (!devm_request_mem_region(dev, res->start, resource_size(res),
+@@ -531,7 +531,7 @@
+ 			range_len(&pmem->pgmap.range);
+ 		bb_range = pmem->pgmap.range;
+ 		bb_range.start += pmem->data_offset;
+-	} else if (pmem_should_map_pages(dev)) {
++	} else if (!IS_ENABLED(CONFIG_REWIND_GUEST) && pmem_should_map_pages(dev)) {
+ 		pmem->pgmap.range.start = res->start;
+ 		pmem->pgmap.range.end = res->end;
+ 		pmem->pgmap.nr_range = 1;

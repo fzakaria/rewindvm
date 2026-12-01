@@ -11,7 +11,6 @@ use kvm_ioctls::VcpuExit;
 use serde::{Deserialize, Serialize};
 
 use crate::arm64::layout::{PAGE_SIZE, RAM_BASE};
-use crate::kvm_arm64::machine::ARM_CPU_IRQ;
 use crate::kvm_arm64::state::{is_host_timer_reg, is_id_sysreg, reg_name};
 use crate::pv::Clock;
 use crate::{Config, DirtyLog, Machine};
@@ -82,6 +81,10 @@ pub(crate) struct DeviceState {
     pub(crate) epoch: u64,
     pub(crate) step: u64,
     pub(crate) branches: u64,
+    #[serde(default)]
+    pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
+    #[serde(default)]
+    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
 }
 
 #[cfg(not(test))]
@@ -412,6 +415,11 @@ impl Machine {
             epoch: self.dev.epoch,
             step: self.dev.step,
             branches: self.branches(),
+            virtio_fs: self.virtio_fs.clone(),
+            virtio_vsock: self
+                .virtio_vsock
+                .as_ref()
+                .map(crate::virtio_vsock::VirtioVsock::snapshot),
         };
         Ok((self.cpu_state()?, Vec::new(), devices))
     }
@@ -529,7 +537,7 @@ impl Machine {
         }
         self.irq_pending = cpu.irq_pending;
         self.vm
-            .set_irq_line(ARM_CPU_IRQ, self.irq_pending)
+            .set_irq_line(self.rewind_irq_line(), self.irq_pending)
             .context("restoring ARM64 virtual IRQ line")?;
         self.pending_exit = false;
 
@@ -576,6 +584,14 @@ impl Machine {
         self.passing_breakpoint = false;
         self.watching_step = None;
         self.work_base = d.branches;
+        if let Some(vfs) = d.virtio_fs.clone() {
+            self.virtio_fs = Some(vfs);
+        }
+        if let Some(snap) = d.virtio_vsock.as_ref() {
+            let mut vsock = self.virtio_vsock.take().unwrap_or_default();
+            vsock.restore(snap);
+            self.virtio_vsock = Some(vsock);
+        }
         Ok(())
     }
 }

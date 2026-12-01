@@ -24,6 +24,10 @@
 #define GIC_REDIST_SIZE 0x00020000ULL
 #define PL011_BASE      0x09000000ULL
 #define PL011_SIZE      0x00001000ULL
+#define VIRTIO_FS_BASE  0x09010000ULL
+#define VIRTIO_FS_SIZE  0x00001000ULL
+#define VIRTIO_FS_SPI   2U
+#define L2_COV_SIZE     (4ULL << 20)
 
 #define FDT_MAGIC       0xd00dfeedU
 #define FDT_BEGIN_NODE  1U
@@ -128,7 +132,7 @@ static void fdt_prop_u64s(struct fdt_buf *f, const char *name, const uint64_t *v
 }
 
 static uint8_t *build_l2_fdt(uint64_t ram_size, uint64_t initrd_start, uint64_t initrd_end,
-                             const char *cmdline, size_t *out_len) {
+                             const char *cmdline, bool has_cov, size_t *out_len) {
     struct fdt_buf f = {0};
     fdt_begin(&f, "");
     fdt_prop_str(&f, "compatible", "linux,dummy-virt");
@@ -206,6 +210,18 @@ static uint8_t *build_l2_fdt(uint64_t ram_size, uint64_t initrd_start, uint64_t 
     fdt_prop_u32s(&f, "interrupts", uart_irq, 3);
     fdt_end(&f);
 
+    if (has_cov) {
+        fdt_begin(&f, "virtio_mmio@9010000");
+        fdt_prop_str(&f, "compatible", "virtio,mmio");
+        uint64_t vfs_reg[2] = { VIRTIO_FS_BASE, VIRTIO_FS_SIZE };
+        fdt_prop_u64s(&f, "reg", vfs_reg, 2);
+        fdt_prop_u32(&f, "interrupt-parent", 1);
+        uint32_t vfs_irq[3] = { 0, VIRTIO_FS_SPI, 4 };
+        fdt_prop_u32s(&f, "interrupts", vfs_irq, 3);
+        fdt_prop(&f, "dma-coherent", NULL, 0);
+        fdt_end(&f);
+    }
+
     fdt_end(&f);
     fdt_u32(&f, FDT_END);
 
@@ -249,6 +265,258 @@ static uint8_t *read_file_all(const char *path, size_t *out_len) {
     close(fd);
     *out_len = sz;
     return buf;
+}
+
+struct l2_vq {
+    uint32_t num;
+    bool ready;
+    uint64_t desc, avail, used;
+    uint16_t last_avail;
+};
+
+struct l2_virtio_fs {
+    bool enabled;
+    uint64_t cov_base;
+    uint64_t cov_size;
+    uint8_t *l1_cov;
+    uint8_t *l2_cov;
+    uint32_t dev_feat_sel;
+    uint32_t drv_feat_sel;
+    uint64_t drv_feat;
+    uint32_t qsel;
+    struct l2_vq q[2];
+    uint32_t isr;
+    uint32_t status;
+    uint32_t shm_sel;
+    bool irq_asserted;
+    uint64_t next_fh;
+};
+
+static inline uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline void wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+static inline void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline void wr64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+static uint8_t *l2_gpa_ptr(uint8_t *ram, uint64_t ram_size, uint64_t gpa, size_t len) {
+    if (gpa < RAM_BASE || gpa - RAM_BASE + len > ram_size) return NULL;
+    return ram + (gpa - RAM_BASE);
+}
+
+static void l2_fuse_attr(uint8_t *attr, uint64_t nodeid, uint64_t cov_size) {
+    memset(attr, 0, 88);
+    wr64(attr + 0, nodeid);
+    if (nodeid == 1) {
+        wr32(attr + 60, 0040755);
+        wr32(attr + 64, 2);
+        wr32(attr + 80, 4096);
+    } else {
+        wr64(attr + 8, cov_size);
+        wr64(attr + 16, cov_size / 512);
+        wr32(attr + 60, 0100666);
+        wr32(attr + 64, 1);
+        wr32(attr + 80, 4096);
+    }
+}
+
+static size_t l2_handle_fuse(struct l2_virtio_fs *vfs, const uint8_t *req, size_t req_len,
+                             uint8_t *out, size_t out_cap) {
+    if (req_len < 40 || out_cap < 16) return 0;
+    uint32_t op = rd32(req + 4);
+    uint64_t uniq = rd64(req + 8);
+    uint64_t node = rd64(req + 16);
+    const uint8_t *body = req + 40;
+    size_t blen = req_len - 40;
+
+    if (op == 2) return 0; // FUSE_FORGET
+    uint8_t *pl = out + 16;
+    size_t plen = 0;
+    int32_t err = 0;
+
+    if (op == 26 && blen >= 16) { // FUSE_INIT
+        uint32_t minor = rd32(body + 4);
+        if (minor > 41) minor = 41;
+        memset(pl, 0, 64);
+        wr32(pl + 0, 7);
+        wr32(pl + 4, minor);
+        wr32(pl + 20, 65536);
+        wr32(pl + 24, 1);
+        plen = 64;
+    } else if (op == 3) { // FUSE_GETATTR
+        if (node != 1 && node != 2) { err = -2; }
+        else {
+            memset(pl, 0, 16 + 88);
+            wr64(pl + 0, UINT64_MAX);
+            l2_fuse_attr(pl + 16, node, vfs->cov_size);
+            plen = 16 + 88;
+        }
+    } else if (op == 1) { // FUSE_LOOKUP
+        if (node != 1 || strcmp((const char *)body, "cov") != 0) { err = -2; }
+        else {
+            memset(pl, 0, 40 + 88);
+            wr64(pl + 0, 2);
+            wr64(pl + 8, 1);
+            wr64(pl + 16, UINT64_MAX);
+            wr64(pl + 24, UINT64_MAX);
+            l2_fuse_attr(pl + 40, 2, vfs->cov_size);
+            plen = 40 + 88;
+        }
+    } else if (op == 14) { // FUSE_OPEN
+        if (node != 2) { err = -2; }
+        else {
+            memset(pl, 0, 16);
+            wr64(pl + 0, ++vfs->next_fh);
+            plen = 16;
+        }
+    } else if (op == 17) { // FUSE_STATFS
+        memset(pl, 0, 80);
+        wr64(pl + 0, vfs->cov_size / 4096);
+        wr64(pl + 24, 2);
+        wr32(pl + 40, 4096);
+        wr32(pl + 44, 255);
+        wr32(pl + 48, 4096);
+        plen = 80;
+    } else if (op == 25 || op == 18 || op == 48 || op == 49) { // FLUSH, RELEASE, SETUPMAPPING, REMOVEMAPPING
+        if ((op == 25 || op == 18) && vfs->l1_cov && vfs->l2_cov) {
+            memcpy(vfs->l1_cov, vfs->l2_cov, vfs->cov_size);
+        }
+        err = 0;
+    } else {
+        err = -38; // ENOSYS
+    }
+
+    uint32_t total = (uint32_t)(16 + plen);
+    wr32(out + 0, total);
+    wr32(out + 4, (uint32_t)err);
+    wr64(out + 8, uniq);
+    return total;
+}
+
+static uint64_t l2_vfs_read(struct l2_virtio_fs *vfs, uint16_t off, uint32_t len) {
+    if (off >= 0x100 && off < 0x100 + 44) {
+        uint8_t cfg[44] = {0};
+        memcpy(cfg, "rewind", 6);
+        wr32(cfg + 36, 1);
+        uint64_t v = 0;
+        size_t start = off - 0x100;
+        size_t n = len;
+        if (start + n > sizeof(cfg)) n = sizeof(cfg) - start;
+        if (n > 8) n = 8;
+        memcpy(&v, cfg + start, n);
+        return v;
+    }
+    switch (off) {
+    case 0x000: return 0x74726976U;
+    case 0x004: return 2;
+    case 0x008: return 26;
+    case 0x00c: return 0x52574e44U;
+    case 0x010: return vfs->dev_feat_sel == 1 ? 1U : 0U;
+    case 0x034: return vfs->qsel < 2 ? 64U : 0U;
+    case 0x044: return vfs->qsel < 2 ? (uint64_t)vfs->q[vfs->qsel].ready : 0U;
+    case 0x060: return vfs->isr;
+    case 0x070: return vfs->status;
+    case 0x0b0: return vfs->shm_sel == 0 ? (uint32_t)vfs->cov_size : UINT32_MAX;
+    case 0x0b4: return vfs->shm_sel == 0 ? (uint32_t)(vfs->cov_size >> 32) : UINT32_MAX;
+    case 0x0b8: return vfs->shm_sel == 0 ? (uint32_t)vfs->cov_base : UINT32_MAX;
+    case 0x0bc: return vfs->shm_sel == 0 ? (uint32_t)(vfs->cov_base >> 32) : UINT32_MAX;
+    default: return 0;
+    }
+}
+
+static void l2_vfs_write(struct l2_virtio_fs *vfs, uint16_t off, uint32_t val,
+                         int vm, uint8_t *ram, uint64_t ram_size) {
+    switch (off) {
+    case 0x014: vfs->dev_feat_sel = val; break;
+    case 0x020:
+        if (vfs->drv_feat_sel == 0) vfs->drv_feat = (vfs->drv_feat & ~0xffffffffULL) | val;
+        else if (vfs->drv_feat_sel == 1) vfs->drv_feat = (vfs->drv_feat & 0xffffffffULL) | ((uint64_t)val << 32);
+        break;
+    case 0x024: vfs->drv_feat_sel = val; break;
+    case 0x030: vfs->qsel = val; break;
+    case 0x038: if (vfs->qsel < 2) vfs->q[vfs->qsel].num = val > 64 ? 64 : val; break;
+    case 0x044: if (vfs->qsel < 2) vfs->q[vfs->qsel].ready = (val != 0); break;
+    case 0x080: if (vfs->qsel < 2) vfs->q[vfs->qsel].desc = (vfs->q[vfs->qsel].desc & ~0xffffffffULL) | val; break;
+    case 0x084: if (vfs->qsel < 2) vfs->q[vfs->qsel].desc = (vfs->q[vfs->qsel].desc & 0xffffffffULL) | ((uint64_t)val << 32); break;
+    case 0x090: if (vfs->qsel < 2) vfs->q[vfs->qsel].avail = (vfs->q[vfs->qsel].avail & ~0xffffffffULL) | val; break;
+    case 0x094: if (vfs->qsel < 2) vfs->q[vfs->qsel].avail = (vfs->q[vfs->qsel].avail & 0xffffffffULL) | ((uint64_t)val << 32); break;
+    case 0x0a0: if (vfs->qsel < 2) vfs->q[vfs->qsel].used = (vfs->q[vfs->qsel].used & ~0xffffffffULL) | val; break;
+    case 0x0a4: if (vfs->qsel < 2) vfs->q[vfs->qsel].used = (vfs->q[vfs->qsel].used & 0xffffffffULL) | ((uint64_t)val << 32); break;
+    case 0x0ac: vfs->shm_sel = val; break;
+    case 0x064: vfs->isr &= ~val; break;
+    case 0x070:
+        if (val == 0) {
+            uint64_t cb = vfs->cov_base, cs = vfs->cov_size;
+            uint8_t *l1 = vfs->l1_cov, *l2 = vfs->l2_cov;
+            memset(vfs, 0, sizeof(*vfs));
+            vfs->enabled = true; vfs->cov_base = cb; vfs->cov_size = cs;
+            vfs->l1_cov = l1; vfs->l2_cov = l2;
+        } else {
+            vfs->status = val;
+        }
+        break;
+    case 0x050:
+        if (val < 2 && vfs->q[val].ready && vfs->q[val].num > 0) {
+            struct l2_vq *q = &vfs->q[val];
+            uint8_t *avail = l2_gpa_ptr(ram, ram_size, q->avail, 4 + q->num * 2);
+            uint8_t *used = l2_gpa_ptr(ram, ram_size, q->used, 4 + q->num * 8);
+            if (!avail || !used) break;
+            uint16_t aidx = rd16(avail + 2);
+            bool produced = false;
+            while (q->last_avail != aidx) {
+                uint16_t head = rd16(avail + 4 + (q->last_avail % q->num) * 2);
+                q->last_avail++;
+                uint8_t req[512], resp[512];
+                size_t rlen = 0;
+                uint64_t out_gpas[8];
+                uint32_t out_lens[8];
+                size_t n_out = 0;
+                uint16_t idx = head;
+                for (uint32_t steps = 0; steps < q->num; steps++) {
+                    uint8_t *d = l2_gpa_ptr(ram, ram_size, q->desc + (uint64_t)idx * 16, 16);
+                    if (!d) break;
+                    uint64_t addr = rd64(d + 0);
+                    uint32_t dlen = rd32(d + 8);
+                    uint16_t flags = rd16(d + 12);
+                    uint16_t next = rd16(d + 14);
+                    if (flags & 2) {
+                        if (n_out < 8) { out_gpas[n_out] = addr; out_lens[n_out] = dlen; n_out++; }
+                    } else if (rlen + dlen <= sizeof(req)) {
+                        uint8_t *src = l2_gpa_ptr(ram, ram_size, addr, dlen);
+                        if (src) { memcpy(req + rlen, src, dlen); rlen += dlen; }
+                    }
+                    if (!(flags & 1)) break;
+                    idx = next;
+                }
+                size_t wlen = l2_handle_fuse(vfs, req, rlen, resp, sizeof(resp));
+                size_t woff = 0;
+                for (size_t i = 0; i < n_out && woff < wlen; i++) {
+                    size_t rem = wlen - woff;
+                    size_t cpy = rem < out_lens[i] ? rem : out_lens[i];
+                    uint8_t *dst = l2_gpa_ptr(ram, ram_size, out_gpas[i], cpy);
+                    if (dst) memcpy(dst, resp + woff, cpy);
+                    woff += cpy;
+                }
+                uint16_t uidx = rd16(used + 2);
+                uint8_t *uel = used + 4 + (uidx % q->num) * 8;
+                wr32(uel + 0, head);
+                wr32(uel + 4, (uint32_t)wlen);
+                __atomic_store_n((uint16_t *)(used + 2), (uint16_t)(uidx + 1), __ATOMIC_RELEASE);
+                produced = true;
+            }
+            if (produced) vfs->isr |= 1U;
+        }
+        break;
+    }
+    bool want = (vfs->isr != 0);
+    if (want != vfs->irq_asserted) {
+        vfs->irq_asserted = want;
+        struct kvm_irq_level lvl = {
+            .irq = (1U << 24) | (32U + VIRTIO_FS_SPI),
+            .level = want ? 1 : 0,
+        };
+        ioctl(vm, KVM_IRQ_LINE, &lvl);
+    }
 }
 
 static void set_one_reg(int vcpu_fd, uint64_t id, uint64_t val) {
@@ -299,6 +567,33 @@ int main(int argc, char **argv) {
     if (ioctl(vm, KVM_SET_USER_MEMORY_REGION, &mem) < 0) {
         perror("KVM_SET_USER_MEMORY_REGION");
         return 1;
+    }
+
+    struct l2_virtio_fs vfs = {0};
+    int cov_fd = open("/dev/rewind-cov", O_RDWR);
+    if (cov_fd >= 0) {
+        void *cov_map = mmap(NULL, L2_COV_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, cov_fd, 0);
+        void *cov_ram = mmap(NULL, L2_COV_SIZE, PROT_READ | PROT_WRITE,
+                             MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+        if (cov_map != MAP_FAILED && cov_ram != MAP_FAILED) {
+            uint64_t cov_gpa = (RAM_BASE + ram_size + 0x1fffffULL) & ~0x1fffffULL;
+            struct kvm_userspace_memory_region cov_mem = {
+                .slot = 1,
+                .flags = 0,
+                .guest_phys_addr = cov_gpa,
+                .memory_size = L2_COV_SIZE,
+                .userspace_addr = (uint64_t)cov_ram,
+            };
+            if (ioctl(vm, KVM_SET_USER_MEMORY_REGION, &cov_mem) == 0) {
+                vfs.enabled = true;
+                vfs.cov_base = cov_gpa;
+                vfs.cov_size = L2_COV_SIZE;
+                vfs.l1_cov = (uint8_t *)cov_map;
+                vfs.l2_cov = (uint8_t *)cov_ram;
+                printf("[l2_vmm] mapped L1 /dev/rewind-cov -> L2 DAX @ 0x%llx\n",
+                       (unsigned long long)cov_gpa);
+            }
+        }
     }
 
     // Create vCPU before finalizing vGICv3.
@@ -379,7 +674,7 @@ int main(int argc, char **argv) {
 
     // Build and place DTB directly below initrd (64 KiB aligned).
     size_t fdt_len = 0;
-    uint8_t *fdt = build_l2_fdt(ram_size, initrd_start, initrd_end, cmdline, &fdt_len);
+    uint8_t *fdt = build_l2_fdt(ram_size, initrd_start, initrd_end, cmdline, vfs.enabled, &fdt_len);
     uint64_t dtb_off = (initrd_off - fdt_len) & ~0xffffULL;
     memcpy(ram + dtb_off, fdt, fdt_len);
     free(fdt);
@@ -471,6 +766,17 @@ int main(int argc, char **argv) {
                     memset(run->mmio.data, 0, sizeof(run->mmio.data));
                     run->mmio.data[0] = val;
                 }
+            } else if (vfs.enabled && addr >= VIRTIO_FS_BASE && addr < VIRTIO_FS_BASE + VIRTIO_FS_SIZE) {
+                uint16_t off = (uint16_t)(addr - VIRTIO_FS_BASE);
+                if (run->mmio.is_write) {
+                    uint32_t val = 0;
+                    memcpy(&val, run->mmio.data, run->mmio.len < 4 ? run->mmio.len : 4);
+                    l2_vfs_write(&vfs, off, val, vm, ram, ram_size);
+                } else {
+                    uint64_t val = l2_vfs_read(&vfs, off, run->mmio.len);
+                    memset(run->mmio.data, 0, sizeof(run->mmio.data));
+                    memcpy(run->mmio.data, &val, run->mmio.len < 8 ? run->mmio.len : 8);
+                }
             } else {
                 if (exits <= 25) {
                     fprintf(stderr, "[l2_vmm] mmio %s addr=0x%llx len=%u\n",
@@ -484,6 +790,7 @@ int main(int argc, char **argv) {
             break;
         }
         case KVM_EXIT_SYSTEM_EVENT:
+            if (vfs.l1_cov && vfs.l2_cov) memcpy(vfs.l1_cov, vfs.l2_cov, vfs.cov_size);
             if (line_len) {
                 fwrite(line_buf, 1, line_len, stdout);
                 line_len = 0;

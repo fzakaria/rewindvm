@@ -42,6 +42,25 @@ pub const RAM_START: u64 = 0x10_0000;
 /// APIC live.
 pub const RAM_MAX: u64 = 0xc000_0000;
 
+/// Guest physical address of the VirtIO-MMIO `virtio-fs` device in the 32-bit
+/// MMIO hole.
+pub const VIRTIO_FS_MMIO_BASE: u64 = 0xd000_0000;
+
+/// Length of the VirtIO-MMIO `virtio-fs` register page.
+pub const VIRTIO_FS_MMIO_SIZE: u64 = 4096;
+
+/// Legacy PIC / GSI IRQ line used by VirtIO-MMIO `virtio-fs` on x86_64.
+pub const VIRTIO_FS_IRQ: u32 = 5;
+
+/// Guest physical address of the VirtIO-MMIO `virtio-vsock` device.
+pub const VIRTIO_VSOCK_MMIO_BASE: u64 = 0xd000_1000;
+
+/// Length of the VirtIO-MMIO `virtio-vsock` register page.
+pub const VIRTIO_VSOCK_MMIO_SIZE: u64 = 4096;
+
+/// Legacy PIC / GSI IRQ line used by VirtIO-MMIO `virtio-vsock` on x86_64.
+pub const VIRTIO_VSOCK_IRQ: u32 = 6;
+
 /// Where RAM resumes above the 32-bit MMIO hole, for a guest with more
 /// memory than fits below it.
 pub const HIGH_RAM_START: u64 = 0x1_0000_0000;
