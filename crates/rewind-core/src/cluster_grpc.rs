@@ -986,6 +986,9 @@ struct ExploreParams {
     all: bool,
     #[serde(default)]
     record_failure: bool,
+    #[serde(default)]
+    minimize: bool,
+    minimize_out: Option<PathBuf>,
     wall_timeout_ms: Option<u64>,
     #[serde(default)]
     sites_from: Vec<PathBuf>,
@@ -2110,6 +2113,8 @@ fn handle_worker_op(
                 disk_faults: params.disk_faults.filter(DiskFaultConfig::is_active),
                 run_all: params.all,
                 record_failure: params.record_failure,
+                minimize: params.minimize,
+                minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),
                 wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
                 sites_from: params
                     .sites_from

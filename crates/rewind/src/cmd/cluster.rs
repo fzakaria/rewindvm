@@ -267,6 +267,13 @@ pub(crate) struct ClusterExploreArgs {
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
+    /// Delta-debug the first failing lineage on the warm worker pool and report
+    /// the earliest probe, network, and console divergence against its passing sibling.
+    #[arg(long)]
+    pub(crate) minimize: bool,
+    /// Write the minimized reproducer JSON artifact to this path (implies `--minimize`).
+    #[arg(long = "minimize-out", value_name = "PATH")]
+    pub(crate) minimize_out: Option<PathBuf>,
     /// Per-branch host wall-clock timeout in seconds.
     #[arg(long)]
     pub(crate) timeout: Option<u64>,
@@ -1075,6 +1082,8 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         disk_faults,
         run_all: args.all,
         record_failure: args.record_failure,
+        minimize: args.minimize,
+        minimize_out: args.minimize_out.clone(),
         wall_timeout: args.timeout.map(Duration::from_secs),
         sites_from: args.sites_from.clone(),
     };
@@ -1164,6 +1173,12 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 .collect();
             println!("  max probes: {}", pairs.join(", "));
         }
+        if report.cross_node_pairs > 0 || report.switch_features > 0 {
+            println!(
+                "  cluster signals: {} cross-node probe pairs, {} switch topology features",
+                report.cross_node_pairs, report.switch_features
+            );
+        }
         if !report.unreached_probes.is_empty() {
             println!("  never reached: {}", report.unreached_probes.join(", "));
         }
@@ -1201,6 +1216,79 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                     })
                     .collect();
                 println!("  lineage: {}", path.join(" -> "));
+            }
+        }
+        if let Some(ref min) = report.minimized_failure {
+            let status_note = match (min.incomplete, min.error_trials > 0) {
+                (true, true) => format!(", incomplete, {} error trial(s)", min.error_trials),
+                (true, false) => ", incomplete (trial cap reached)".to_string(),
+                (false, true) => format!(", {} error trial(s)", min.error_trials),
+                (false, false) => String::new(),
+            };
+            println!(
+                "  minimized: steps {} -> {}, mutations {} -> {} ({} trials, {}ms{status_note})",
+                min.original_steps,
+                min.minimized_steps,
+                min.original_mutations,
+                min.minimized_mutations,
+                min.trials,
+                min.elapsed_ms
+            );
+            if let Some(ref err) = min.error {
+                println!("  minimization error (partial reduction preserved): {err}");
+            }
+            if let Some(ref path) = min.reproducer_path {
+                println!("  reproducer: {path}");
+            }
+            if let Some(ref diff) = min.divergence {
+                let earliest = match (&diff.earliest_kind, diff.earliest_ns) {
+                    (Some(k), Some(ns)) => format!("{k} @ {:.1}ms", ns as f64 / 1e6),
+                    (Some(k), None) => k.clone(),
+                    _ => "none".into(),
+                };
+                let mut notes = Vec::new();
+                if !diff.boundary_reached {
+                    notes.push("fork boundary not reached".to_string());
+                }
+                if diff.trace_truncated {
+                    notes.push(format!("truncated: {}", diff.truncated_streams.join(",")));
+                }
+                let suffix = if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", notes.join("; "))
+                };
+                println!(
+                    "  divergence from {:.1}ms (earliest: {earliest}){suffix}:",
+                    diff.fork_at_ns as f64 / 1e6
+                );
+                if let Some(ref p) = diff.first_probe {
+                    println!(
+                        "    probe @ {:.1}ms ({}): pass={} | fail={}",
+                        p.at_ns as f64 / 1e6,
+                        p.node,
+                        p.passing.as_deref().unwrap_or("<none>"),
+                        p.failing.as_deref().unwrap_or("<none>")
+                    );
+                }
+                if let Some(ref n) = diff.first_net_event {
+                    println!(
+                        "    network @ {:.1}ms: pass={} | fail={}",
+                        n.at_ns as f64 / 1e6,
+                        n.passing.as_deref().unwrap_or("<none>"),
+                        n.failing.as_deref().unwrap_or("<none>")
+                    );
+                }
+                if let Some(ref l) = diff.first_log {
+                    println!(
+                        "    log @ {:.1}ms ({} #{}): pass={} | fail={}",
+                        l.at_ns as f64 / 1e6,
+                        l.node,
+                        l.line_index,
+                        l.passing.as_deref().unwrap_or("<none>"),
+                        l.failing.as_deref().unwrap_or("<none>")
+                    );
+                }
             }
         }
         if let Some(ref err) = report.first_error {

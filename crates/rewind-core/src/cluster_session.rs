@@ -1205,7 +1205,8 @@ impl ClusterSession {
     /// Applies a fresh [`BranchConfig`] to the live cluster in place without
     /// rewinding, matching `WarmCluster::run`'s multi-step lineage replay.
     pub(crate) fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
-        self.cluster.branch_in_place(branch)
+        self.cluster
+            .branch_in_place_observed(branch, &mut self.recorder)
     }
 
     /// Starts a new independent interactive cluster session directly from a
