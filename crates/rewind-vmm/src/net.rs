@@ -1156,6 +1156,14 @@ impl NetSwitch {
         }
     }
 
+    /// Removes pending vsock barrier waiters for connections closed via
+    /// `VSOCK_OP_RST` or device reset on `src`.
+    pub fn on_vsock_closed(&mut self, src: usize, closed_conns: &[u64]) {
+        if src < self.config.node_count && !closed_conns.is_empty() {
+            self.control.prune_vsock_conns(src, closed_conns);
+        }
+    }
+
     /// Dispatches one HTTP request received over `virtio-vsock` from `src`.
     pub fn on_vsock_http(
         &mut self,

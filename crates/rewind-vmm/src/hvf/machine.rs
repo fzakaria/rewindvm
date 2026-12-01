@@ -126,10 +126,7 @@ impl Machine {
             bail!("branch-count preemption is not supported on macOS Hypervisor.framework");
         }
 
-        let vm = HvfVm::create_with_options(
-            config.nested_kvm,
-            config.coverage || config.net.is_some() || config.fb.is_some(),
-        )?;
+        let vm = HvfVm::create_with_options(config.nested_kvm, config.virtio_devices)?;
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
         let ram = Mapping::anonymous(ram_len)?;
         let _advice = ram.prefer_huge_pages();
@@ -181,26 +178,31 @@ impl Machine {
         let interrupt = interrupt::Shared::new(vcpu.id());
         let dirty = DirtyTracker::new(ram.len(), dirty_log == DirtyLog::On);
 
-        let top = crate::top_of_ram(RAM_BASE, ram.len() as u64, config.fb, config.coverage)?;
-        let virtio_fs = top
-            .coverage
-            .filter(|_| vm.gic_enabled())
+        let top = crate::top_of_ram(
+            RAM_BASE,
+            ram.len() as u64,
+            config.fb,
+            config.coverage,
+            config.virtio_devices,
+        )?;
+        let virtio_fs = (config.virtio_devices && vm.gic_enabled())
+            .then_some(())
+            .and(top.coverage)
             .map(|(info, _)| crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
-        let virtio_vsock = vm
-            .gic_enabled()
+        let virtio_vsock = (config.virtio_devices && vm.gic_enabled())
             .then(crate::virtio_vsock::VirtioVsock::default);
-        let virtio_net = config
-            .net
+        let virtio_net = (config.virtio_devices && vm.gic_enabled())
+            .then_some(())
+            .and(config.net)
             .map(|n| crate::virtio_net::VirtioNet::new(n.mac));
-        let virtio_gpu = config
-            .fb
-            .map(|fb| crate::virtio_gpu::VirtioGpu::new(fb.width, fb.height));
-        let virtio_input_ptr = config
-            .fb
-            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
-        let virtio_input_kbd = config
-            .fb
-            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
+        let virtio_gpu = (config.virtio_devices && vm.gic_enabled())
+            .then_some(())
+            .and(top.fb)
+            .map(|(info, _, _)| crate::virtio_gpu::VirtioGpu::new(info.width, info.height));
+        let virtio_input_ptr = (config.virtio_devices && vm.gic_enabled() && config.fb.is_some())
+            .then(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
+        let virtio_input_kbd = (config.virtio_devices && vm.gic_enabled() && config.fb.is_some())
+            .then(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
 
         Ok(Machine {
             vcpu,
@@ -280,9 +282,9 @@ impl Machine {
             addrs.kernel_entry,
             addrs.dtb_gpa,
             config.nested_kvm,
+            m.vm.gic_enabled(),
         )?;
         if m.vm.gic_enabled() && !config.nested_kvm {
-            m.vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, 0x8000_0000)?;
             let _ = m.vcpu.set_icc_reg(sys::HV_GIC_ICC_REG_SRE_EL2, 0x9);
             let _ = m.vcpu.set_icc_reg(sys::HV_GIC_ICC_REG_SRE_EL1, 0x1);
         }
@@ -312,7 +314,9 @@ impl Machine {
             fb: config.fb,
             coverage: config.coverage,
             net: config.net.is_some(),
+            virtio_devices: config.virtio_devices,
             gic,
+            nested_kvm: config.nested_kvm,
         }
     }
 
@@ -461,6 +465,12 @@ impl Machine {
             .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_http_requests)
     }
 
+    pub fn take_vsock_closed_conns(&mut self) -> Vec<u64> {
+        self.virtio_vsock
+            .as_mut()
+            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_closed_conns)
+    }
+
     pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
         let Some(vsock) = self.virtio_vsock.as_mut() else {
             return Ok(());
@@ -471,6 +481,9 @@ impl Machine {
         }
         if outcome.irq_level {
             self.vm.set_gic_spi(VIRTIO_VSOCK_SPI_INTID, true)?;
+        }
+        if outcome.woke {
+            self.dev.idle = false;
         }
         Ok(())
     }
@@ -586,23 +599,27 @@ impl Machine {
         }
         if self.virtio_input_ptr.is_some() || self.virtio_input_kbd.is_some() {
             if let Some(ptr) = self.virtio_input_ptr.as_mut() {
-                let ptr_evs: Vec<_> = events.iter().filter(|e| ptr.matches_event(e)).cloned().collect();
-                let outcome = ptr.push_events(&ptr_evs, RAM_BASE, &mut self.dev.ram)?;
-                if self.dev.dirty_log_enabled {
-                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                }
-                if outcome.irq_level {
-                    self.vm.set_gic_spi(VIRTIO_INPUT_PTR_SPI_INTID, true)?;
+                let ptr_evs = ptr.filter_batch(events);
+                if !ptr_evs.is_empty() {
+                    let outcome = ptr.push_events(&ptr_evs, RAM_BASE, &mut self.dev.ram)?;
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    if outcome.irq_level {
+                        self.vm.set_gic_spi(VIRTIO_INPUT_PTR_SPI_INTID, true)?;
+                    }
                 }
             }
             if let Some(kbd) = self.virtio_input_kbd.as_mut() {
-                let kbd_evs: Vec<_> = events.iter().filter(|e| kbd.matches_event(e)).cloned().collect();
-                let outcome = kbd.push_events(&kbd_evs, RAM_BASE, &mut self.dev.ram)?;
-                if self.dev.dirty_log_enabled {
-                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                }
-                if outcome.irq_level {
-                    self.vm.set_gic_spi(VIRTIO_INPUT_KBD_SPI_INTID, true)?;
+                let kbd_evs = kbd.filter_batch(events);
+                if !kbd_evs.is_empty() {
+                    let outcome = kbd.push_events(&kbd_evs, RAM_BASE, &mut self.dev.ram)?;
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    if outcome.irq_level {
+                        self.vm.set_gic_spi(VIRTIO_INPUT_KBD_SPI_INTID, true)?;
+                    }
                 }
             }
             self.dev.idle = false;
@@ -856,7 +873,11 @@ impl Machine {
             EC_DATA_ABORT_LOWER => {
                 let is_write = (ex.syndrome & (1 << 6)) != 0;
                 let ipa = ex.physical_address;
-                if is_write && self.dirty.handle_write_fault(&self.vm, ipa)? {
+                let backing_ipa = self
+                    .virtio_fs
+                    .as_ref()
+                    .map_or(ipa, |vfs| vfs.translate_dax_ipa(ipa));
+                if is_write && self.dirty.handle_write_fault(&self.vm, ipa, backing_ipa)? {
                     // Retry the store with write permissions enabled (do not advance PC).
                     return Ok(ExitAction::Continue);
                 }
@@ -942,38 +963,37 @@ impl Machine {
                     self.advance_pc()?;
                     if is_write {
                         let val = if srt < 31 { self.vcpu.get_reg(srt)? } else { 0 };
+                        let cov_region = self.dev.cov_region;
+                        let ram_host_addr = self.dev.ram.host_addr();
+                        let vm = &self.vm;
+                        let dirty = &mut self.dirty;
                         let Some(vfs) = self.virtio_fs.as_mut() else {
                             unreachable!()
                         };
-                        let outcome = vfs.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
+                        let outcome = vfs.write_with_dax(
+                            offset,
+                            val,
+                            RAM_BASE,
+                            &mut self.dev.ram,
+                            HOST_PAGE_SIZE as u64,
+                            |staged_mappings| {
+                                let Some(cov) = cov_region else {
+                                    bail!("virtio-fs DAX remap requested without coverage region");
+                                };
+                                apply_hvf_dax_mappings(
+                                    vm,
+                                    dirty,
+                                    cov,
+                                    ram_host_addr,
+                                    staged_mappings,
+                                )
+                            },
+                        )?;
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
                         if let Some(level) = outcome.irq_level {
                             self.vm.set_gic_spi(VIRTIO_FS_SPI_INTID, level)?;
-                        }
-                        if !outcome.dax_remaps.is_empty()
-                            && let Some(cov) = self.dev.cov_region
-                        {
-                            let cov_off = (cov.addr - RAM_BASE) as usize;
-                            let flags = sys::HV_MEMORY_READ
-                                | sys::HV_MEMORY_WRITE
-                                | sys::HV_MEMORY_EXEC;
-                            for remap in outcome.dax_remaps {
-                                let ipa_dst = cov.addr + remap.moffset;
-                                let len = remap.len as usize;
-                                // SAFETY: `dev.ram` outlives `vm`, and `foffset + len <= cov.size`.
-                                unsafe {
-                                    self.vm.unmap(ipa_dst, len)?;
-                                    let host_src = self.dev.ram.host_addr()
-                                        + (cov_off as u64)
-                                        + remap.foffset;
-                                    self.vm.map(host_src, ipa_dst, len, flags)?;
-                                }
-                            }
-                            if self.dirty.is_enabled() {
-                                self.dirty.arm_all(&self.vm)?;
-                            }
                         }
                     } else if srt < 31
                         && let Some(vfs) = self.virtio_fs.as_ref()
@@ -1439,6 +1459,37 @@ impl Machine {
     }
 }
 
+/// Applies a complete set of `virtio-fs` DAX window mappings to the HVF
+/// stage-2 page tables without clearing accumulated dirty bits.
+pub(crate) fn apply_hvf_dax_mappings(
+    vm: &HvfVm,
+    dirty: &mut DirtyTracker,
+    cov: crate::coverage::CoverageInfo,
+    ram_host_addr: u64,
+    mappings: &std::collections::BTreeMap<u64, crate::virtio_fs::DaxMapping>,
+) -> Result<()> {
+    let cov_off = (cov.addr - RAM_BASE) as usize;
+    let flags = if dirty.is_enabled() {
+        sys::HV_MEMORY_READ | sys::HV_MEMORY_EXEC
+    } else {
+        sys::HV_MEMORY_READ | sys::HV_MEMORY_WRITE | sys::HV_MEMORY_EXEC
+    };
+    for seg in crate::virtio_fs::dax_segments_for(u64::from(cov.size), mappings) {
+        let ipa_dst = cov.addr + seg.moffset;
+        let len = seg.len as usize;
+        // SAFETY: `dev.ram` outlives `vm`, and `foffset + len <= cov.size`.
+        unsafe {
+            vm.unmap(ipa_dst, len)?;
+            let host_src = ram_host_addr + (cov_off as u64) + seg.foffset;
+            vm.map(host_src, ipa_dst, len, flags)?;
+        }
+        if dirty.is_enabled() {
+            dirty.mark_ipa_protected(ipa_dst, len);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,6 +1517,7 @@ mod tests {
             disk_dir: None,
             nested_kvm: false,
             coverage: false,
+            virtio_devices: false,
         }
     }
 
@@ -1735,8 +1787,14 @@ mod tests {
                 .write(entry_off + (i * 4) as u64, &insn.to_le_bytes())
                 .unwrap();
         }
-        crate::hvf::cpu::setup_boot_vcpu_with_options(&m.vcpu, RAM_BASE + entry_off, 0, true)
-            .unwrap();
+        crate::hvf::cpu::setup_boot_vcpu_with_options(
+            &m.vcpu,
+            RAM_BASE + entry_off,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
 
         // Verify full EL2 + GICv3 state capture & restore round-trip before running.
         let (cpu, irqchips, devices) = m.state().unwrap();
@@ -1891,5 +1949,309 @@ mod tests {
         );
         assert_eq!(cnthctl_in_el2, 0x6000);
         assert_eq!(x10, 0);
+    }
+
+    #[test]
+    fn hvf_deliver_vsock_response_wakes_idle_machine() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        let mut cfg = test_config();
+        cfg.coverage = true;
+        cfg.virtio_devices = true;
+        let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+        let vsock = m.virtio_vsock.as_mut().expect("GICv3 machine has virtio-vsock");
+
+        // Configure RX (0) and TX (1) queues in guest RAM and open a connection.
+        let desc = RAM_BASE + 0x10_0000;
+        let avail = RAM_BASE + 0x11_0000;
+        let used = RAM_BASE + 0x12_0000;
+        let tx_desc = RAM_BASE + 0x13_0000;
+        let tx_avail = RAM_BASE + 0x14_0000;
+        let tx_used = RAM_BASE + 0x15_0000;
+        let rx_buf = RAM_BASE + 0x16_0000;
+        let tx_buf = RAM_BASE + 0x17_0000;
+
+        for (qsel, d, a, u) in [(0u64, desc, avail, used), (1u64, tx_desc, tx_avail, tx_used)] {
+            vsock.write(0x030, qsel, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x038, 8, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x080, d & 0xffff_ffff, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x084, d >> 32, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x090, a & 0xffff_ffff, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x094, a >> 32, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x0a0, u & 0xffff_ffff, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x0a4, u >> 32, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+            vsock.write(0x044, 1, 0, RAM_BASE, &mut m.dev.ram).unwrap();
+        }
+        // Post 4 RX descriptors so RESPONSE + RW + SHUTDOWN fit.
+        for i in 0u64..4 {
+            let mut d = [0u8; 16];
+            d[0..8].copy_from_slice(&(rx_buf + i * 4096).to_le_bytes());
+            d[8..12].copy_from_slice(&4096u32.to_le_bytes());
+            d[12..14].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+            m.dev.ram.write((desc - RAM_BASE) + i * 16, &d).unwrap();
+            m.dev.ram.write((avail - RAM_BASE) + 4 + i * 2, &(i as u16).to_le_bytes()).unwrap();
+        }
+        m.dev.ram.write((avail - RAM_BASE) + 2, &4u16.to_le_bytes()).unwrap();
+
+        // Send VSOCK_OP_REQUEST + HTTP GET on TX queue.
+        let mut req_pkt = [0u8; 44];
+        req_pkt[0..8].copy_from_slice(&3u64.to_le_bytes()); // src_cid
+        req_pkt[8..16].copy_from_slice(&2u64.to_le_bytes()); // dst_cid
+        req_pkt[16..20].copy_from_slice(&1234u32.to_le_bytes()); // src_port
+        req_pkt[20..24].copy_from_slice(&80u32.to_le_bytes()); // dst_port
+        req_pkt[28..30].copy_from_slice(&1u16.to_le_bytes()); // STREAM
+        req_pkt[30..32].copy_from_slice(&1u16.to_le_bytes()); // OP_REQUEST
+        req_pkt[36..40].copy_from_slice(&65536u32.to_le_bytes()); // buf_alloc
+        m.dev.ram.write(tx_buf - RAM_BASE, &req_pkt).unwrap();
+        let mut d0 = [0u8; 16];
+        d0[0..8].copy_from_slice(&tx_buf.to_le_bytes());
+        d0[8..12].copy_from_slice(&44u32.to_le_bytes());
+        m.dev.ram.write(tx_desc - RAM_BASE, &d0).unwrap();
+        m.dev.ram.write((tx_avail - RAM_BASE) + 4, &0u16.to_le_bytes()).unwrap();
+        m.dev.ram.write((tx_avail - RAM_BASE) + 2, &1u16.to_le_bytes()).unwrap();
+        vsock.write(0x050, 1, 100, RAM_BASE, &mut m.dev.ram).unwrap();
+
+        let http = b"GET /barrier/go HTTP/1.1\r\nHost: rewind\r\n\r\n";
+        let mut rw_pkt = vec![0u8; 44 + http.len()];
+        rw_pkt[0..8].copy_from_slice(&3u64.to_le_bytes());
+        rw_pkt[8..16].copy_from_slice(&2u64.to_le_bytes());
+        rw_pkt[16..20].copy_from_slice(&1234u32.to_le_bytes());
+        rw_pkt[20..24].copy_from_slice(&80u32.to_le_bytes());
+        rw_pkt[24..28].copy_from_slice(&(http.len() as u32).to_le_bytes());
+        rw_pkt[28..30].copy_from_slice(&1u16.to_le_bytes());
+        rw_pkt[30..32].copy_from_slice(&5u16.to_le_bytes()); // OP_RW
+        rw_pkt[36..40].copy_from_slice(&65536u32.to_le_bytes());
+        rw_pkt[44..].copy_from_slice(http);
+        m.dev.ram.write(tx_buf - RAM_BASE + 0x1000, &rw_pkt).unwrap();
+        let mut d1 = [0u8; 16];
+        d1[0..8].copy_from_slice(&(tx_buf + 0x1000).to_le_bytes());
+        d1[8..12].copy_from_slice(&(rw_pkt.len() as u32).to_le_bytes());
+        m.dev.ram.write(tx_desc - RAM_BASE + 16, &d1).unwrap();
+        m.dev.ram.write((tx_avail - RAM_BASE) + 6, &1u16.to_le_bytes()).unwrap();
+        m.dev.ram.write((tx_avail - RAM_BASE) + 2, &2u16.to_le_bytes()).unwrap();
+        vsock.write(0x050, 1, 200, RAM_BASE, &mut m.dev.ram).unwrap();
+
+        let reqs = m.take_vsock_requests();
+        assert_eq!(reqs.len(), 1);
+        let conn_id = reqs[0].1;
+
+        // Guest goes idle waiting for the barrier reply with no armed timer.
+        m.dev.idle = true;
+        m.deliver_vsock_response(conn_id, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec())
+            .unwrap();
+        assert!(
+            !m.is_idle(),
+            "deliver_vsock_response must clear dev.idle to wake a barrier-waiting node"
+        );
+    }
+
+    #[test]
+    fn hvf_dax_remap_preserves_dirty_pages_tracks_canonical_backing_and_restores() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        let mut cfg = test_config();
+        cfg.coverage = true;
+        cfg.virtio_devices = true;
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+        let cov = m.dev.cov_region.expect("coverage region present");
+        let cov_off = (cov.addr - RAM_BASE) as usize;
+        let unrelated_off = 0x18_0000usize; // 16 KiB aligned
+        let unrelated_gpa = RAM_BASE + unrelated_off as u64;
+
+        // Pre-configure VirtIO-FS queue 1 with a FUSE_SETUPMAPPING request that
+        // maps foffset=2 MiB, len=2 MiB -> moffset=0.
+        let desc = RAM_BASE + 0x10_0000;
+        let avail = RAM_BASE + 0x11_0000;
+        let used = RAM_BASE + 0x12_0000;
+        let req_gpa = RAM_BASE + 0x13_0000;
+        let resp_gpa = RAM_BASE + 0x14_0000;
+        {
+            let vfs = m.virtio_fs.as_mut().unwrap();
+            vfs.write(0x030, 1, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x038, 16, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x080, desc & 0xffff_ffff, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x084, desc >> 32, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x090, avail & 0xffff_ffff, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x094, avail >> 32, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x0a0, used & 0xffff_ffff, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x0a4, used >> 32, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x044, 1, RAM_BASE, &mut m.dev.ram).unwrap();
+        }
+        let mut req = vec![0u8; 80];
+        req[0..4].copy_from_slice(&80u32.to_le_bytes());
+        req[4..8].copy_from_slice(&48u32.to_le_bytes()); // FUSE_SETUPMAPPING
+        req[8..16].copy_from_slice(&1u64.to_le_bytes());
+        req[16..24].copy_from_slice(&2u64.to_le_bytes()); // FUSE_COV_ID
+        req[48..56].copy_from_slice(&(2u64 << 20).to_le_bytes()); // foffset = 2 MiB
+        req[56..64].copy_from_slice(&(2u64 << 20).to_le_bytes()); // len = 2 MiB
+        req[72..80].copy_from_slice(&0u64.to_le_bytes()); // moffset = 0
+        m.dev.ram.write(req_gpa - RAM_BASE, &req).unwrap();
+        let mut d0 = [0u8; 16];
+        d0[0..8].copy_from_slice(&req_gpa.to_le_bytes());
+        d0[8..12].copy_from_slice(&80u32.to_le_bytes());
+        d0[12..14].copy_from_slice(&1u16.to_le_bytes()); // NEXT
+        d0[14..16].copy_from_slice(&1u16.to_le_bytes());
+        m.dev.ram.write(desc - RAM_BASE, &d0).unwrap();
+        let mut d1 = [0u8; 16];
+        d1[0..8].copy_from_slice(&resp_gpa.to_le_bytes());
+        d1[8..12].copy_from_slice(&64u32.to_le_bytes());
+        d1[12..14].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+        m.dev.ram.write(desc - RAM_BASE + 16, &d1).unwrap();
+        m.dev.ram.write(avail - RAM_BASE + 4, &0u16.to_le_bytes()).unwrap();
+        m.dev.ram.write(avail - RAM_BASE + 2, &1u16.to_le_bytes()).unwrap();
+
+        // Guest program:
+        //  1) str x10, [x1]       (dirty unrelated_gpa)
+        //  2) str w11, [x2, #0x50] (kick VirtIO-FS queue 1 -> DAX remap 2MiB -> 0)
+        //  3) str x12, [x3]       (write through alias at cov_addr + 0 -> backing 2MiB)
+        //  4) str xzr, [x4, #0x20] (MMIO_EXIT PowerOff)
+        let entry_off = 0x20000u64;
+        let code: [u32; 4] = [
+            0xf900_002a, // str x10, [x1]
+            0xb900_504b, // str w11, [x2, #0x50]
+            0xf900_006c, // str x12, [x3]
+            0xf900_109f, // str xzr, [x4, #0x20]
+        ];
+        for (i, insn) in code.iter().enumerate() {
+            m.dev.ram.write(entry_off + (i * 4) as u64, &insn.to_le_bytes()).unwrap();
+        }
+        crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + entry_off, 0).unwrap();
+        m.vcpu.set_reg(1, unrelated_gpa).unwrap();
+        m.vcpu.set_reg(2, VIRTIO_FS_MMIO_BASE).unwrap();
+        m.vcpu.set_reg(3, cov.addr).unwrap();
+        m.vcpu.set_reg(4, REWIND_MMIO_BASE).unwrap();
+        m.vcpu.set_reg(10, 0x1122_3344_5566_7788).unwrap();
+        m.vcpu.set_reg(11, 1).unwrap(); // queue 1
+        m.vcpu.set_reg(12, 0xCAFE_BABE_DEAD_BEEF).unwrap();
+
+        // Capture pre-remap state for restore test below.
+        let (pre_cpu, pre_irqchips, pre_dev) = m.state().unwrap();
+
+        // Arm dirty tracking before running.
+        m.dirty.arm_all(&m.vm).unwrap();
+
+        struct Noop;
+        impl Observer for Noop {}
+        let outcome = m.run(None, &mut Noop).unwrap();
+        assert_eq!(outcome, Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff)));
+
+        // Alias write must have landed in backing offset `cov_off + 2 MiB`, NOT `cov_off + 0`.
+        let backing_val = u64::from_le_bytes(
+            m.dev.ram.as_slice()[cov_off + (2 << 20)..cov_off + (2 << 20) + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(backing_val, 0xCAFE_BABE_DEAD_BEEF);
+
+        let dirty_pages = m.dirty.drain(&m.vm, m.dev.ram.len()).unwrap();
+        let unrelated_page = unrelated_off / PAGE_SIZE;
+        let canonical_backing_page = (cov_off + (2 << 20)) / PAGE_SIZE;
+        assert!(
+            dirty_pages.contains(&unrelated_page),
+            "DAX remap must NOT clear unrelated dirty page {unrelated_page}"
+        );
+        assert!(
+            dirty_pages.contains(&canonical_backing_page),
+            "alias write at cov_addr+0 must mark canonical backing page {canonical_backing_page} dirty"
+        );
+
+        // Restoring pre-remap state must tear down the alias so guest loads from
+        // cov_addr+0 read backing offset 0 (0) instead of backing offset 2 MiB.
+        m.apply_state(&pre_cpu, &pre_irqchips, &pre_dev).unwrap();
+        let read_entry = 0x24000u64;
+        let read_code: [u32; 2] = [
+            0xf940_0065, // ldr x5, [x3]
+            0xf900_109f, // str xzr, [x4, #0x20]
+        ];
+        for (i, insn) in read_code.iter().enumerate() {
+            m.dev.ram.write(read_entry + (i * 4) as u64, &insn.to_le_bytes()).unwrap();
+        }
+        m.vcpu.set_reg(sys::HV_REG_PC, RAM_BASE + read_entry).unwrap();
+        m.vcpu.set_reg(3, cov.addr).unwrap();
+        m.vcpu.set_reg(4, REWIND_MMIO_BASE).unwrap();
+        m.vcpu.set_reg(5, 0xFFFF).unwrap();
+        m.dev.stop = None;
+        let out2 = m.run(None, &mut Noop).unwrap();
+        assert_eq!(out2, Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff)));
+        assert_eq!(
+            m.vcpu.get_reg(5).unwrap(),
+            0,
+            "restoring pre-remap snapshot must uninstall the non-identity DAX alias"
+        );
+    }
+
+    #[test]
+    fn hvf_cold_restore_gicv3_sets_mpidr_and_none_virtio_resets_live() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        let mut cfg = test_config();
+        cfg.coverage = true; // enables GICv3 without nested_kvm
+        cfg.virtio_devices = true;
+
+        // Boot-like create & capture a full keyframe.
+        #[derive(Default)]
+        struct TestPages(std::collections::HashMap<[u8; 32], Vec<u8>>);
+        impl crate::snapshot::Pages for TestPages {
+            fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                let mut hashes = Vec::with_capacity(pages.len());
+                for p in pages {
+                    let h: [u8; 32] = blake3::hash(p).into();
+                    self.0.entry(h).or_insert_with(|| p.to_vec());
+                    hashes.push(h);
+                }
+                Ok(hashes)
+            }
+            fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+                let data = self
+                    .0
+                    .get(hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing test page"))?;
+                out.copy_from_slice(data);
+                Ok(())
+            }
+        }
+        let mut pages = TestPages::default();
+        let kf = {
+            let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+            assert!(m.vm.gic_enabled() && !m.vm.el2_enabled());
+            crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + 0x20000, 0).unwrap();
+            m.vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, 0x8000_0000).unwrap();
+            m.dirty.arm_all(&m.vm).unwrap();
+            m.keyframe(&mut pages, None).unwrap()
+        };
+
+        // Cold restore must configure MPIDR_EL1 and ID_AA64PFR0_EL1.GIC for GICv3.
+        let mut restored = Machine::restore(&cfg, std::slice::from_ref(&kf), &pages, &[], DirtyLog::Off).unwrap();
+        let mpidr = restored.vcpu.get_sys_reg(sys::HV_SYS_REG_MPIDR_EL1).unwrap();
+        let pfr0 = restored.vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64PFR0_EL1).unwrap();
+        assert_eq!(mpidr, 0x8000_0000, "cold restore with GICv3 must set MPIDR_EL1");
+        assert!(
+            ((pfr0 >> 24) & 0xf) >= 1,
+            "cold restore with GICv3 must advertise ID_AA64PFR0_EL1.GIC (got {pfr0:#x})"
+        );
+
+        // Mutate live virtio_fs status, then apply_state with virtio_fs = None:
+        // live virtio_fs must be reset, not retain stale status.
+        restored
+            .virtio_fs
+            .as_mut()
+            .unwrap()
+            .write(0x070, 0x0f, RAM_BASE, &mut restored.dev.ram)
+            .unwrap();
+        assert_eq!(restored.virtio_fs.as_ref().unwrap().read(0x070, 4), 0x0f);
+        let mut dev_none = kf.devices.clone();
+        dev_none.virtio.fs = None;
+        restored.apply_state(&kf.cpu, &kf.irqchips, &dev_none).unwrap();
+        assert_eq!(
+            restored.virtio_fs.as_ref().unwrap().read(0x070, 4),
+            0,
+            "apply_state with virtio_fs=None must reset live VirtioFs instead of leaving stale state"
+        );
     }
 }

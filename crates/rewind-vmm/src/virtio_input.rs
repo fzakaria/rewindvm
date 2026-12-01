@@ -2,53 +2,33 @@
 //!
 //! Replaces the custom `rewind_shared.hid_ring` / `PENDING_HID` driver with
 //! standard VirtIO-MMIO v2 input devices (`DEVICE_ID = 18`):
-//! - Pointer (`VirtioInputKind::Pointer`): `EV_KEY` (`BTN_LEFT`..`BTN_MIDDLE`)
-//!   and `EV_ABS` (`ABS_X`, `ABS_Y` in `0..=32767`).
+//! - Pointer (`VirtioInputKind::Pointer`): `EV_KEY` (`BTN_LEFT`..`BTN_MIDDLE`),
+//!   `EV_REL` (`REL_WHEEL`, `REL_HWHEEL`), and `EV_ABS` (`ABS_X`, `ABS_Y` in
+//!   `0..=32767`).
 //! - Keyboard (`VirtioInputKind::Keyboard`): `EV_KEY` (keycodes `1..=255`).
+
+use std::collections::VecDeque;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
 use crate::net::HidEvent;
+use crate::virtio_mmio::{
+    INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
+    REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
+    REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_MAGIC, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
+    REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
+    REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
+    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, VIRTIO_F_VERSION_1_HIGH,
+    VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION, VIRTIO_VENDOR_ID, VringState, push_used,
+    read_avail_head, read_avail_idx, restore_queues, set_high, set_low, walk_chain,
+    write_chain_exact,
+};
 
-const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
-const VIRTIO_MMIO_VERSION: u32 = 2;
 const VIRTIO_ID_INPUT: u32 = 18;
-const VIRTIO_VENDOR_ID: u32 = 0x5257_4e44;
-
-const VIRTIO_F_VERSION_1_HIGH: u32 = 1 << 0;
-
 const QUEUE_NUM_MAX: u32 = 64;
-const INT_VRING: u32 = 1 << 0;
-
-const VRING_DESC_F_NEXT: u16 = 1 << 0;
-const VRING_DESC_F_WRITE: u16 = 1 << 1;
-
-const REG_MAGIC: u16 = 0x000;
-const REG_VERSION: u16 = 0x004;
-const REG_DEVICE_ID: u16 = 0x008;
-const REG_VENDOR_ID: u16 = 0x00c;
-const REG_DEVICE_FEATURES: u16 = 0x010;
-const REG_DEVICE_FEATURES_SEL: u16 = 0x014;
-const REG_DRIVER_FEATURES: u16 = 0x020;
-const REG_DRIVER_FEATURES_SEL: u16 = 0x024;
-const REG_QUEUE_SEL: u16 = 0x030;
-const REG_QUEUE_NUM_MAX: u16 = 0x034;
-const REG_QUEUE_NUM: u16 = 0x038;
-const REG_QUEUE_READY: u16 = 0x044;
-const REG_QUEUE_NOTIFY: u16 = 0x050;
-const REG_INTERRUPT_STATUS: u16 = 0x060;
-const REG_INTERRUPT_ACK: u16 = 0x064;
-const REG_STATUS: u16 = 0x070;
-const REG_QUEUE_DESC_LOW: u16 = 0x080;
-const REG_QUEUE_DESC_HIGH: u16 = 0x084;
-const REG_QUEUE_DRIVER_LOW: u16 = 0x090;
-const REG_QUEUE_DRIVER_HIGH: u16 = 0x094;
-const REG_QUEUE_DEVICE_LOW: u16 = 0x0a0;
-const REG_QUEUE_DEVICE_HIGH: u16 = 0x0a4;
-const REG_CONFIG_GENERATION: u16 = 0x0fc;
-const REG_CONFIG_BASE: u16 = 0x100;
+const MAX_PENDING_EVENTS: usize = 4096;
 
 const CFG_ID_NAME: u8 = 0x01;
 const CFG_ID_DEVIDS: u8 = 0x03;
@@ -76,17 +56,6 @@ pub enum VirtioInputKind {
     Keyboard,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct VringState {
-    num: u32,
-    ready: bool,
-    desc_addr: u64,
-    driver_addr: u64,
-    device_addr: u64,
-    next_avail: u16,
-    next_used: u16,
-}
-
 /// Outcome of a `virtio-input` MMIO write or event injection.
 #[derive(Clone, Debug, Default)]
 pub struct InputWriteOutcome {
@@ -97,16 +66,17 @@ pub struct InputWriteOutcome {
 /// Complete serializable state of [`VirtioInput`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtioInputSnapshot {
-    kind: VirtioInputKind,
-    select: u8,
-    subsel: u8,
-    status: u32,
-    device_features_sel: u32,
-    driver_features_sel: u32,
-    driver_features: u64,
-    queue_sel: u32,
-    interrupt_status: u32,
-    queues: Vec<VringState>,
+    pub kind: VirtioInputKind,
+    pub select: u8,
+    pub subsel: u8,
+    pub status: u32,
+    pub device_features_sel: u32,
+    pub driver_features_sel: u32,
+    pub driver_features: u64,
+    pub queue_sel: u32,
+    pub interrupt_status: u32,
+    pub queues: Vec<VringState>,
+    pub pending: Vec<HidEvent>,
 }
 
 /// VirtIO-MMIO v2 `virtio-input` device.
@@ -123,6 +93,8 @@ pub struct VirtioInput {
     interrupt_status: u32,
     /// Queue 0 = eventq, Queue 1 = statusq.
     queues: [VringState; 2],
+    /// Undelivered events buffered until the guest replenishes `eventq`.
+    pending: VecDeque<HidEvent>,
 }
 
 impl VirtioInput {
@@ -139,6 +111,7 @@ impl VirtioInput {
             queue_sel: 0,
             interrupt_status: 0,
             queues: [VringState::default(), VringState::default()],
+            pending: VecDeque::new(),
         }
     }
 
@@ -155,6 +128,7 @@ impl VirtioInput {
             queue_sel: self.queue_sel,
             interrupt_status: self.interrupt_status,
             queues: self.queues.to_vec(),
+            pending: self.pending.iter().cloned().collect(),
         }
     }
 
@@ -169,77 +143,157 @@ impl VirtioInput {
         self.driver_features = snap.driver_features;
         self.queue_sel = snap.queue_sel;
         self.interrupt_status = snap.interrupt_status;
-        for (dst, src) in self.queues.iter_mut().zip(snap.queues.iter()) {
-            *dst = src.clone();
-        }
+        restore_queues(&mut self.queues, &snap.queues);
+        self.pending = snap.pending.iter().cloned().collect();
     }
 
-    /// Returns whether `ev` belongs to this input device (`Pointer` vs `Keyboard`).
-    pub fn matches_event(&self, ev: &HidEvent) -> bool {
+    pub fn irq_pending(&self) -> bool {
+        self.interrupt_status != 0
+    }
+
+    /// Resets volatile device state while keeping the input role (`Pointer`/`Keyboard`).
+    pub fn reset(&mut self) {
+        self.select = 0;
+        self.subsel = 0;
+        self.status = 0;
+        self.device_features_sel = 0;
+        self.driver_features_sel = 0;
+        self.driver_features = 0;
+        self.queue_sel = 0;
+        self.interrupt_status = 0;
+        for q in &mut self.queues {
+            q.reset();
+        }
+        self.pending.clear();
+    }
+
+    fn matches_non_syn(&self, ev: &HidEvent) -> bool {
         let is_ptr = u32::from(ev.kind) == u32::from(EV_ABS)
             || u32::from(ev.kind) == u32::from(EV_REL)
             || (u32::from(ev.kind) == u32::from(EV_KEY)
                 && matches!(usize::from(ev.code), BTN_LEFT..=BTN_MIDDLE));
         match self.kind {
-            VirtioInputKind::Pointer => is_ptr || ev.kind == u16::from(EV_SYN),
-            VirtioInputKind::Keyboard => !is_ptr || ev.kind == u16::from(EV_SYN),
+            VirtioInputKind::Pointer => is_ptr,
+            VirtioInputKind::Keyboard => !is_ptr,
         }
     }
 
-    /// Pushes `events` into the guest `eventq` ring.
+    /// Filters a mixed HID batch for this device, forwarding `EV_SYN` only
+    /// when this device received at least one non-`EV_SYN` event in the
+    /// preceding segment.
+    pub fn filter_batch(&self, events: &[HidEvent]) -> Vec<HidEvent> {
+        let mut out = Vec::new();
+        let mut saw_event = false;
+        for ev in events {
+            if ev.kind == u16::from(EV_SYN) {
+                if saw_event {
+                    out.push(*ev);
+                    saw_event = false;
+                }
+            } else if self.matches_non_syn(ev) {
+                out.push(*ev);
+                saw_event = true;
+            }
+        }
+        out
+    }
+
+    /// Queues `events` and flushes as many as fit into the guest `eventq` ring.
+    /// Any remaining events stay buffered in `self.pending` and flush when the
+    /// guest replenishes `eventq`.
     pub fn push_events(
         &mut self,
         events: &[HidEvent],
         ram_base: u64,
         ram: &mut Mapping,
     ) -> Result<InputWriteOutcome> {
-        let q = &self.queues[0];
-        if !q.ready || q.num == 0 || events.is_empty() {
-            return Ok(InputWriteOutcome::default());
+        if events.is_empty() {
+            return Ok(InputWriteOutcome {
+                irq_level: self.interrupt_status != 0,
+                dirty_pages: Vec::new(),
+            });
         }
-        let q_num = q.num as u16;
-        let desc_addr = q.desc_addr;
-        let driver_addr = q.driver_addr;
-        let device_addr = q.device_addr;
-
+        if self.pending.len().saturating_add(events.len()) > MAX_PENDING_EVENTS {
+            bail!(
+                "virtio-input pending event queue overflow ({} + {} > {})",
+                self.pending.len(),
+                events.len(),
+                MAX_PENDING_EVENTS
+            );
+        }
+        self.pending.extend(events.iter().cloned());
         let mut dirty_pages = Vec::new();
+        self.flush_eventq(ram_base, ram, &mut dirty_pages)?;
+        Ok(InputWriteOutcome {
+            irq_level: self.interrupt_status != 0,
+            dirty_pages,
+        })
+    }
+
+    fn flush_eventq(
+        &mut self,
+        ram_base: u64,
+        ram: &mut Mapping,
+        dirty_pages: &mut Vec<usize>,
+    ) -> Result<()> {
+        if !self.queues[0].is_valid(QUEUE_NUM_MAX) || self.pending.is_empty() {
+            return Ok(());
+        }
+        let max_steps = self.queues[0].num;
         let mut pushed = false;
-        for ev in events {
-            let avail_idx = read_u16(ram, ram_base, driver_addr + 2)?;
+        for _ in 0..max_steps {
+            let Some(ev) = self.pending.front() else {
+                break;
+            };
+            let avail_idx = read_avail_idx(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
             if self.queues[0].next_avail == avail_idx {
                 break;
             }
-            let ring_slot = self.queues[0].next_avail % q_num;
-            let head = read_u16(ram, ram_base, driver_addr + 4 + u64::from(ring_slot) * 2)?;
+            let head = read_avail_head(
+                &self.queues[0],
+                QUEUE_NUM_MAX,
+                self.queues[0].next_avail,
+                ram_base,
+                ram,
+            )?;
+            let chain = walk_chain(&self.queues[0], QUEUE_NUM_MAX, head, ram_base, ram)?;
 
             let mut pkt = [0u8; 8];
             pkt[0..2].copy_from_slice(&ev.kind.to_le_bytes());
             pkt[2..4].copy_from_slice(&ev.code.to_le_bytes());
             pkt[4..8].copy_from_slice(&ev.value.to_le_bytes());
 
-            let written = write_desc_chain(ram, ram_base, desc_addr, q_num, head, &pkt, &mut dirty_pages)?;
-            if written < 8 {
-                break;
-            }
+            let fits = write_chain_exact(&chain, &pkt, ram_base, ram, dirty_pages)?;
             self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
-
-            let used_idx = self.queues[0].next_used;
-            let used_slot = used_idx % q_num;
-            let elem_addr = device_addr + 4 + u64::from(used_slot) * 8;
-            write_u32(ram, ram_base, elem_addr, u32::from(head), &mut dirty_pages)?;
-            write_u32(ram, ram_base, elem_addr + 4, 8, &mut dirty_pages)?;
-            let next_used = used_idx.wrapping_add(1);
-            self.queues[0].next_used = next_used;
-            write_u16(ram, ram_base, device_addr + 2, next_used, &mut dirty_pages)?;
+            if fits {
+                let _ = self.pending.pop_front();
+                push_used(
+                    &mut self.queues[0],
+                    QUEUE_NUM_MAX,
+                    head,
+                    8,
+                    ram_base,
+                    ram,
+                    dirty_pages,
+                )?;
+            } else {
+                // Undersized descriptor: complete with len 0 without losing the event.
+                push_used(
+                    &mut self.queues[0],
+                    QUEUE_NUM_MAX,
+                    head,
+                    0,
+                    ram_base,
+                    ram,
+                    dirty_pages,
+                )?;
+            }
             pushed = true;
         }
         if pushed {
             self.interrupt_status |= INT_VRING;
         }
-        Ok(InputWriteOutcome {
-            irq_level: self.interrupt_status != 0,
-            dirty_pages,
-        })
+        Ok(())
     }
 
     fn build_config(&self) -> [u8; 136] {
@@ -355,6 +409,7 @@ impl VirtioInput {
                 .map_or(0, |q| u32::from(q.ready)),
             REG_INTERRUPT_STATUS => self.interrupt_status,
             REG_STATUS => self.status,
+            REG_SHM_LEN_LOW | REG_SHM_LEN_HIGH => u32::MAX,
             REG_CONFIG_GENERATION => 0,
             _ => 0,
         };
@@ -426,7 +481,9 @@ impl VirtioInput {
                 set_high(&mut self.queues, self.queue_sel, |q| &mut q.device_addr, v);
             }
             REG_QUEUE_NOTIFY => {
-                if v == 1 {
+                if v == 0 {
+                    self.flush_eventq(ram_base, ram, &mut dirty_pages)?;
+                } else if v == 1 {
                     self.drain_statusq(ram_base, ram, &mut dirty_pages)?;
                 }
             }
@@ -454,31 +511,25 @@ impl VirtioInput {
         ram: &mut Mapping,
         dirty: &mut Vec<usize>,
     ) -> Result<()> {
-        let q = &self.queues[1];
-        if !q.ready || q.num == 0 {
+        if !self.queues[1].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
         }
-        let q_num = q.num as u16;
-        let driver_addr = q.driver_addr;
-        let device_addr = q.device_addr;
+        let max_steps = self.queues[1].num;
         let mut raised = false;
-        loop {
-            let avail_idx = read_u16(ram, ram_base, driver_addr + 2)?;
+        for _ in 0..max_steps {
+            let avail_idx = read_avail_idx(&self.queues[1], QUEUE_NUM_MAX, ram_base, ram)?;
             if self.queues[1].next_avail == avail_idx {
                 break;
             }
-            let ring_slot = self.queues[1].next_avail % q_num;
-            let head = read_u16(ram, ram_base, driver_addr + 4 + u64::from(ring_slot) * 2)?;
+            let head = read_avail_head(
+                &self.queues[1],
+                QUEUE_NUM_MAX,
+                self.queues[1].next_avail,
+                ram_base,
+                ram,
+            )?;
             self.queues[1].next_avail = self.queues[1].next_avail.wrapping_add(1);
-
-            let used_idx = self.queues[1].next_used;
-            let used_slot = used_idx % q_num;
-            let elem_addr = device_addr + 4 + u64::from(used_slot) * 8;
-            write_u32(ram, ram_base, elem_addr, u32::from(head), dirty)?;
-            write_u32(ram, ram_base, elem_addr + 4, 0, dirty)?;
-            let next_used = used_idx.wrapping_add(1);
-            self.queues[1].next_used = next_used;
-            write_u16(ram, ram_base, device_addr + 2, next_used, dirty)?;
+            push_used(&mut self.queues[1], QUEUE_NUM_MAX, head, 0, ram_base, ram, dirty)?;
             raised = true;
         }
         if raised {
@@ -486,169 +537,19 @@ impl VirtioInput {
         }
         Ok(())
     }
-
-    fn reset(&mut self) {
-        self.select = 0;
-        self.subsel = 0;
-        self.status = 0;
-        self.device_features_sel = 0;
-        self.driver_features_sel = 0;
-        self.driver_features = 0;
-        self.queue_sel = 0;
-        self.interrupt_status = 0;
-        for q in &mut self.queues {
-            *q = VringState::default();
-        }
-    }
 }
 
 fn set_bit(buf: &mut [u8], bit: usize) {
-    if let Some(b) = buf.get_mut(bit / 8) {
-        *b |= 1 << (bit % 8);
+    let byte = bit / 8;
+    if let Some(slot) = buf.get_mut(byte) {
+        *slot |= 1u8 << (bit % 8);
     }
-}
-
-fn set_low(
-    queues: &mut [VringState; 2],
-    sel: u32,
-    field: impl FnOnce(&mut VringState) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & !0xffff_ffff) | u64::from(v);
-    }
-}
-
-fn set_high(
-    queues: &mut [VringState; 2],
-    sel: u32,
-    field: impl FnOnce(&mut VringState) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & 0xffff_ffff) | (u64::from(v) << 32);
-    }
-}
-
-fn record_dirty(dirty: &mut Vec<usize>, ram_base: u64, gpa: u64, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let off = (gpa - ram_base) as usize;
-    let first = off / 4096;
-    let last = (off + len - 1) / 4096;
-    dirty.extend(first..=last);
-}
-
-fn gpa_slice_mut(ram: &mut Mapping, ram_base: u64, gpa: u64, len: usize) -> Result<&mut [u8]> {
-    let off = gpa
-        .checked_sub(ram_base)
-        .ok_or_else(|| anyhow::anyhow!("virtio-input GPA {gpa:#x} below ram_base {ram_base:#x}"))?;
-    let off = usize::try_from(off)?;
-    let end = off
-        .checked_add(len)
-        .ok_or_else(|| anyhow::anyhow!("virtio-input GPA range overflow"))?;
-    let slice = ram.as_mut_slice();
-    if end > slice.len() {
-        bail!("virtio-input GPA {gpa:#x}+{len} out of RAM bounds");
-    }
-    Ok(&mut slice[off..end])
-}
-
-fn gpa_slice(ram: &Mapping, ram_base: u64, gpa: u64, len: usize) -> Result<&[u8]> {
-    let off = gpa
-        .checked_sub(ram_base)
-        .ok_or_else(|| anyhow::anyhow!("virtio-input GPA {gpa:#x} below ram_base {ram_base:#x}"))?;
-    let off = usize::try_from(off)?;
-    let end = off
-        .checked_add(len)
-        .ok_or_else(|| anyhow::anyhow!("virtio-input GPA range overflow"))?;
-    let slice = ram.as_slice();
-    if end > slice.len() {
-        bail!("virtio-input GPA {gpa:#x}+{len} out of RAM bounds");
-    }
-    Ok(&slice[off..end])
-}
-
-fn read_u16(ram: &Mapping, ram_base: u64, gpa: u64) -> Result<u16> {
-    let b = gpa_slice(ram, ram_base, gpa, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn write_u16(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    v: u16,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    gpa_slice_mut(ram, ram_base, gpa, 2)?.copy_from_slice(&v.to_le_bytes());
-    record_dirty(dirty, ram_base, gpa, 2);
-    Ok(())
-}
-
-fn write_u32(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    v: u32,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    gpa_slice_mut(ram, ram_base, gpa, 4)?.copy_from_slice(&v.to_le_bytes());
-    record_dirty(dirty, ram_base, gpa, 4);
-    Ok(())
-}
-
-struct Desc {
-    addr: u64,
-    len: u32,
-    flags: u16,
-    next: u16,
-}
-
-fn read_desc(ram: &Mapping, ram_base: u64, desc_addr: u64, idx: u16) -> Result<Desc> {
-    let b = gpa_slice(ram, ram_base, desc_addr + u64::from(idx) * 16, 16)?;
-    Ok(Desc {
-        addr: u64::from_le_bytes(b[0..8].try_into()?),
-        len: u32::from_le_bytes(b[8..12].try_into()?),
-        flags: u16::from_le_bytes(b[12..14].try_into()?),
-        next: u16::from_le_bytes(b[14..16].try_into()?),
-    })
-}
-
-fn write_desc_chain(
-    ram: &mut Mapping,
-    ram_base: u64,
-    desc_addr: u64,
-    q_num: u16,
-    head: u16,
-    data: &[u8],
-    dirty: &mut Vec<usize>,
-) -> Result<usize> {
-    let mut off = 0usize;
-    let mut idx = head;
-    for _ in 0..q_num {
-        let d = read_desc(ram, ram_base, desc_addr, idx)?;
-        if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 && off < data.len() {
-            let take = (d.len as usize).min(data.len() - off);
-            gpa_slice_mut(ram, ram_base, d.addr, take)?
-                .copy_from_slice(&data[off..off + take]);
-            record_dirty(dirty, ram_base, d.addr, take);
-            off += take;
-        }
-        if (d.flags & VRING_DESC_F_NEXT) == 0 {
-            break;
-        }
-        idx = d.next;
-    }
-    Ok(off)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio_mmio::VRING_DESC_F_WRITE;
 
     #[test]
     fn virtio_input_config_and_event_push() {
@@ -687,5 +588,53 @@ mod tests {
         assert!(out.irq_level);
         assert_eq!(&ram.as_slice()[0x4000..0x4002], &3u16.to_le_bytes());
         assert_eq!(&ram.as_slice()[0x4004..0x4008], &16384i32.to_le_bytes());
+    }
+
+    #[test]
+    fn buffers_overflow_events_until_guest_replenishes_ring() {
+        let mut kbd = VirtioInput::new(VirtioInputKind::Keyboard);
+        let ptr = VirtioInput::new(VirtioInputKind::Pointer);
+        let mut ram = Mapping::anonymous(65536).unwrap();
+
+        // Keyboard batch with SYN_REPORT must not emit spurious EV_SYN to Pointer.
+        let batch = vec![
+            HidEvent { kind: 1, code: 30, value: 1 },
+            HidEvent { kind: 0, code: 0, value: 0 },
+        ];
+        assert_eq!(kbd.filter_batch(&batch).len(), 2);
+        assert!(ptr.filter_batch(&batch).is_empty());
+
+        kbd.write(REG_QUEUE_SEL, 0, 0, &mut ram).unwrap();
+        kbd.write(REG_QUEUE_NUM, 8, 0, &mut ram).unwrap();
+        kbd.write(REG_QUEUE_DESC_LOW, 0x1000, 0, &mut ram).unwrap();
+        kbd.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, &mut ram).unwrap();
+        kbd.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, &mut ram).unwrap();
+        kbd.write(REG_QUEUE_READY, 1, 0, &mut ram).unwrap();
+
+        // Only 1 descriptor posted, but push 2 events (press + SYN_REPORT).
+        let s = ram.as_mut_slice();
+        s[0x1000..0x1008].copy_from_slice(&0x4000u64.to_le_bytes());
+        s[0x1008..0x100c].copy_from_slice(&8u32.to_le_bytes());
+        s[0x100c..0x100e].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+        s[0x2002..0x2004].copy_from_slice(&1u16.to_le_bytes());
+
+        kbd.push_events(&batch, 0, &mut ram).unwrap();
+
+        // Snapshot and restore with buffered event still pending.
+        let snap = kbd.snapshot();
+        let mut kbd2 = VirtioInput::new(VirtioInputKind::Keyboard);
+        kbd2.restore(&snap);
+
+        // Replenish descriptor 1 and notify eventq (queue 0).
+        let s = ram.as_mut_slice();
+        s[0x1010..0x1018].copy_from_slice(&0x4010u64.to_le_bytes());
+        s[0x1018..0x101c].copy_from_slice(&8u32.to_le_bytes());
+        s[0x101c..0x101e].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+        s[0x2006..0x2008].copy_from_slice(&1u16.to_le_bytes());
+        s[0x2002..0x2004].copy_from_slice(&2u16.to_le_bytes());
+
+        kbd2.write(REG_QUEUE_NOTIFY, 0, 0, &mut ram).unwrap();
+        let used_idx = u16::from_le_bytes(ram.as_slice()[0x3002..0x3004].try_into().unwrap());
+        assert_eq!(used_idx, 2, "second buffered event must be flushed when ring is replenished");
     }
 }

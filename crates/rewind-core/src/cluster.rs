@@ -60,14 +60,67 @@ const CKF_MAGIC: &[u8; 8] = b"rwckeyf\0";
 const CKF_VERSION_V3: u32 = 3;
 const CKF_VERSION_V4: u32 = 4;
 const CKF_VERSION_V7: u32 = 7;
+const CKF_VERSION_V8: u32 = 8;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
 /// (edges, exact probe counts, bucket-crossing events). 8: v7 followed by
 /// optional JSON-encoded effective [`rewind_vmm::net::NetSwitchConfig`] so
-/// active branch network settings survive snapshot/keyframe round-trips.
+/// active branch network settings survive snapshot/keyframe round-trips. 9: v8
+/// followed by [`ClusterVirtioExtension`] carrying per-node VirtIO-MMIO device
+/// snapshots and pending vsock barrier waiters.
 /// Unshipped dev versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 8;
+const CKF_VERSION: u32 = 9;
+
+/// Out-of-band VirtIO-MMIO device state and vsock barrier waiters appended in
+/// `.ckf` v9 and saved cluster snapshot v9 so v3..v8 files keep their exact
+/// bincode layout.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterVirtioExtension {
+    pub(crate) node_virtio: Vec<Option<rewind_vmm::virtio_mmio::VirtioDevicesSnapshot>>,
+    pub(crate) vsock_barriers: BTreeMap<(usize, u64), String>,
+}
+
+pub(crate) fn extract_virtio_ext(ckf: &ClusterKeyframe) -> ClusterVirtioExtension {
+    ClusterVirtioExtension {
+        node_virtio: ckf
+            .nodes
+            .iter()
+            .map(|n| n.keyframe.as_ref().map(|kf| kf.virtio_state().clone()))
+            .collect(),
+        vsock_barriers: ckf.switch.control.vsock_barriers().clone(),
+    }
+}
+
+pub(crate) fn restore_virtio_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterVirtioExtension,
+) -> Result<()> {
+    if ext.node_virtio.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe VirtIO extension has {} nodes, expected {}",
+            ext.node_virtio.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (i, (node, virtio)) in ckf.nodes.iter_mut().zip(ext.node_virtio).enumerate() {
+        match (node.keyframe.as_mut(), virtio) {
+            (Some(kf), Some(v)) => kf.set_virtio_state(v),
+            (None, None) => {}
+            _ => bail!("cluster keyframe node {i} VirtIO extension presence mismatch"),
+        }
+    }
+    for &(node_idx, _) in ext.vsock_barriers.keys() {
+        if node_idx >= ckf.nodes.len() {
+            bail!(
+                "cluster keyframe vsock barrier references out-of-range node {node_idx} (nodes={})",
+                ckf.nodes.len()
+            );
+        }
+    }
+    ckf.switch.control.set_vsock_barriers(ext.vsock_barriers);
+    Ok(())
+}
 
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
@@ -150,6 +203,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
         .map(serde_json::to_string)
         .transpose()?;
     out.extend_from_slice(&bincode::serialize(&switch_cfg_json)?);
+    out.extend_from_slice(&bincode::serialize(&extract_virtio_ext(ckf))?);
     Ok(out)
 }
 
@@ -225,6 +279,23 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
     );
     match version {
         CKF_VERSION => {
+            let mut rest = &bytes[header_len..];
+            let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
+            let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
+            let virtio_ext: ClusterVirtioExtension = bincode_deserialize_exact(rest)?;
+            ckf.switch_config = switch_cfg_json
+                .map(|json| {
+                    serde_json::from_str(&json)
+                        .context("decoding switch_config from cluster keyframe")
+                })
+                .transpose()?;
+            restore_carries(&mut ckf, carries)?;
+            restore_virtio_ext(&mut ckf, virtio_ext)?;
+            validate_keyframe(&ckf)?;
+            Ok(DecodedKeyframeFile::Current(ckf))
+        }
+        CKF_VERSION_V8 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
@@ -1772,6 +1843,7 @@ pub fn prepare_cluster(
             // Every new cluster node has a coverage region: its probes,
             // BUGGIFY sites and sanitizer counters are what exploration reads.
             coverage: true,
+            virtio_devices: true,
             spec,
         });
         let cfg = node_machine_config(
@@ -1887,6 +1959,9 @@ pub(crate) fn compute_cluster_id(
         if n.coverage {
             hasher.update(b"coverage=1");
         }
+        if n.virtio_devices {
+            hasher.update(b"virtio_devices=1");
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -1954,6 +2029,7 @@ fn node_machine_config(
     cfg.disk_dir = Some(home.disks());
     cfg.nested_kvm = n.nested_kvm;
     cfg.coverage = n.coverage;
+    cfg.virtio_devices = n.virtio_devices;
     Ok(cfg)
 }
 
@@ -4928,7 +5004,7 @@ mod pcap_tests {
         let bmp = fs::read(&bmp_path).unwrap();
         assert_eq!(&bmp[0..2], b"BM");
         assert_eq!(bmp.len(), 54 + 300 * 64 * 4);
-        assert_eq!(&bmp[54..58], &[0x10, 0x20, 0x30, 0x00]);
+        assert_eq!(&bmp[54..58], &[0x10, 0x20, 0x30, 0xff]);
         let ppm = fs::read(&ppm_path).unwrap();
         assert!(ppm.starts_with(b"P6\n300 64\n255\n"));
         assert_eq!(&ppm[14..17], &[0x30, 0x20, 0x10]); // RGB order
@@ -5216,6 +5292,53 @@ mod keyframe_file_tests {
         assert!(back_v7.switch_config.is_none());
         decode_keyframe_live_assets(&v7).expect("gc accepts valid v7");
 
+        // Legacy v8 file without trailing VirtIO extension still decodes cleanly.
+        let mut v8 = CKF_MAGIC.to_vec();
+        v8.extend_from_slice(&CKF_VERSION_V8.to_le_bytes());
+        v8.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("v8 body"));
+        v8.extend_from_slice(&bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v8 carries"));
+        v8.extend_from_slice(&bincode::serialize(&None::<String>).expect("v8 switch_cfg"));
+        let back_v8 = decode_keyframe(&v8).expect("decode v8");
+        assert!(back_v8.switch.control.vsock_barriers().is_empty());
+        decode_keyframe_live_assets(&v8).expect("gc accepts valid v8");
+
+        // v9 preserves VirtIO device state and vsock_barriers, and rejects
+        // out-of-range vsock barrier node indices identically in restore and GC.
+        let mut v9_kf = keyframe(None);
+        let mut node_kf = rewind_vmm::snapshot::Keyframe::default();
+        let virtio = rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x4fc0_0000, 4 << 20)),
+            ..Default::default()
+        };
+        node_kf.set_virtio_state(virtio);
+        v9_kf.nodes[0].keyframe = Some(node_kf);
+        let mut barriers = BTreeMap::new();
+        barriers.insert((0usize, 7u64), "ready".to_string());
+        v9_kf.switch.control.set_vsock_barriers(barriers.clone());
+        let v9_bytes = encode_keyframe(&v9_kf).expect("encode v9");
+        let back_v9 = decode_keyframe(&v9_bytes).expect("decode v9");
+        assert_eq!(back_v9.switch.control.vsock_barriers(), &barriers);
+        assert_eq!(
+            back_v9.nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .virtio_state()
+                .fs
+                .as_ref()
+                .map(|f| f.cov_addr()),
+            Some(0x4fc0_0000)
+        );
+        decode_keyframe_live_assets(&v9_bytes).expect("gc accepts valid v9");
+
+        let mut bad_barrier = v9_kf;
+        let mut oob = BTreeMap::new();
+        oob.insert((99usize, 1u64), "oob".to_string());
+        bad_barrier.switch.control.set_vsock_barriers(oob);
+        let bad_barrier_bytes = encode_keyframe(&bad_barrier).expect("encode bad barrier");
+        assert!(decode_keyframe(&bad_barrier_bytes).is_err());
+        assert!(decode_keyframe_live_assets(&bad_barrier_bytes).is_err());
+
         // Mismatched node_count in switch_config fails both restore and GC.
         let mut bad = kf.clone();
         bad.switch_config.as_mut().unwrap().node_count = 3;
@@ -5500,8 +5623,13 @@ mod keyframe_file_tests {
         let prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
         let mut legacy_nodes = prepared.manifest.nodes.clone();
         legacy_nodes[0].coverage = false;
+        legacy_nodes[0].virtio_devices = false;
         let mut cov_nodes = prepared.manifest.nodes.clone();
         cov_nodes[0].coverage = true;
+        cov_nodes[0].virtio_devices = false;
+        let mut virtio_nodes = prepared.manifest.nodes.clone();
+        virtio_nodes[0].coverage = true;
+        virtio_nodes[0].virtio_devices = true;
 
         let id_legacy = compute_cluster_id(
             &legacy_nodes,
@@ -5517,8 +5645,16 @@ mod keyframe_file_tests {
             prepared.manifest.max_virtual_ns,
             prepared.manifest.slice_ns,
         );
+        let id_virtio = compute_cluster_id(
+            &virtio_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
         assert_ne!(id_legacy, id_cov, "coverage-enabled cluster must have distinct ID");
-        assert_eq!(id_cov, prepared.id);
+        assert_ne!(id_cov, id_virtio, "virtio_devices cluster must have distinct ID");
+        assert_eq!(id_virtio, prepared.id);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -23,6 +23,7 @@ pub mod coverage;
 pub mod virtio_fs;
 pub mod virtio_gpu;
 pub mod virtio_input;
+pub mod virtio_mmio;
 pub mod virtio_net;
 pub mod virtio_vsock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -310,15 +311,18 @@ pub(crate) fn top_of_ram(
     top: u64,
     fb: Option<FramebufferConfig>,
     coverage: bool,
+    virtio_devices: bool,
 ) -> Result<TopOfRam> {
     let fb = fb.map(|fb| framebuffer_layout(ram_base, top, fb)).transpose()?;
     let below_fb = fb.map_or(top, |(_, off, _)| off);
     let coverage = if coverage {
-        // 2 MiB aligned so virtio-fs DAX (`FUSE_DAX_SZ = 2 MiB`) and 4/16/64 KiB
-        // guest pages all align cleanly.
+        // 2 MiB aligned when `virtio_devices` is enabled so virtio-fs DAX
+        // (`FUSE_DAX_SZ = 2 MiB`) aligns cleanly; legacy pre-VirtIO runs keep
+        // 64 KiB alignment so their memory map stays byte-for-byte identical.
+        let align = if virtio_devices { 2 << 20 } else { 64 << 10 };
         let off = below_fb
             .checked_sub(coverage::REGION_SIZE)
-            .map(|off| off & !((2 << 20) - 1))
+            .map(|off| off & !(align - 1))
             .filter(|&off| off >= 32 << 20)
             .with_context(|| {
                 format!(
@@ -394,6 +398,12 @@ pub struct Config {
     /// a run keeps the memory map it was recorded with.
     #[serde(default)]
     pub coverage: bool,
+    /// Expose standard VirtIO-MMIO devices (`virtio-fs`, `virtio-vsock`,
+    /// `virtio-net`, `virtio-gpu`, `virtio-input`) and align coverage to 2 MiB.
+    /// Defaults to `false` so pre-VirtIO recordings replay with their original
+    /// cmdline, FDT, memory layout, and PV device dispatch.
+    #[serde(default)]
+    pub virtio_devices: bool,
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -842,21 +852,30 @@ impl Machine {
             (ram.len() as u64).min(RAM_MAX),
             config.fb,
             config.coverage,
+            config.virtio_devices,
         )?;
-        let virtio_fs = top
-            .coverage
+        let virtio_fs = config
+            .virtio_devices
+            .then_some(())
+            .and(top.coverage)
             .map(|(info, _)| virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
-        let virtio_vsock = Some(virtio_vsock::VirtioVsock::default());
-        let virtio_net = config.net.map(|n| virtio_net::VirtioNet::new(n.mac));
+        let virtio_vsock = config
+            .virtio_devices
+            .then(virtio_vsock::VirtioVsock::default);
+        let virtio_net = config
+            .virtio_devices
+            .then_some(())
+            .and(config.net)
+            .map(|n| virtio_net::VirtioNet::new(n.mac));
         let virtio_gpu = config
-            .fb
-            .map(|fb| virtio_gpu::VirtioGpu::new(fb.width, fb.height));
-        let virtio_input_ptr = config
-            .fb
-            .map(|_| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Pointer));
-        let virtio_input_kbd = config
-            .fb
-            .map(|_| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Keyboard));
+            .virtio_devices
+            .then_some(())
+            .and(top.fb)
+            .map(|(info, _, _)| virtio_gpu::VirtioGpu::new(info.width, info.height));
+        let virtio_input_ptr = (config.virtio_devices && config.fb.is_some())
+            .then(|| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Pointer));
+        let virtio_input_kbd = (config.virtio_devices && config.fb.is_some())
+            .then(|| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Keyboard));
 
         Ok(Machine {
             kvm,
@@ -974,6 +993,7 @@ impl Machine {
             fb: config.fb,
             coverage: config.coverage,
             net: config.net.is_some(),
+            virtio_devices: config.virtio_devices,
         }
     }
 
@@ -1168,6 +1188,12 @@ impl Machine {
             .map_or_else(Vec::new, virtio_vsock::VirtioVsock::take_http_requests)
     }
 
+    pub fn take_vsock_closed_conns(&mut self) -> Vec<u64> {
+        self.virtio_vsock
+            .as_mut()
+            .map_or_else(Vec::new, virtio_vsock::VirtioVsock::take_closed_conns)
+    }
+
     pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
         let Some(vsock) = self.virtio_vsock.as_mut() else {
             return Ok(());
@@ -1180,6 +1206,9 @@ impl Machine {
             self.vm
                 .set_irq_line(VIRTIO_VSOCK_IRQ, true)
                 .context("setting virtio-vsock IRQ line")?;
+        }
+        if outcome.woke {
+            self.dev.idle = false;
         }
         Ok(())
     }
@@ -1266,27 +1295,31 @@ impl Machine {
         }
         if self.virtio_input_ptr.is_some() || self.virtio_input_kbd.is_some() {
             if let Some(ptr) = self.virtio_input_ptr.as_mut() {
-                let ptr_evs: Vec<_> = events.iter().filter(|e| ptr.matches_event(e)).cloned().collect();
-                let outcome = ptr.push_events(&ptr_evs, 0, &mut self.dev.ram)?;
-                if self.dev.dirty_log_enabled {
-                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                }
-                if outcome.irq_level {
-                    self.vm
-                        .set_irq_line(VIRTIO_INPUT_PTR_IRQ, true)
-                        .context("setting virtio-input pointer IRQ line")?;
+                let ptr_evs = ptr.filter_batch(events);
+                if !ptr_evs.is_empty() {
+                    let outcome = ptr.push_events(&ptr_evs, 0, &mut self.dev.ram)?;
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    if outcome.irq_level {
+                        self.vm
+                            .set_irq_line(VIRTIO_INPUT_PTR_IRQ, true)
+                            .context("setting virtio-input pointer IRQ line")?;
+                    }
                 }
             }
             if let Some(kbd) = self.virtio_input_kbd.as_mut() {
-                let kbd_evs: Vec<_> = events.iter().filter(|e| kbd.matches_event(e)).cloned().collect();
-                let outcome = kbd.push_events(&kbd_evs, 0, &mut self.dev.ram)?;
-                if self.dev.dirty_log_enabled {
-                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                }
-                if outcome.irq_level {
-                    self.vm
-                        .set_irq_line(VIRTIO_INPUT_KBD_IRQ, true)
-                        .context("setting virtio-input keyboard IRQ line")?;
+                let kbd_evs = kbd.filter_batch(events);
+                if !kbd_evs.is_empty() {
+                    let outcome = kbd.push_events(&kbd_evs, 0, &mut self.dev.ram)?;
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    if outcome.irq_level {
+                        self.vm
+                            .set_irq_line(VIRTIO_INPUT_KBD_IRQ, true)
+                            .context("setting virtio-input keyboard IRQ line")?;
+                    }
                 }
             }
             self.dev.idle = false;
@@ -1613,7 +1646,20 @@ impl Machine {
                             let n = data.len().min(buf.len());
                             buf[..n].copy_from_slice(&data[..n]);
                             let val = u64::from_le_bytes(buf);
-                            let outcome = vfs.write(offset, val, 0, &mut self.dev.ram)?;
+                            let outcome = vfs.write_with_dax(
+                                offset,
+                                val,
+                                0,
+                                &mut self.dev.ram,
+                                4096,
+                                |mappings| {
+                                    if mappings.is_empty() {
+                                        Ok(())
+                                    } else {
+                                        bail!("non-identity virtio-fs DAX remap not yet configured")
+                                    }
+                                },
+                            )?;
                             if self.dev.dirty_log_enabled {
                                 self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                             }
@@ -1621,9 +1667,6 @@ impl Machine {
                                 self.vm
                                     .set_irq_line(VIRTIO_FS_IRQ, level)
                                     .context("setting virtio-fs IRQ line")?;
-                            }
-                            if !outcome.dax_remaps.is_empty() {
-                                bail!("non-identity virtio-fs DAX remap is not supported on x86_64 KVM");
                             }
                             None
                         } else if (VIRTIO_VSOCK_MMIO_BASE
@@ -3155,7 +3198,14 @@ mod tests {
     #[test]
     fn the_coverage_region_goes_below_the_framebuffer() {
         let base = 0x4000_0000;
-        let with_fb = top_of_ram(base, 256 << 20, Some(FramebufferConfig::default()), true).unwrap();
+        let with_fb = top_of_ram(
+            base,
+            256 << 20,
+            Some(FramebufferConfig::default()),
+            true,
+            true,
+        )
+        .unwrap();
         let fb_off = (256 - 4) << 20;
         assert_eq!(with_fb.fb.map(|(_, off, _)| off), Some(fb_off));
         let cov_off = fb_off - coverage::REGION_SIZE;
@@ -3171,11 +3221,23 @@ mod tests {
         );
         assert_eq!(with_fb.usable_end, cov_off);
 
-        let alone = top_of_ram(base, 256 << 20, None, true).unwrap();
+        // With a 64 KiB-aligned (non-2 MiB-aligned) top of RAM, legacy
+        // (`virtio_devices: false`) keeps 64 KiB alignment while VirtIO
+        // aligns down to 2 MiB for DAX.
+        let unaligned_top = (256 << 20) - (64 << 10);
+        let legacy = top_of_ram(base, unaligned_top, None, true, false).unwrap();
+        let virtio = top_of_ram(base, unaligned_top, None, true, true).unwrap();
+        let legacy_off = legacy.coverage.unwrap().1;
+        let virtio_off = virtio.coverage.unwrap().1;
+        assert_eq!(legacy_off % (64 << 10), 0);
+        assert_ne!(legacy_off % (2 << 20), 0);
+        assert_eq!(virtio_off % (2 << 20), 0);
+
+        let alone = top_of_ram(base, 256 << 20, None, true, true).unwrap();
         assert_eq!(alone.usable_end, (256 << 20) - coverage::REGION_SIZE);
         assert_eq!(alone.fb, None);
 
-        let neither = top_of_ram(base, 256 << 20, None, false).unwrap();
+        let neither = top_of_ram(base, 256 << 20, None, false, false).unwrap();
         assert_eq!(neither.usable_end, 256 << 20);
         assert_eq!(neither.coverage, None);
     }
@@ -3313,6 +3375,7 @@ mod machine_tests {
             disk_dir: None,
             nested_kvm: false,
             coverage: false,
+            virtio_devices: false,
         }
     }
 

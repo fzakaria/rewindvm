@@ -51,7 +51,21 @@ index fc1a5845b..9d0897f36 100644
  
  /*
   * One record, as the monitor reads it out of guest memory. len covers the
-@@ -279,6 +289,24 @@ enum rewind_io_kind {
+@@ -240,6 +250,13 @@ struct rewind_shared {
+ 	u32 io_size;
+ 	u32 io_head;
+ 	u32 io_lost;
++	/*
++	 * Interface 8 reserves the remainder of the shared page for monitor
++	 * setup writes (legacy PV net/fb/hid/blk/cov offsets up to 3648) so
++	 * PORT_SETUP never writes past rewind_shared into adjacent .bss.
++	 */
++	u8 reserved[PAGE_SIZE - 3292];
+ };
++static_assert(sizeof(struct rewind_shared) == PAGE_SIZE);
+ 
+ /* Reasons for an interrupt, in rewind_shared.pending. */
+@@ -279,6 +296,24 @@ enum rewind_io_kind {
  	REWIND_IO_WRITE = 1,		/* data: u64 pos, u32 count */
  	REWIND_IO_READ_OPEN = 2,	/* data: path */
  	REWIND_IO_WRITE_OPEN = 3,	/* data: path */
@@ -131,7 +145,7 @@ index fc1a5845b..9d0897f36 100644
 +		return;
 +
 +	/*
-+	 * The task that left the CPU: still queued, and not only waiting out
++	 * The task that left the CPU: still queued, rather than waiting out
 +	 * a delayed dequeue, means it was preempted or yielded; otherwise it
 +	 * blocked. A program's task that blocked did so in a system call,
 +	 * which orig_ax names; a preempted one may have been interrupted

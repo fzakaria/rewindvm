@@ -9,50 +9,25 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
+use crate::virtio_mmio::{
+    INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
+    REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
+    REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_MAGIC, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
+    REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
+    REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
+    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, VIRTIO_F_VERSION_1_HIGH,
+    VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION, VIRTIO_VENDOR_ID, VringState, push_used,
+    read_avail_head, read_avail_idx, read_chain_readable, restore_queues, set_high, set_low,
+    walk_chain, writable_capacity, write_chain_exact,
+};
 
-const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
-const VIRTIO_MMIO_VERSION: u32 = 2;
 const VIRTIO_ID_VSOCK: u32 = 19;
-const VIRTIO_VENDOR_ID: u32 = 0x5257_4e44;
-
 const VIRTIO_VSOCK_F_STREAM: u32 = 1 << 0;
-const VIRTIO_F_VERSION_1_HIGH: u32 = 1 << 0;
-
 const QUEUE_NUM_MAX: u32 = 64;
-const INT_VRING: u32 = 1 << 0;
-
-const VRING_DESC_F_NEXT: u16 = 1 << 0;
-const VRING_DESC_F_WRITE: u16 = 1 << 1;
-
-// VirtIO-MMIO v2 register offsets.
-const REG_MAGIC: u16 = 0x000;
-const REG_VERSION: u16 = 0x004;
-const REG_DEVICE_ID: u16 = 0x008;
-const REG_VENDOR_ID: u16 = 0x00c;
-const REG_DEVICE_FEATURES: u16 = 0x010;
-const REG_DEVICE_FEATURES_SEL: u16 = 0x014;
-const REG_DRIVER_FEATURES: u16 = 0x020;
-const REG_DRIVER_FEATURES_SEL: u16 = 0x024;
-const REG_QUEUE_SEL: u16 = 0x030;
-const REG_QUEUE_NUM_MAX: u16 = 0x034;
-const REG_QUEUE_NUM: u16 = 0x038;
-const REG_QUEUE_READY: u16 = 0x044;
-const REG_QUEUE_NOTIFY: u16 = 0x050;
-const REG_INTERRUPT_STATUS: u16 = 0x060;
-const REG_INTERRUPT_ACK: u16 = 0x064;
-const REG_STATUS: u16 = 0x070;
-const REG_QUEUE_DESC_LOW: u16 = 0x080;
-const REG_QUEUE_DESC_HIGH: u16 = 0x084;
-const REG_QUEUE_DRIVER_LOW: u16 = 0x090;
-const REG_QUEUE_DRIVER_HIGH: u16 = 0x094;
-const REG_QUEUE_DEVICE_LOW: u16 = 0x0a0;
-const REG_QUEUE_DEVICE_HIGH: u16 = 0x0a4;
-const REG_CONFIG_GENERATION: u16 = 0x0fc;
-const REG_CONFIG_BASE: u16 = 0x100;
 
 /// Host CID (`VMADDR_CID_HOST`).
 pub const VSOCK_HOST_CID: u64 = 2;
@@ -77,19 +52,13 @@ const VSOCK_SHUTDOWN_SEND: u32 = 2;
 
 const HOST_BUF_ALLOC: u32 = 64 * 1024;
 const MAX_REQ_BYTES: usize = 64 * 1024;
+const MAX_TX_PACKET_BYTES: usize = VSOCK_HDR_LEN + MAX_REQ_BYTES;
+const MAX_VSOCK_CONNS: usize = 256;
 const DEFAULT_PEER_BUF_ALLOC: u32 = 64 * 1024;
-const MAX_RX_CHUNK: usize = 4096;
+const MAX_RX_CHUNK: usize = 4096 - VSOCK_HDR_LEN;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct VringState {
-    num: u32,
-    ready: bool,
-    desc_addr: u64,
-    driver_addr: u64,
-    device_addr: u64,
-    next_avail: u16,
-    next_used: u16,
-}
+const HTTP_413_RESPONSE: &[u8] =
+    b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VsockHdr {
@@ -187,12 +156,14 @@ pub struct VirtioVsockSnapshot {
     conn_ports: BTreeMap<u64, u32>,
     rx_queue: VecDeque<VsockPacket>,
     pending_http_requests: Vec<(u64, u64, Vec<u8>)>,
+    closed_conns: Vec<u64>,
 }
 
 /// Outcome of a `virtio-vsock` MMIO write or host response push.
 #[derive(Clone, Debug, Default)]
 pub struct VsockWriteOutcome {
     pub irq_level: bool,
+    pub woke: bool,
     pub dirty_pages: Vec<usize>,
 }
 
@@ -213,6 +184,7 @@ pub struct VirtioVsock {
     conn_ports: BTreeMap<u64, u32>,
     rx_queue: VecDeque<VsockPacket>,
     pending_http_requests: Vec<(u64, u64, Vec<u8>)>,
+    closed_conns: Vec<u64>,
 }
 
 impl Default for VirtioVsock {
@@ -242,6 +214,7 @@ impl VirtioVsock {
             conn_ports: BTreeMap::new(),
             rx_queue: VecDeque::new(),
             pending_http_requests: Vec::new(),
+            closed_conns: Vec::new(),
         }
     }
 
@@ -261,6 +234,7 @@ impl VirtioVsock {
             conn_ports: self.conn_ports.clone(),
             rx_queue: self.rx_queue.clone(),
             pending_http_requests: self.pending_http_requests.clone(),
+            closed_conns: self.closed_conns.clone(),
         }
     }
 
@@ -277,14 +251,13 @@ impl VirtioVsock {
         self.driver_features = snap.driver_features;
         self.queue_sel = snap.queue_sel;
         self.interrupt_status = snap.interrupt_status;
-        for (dst, src) in self.queues.iter_mut().zip(snap.queues.iter()) {
-            *dst = src.clone();
-        }
+        restore_queues(&mut self.queues, &snap.queues);
         self.next_conn_id = snap.next_conn_id;
         self.conns = snap.conns.clone();
         self.conn_ports = snap.conn_ports.clone();
         self.rx_queue = snap.rx_queue.clone();
         self.pending_http_requests = snap.pending_http_requests.clone();
+        self.closed_conns = snap.closed_conns.clone();
     }
 
     /// Returns whether the VirtIO-MMIO interrupt line is currently asserted.
@@ -292,9 +265,35 @@ impl VirtioVsock {
         self.interrupt_status != 0
     }
 
+    /// Resets volatile device state while keeping the configured `guest_cid`.
+    pub fn reset(&mut self) {
+        self.status = 0;
+        self.device_features_sel = 0;
+        self.driver_features_sel = 0;
+        self.driver_features = 0;
+        self.queue_sel = 0;
+        self.interrupt_status = 0;
+        for q in &mut self.queues {
+            q.reset();
+        }
+        for conn in self.conns.values() {
+            self.closed_conns.push(conn.conn_id);
+        }
+        self.conns.clear();
+        self.conn_ports.clear();
+        self.rx_queue.clear();
+        self.pending_http_requests.clear();
+    }
+
     /// Drains all completed HTTP requests emitted during the slice.
     pub fn take_http_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
         std::mem::take(&mut self.pending_http_requests)
+    }
+
+    /// Drains connection IDs closed via `VSOCK_OP_RST` or device reset so
+    /// [`crate::control::ControlPlane`] can prune any orphaned barrier waiters.
+    pub fn take_closed_conns(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.closed_conns)
     }
 
     /// Queues an HTTP response for `conn_id` and flushes packets into the
@@ -308,17 +307,22 @@ impl VirtioVsock {
     ) -> Result<VsockWriteOutcome> {
         let mut dirty_pages = Vec::new();
         let Some(&peer_port) = self.conn_ports.get(&conn_id) else {
-            return Ok(VsockWriteOutcome::default());
+            return Ok(VsockWriteOutcome {
+                irq_level: self.irq_pending(),
+                woke: false,
+                dirty_pages,
+            });
         };
         if let Some(conn) = self.conns.get_mut(&peer_port) {
             conn.tx_buf = resp_bytes;
             conn.tx_offset = 0;
         }
         self.queue_tx_chunks(peer_port);
-        let was_pending = self.irq_pending();
-        self.flush_rx_ring(ram_base, ram, &mut dirty_pages)?;
+        let delivered = self.flush_rx_ring(ram_base, ram, &mut dirty_pages)?;
+        let irq = self.irq_pending();
         Ok(VsockWriteOutcome {
-            irq_level: !was_pending && self.irq_pending(),
+            irq_level: irq,
+            woke: delivered || irq,
             dirty_pages,
         })
     }
@@ -360,6 +364,7 @@ impl VirtioVsock {
                 .map_or(0, |q| u32::from(q.ready)),
             REG_INTERRUPT_STATUS => self.interrupt_status,
             REG_STATUS => self.status,
+            REG_SHM_LEN_LOW | REG_SHM_LEN_HIGH => u32::MAX,
             REG_CONFIG_GENERATION => 0,
             _ => 0,
         };
@@ -416,14 +421,16 @@ impl VirtioVsock {
             REG_QUEUE_DEVICE_HIGH => {
                 set_high(&mut self.queues, self.queue_sel, |q| &mut q.device_addr, v);
             }
-            REG_QUEUE_NOTIFY => {
-                if v == 1 {
-                    self.process_tx(now_ns, ram_base, ram, &mut dirty_pages)?;
-                    self.flush_rx_ring(ram_base, ram, &mut dirty_pages)?;
-                } else if v == 0 {
+            REG_QUEUE_NOTIFY => match v {
+                0 => {
                     self.flush_rx_ring(ram_base, ram, &mut dirty_pages)?;
                 }
-            }
+                1 => {
+                    self.process_tx(now_ns, ram_base, ram, &mut dirty_pages)?;
+                    self.flush_rx_ring(ram_base, ram, &mut dirty_pages)?;
+                }
+                _ => {}
+            },
             REG_INTERRUPT_ACK => {
                 self.interrupt_status &= !v;
             }
@@ -438,24 +445,9 @@ impl VirtioVsock {
         }
         Ok(VsockWriteOutcome {
             irq_level: self.irq_pending(),
+            woke: false,
             dirty_pages,
         })
-    }
-
-    fn reset(&mut self) {
-        self.status = 0;
-        self.device_features_sel = 0;
-        self.driver_features_sel = 0;
-        self.driver_features = 0;
-        self.queue_sel = 0;
-        self.interrupt_status = 0;
-        for q in &mut self.queues {
-            *q = VringState::default();
-        }
-        self.conns.clear();
-        self.conn_ports.clear();
-        self.rx_queue.clear();
-        self.pending_http_requests.clear();
     }
 
     fn process_tx(
@@ -465,36 +457,28 @@ impl VirtioVsock {
         ram: &mut Mapping,
         dirty: &mut Vec<usize>,
     ) -> Result<()> {
-        let q = &self.queues[1];
-        if !q.ready || q.num == 0 {
+        if !self.queues[1].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
         }
-        let q_num = q.num as u16;
-        let desc_addr = q.desc_addr;
-        let driver_addr = q.driver_addr;
-        let device_addr = q.device_addr;
-
+        let max_steps = self.queues[1].num;
         let mut raised = false;
-        loop {
-            let avail_idx = read_u16(ram, ram_base, driver_addr + 2)?;
+        for _ in 0..max_steps {
+            let avail_idx = read_avail_idx(&self.queues[1], QUEUE_NUM_MAX, ram_base, ram)?;
             if self.queues[1].next_avail == avail_idx {
                 break;
             }
-            let ring_slot = self.queues[1].next_avail % q_num;
-            let head = read_u16(ram, ram_base, driver_addr + 4 + u64::from(ring_slot) * 2)?;
+            let head = read_avail_head(
+                &self.queues[1],
+                QUEUE_NUM_MAX,
+                self.queues[1].next_avail,
+                ram_base,
+                ram,
+            )?;
+            let chain = walk_chain(&self.queues[1], QUEUE_NUM_MAX, head, ram_base, ram)?;
+            let pkt = read_chain_readable(&chain, MAX_TX_PACKET_BYTES, ram_base, ram)?;
             self.queues[1].next_avail = self.queues[1].next_avail.wrapping_add(1);
-
-            let pkt = read_desc_chain(ram, ram_base, desc_addr, q_num, head)?;
             self.handle_tx_packet(now_ns, &pkt);
-
-            let used_idx = self.queues[1].next_used;
-            let used_slot = used_idx % q_num;
-            let elem_addr = device_addr + 4 + u64::from(used_slot) * 8;
-            write_u32(ram, ram_base, elem_addr, u32::from(head), dirty)?;
-            write_u32(ram, ram_base, elem_addr + 4, 0, dirty)?;
-            let next_used = used_idx.wrapping_add(1);
-            self.queues[1].next_used = next_used;
-            write_u16(ram, ram_base, device_addr + 2, next_used, dirty)?;
+            push_used(&mut self.queues[1], QUEUE_NUM_MAX, head, 0, ram_base, ram, dirty)?;
             raised = true;
         }
         if raised {
@@ -507,37 +491,28 @@ impl VirtioVsock {
         let Some(hdr) = VsockHdr::parse(raw) else {
             return;
         };
-        let payload_len = hdr.len as usize;
-        let payload = raw
-            .get(VSOCK_HDR_LEN..VSOCK_HDR_LEN.saturating_add(payload_len))
-            .unwrap_or(&[]);
-
-        if hdr.sock_type != VSOCK_TYPE_STREAM
-            || hdr.dst_cid != VSOCK_HOST_CID
-            || hdr.dst_port != VSOCK_CONTROL_PORT
-        {
-            if hdr.op != VSOCK_OP_RST {
-                self.rx_queue.push_back(VsockPacket {
-                    src_cid: hdr.dst_cid,
-                    dst_cid: hdr.src_cid,
-                    src_port: hdr.dst_port,
-                    dst_port: hdr.src_port,
-                    op: VSOCK_OP_RST,
-                    flags: 0,
-                    buf_alloc: HOST_BUF_ALLOC,
-                    fwd_cnt: 0,
-                    payload: Vec::new(),
-                });
-            }
+        if hdr.sock_type != VSOCK_TYPE_STREAM {
+            self.push_rst(&hdr);
             return;
         }
+        let payload_len = (hdr.len as usize).min(raw.len().saturating_sub(VSOCK_HDR_LEN));
+        let payload = &raw[VSOCK_HDR_LEN..VSOCK_HDR_LEN + payload_len];
 
         match hdr.op {
             VSOCK_OP_REQUEST => {
-                self.next_conn_id += 1;
+                if hdr.dst_cid != VSOCK_HOST_CID || hdr.dst_port != VSOCK_CONTROL_PORT {
+                    self.push_rst(&hdr);
+                    return;
+                }
+                if !self.conns.contains_key(&hdr.src_port) && self.conns.len() >= MAX_VSOCK_CONNS {
+                    self.push_rst(&hdr);
+                    return;
+                }
+                self.next_conn_id = self.next_conn_id.wrapping_add(1);
                 let conn_id = self.next_conn_id;
                 if let Some(old) = self.conns.remove(&hdr.src_port) {
                     self.conn_ports.remove(&old.conn_id);
+                    self.closed_conns.push(old.conn_id);
                 }
                 self.conn_ports.insert(conn_id, hdr.src_port);
                 self.conns.insert(
@@ -546,7 +521,7 @@ impl VirtioVsock {
                         conn_id,
                         peer_cid: hdr.src_cid,
                         peer_port: hdr.src_port,
-                        local_port: hdr.dst_port,
+                        local_port: VSOCK_CONTROL_PORT,
                         rx_buf: Vec::new(),
                         request_dispatched: false,
                         tx_buf: Vec::new(),
@@ -584,14 +559,19 @@ impl VirtioVsock {
                 conn.peer_fwd_cnt = hdr.fwd_cnt;
                 conn.host_fwd_cnt = conn.host_fwd_cnt.wrapping_add(payload.len() as u32);
                 if !conn.request_dispatched && !payload.is_empty() {
-                    let room = MAX_REQ_BYTES.saturating_sub(conn.rx_buf.len());
-                    let take = payload.len().min(room);
-                    conn.rx_buf.extend_from_slice(&payload[..take]);
-                    if is_http_request_complete(&conn.rx_buf) {
+                    if conn.rx_buf.len().saturating_add(payload.len()) > MAX_REQ_BYTES {
                         conn.request_dispatched = true;
-                        let req = std::mem::take(&mut conn.rx_buf);
-                        self.pending_http_requests
-                            .push((now_ns, conn.conn_id, req));
+                        conn.rx_buf.clear();
+                        conn.tx_buf = HTTP_413_RESPONSE.to_vec();
+                        conn.tx_offset = 0;
+                    } else {
+                        conn.rx_buf.extend_from_slice(payload);
+                        if is_http_request_complete(&conn.rx_buf) {
+                            conn.request_dispatched = true;
+                            let req = std::mem::take(&mut conn.rx_buf);
+                            self.pending_http_requests
+                                .push((now_ns, conn.conn_id, req));
+                        }
                     }
                 }
                 self.queue_tx_chunks(hdr.src_port);
@@ -634,6 +614,9 @@ impl VirtioVsock {
             VSOCK_OP_RST => {
                 if let Some(conn) = self.conns.remove(&hdr.src_port) {
                     self.conn_ports.remove(&conn.conn_id);
+                    self.pending_http_requests
+                        .retain(|&(_, cid, _)| cid != conn.conn_id);
+                    self.closed_conns.push(conn.conn_id);
                 }
             }
             _ => {}
@@ -706,63 +689,98 @@ impl VirtioVsock {
         ram_base: u64,
         ram: &mut Mapping,
         dirty: &mut Vec<usize>,
-    ) -> Result<()> {
-        let q = &self.queues[0];
-        if !q.ready || q.num == 0 || self.rx_queue.is_empty() {
-            return Ok(());
+    ) -> Result<bool> {
+        if !self.queues[0].is_valid(QUEUE_NUM_MAX) || self.rx_queue.is_empty() {
+            return Ok(false);
         }
-        let q_num = q.num as u16;
-        let desc_addr = q.desc_addr;
-        let driver_addr = q.driver_addr;
-        let device_addr = q.device_addr;
-
+        let max_steps = self.queues[0].num;
         let mut raised = false;
-        while let Some(pkt) = self.rx_queue.front() {
-            let avail_idx = read_u16(ram, ram_base, driver_addr + 2)?;
+
+        for _ in 0..max_steps {
+            if self.rx_queue.is_empty() {
+                break;
+            }
+            let avail_idx = read_avail_idx(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
             if self.queues[0].next_avail == avail_idx {
                 break;
             }
-            let ring_slot = self.queues[0].next_avail % q_num;
-            let head = read_u16(ram, ram_base, driver_addr + 4 + u64::from(ring_slot) * 2)?;
+            let head = read_avail_head(
+                &self.queues[0],
+                QUEUE_NUM_MAX,
+                self.queues[0].next_avail,
+                ram_base,
+                ram,
+            )?;
+            let chain = walk_chain(&self.queues[0], QUEUE_NUM_MAX, head, ram_base, ram)?;
+            let cap = writable_capacity(&chain, ram_base, ram)?;
 
-            let total_len = VSOCK_HDR_LEN + pkt.payload.len();
-            let hdr = VsockHdr {
-                src_cid: pkt.src_cid,
-                dst_cid: pkt.dst_cid,
-                src_port: pkt.src_port,
-                dst_port: pkt.dst_port,
-                len: pkt.payload.len() as u32,
-                sock_type: VSOCK_TYPE_STREAM,
-                op: pkt.op,
-                flags: pkt.flags,
-                buf_alloc: pkt.buf_alloc,
-                fwd_cnt: pkt.fwd_cnt,
+            // Check whether the posted RX buffer can fit the packet (fragmenting
+            // `VSOCK_OP_RW` payloads if needed) BEFORE writing any guest RAM.
+            let min_need = {
+                let pkt = &self.rx_queue[0];
+                if pkt.op == VSOCK_OP_RW && !pkt.payload.is_empty() {
+                    VSOCK_HDR_LEN + 1
+                } else {
+                    VSOCK_HDR_LEN + pkt.payload.len()
+                }
             };
+            if cap < min_need {
+                // Undersized RX descriptor: complete with 0 bytes so queue advances.
+                self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
+                push_used(&mut self.queues[0], QUEUE_NUM_MAX, head, 0, ram_base, ram, dirty)?;
+                raised = true;
+                continue;
+            }
+
+            let (hdr, payload_chunk) = {
+                let pkt = &mut self.rx_queue[0];
+                let take = if pkt.op == VSOCK_OP_RW {
+                    pkt.payload.len().min(cap - VSOCK_HDR_LEN)
+                } else {
+                    pkt.payload.len()
+                };
+                let chunk: Vec<u8> = pkt.payload.drain(..take).collect();
+                let h = VsockHdr {
+                    src_cid: pkt.src_cid,
+                    dst_cid: pkt.dst_cid,
+                    src_port: pkt.src_port,
+                    dst_port: pkt.dst_port,
+                    len: chunk.len() as u32,
+                    sock_type: VSOCK_TYPE_STREAM,
+                    op: pkt.op,
+                    flags: pkt.flags,
+                    buf_alloc: pkt.buf_alloc,
+                    fwd_cnt: pkt.fwd_cnt,
+                };
+                (h, chunk)
+            };
+
+            let total_len = VSOCK_HDR_LEN + payload_chunk.len();
             let mut raw = Vec::with_capacity(total_len);
             raw.extend_from_slice(&hdr.encode());
-            raw.extend_from_slice(&pkt.payload);
+            raw.extend_from_slice(&payload_chunk);
 
-            let written = write_desc_chain(ram, ram_base, desc_addr, q_num, head, &raw, dirty)?;
-            if written < total_len {
-                break;
+            let ok = write_chain_exact(&chain, &raw, ram_base, ram, dirty)?;
+            debug_assert!(ok);
+            if self.rx_queue[0].payload.is_empty() {
+                self.rx_queue.pop_front();
             }
-            self.rx_queue.pop_front();
             self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
-
-            let used_idx = self.queues[0].next_used;
-            let used_slot = used_idx % q_num;
-            let elem_addr = device_addr + 4 + u64::from(used_slot) * 8;
-            write_u32(ram, ram_base, elem_addr, u32::from(head), dirty)?;
-            write_u32(ram, ram_base, elem_addr + 4, written as u32, dirty)?;
-            let next_used = used_idx.wrapping_add(1);
-            self.queues[0].next_used = next_used;
-            write_u16(ram, ram_base, device_addr + 2, next_used, dirty)?;
+            push_used(
+                &mut self.queues[0],
+                QUEUE_NUM_MAX,
+                head,
+                total_len as u32,
+                ram_base,
+                ram,
+                dirty,
+            )?;
             raised = true;
         }
         if raised {
             self.interrupt_status |= INT_VRING;
         }
-        Ok(())
+        Ok(raised)
     }
 }
 
@@ -781,182 +799,21 @@ fn is_http_request_complete(buf: &[u8]) -> bool {
             content_len = n;
         }
     }
-    buf.len() >= body_start + content_len
-}
-
-fn set_low(
-    queues: &mut [VringState; 3],
-    sel: u32,
-    field: impl FnOnce(&mut VringState) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & !0xffff_ffff) | u64::from(v);
-    }
-}
-
-fn set_high(
-    queues: &mut [VringState; 3],
-    sel: u32,
-    field: impl FnOnce(&mut VringState) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & 0xffff_ffff) | (u64::from(v) << 32);
-    }
-}
-
-fn gpa_slice_mut(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    len: usize,
-) -> Result<&mut [u8]> {
-    let off = gpa
-        .checked_sub(ram_base)
-        .ok_or_else(|| anyhow::anyhow!("virtio-vsock GPA {gpa:#x} below ram_base {ram_base:#x}"))?;
-    let off = usize::try_from(off)?;
-    let end = off
-        .checked_add(len)
-        .ok_or_else(|| anyhow::anyhow!("virtio-vsock GPA range overflow"))?;
-    let slice = ram.as_mut_slice();
-    if end > slice.len() {
-        bail!("virtio-vsock GPA {gpa:#x}+{len} out of RAM bounds");
-    }
-    Ok(&mut slice[off..end])
-}
-
-fn gpa_slice(ram: &Mapping, ram_base: u64, gpa: u64, len: usize) -> Result<&[u8]> {
-    let off = gpa
-        .checked_sub(ram_base)
-        .ok_or_else(|| anyhow::anyhow!("virtio-vsock GPA {gpa:#x} below ram_base {ram_base:#x}"))?;
-    let off = usize::try_from(off)?;
-    let end = off
-        .checked_add(len)
-        .ok_or_else(|| anyhow::anyhow!("virtio-vsock GPA range overflow"))?;
-    let slice = ram.as_slice();
-    if end > slice.len() {
-        bail!("virtio-vsock GPA {gpa:#x}+{len} out of RAM bounds");
-    }
-    Ok(&slice[off..end])
-}
-
-fn read_u16(ram: &Mapping, ram_base: u64, gpa: u64) -> Result<u16> {
-    let b = gpa_slice(ram, ram_base, gpa, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn record_dirty(dirty: &mut Vec<usize>, ram_base: u64, gpa: u64, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let off = (gpa - ram_base) as usize;
-    let first = off / 4096;
-    let last = (off + len - 1) / 4096;
-    dirty.extend(first..=last);
-}
-
-fn write_u16(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    v: u16,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    gpa_slice_mut(ram, ram_base, gpa, 2)?.copy_from_slice(&v.to_le_bytes());
-    record_dirty(dirty, ram_base, gpa, 2);
-    Ok(())
-}
-
-fn write_u32(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    v: u32,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    gpa_slice_mut(ram, ram_base, gpa, 4)?.copy_from_slice(&v.to_le_bytes());
-    record_dirty(dirty, ram_base, gpa, 4);
-    Ok(())
-}
-
-struct Desc {
-    addr: u64,
-    len: u32,
-    flags: u16,
-    next: u16,
-}
-
-fn read_desc(ram: &Mapping, ram_base: u64, desc_addr: u64, idx: u16) -> Result<Desc> {
-    let b = gpa_slice(ram, ram_base, desc_addr + u64::from(idx) * 16, 16)?;
-    Ok(Desc {
-        addr: u64::from_le_bytes(b[0..8].try_into()?),
-        len: u32::from_le_bytes(b[8..12].try_into()?),
-        flags: u16::from_le_bytes(b[12..14].try_into()?),
-        next: u16::from_le_bytes(b[14..16].try_into()?),
-    })
-}
-
-fn read_desc_chain(
-    ram: &Mapping,
-    ram_base: u64,
-    desc_addr: u64,
-    q_num: u16,
-    head: u16,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut idx = head;
-    for _ in 0..q_num {
-        let d = read_desc(ram, ram_base, desc_addr, idx)?;
-        if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
-            out.extend_from_slice(gpa_slice(ram, ram_base, d.addr, d.len as usize)?);
-        }
-        if (d.flags & VRING_DESC_F_NEXT) == 0 {
-            break;
-        }
-        idx = d.next;
-    }
-    Ok(out)
-}
-
-fn write_desc_chain(
-    ram: &mut Mapping,
-    ram_base: u64,
-    desc_addr: u64,
-    q_num: u16,
-    head: u16,
-    data: &[u8],
-    dirty: &mut Vec<usize>,
-) -> Result<usize> {
-    let mut off = 0usize;
-    let mut idx = head;
-    for _ in 0..q_num {
-        let d = read_desc(ram, ram_base, desc_addr, idx)?;
-        if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 && off < data.len() {
-            let take = (d.len as usize).min(data.len() - off);
-            gpa_slice_mut(ram, ram_base, d.addr, take)?
-                .copy_from_slice(&data[off..off + take]);
-            record_dirty(dirty, ram_base, d.addr, take);
-            off += take;
-        }
-        if (d.flags & VRING_DESC_F_NEXT) == 0 {
-            break;
-        }
-        idx = d.next;
-    }
-    Ok(off)
+    body_start
+        .checked_add(content_len)
+        .is_some_and(|need| buf.len() >= need)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio_mmio::VRING_DESC_F_WRITE;
 
     #[test]
     fn vsock_http_request_response_roundtrip() {
-        let mut dev = VirtioVsock::new(3);
+        let mut dev = VirtioVsock::default();
         assert_eq!(dev.read(REG_MAGIC, 4), u64::from(VIRTIO_MMIO_MAGIC));
+        assert_eq!(dev.read(REG_VERSION, 4), 2);
         assert_eq!(dev.read(REG_DEVICE_ID, 4), u64::from(VIRTIO_ID_VSOCK));
         assert_eq!(dev.read(REG_CONFIG_BASE, 8), 3);
 
@@ -1008,5 +865,97 @@ mod tests {
         assert_eq!(dev2.rx_queue[0].op, VSOCK_OP_RW);
         assert_eq!(dev2.rx_queue[0].payload, resp);
         assert_eq!(dev2.rx_queue[1].op, VSOCK_OP_SHUTDOWN);
+    }
+
+    #[test]
+    fn short_rx_buffer_fragments_without_wedging_and_overflow_content_length_safe() {
+        let mut dev = VirtioVsock::default();
+        let mut ram = Mapping::anonymous(65536).unwrap();
+
+        // Configure RX queue (queue 0) with eight small 128-byte buffers (smaller than 44 + 300).
+        dev.write(REG_QUEUE_SEL, 0, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DESC_LOW, 0x1000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+
+        let s = ram.as_mut_slice();
+        for i in 0..8u16 {
+            let doff = 0x1000 + usize::from(i) * 16;
+            let buf = 0x4000u64 + u64::from(i) * 128;
+            s[doff..doff + 8].copy_from_slice(&buf.to_le_bytes());
+            s[doff + 8..doff + 12].copy_from_slice(&128u32.to_le_bytes());
+            s[doff + 12..doff + 14].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+            let aoff = 0x2004 + usize::from(i) * 2;
+            s[aoff..aoff + 2].copy_from_slice(&i.to_le_bytes());
+        }
+        s[0x2002..0x2004].copy_from_slice(&8u16.to_le_bytes());
+
+        // Open connection 1 and push a 300-byte HTTP response (larger than 128-byte RX buffer).
+        let req_hdr = VsockHdr {
+            src_cid: 3,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 10002,
+            dst_port: VSOCK_CONTROL_PORT,
+            len: 0,
+            sock_type: VSOCK_TYPE_STREAM,
+            op: VSOCK_OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 0,
+        };
+        dev.handle_tx_packet(100, &req_hdr.encode());
+        let conn_id = dev.conns.values().next().unwrap().conn_id;
+        let big_resp = vec![b'X'; 300];
+        let out = dev
+            .push_http_response(conn_id, big_resp, 0, &mut ram)
+            .unwrap();
+        assert!(out.woke);
+        assert!(out.irq_level);
+        assert!(
+            dev.rx_queue.is_empty(),
+            "RX queue wedged instead of fragmenting to fit 128-byte RX buffers: {} left",
+            dev.rx_queue.len()
+        );
+
+        // Huge Content-Length must not panic.
+        assert!(!is_http_request_complete(
+            b"POST /x HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"
+        ));
+
+        // Oversized request (> MAX_REQ_BYTES) emits 413 instead of hanging.
+        let req_hdr2 = VsockHdr {
+            src_port: 10003,
+            ..req_hdr
+        };
+        dev.handle_tx_packet(110, &req_hdr2.encode());
+        let _ = dev.rx_queue.pop_front(); // RESPONSE
+        let chunk = vec![b'A'; 40_000];
+        let rw_hdr = VsockHdr {
+            src_port: 10003,
+            op: VSOCK_OP_RW,
+            len: chunk.len() as u32,
+            ..req_hdr2
+        };
+        let mut pkt = rw_hdr.encode().to_vec();
+        pkt.extend_from_slice(&chunk);
+        dev.handle_tx_packet(111, &pkt);
+        dev.handle_tx_packet(112, &pkt); // 80_000 > 65_536 -> 413!
+        assert!(
+            dev.rx_queue
+                .iter()
+                .any(|p| p.op == VSOCK_OP_RW && p.payload.starts_with(b"HTTP/1.1 413"))
+        );
+
+        // VSOCK_OP_RST reports closed_conns so ControlPlane prunes vsock_barriers.
+        let rst_hdr = VsockHdr {
+            src_port: 10003,
+            op: VSOCK_OP_RST,
+            len: 0,
+            ..req_hdr2
+        };
+        dev.handle_tx_packet(113, &rst_hdr.encode());
+        assert!(!dev.take_closed_conns().is_empty());
     }
 }

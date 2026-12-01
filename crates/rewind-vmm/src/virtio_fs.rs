@@ -6,69 +6,42 @@
 //! window directly into guest userspace so probes, BUGGIFY sites, and sanitizer
 //! coverage counters write straight to guest RAM with zero VM exits.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
+use crate::virtio_mmio::{
+    INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
+    REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
+    REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_MAGIC, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
+    REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
+    REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
+    REG_SHM_BASE_HIGH, REG_SHM_BASE_LOW, REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_SHM_SEL,
+    REG_STATUS, REG_VENDOR_ID, REG_VERSION, VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC,
+    VIRTIO_MMIO_VERSION, VIRTIO_VENDOR_ID, VringState, push_used, read_avail_head, read_avail_idx,
+    read_chain_readable, set_high, set_low, walk_chain, write_chain_prefix,
+};
 
-/// VirtIO-MMIO magic value (`"virt"` in little-endian).
-const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
-/// Modern VirtIO-MMIO version (v2).
-const VIRTIO_MMIO_VERSION: u32 = 2;
 /// VirtIO device ID for `virtio-fs`.
 const VIRTIO_ID_FS: u32 = 26;
-/// Vendor ID (`"RWND"`).
-const VIRTIO_VENDOR_ID: u32 = 0x5257_4e44;
-
-/// `VIRTIO_F_VERSION_1` (feature bit 32, word 1 bit 0).
-const VIRTIO_F_VERSION_1_HIGH: u32 = 1 << 0;
 
 /// Maximum queue depth advertised per virtqueue.
 const QUEUE_NUM_MAX: u32 = 64;
 
+/// Maximum readable bytes in a single FUSE request descriptor chain.
+const MAX_FUSE_REQ_BYTES: usize = 64 * 1024;
+/// Maximum descriptors processed per queue kick.
+const MAX_KICK_REQS: usize = 256;
+/// Maximum simultaneously open file handles.
+const MAX_OPEN_FHS: usize = 1024;
+/// Maximum active non-identity DAX remapping entries.
+const MAX_DAX_MAPPINGS: usize = 64;
+
 /// `VIRTIO_FS_SHMCAP_ID_CACHE` (DAX window region ID).
 const SHM_ID_CACHE: u32 = 0;
 
-/// `VIRTIO_MMIO_INT_VRING` interrupt status bit.
-const INT_VRING: u32 = 1 << 0;
-
-/// Virtqueue descriptor flag: buffer continues via `next`.
-const VRING_DESC_F_NEXT: u16 = 1 << 0;
-/// Virtqueue descriptor flag: buffer is device-writable.
-const VRING_DESC_F_WRITE: u16 = 1 << 1;
-
-// VirtIO-MMIO v2 register offsets.
-const REG_MAGIC: u16 = 0x000;
-const REG_VERSION: u16 = 0x004;
-const REG_DEVICE_ID: u16 = 0x008;
-const REG_VENDOR_ID: u16 = 0x00c;
-const REG_DEVICE_FEATURES: u16 = 0x010;
-const REG_DEVICE_FEATURES_SEL: u16 = 0x014;
-const REG_DRIVER_FEATURES: u16 = 0x020;
-const REG_DRIVER_FEATURES_SEL: u16 = 0x024;
-const REG_QUEUE_SEL: u16 = 0x030;
-const REG_QUEUE_NUM_MAX: u16 = 0x034;
-const REG_QUEUE_NUM: u16 = 0x038;
-const REG_QUEUE_READY: u16 = 0x044;
-const REG_QUEUE_NOTIFY: u16 = 0x050;
-const REG_INTERRUPT_STATUS: u16 = 0x060;
-const REG_INTERRUPT_ACK: u16 = 0x064;
-const REG_STATUS: u16 = 0x070;
-const REG_QUEUE_DESC_LOW: u16 = 0x080;
-const REG_QUEUE_DESC_HIGH: u16 = 0x084;
-const REG_QUEUE_DRIVER_LOW: u16 = 0x090;
-const REG_QUEUE_DRIVER_HIGH: u16 = 0x094;
-const REG_QUEUE_DEVICE_LOW: u16 = 0x0a0;
-const REG_QUEUE_DEVICE_HIGH: u16 = 0x0a4;
-const REG_SHM_SEL: u16 = 0x0ac;
-const REG_SHM_LEN_LOW: u16 = 0x0b0;
-const REG_SHM_LEN_HIGH: u16 = 0x0b4;
-const REG_SHM_BASE_LOW: u16 = 0x0b8;
-const REG_SHM_BASE_HIGH: u16 = 0x0bc;
-const REG_CONFIG_GENERATION: u16 = 0x0fc;
-const REG_CONFIG_BASE: u16 = 0x100;
 const REG_CONFIG_LEN: u16 = 44; // tag[36] + num_request_queues(u32) + notify_buf_size(u32)
 
 // FUSE protocol constants (`include/uapi/linux/fuse.h`).
@@ -96,18 +69,29 @@ const S_IFREG: u32 = 0o100000;
 
 const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
+const EMFILE: i32 = 24;
+const ENOSPC: i32 = 28;
 const ENOSYS: i32 = 38;
+const EOPNOTSUPP: i32 = 95;
 
 /// Filesystem tag advertised in `virtio_fs_config.tag`.
 pub const VIRTIO_FS_TAG: &[u8] = b"rewind";
 
-/// Action requested from the hypervisor backend when `FUSE_SETUPMAPPING` maps a
-/// file range to a non-identity offset inside the DAX window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DaxRemap {
+/// Active non-identity DAX mapping covering `[moffset, moffset + len)` inside
+/// the DAX window, backed by `[foffset, foffset + len)` of `/cov`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaxMapping {
     pub foffset: u64,
     pub len: u64,
+}
+
+/// Contiguous segment of the DAX window `[moffset, moffset + len)` mapped to
+/// backing offset `foffset` in `/cov` (identity when `foffset == moffset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaxSegment {
     pub moffset: u64,
+    pub len: u64,
+    pub foffset: u64,
 }
 
 /// Outcome of handling a `VirtIO-MMIO` register write.
@@ -115,27 +99,8 @@ pub struct DaxRemap {
 pub struct MmioWriteOutcome {
     /// Desired IRQ line level after this write, if it changed.
     pub irq_level: Option<bool>,
-    /// Any non-identity DAX remapping requested by `FUSE_SETUPMAPPING`.
-    pub dax_remaps: Vec<DaxRemap>,
     /// Guest RAM 4 KiB page indices written by the host during this kick.
     pub dirty_pages: Vec<usize>,
-}
-
-/// Split virtqueue state.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct VirtQueue {
-    num: u32,
-    ready: bool,
-    desc_addr: u64,
-    avail_addr: u64,
-    used_addr: u64,
-    last_avail_idx: u16,
-}
-
-impl VirtQueue {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
 }
 
 /// VirtIO-MMIO v2 `virtio-fs` device exposing `/cov` via DAX.
@@ -147,13 +112,14 @@ pub struct VirtioFs {
     driver_features: u64,
     driver_features_sel: u32,
     queue_sel: u32,
-    queues: [VirtQueue; 2],
+    queues: [VringState; 2],
     interrupt_status: u32,
     status: u32,
     shm_sel: u32,
     irq_asserted: bool,
     next_fh: u64,
-    open_fhs: HashSet<u64>,
+    open_fhs: BTreeSet<u64>,
+    dax_mappings: BTreeMap<u64, DaxMapping>,
 }
 
 impl VirtioFs {
@@ -167,17 +133,64 @@ impl VirtioFs {
             driver_features: 0,
             driver_features_sel: 0,
             queue_sel: 0,
-            queues: [VirtQueue::default(), VirtQueue::default()],
+            queues: [VringState::default(), VringState::default()],
             interrupt_status: 0,
             status: 0,
             shm_sel: 0,
             irq_asserted: false,
             next_fh: 1,
-            open_fhs: HashSet::new(),
+            open_fhs: BTreeSet::new(),
+            dax_mappings: BTreeMap::new(),
         }
     }
 
-    fn reset(&mut self) {
+    /// Returns true if the device's interrupt line should currently be asserted.
+    pub fn irq_pending(&self) -> bool {
+        self.interrupt_status != 0
+    }
+
+    /// Returns the guest physical base address of the DAX coverage window.
+    pub fn cov_addr(&self) -> u64 {
+        self.cov_addr
+    }
+
+    /// Returns the byte length of the DAX coverage window.
+    pub fn cov_size(&self) -> u64 {
+        self.cov_size
+    }
+
+    /// Returns active non-identity DAX remappings keyed by `moffset`.
+    pub fn dax_mappings(&self) -> &BTreeMap<u64, DaxMapping> {
+        &self.dax_mappings
+    }
+
+    /// Partitions the entire DAX window `[0, cov_size)` into contiguous
+    /// non-overlapping [`DaxSegment`]s (combining identity gaps and active
+    /// non-identity remappings).
+    pub fn dax_segments(&self) -> Vec<DaxSegment> {
+        dax_segments_for(self.cov_size, &self.dax_mappings)
+    }
+
+    /// Translates a guest physical address inside the DAX window to its
+    /// canonical backing GPA in guest RAM. Addresses outside active
+    /// non-identity remaps return unchanged.
+    pub fn translate_dax_ipa(&self, ipa: u64) -> u64 {
+        let Some(cov_end) = self.cov_addr.checked_add(self.cov_size) else {
+            return ipa;
+        };
+        if ipa < self.cov_addr || ipa >= cov_end {
+            return ipa;
+        }
+        let moff = ipa - self.cov_addr;
+        if let Some((&start, mapping)) = self.dax_mappings.range(..=moff).next_back()
+            && moff < start + mapping.len
+        {
+            return self.cov_addr + mapping.foffset + (moff - start);
+        }
+        ipa
+    }
+
+    fn reset_registers(&mut self) {
         self.device_features_sel = 0;
         self.driver_features = 0;
         self.driver_features_sel = 0;
@@ -187,9 +200,16 @@ impl VirtioFs {
         self.interrupt_status = 0;
         self.status = 0;
         self.shm_sel = 0;
-        self.irq_asserted = false;
         self.next_fh = 1;
         self.open_fhs.clear();
+        self.dax_mappings.clear();
+    }
+
+    /// Resets the device completely (used when restoring a snapshot that predates
+    /// `virtio-fs`).
+    pub fn reset(&mut self) {
+        self.reset_registers();
+        self.irq_asserted = false;
     }
 
     /// Reads `size` bytes (1, 2, 4, or 8) from MMIO register `offset`.
@@ -265,14 +285,22 @@ impl VirtioFs {
         u64::from_le_bytes(buf)
     }
 
-    /// Writes `val` to MMIO register `offset` and processes any notified queue.
-    pub fn write(
+    /// Writes `val` to MMIO register `offset`, invoking `on_dax_change` before
+    /// committing any DAX mapping table change so the hypervisor backend can
+    /// apply stage-2 / memslot remaps atomically (or reject them cleanly with a
+    /// FUSE error instead of crashing the VM).
+    pub fn write_with_dax<F>(
         &mut self,
         offset: u16,
         val: u64,
         ram_base: u64,
         ram: &mut Mapping,
-    ) -> Result<MmioWriteOutcome> {
+        dax_align: u64,
+        mut on_dax_change: F,
+    ) -> Result<MmioWriteOutcome>
+    where
+        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+    {
         let v = val as u32;
         let mut outcome = MmioWriteOutcome::default();
 
@@ -304,16 +332,16 @@ impl VirtioFs {
                 set_high(&mut self.queues, self.queue_sel, |q| &mut q.desc_addr, v)
             }
             REG_QUEUE_DRIVER_LOW => {
-                set_low(&mut self.queues, self.queue_sel, |q| &mut q.avail_addr, v)
+                set_low(&mut self.queues, self.queue_sel, |q| &mut q.driver_addr, v)
             }
             REG_QUEUE_DRIVER_HIGH => {
-                set_high(&mut self.queues, self.queue_sel, |q| &mut q.avail_addr, v)
+                set_high(&mut self.queues, self.queue_sel, |q| &mut q.driver_addr, v)
             }
             REG_QUEUE_DEVICE_LOW => {
-                set_low(&mut self.queues, self.queue_sel, |q| &mut q.used_addr, v)
+                set_low(&mut self.queues, self.queue_sel, |q| &mut q.device_addr, v)
             }
             REG_QUEUE_DEVICE_HIGH => {
-                set_high(&mut self.queues, self.queue_sel, |q| &mut q.used_addr, v)
+                set_high(&mut self.queues, self.queue_sel, |q| &mut q.device_addr, v)
             }
             REG_SHM_SEL => self.shm_sel = v,
             REG_INTERRUPT_ACK => {
@@ -321,7 +349,13 @@ impl VirtioFs {
             }
             REG_STATUS => {
                 if v == 0 {
-                    self.reset();
+                    if !self.dax_mappings.is_empty() {
+                        let empty = BTreeMap::new();
+                        on_dax_change(&empty)?;
+                    }
+                    // Keep `irq_asserted` intact so the transition check below
+                    // emits `Some(false)` when an IRQ was active before reset.
+                    self.reset_registers();
                 } else {
                     self.status = v;
                 }
@@ -329,7 +363,14 @@ impl VirtioFs {
             REG_QUEUE_NOTIFY => {
                 let qidx = v as usize;
                 if qidx < self.queues.len() {
-                    self.process_queue(qidx, ram_base, ram, &mut outcome)?;
+                    self.process_queue(
+                        qidx,
+                        ram_base,
+                        ram,
+                        dax_align,
+                        &mut on_dax_change,
+                        &mut outcome,
+                    )?;
                 }
             }
             _ => {}
@@ -343,54 +384,77 @@ impl VirtioFs {
         Ok(outcome)
     }
 
-    fn process_queue(
+    /// Writes `val` to MMIO register `offset` using 4 KiB DAX alignment and a
+    /// no-op backend handler (primarily for unit tests).
+    pub fn write(
+        &mut self,
+        offset: u16,
+        val: u64,
+        ram_base: u64,
+        ram: &mut Mapping,
+    ) -> Result<MmioWriteOutcome> {
+        self.write_with_dax(offset, val, ram_base, ram, 4096, |_| Ok(()))
+    }
+
+    fn process_queue<F>(
         &mut self,
         qidx: usize,
         ram_base: u64,
         ram: &mut Mapping,
+        dax_align: u64,
+        on_dax_change: &mut F,
         outcome: &mut MmioWriteOutcome,
-    ) -> Result<()> {
-        let q = &self.queues[qidx];
-        if !q.ready || q.num == 0 || !q.num.is_power_of_two() {
+    ) -> Result<()>
+    where
+        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+    {
+        if !self.queues[qidx].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
         }
-        let qnum = q.num;
-        let desc_addr = q.desc_addr;
-        let avail_addr = q.avail_addr;
-        let used_addr = q.used_addr;
-        let mut last_avail = q.last_avail_idx;
 
-        let avail_idx = read_u16(ram_base, ram, avail_addr + 2)?;
+        let avail_idx = read_avail_idx(&self.queues[qidx], QUEUE_NUM_MAX, ram_base, ram)?;
         let mut produced = false;
+        let mut processed = 0usize;
 
-        while last_avail != avail_idx {
-            let ring_slot = u64::from(last_avail % (qnum as u16));
-            let head = read_u16(ram_base, ram, avail_addr + 4 + ring_slot * 2)?;
-            last_avail = last_avail.wrapping_add(1);
+        while self.queues[qidx].next_avail != avail_idx && processed < MAX_KICK_REQS {
+            let head = read_avail_head(
+                &self.queues[qidx],
+                QUEUE_NUM_MAX,
+                self.queues[qidx].next_avail,
+                ram_base,
+                ram,
+            )?;
+            let chain = walk_chain(&self.queues[qidx], QUEUE_NUM_MAX, head, ram_base, ram)?;
+            let req_bytes = read_chain_readable(&chain, MAX_FUSE_REQ_BYTES, ram_base, ram)?;
 
-            let (req_bytes, out_descs) =
-                read_descriptor_chain(ram_base, ram, desc_addr, qnum, head)?;
-            let reply = self.handle_fuse(&req_bytes, outcome);
-            let written = write_reply(ram_base, ram, &out_descs, &reply, &mut outcome.dirty_pages)?;
+            let reply = self.handle_fuse(&req_bytes, dax_align, on_dax_change);
+            let written =
+                write_chain_prefix(&chain, &reply, ram_base, ram, &mut outcome.dirty_pages)?;
 
-            let used_idx = read_u16(ram_base, ram, used_addr + 2)?;
-            let used_slot = u64::from(used_idx % (qnum as u16));
-            let elem_addr = used_addr + 4 + used_slot * 8;
-            write_u32(ram_base, ram, elem_addr, u32::from(head), &mut outcome.dirty_pages)?;
-            write_u32(ram_base, ram, elem_addr + 4, written as u32, &mut outcome.dirty_pages)?;
-            // Store `used.idx` after the used element is visible in guest RAM.
-            write_u16(ram_base, ram, used_addr + 2, used_idx.wrapping_add(1), &mut outcome.dirty_pages)?;
+            self.queues[qidx].next_avail = self.queues[qidx].next_avail.wrapping_add(1);
+            push_used(
+                &mut self.queues[qidx],
+                QUEUE_NUM_MAX,
+                head,
+                written as u32,
+                ram_base,
+                ram,
+                &mut outcome.dirty_pages,
+            )?;
             produced = true;
+            processed += 1;
         }
 
-        self.queues[qidx].last_avail_idx = last_avail;
         if produced {
             self.interrupt_status |= INT_VRING;
         }
         Ok(())
     }
 
-    fn handle_fuse(&mut self, req: &[u8], outcome: &mut MmioWriteOutcome) -> Vec<u8> {
+    fn handle_fuse<F>(&mut self, req: &[u8], dax_align: u64, on_dax_change: &mut F) -> Vec<u8>
+    where
+        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+    {
         if req.len() < FUSE_IN_HEADER_LEN {
             return fuse_error(0, -EINVAL);
         }
@@ -453,8 +517,11 @@ impl VirtioFs {
                 if nodeid != FUSE_COV_ID {
                     return fuse_error(unique, -ENOENT);
                 }
+                if self.open_fhs.len() >= MAX_OPEN_FHS {
+                    return fuse_error(unique, -EMFILE);
+                }
                 let fh = self.next_fh;
-                self.next_fh += 1;
+                self.next_fh = self.next_fh.wrapping_add(1).max(1);
                 self.open_fhs.insert(fh);
                 let mut out = [0u8; 16];
                 out[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -485,21 +552,67 @@ impl VirtioFs {
                 let foffset = le_u64(&body[8..16]);
                 let len = le_u64(&body[16..24]);
                 let moffset = le_u64(&body[32..40]);
-                if foffset.checked_add(len).is_none_or(|end| end > self.cov_size)
+                let align = dax_align.max(4096);
+                if len == 0
+                    || !foffset.is_multiple_of(align)
+                    || !moffset.is_multiple_of(align)
+                    || !len.is_multiple_of(align)
+                    || foffset.checked_add(len).is_none_or(|end| end > self.cov_size)
                     || moffset.checked_add(len).is_none_or(|end| end > self.cov_size)
                 {
                     return fuse_error(unique, -EINVAL);
                 }
+
+                let mut staged = self.dax_mappings.clone();
+                clear_dax_range(&mut staged, moffset, len);
                 if foffset != moffset {
-                    outcome.dax_remaps.push(DaxRemap {
-                        foffset,
-                        len,
-                        moffset,
-                    });
+                    staged.insert(moffset, DaxMapping { foffset, len });
+                }
+                if staged.len() > MAX_DAX_MAPPINGS {
+                    return fuse_error(unique, -ENOSPC);
+                }
+                if staged != self.dax_mappings {
+                    if on_dax_change(&staged).is_err() {
+                        return fuse_error(unique, -EOPNOTSUPP);
+                    }
+                    self.dax_mappings = staged;
                 }
                 fuse_ok(unique, &[])
             }
-            FUSE_REMOVEMAPPING => fuse_ok(unique, &[]),
+            FUSE_REMOVEMAPPING => {
+                if body.len() < 4 {
+                    return fuse_error(unique, -EINVAL);
+                }
+                let count = le_u32(&body[0..4]) as usize;
+                let Some(needed) = count.checked_mul(16).and_then(|n| n.checked_add(4)) else {
+                    return fuse_error(unique, -EINVAL);
+                };
+                if count > MAX_DAX_MAPPINGS || body.len() < needed {
+                    return fuse_error(unique, -EINVAL);
+                }
+                let align = dax_align.max(4096);
+                let mut staged = self.dax_mappings.clone();
+                for i in 0..count {
+                    let off = 4 + i * 16;
+                    let moffset = le_u64(&body[off..off + 8]);
+                    let len = le_u64(&body[off + 8..off + 16]);
+                    if len == 0
+                        || !moffset.is_multiple_of(align)
+                        || !len.is_multiple_of(align)
+                        || moffset.checked_add(len).is_none_or(|end| end > self.cov_size)
+                    {
+                        return fuse_error(unique, -EINVAL);
+                    }
+                    clear_dax_range(&mut staged, moffset, len);
+                }
+                if staged != self.dax_mappings {
+                    if on_dax_change(&staged).is_err() {
+                        return fuse_error(unique, -EOPNOTSUPP);
+                    }
+                    self.dax_mappings = staged;
+                }
+                fuse_ok(unique, &[])
+            }
             _ => fuse_error(unique, -ENOSYS),
         }
     }
@@ -527,6 +640,69 @@ impl VirtioFs {
     }
 }
 
+/// Removes or splits any non-identity mappings overlapping `[start, start + len)`.
+fn clear_dax_range(mappings: &mut BTreeMap<u64, DaxMapping>, start: u64, len: u64) {
+    let end = start + len;
+    let overlapping: Vec<(u64, DaxMapping)> = mappings
+        .iter()
+        .filter(|&(&m_start, m)| m_start < end && m_start + m.len > start)
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    for (m_start, m) in overlapping {
+        mappings.remove(&m_start);
+        let m_end = m_start + m.len;
+        if m_start < start {
+            mappings.insert(
+                m_start,
+                DaxMapping {
+                    foffset: m.foffset,
+                    len: start - m_start,
+                },
+            );
+        }
+        if m_end > end {
+            let delta = end - m_start;
+            mappings.insert(
+                end,
+                DaxMapping {
+                    foffset: m.foffset + delta,
+                    len: m_end - end,
+                },
+            );
+        }
+    }
+}
+
+/// Partitions `[0, cov_size)` into contiguous [`DaxSegment`]s from a map of
+/// active non-identity remappings.
+pub fn dax_segments_for(cov_size: u64, mappings: &BTreeMap<u64, DaxMapping>) -> Vec<DaxSegment> {
+    let mut segs = Vec::new();
+    let mut cursor = 0u64;
+    for (&moffset, &m) in mappings {
+        if moffset > cursor {
+            segs.push(DaxSegment {
+                moffset: cursor,
+                len: moffset - cursor,
+                foffset: cursor,
+            });
+        }
+        segs.push(DaxSegment {
+            moffset,
+            len: m.len,
+            foffset: m.foffset,
+        });
+        cursor = moffset + m.len;
+    }
+    if cursor < cov_size {
+        segs.push(DaxSegment {
+            moffset: cursor,
+            len: cov_size - cursor,
+            foffset: cursor,
+        });
+    }
+    segs
+}
+
 fn fuse_ok(unique: u64, payload: &[u8]) -> Vec<u8> {
     let total = FUSE_OUT_HEADER_LEN + payload.len();
     let mut out = Vec::with_capacity(total);
@@ -545,45 +721,6 @@ fn fuse_error(unique: u64, err: i32) -> Vec<u8> {
     out
 }
 
-fn set_low(
-    queues: &mut [VirtQueue; 2],
-    sel: u32,
-    field: impl FnOnce(&mut VirtQueue) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & !0xffff_ffff) | u64::from(v);
-    }
-}
-
-fn set_high(
-    queues: &mut [VirtQueue; 2],
-    sel: u32,
-    field: impl FnOnce(&mut VirtQueue) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & 0xffff_ffff) | (u64::from(v) << 32);
-    }
-}
-
-fn gpa_to_off(ram_base: u64, ram: &Mapping, gpa: u64, len: usize) -> Result<usize> {
-    let off = gpa
-        .checked_sub(ram_base)
-        .ok_or_else(|| anyhow::anyhow!("virtio-fs GPA {gpa:#x} below RAM_BASE {ram_base:#x}"))?;
-    let off_usize = usize::try_from(off)?;
-    if off_usize.checked_add(len).is_none_or(|end| end > ram.len()) {
-        bail!("virtio-fs GPA {gpa:#x}+{len:#x} exceeds RAM length {:#x}", ram.len());
-    }
-    Ok(off_usize)
-}
-
-fn le_u16(bytes: &[u8]) -> u16 {
-    u16::from_le_bytes([bytes[0], bytes[1]])
-}
-
 fn le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
@@ -594,112 +731,10 @@ fn le_u64(bytes: &[u8]) -> u64 {
     ])
 }
 
-fn read_u16(ram_base: u64, ram: &Mapping, gpa: u64) -> Result<u16> {
-    let off = gpa_to_off(ram_base, ram, gpa, 2)?;
-    Ok(le_u16(&ram.as_slice()[off..off + 2]))
-}
-
-fn record_dirty(dirty: &mut Vec<usize>, off: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let first = off / 4096;
-    let last = (off + len - 1) / 4096;
-    dirty.extend(first..=last);
-}
-
-fn write_u16(
-    ram_base: u64,
-    ram: &mut Mapping,
-    gpa: u64,
-    val: u16,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    let off = gpa_to_off(ram_base, ram, gpa, 2)?;
-    ram.as_mut_slice()[off..off + 2].copy_from_slice(&val.to_le_bytes());
-    record_dirty(dirty, off, 2);
-    Ok(())
-}
-
-fn write_u32(
-    ram_base: u64,
-    ram: &mut Mapping,
-    gpa: u64,
-    val: u32,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    let off = gpa_to_off(ram_base, ram, gpa, 4)?;
-    ram.as_mut_slice()[off..off + 4].copy_from_slice(&val.to_le_bytes());
-    record_dirty(dirty, off, 4);
-    Ok(())
-}
-
-type DescChain = (Vec<u8>, Vec<(u64, usize)>);
-
-fn read_descriptor_chain(
-    ram_base: u64,
-    ram: &Mapping,
-    desc_addr: u64,
-    qnum: u32,
-    head: u16,
-) -> Result<DescChain> {
-    let mut req = Vec::new();
-    let mut out_descs = Vec::new();
-    let mut idx = head;
-    let mut steps = 0u32;
-
-    loop {
-        if u32::from(idx) >= qnum || steps >= qnum {
-            bail!("virtio-fs invalid descriptor index {idx} (qnum={qnum})");
-        }
-        steps += 1;
-        let d_off = gpa_to_off(ram_base, ram, desc_addr + u64::from(idx) * 16, 16)?;
-        let d = &ram.as_slice()[d_off..d_off + 16];
-        let addr = le_u64(&d[0..8]);
-        let len = le_u32(&d[8..12]) as usize;
-        let flags = le_u16(&d[12..14]);
-        let next = le_u16(&d[14..16]);
-
-        if (flags & VRING_DESC_F_WRITE) != 0 {
-            out_descs.push((addr, len));
-        } else {
-            let buf_off = gpa_to_off(ram_base, ram, addr, len)?;
-            req.extend_from_slice(&ram.as_slice()[buf_off..buf_off + len]);
-        }
-
-        if (flags & VRING_DESC_F_NEXT) == 0 {
-            break;
-        }
-        idx = next;
-    }
-
-    Ok((req, out_descs))
-}
-
-fn write_reply(
-    ram_base: u64,
-    ram: &mut Mapping,
-    out_descs: &[(u64, usize)],
-    reply: &[u8],
-    dirty: &mut Vec<usize>,
-) -> Result<usize> {
-    let mut written = 0usize;
-    for &(addr, len) in out_descs {
-        if written >= reply.len() {
-            break;
-        }
-        let chunk = (reply.len() - written).min(len);
-        let off = gpa_to_off(ram_base, ram, addr, chunk)?;
-        ram.as_mut_slice()[off..off + chunk].copy_from_slice(&reply[written..written + chunk]);
-        record_dirty(dirty, off, chunk);
-        written += chunk;
-    }
-    Ok(written)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio_mmio::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
     const RAM_BASE: u64 = 0x4000_0000;
     const COV_ADDR: u64 = 0x4fc0_0000;
@@ -734,7 +769,11 @@ mod tests {
         vfs.write(REG_QUEUE_READY, 1, RAM_BASE, ram).unwrap();
     }
 
-    fn submit_fuse(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper mirrors FUSE request header and DAX callback parameters"
+    )]
+    fn submit_fuse_with_dax<F>(
         vfs: &mut VirtioFs,
         ram: &mut Mapping,
         q: TestQueue,
@@ -742,7 +781,11 @@ mod tests {
         opcode: u32,
         nodeid: u64,
         body: &[u8],
-    ) -> (i32, Vec<u8>, MmioWriteOutcome) {
+        on_dax: F,
+    ) -> (i32, Vec<u8>, MmioWriteOutcome)
+    where
+        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+    {
         let req_gpa = RAM_BASE + 0x10_0000;
         let resp_gpa = RAM_BASE + 0x11_0000;
         let req_len = FUSE_IN_HEADER_LEN + body.len();
@@ -771,15 +814,30 @@ mod tests {
         write_bytes(ram, q.avail + 4 + u64::from(slot % 16) * 2, &0u16.to_le_bytes());
         write_bytes(ram, q.avail + 2, &(slot + 1).to_le_bytes());
 
-        let outcome = vfs.write(REG_QUEUE_NOTIFY, 1, RAM_BASE, ram).unwrap();
+        let outcome = vfs
+            .write_with_dax(REG_QUEUE_NOTIFY, 1, RAM_BASE, ram, 4096, on_dax)
+            .unwrap();
         let used_idx = u16::from_le_bytes(read_bytes(ram, q.used + 2, 2).try_into().unwrap());
         assert_eq!(used_idx, slot + 1);
 
         let hdr = read_bytes(ram, resp_gpa, FUSE_OUT_HEADER_LEN);
         let total = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         let err = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        let payload = read_bytes(ram, resp_gpa + FUSE_OUT_HEADER_LEN as u64, total - FUSE_OUT_HEADER_LEN);
+        let payload =
+            read_bytes(ram, resp_gpa + FUSE_OUT_HEADER_LEN as u64, total - FUSE_OUT_HEADER_LEN);
         (err, payload, outcome)
+    }
+
+    fn submit_fuse(
+        vfs: &mut VirtioFs,
+        ram: &mut Mapping,
+        q: TestQueue,
+        slot: u16,
+        opcode: u32,
+        nodeid: u64,
+        body: &[u8],
+    ) -> (i32, Vec<u8>, MmioWriteOutcome) {
+        submit_fuse_with_dax(vfs, ram, q, slot, opcode, nodeid, body, |_| Ok(()))
     }
 
     #[test]
@@ -833,19 +891,100 @@ mod tests {
         map_in[8..16].copy_from_slice(&0u64.to_le_bytes());
         map_in[16..24].copy_from_slice(&(2u64 << 20).to_le_bytes());
         map_in[32..40].copy_from_slice(&0u64.to_le_bytes());
-        let (err, _, out) = submit_fuse(&mut vfs, &mut ram, q, 4, FUSE_SETUPMAPPING, FUSE_COV_ID, &map_in);
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 4, FUSE_SETUPMAPPING, FUSE_COV_ID, &map_in);
         assert_eq!(err, 0);
-        assert!(out.dax_remaps.is_empty());
+        assert!(vfs.dax_mappings().is_empty());
 
-        // Non-identity DAX mapping emits a remap request; out-of-bounds fails with -EINVAL.
+        // Non-identity DAX mapping records the remap and translates IPAs to backing offsets.
         map_in[8..16].copy_from_slice(&(2u64 << 20).to_le_bytes());
         map_in[32..40].copy_from_slice(&0u64.to_le_bytes());
-        let (err, _, out) = submit_fuse(&mut vfs, &mut ram, q, 5, FUSE_SETUPMAPPING, FUSE_COV_ID, &map_in);
+        let mut applied = 0usize;
+        let (err, _, _) = submit_fuse_with_dax(
+            &mut vfs,
+            &mut ram,
+            q,
+            5,
+            FUSE_SETUPMAPPING,
+            FUSE_COV_ID,
+            &map_in,
+            |m| {
+                applied = m.len();
+                Ok(())
+            },
+        );
         assert_eq!(err, 0);
-        assert_eq!(out.dax_remaps.len(), 1);
+        assert_eq!(applied, 1);
+        assert_eq!(vfs.dax_mappings().len(), 1);
+        assert_eq!(vfs.translate_dax_ipa(COV_ADDR + 0x1000), COV_ADDR + (2 << 20) + 0x1000);
 
+        // Backend failure returns -EOPNOTSUPP without mutating dax_mappings or crashing.
+        map_in[8..16].copy_from_slice(&0u64.to_le_bytes());
+        map_in[32..40].copy_from_slice(&(2u64 << 20).to_le_bytes());
+        let (err, _, _) = submit_fuse_with_dax(
+            &mut vfs,
+            &mut ram,
+            q,
+            6,
+            FUSE_SETUPMAPPING,
+            FUSE_COV_ID,
+            &map_in,
+            |_| anyhow::bail!("backend rejected remap"),
+        );
+        assert_eq!(err, -EOPNOTSUPP);
+        assert_eq!(vfs.dax_mappings().len(), 1);
+
+        // FUSE_REMOVEMAPPING tears down the active non-identity mapping.
+        let mut unmap_in = [0u8; 4 + 16];
+        unmap_in[0..4].copy_from_slice(&1u32.to_le_bytes());
+        unmap_in[4..12].copy_from_slice(&0u64.to_le_bytes());
+        unmap_in[12..20].copy_from_slice(&(2u64 << 20).to_le_bytes());
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 7, FUSE_REMOVEMAPPING, FUSE_COV_ID, &unmap_in);
+        assert_eq!(err, 0);
+        assert!(vfs.dax_mappings().is_empty());
+        assert_eq!(vfs.translate_dax_ipa(COV_ADDR + 0x1000), COV_ADDR + 0x1000);
+
+        // Out-of-bounds fails with -EINVAL.
         map_in[16..24].copy_from_slice(&(8u64 << 20).to_le_bytes());
-        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 6, FUSE_SETUPMAPPING, FUSE_COV_ID, &map_in);
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 8, FUSE_SETUPMAPPING, FUSE_COV_ID, &map_in);
         assert_eq!(err, -EINVAL);
+    }
+
+    #[test]
+    fn reset_deasserts_active_irq_and_rejects_unaligned_or_zero_dax_mapping() {
+        const RAM_BASE: u64 = 0x4000_0000;
+        const COV_ADDR: u64 = RAM_BASE + 0x20_0000;
+        const COV_SIZE: u64 = 4 << 20;
+
+        let mut ram = Mapping::anonymous(8 << 20).unwrap();
+        let mut vfs = VirtioFs::new(COV_ADDR, COV_SIZE);
+        let q = TestQueue {
+            desc: RAM_BASE + 0x1_0000,
+            avail: RAM_BASE + 0x2_0000,
+            used: RAM_BASE + 0x3_0000,
+        };
+        setup_queue(&mut vfs, &mut ram, 1, q);
+
+        // Zero-length or unaligned FUSE_SETUPMAPPING must fail with -EINVAL.
+        let mut map_in = [0u8; 40];
+        map_in[8..16].copy_from_slice(&0u64.to_le_bytes());
+        map_in[16..24].copy_from_slice(&0u64.to_le_bytes()); // len = 0
+        map_in[32..40].copy_from_slice(&0u64.to_le_bytes());
+        let (err, _, out) = submit_fuse(&mut vfs, &mut ram, q, 0, FUSE_SETUPMAPPING, FUSE_COV_ID, &map_in);
+        assert_eq!(err, -EINVAL, "zero-length FUSE_SETUPMAPPING must be rejected");
+        assert_eq!(out.irq_level, Some(true));
+
+        // Unaligned offset (0x100) must also fail with -EINVAL.
+        map_in[8..16].copy_from_slice(&0x100u64.to_le_bytes());
+        map_in[16..24].copy_from_slice(&4096u64.to_le_bytes());
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 1, FUSE_SETUPMAPPING, FUSE_COV_ID, &map_in);
+        assert_eq!(err, -EINVAL, "unaligned FUSE_SETUPMAPPING must be rejected");
+
+        // Now reset while IRQ is still asserted: must emit Some(false) to deassert the line!
+        let reset_out = vfs.write(REG_STATUS, 0, RAM_BASE, &mut ram).unwrap();
+        assert_eq!(
+            reset_out.irq_level,
+            Some(false),
+            "device reset while IRQ is asserted must emit Some(false)"
+        );
     }
 }

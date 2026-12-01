@@ -133,8 +133,23 @@ pub struct ControlPlaneState {
     legacy_buggify_calls: BTreeMap<String, u64>,
     #[serde(default)]
     legacy_probes: BTreeMap<String, u64>,
-    #[serde(default)]
-    vsock_barriers: BTreeMap<(usize, u64), String>,
+    /// Out-of-band vsock barrier waiters, skipped from the v3..v8 bincode
+    /// payload so legacy `.ckf` and saved cluster snapshots decode cleanly.
+    #[serde(skip)]
+    pub(crate) vsock_barriers: BTreeMap<(usize, u64), String>,
+}
+
+impl ControlPlaneState {
+    /// Active `virtio-vsock` barrier waiters `(node_idx, conn_id) -> barrier_name`.
+    pub fn vsock_barriers(&self) -> &BTreeMap<(usize, u64), String> {
+        &self.vsock_barriers
+    }
+
+    /// Replaces the out-of-band `virtio-vsock` barrier waiters after decoding a
+    /// versioned cluster envelope.
+    pub fn set_vsock_barriers(&mut self, barriers: BTreeMap<(usize, u64), String>) {
+        self.vsock_barriers = barriers;
+    }
 }
 
 /// Output produced by handling one guest frame or one host barrier release.
@@ -249,6 +264,14 @@ impl ControlPlane {
     pub(crate) fn drop_node(&mut self, node: usize) {
         self.state.conns.retain(|k, _| k.node != node);
         self.state.vsock_barriers.retain(|&(n, _), _| n != node);
+    }
+
+    /// Removes pending vsock barrier waiters whose connections were reset by
+    /// the guest (or cleared by a device reset).
+    pub(crate) fn prune_vsock_conns(&mut self, node: usize, closed_conns: &[u64]) {
+        for &conn_id in closed_conns {
+            self.state.vsock_barriers.remove(&(node, conn_id));
+        }
     }
 
     /// Dispatches one complete HTTP/1.1 request received over `virtio-vsock`.

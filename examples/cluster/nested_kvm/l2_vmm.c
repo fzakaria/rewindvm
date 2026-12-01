@@ -276,10 +276,14 @@ struct l2_vq {
 
 struct l2_virtio_fs {
     bool enabled;
+    bool direct_cov;
     uint64_t cov_base;
     uint64_t cov_size;
     uint8_t *l1_cov;
     uint8_t *l2_cov;
+    uint64_t merged_calls[1024];
+    uint64_t merged_hits[1024];
+    uint32_t merged_events;
     uint32_t dev_feat_sel;
     uint32_t drv_feat_sel;
     uint64_t drv_feat;
@@ -300,8 +304,120 @@ static inline void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static inline void wr64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 static uint8_t *l2_gpa_ptr(uint8_t *ram, uint64_t ram_size, uint64_t gpa, size_t len) {
-    if (gpa < RAM_BASE || gpa - RAM_BASE + len > ram_size) return NULL;
-    return ram + (gpa - RAM_BASE);
+    if (gpa < RAM_BASE) return NULL;
+    uint64_t off = gpa - RAM_BASE;
+    if (off > ram_size || (uint64_t)len > ram_size - off) return NULL;
+    return ram + off;
+}
+
+/*
+ * Merges new L2 probe sites, events, and sanitizer counter increments into L1's
+ * `/dev/rewind-cov` without overwriting L1's header, virtual clock, or earlier
+ * L1 observations.
+ */
+static void l2_sync_cov(struct l2_virtio_fs *vfs) {
+    enum {
+        RCOV_MAGIC = 0x564f4352U, /* "RCOV" little-endian */
+        HDR_NAMES_USED = 32,
+        HDR_COUNTERS_USED = 64,
+        HDR_EVENTS_USED = 80,
+        SITES_OFFSET = 0x1000,
+        SITE_SIZE = 32,
+        SITES = 1024,
+        NAMES_OFFSET = 0x9000,
+        NAMES_LEN = 0x7000,
+        EVENTS_OFFSET = 0x10000,
+        EVENT_SIZE = 24,
+        EVENTS = 4096,
+        COUNTERS_OFFSET = 0x28000,
+    };
+    if (vfs->direct_cov || !vfs->l1_cov || !vfs->l2_cov || vfs->cov_size < COUNTERS_OFFSET) {
+        return;
+    }
+    uint8_t *l1 = vfs->l1_cov;
+    const uint8_t *l2 = vfs->l2_cov;
+    if (rd32(l1) != RCOV_MAGIC || rd32(l2) != RCOV_MAGIC) {
+        return;
+    }
+
+    /* Merge site table increments without clobbering existing L1 sites. */
+    for (size_t i = 0; i < SITES; i++) {
+        const uint8_t *s2 = l2 + SITES_OFFSET + i * SITE_SIZE;
+        uint64_t hash = rd64(s2 + 0);
+        if (hash == 0) continue;
+        uint64_t calls = rd64(s2 + 16);
+        uint64_t hits = rd64(s2 + 24);
+        if (calls <= vfs->merged_calls[i] && hits <= vfs->merged_hits[i]) continue;
+
+        uint64_t delta_calls = calls > vfs->merged_calls[i] ? calls - vfs->merged_calls[i] : 0;
+        uint64_t delta_hits = hits > vfs->merged_hits[i] ? hits - vfs->merged_hits[i] : 0;
+
+        size_t start = (size_t)(hash & (SITES - 1));
+        for (size_t probe = 0; probe < SITES; probe++) {
+            size_t slot = (start + probe) & (SITES - 1);
+            uint8_t *s1 = l1 + SITES_OFFSET + slot * SITE_SIZE;
+            uint64_t h1 = rd64(s1 + 0);
+            if (h1 == 0) {
+                uint32_t n_off2 = rd32(s2 + 8);
+                uint16_t n_len = rd16(s2 + 12);
+                uint32_t n_off1 = 0;
+                uint32_t used = rd32(l1 + HDR_NAMES_USED);
+                if (n_len > 0 && n_off2 <= NAMES_LEN && n_len <= NAMES_LEN - n_off2 &&
+                    used <= NAMES_LEN && n_len <= NAMES_LEN - used) {
+                    n_off1 = used;
+                    memcpy(l1 + NAMES_OFFSET + n_off1, l2 + NAMES_OFFSET + n_off2, n_len);
+                    wr32(l1 + HDR_NAMES_USED, used + n_len);
+                } else {
+                    n_len = 0;
+                }
+                wr32(s1 + 8, n_off1);
+                wr16(s1 + 12, n_len);
+                s1[14] = s2[14];
+                s1[15] = s2[15];
+                wr64(s1 + 16, delta_calls);
+                wr64(s1 + 24, delta_hits);
+                __atomic_store_n((uint64_t *)(s1 + 0), hash, __ATOMIC_RELEASE);
+                break;
+            }
+            if (h1 == hash) {
+                s1[14] |= s2[14];
+                wr64(s1 + 16, rd64(s1 + 16) + delta_calls);
+                wr64(s1 + 24, rd64(s1 + 24) + delta_hits);
+                break;
+            }
+        }
+        vfs->merged_calls[i] = calls;
+        vfs->merged_hits[i] = hits;
+    }
+
+    /* Append new L2 bucket-crossing events into L1's event log. */
+    uint32_t ev2 = rd32(l2 + HDR_EVENTS_USED);
+    if (ev2 > EVENTS) ev2 = EVENTS;
+    for (uint32_t idx = vfs->merged_events; idx < ev2; idx++) {
+        const uint8_t *e2 = l2 + EVENTS_OFFSET + (size_t)idx * EVENT_SIZE;
+        uint64_t ehash = rd64(e2 + 0);
+        if (ehash == 0) continue;
+        uint32_t ev1 = rd32(l1 + HDR_EVENTS_USED);
+        if (ev1 < EVENTS) {
+            uint8_t *e1 = l1 + EVENTS_OFFSET + (size_t)ev1 * EVENT_SIZE;
+            memcpy(e1 + 8, e2 + 8, EVENT_SIZE - 8);
+            __atomic_store_n((uint64_t *)(e1 + 0), ehash, __ATOMIC_RELEASE);
+            wr32(l1 + HDR_EVENTS_USED, ev1 + 1);
+        }
+    }
+    if (ev2 > vfs->merged_events) vfs->merged_events = ev2;
+
+    /* Max-merge sanitizer edge counters claimed in both regions. */
+    uint32_t c1 = rd32(l1 + HDR_COUNTERS_USED);
+    uint32_t c2 = rd32(l2 + HDR_COUNTERS_USED);
+    size_t max_counters = (size_t)(vfs->cov_size - COUNTERS_OFFSET);
+    size_t n = c1 < c2 ? c1 : c2;
+    if (n > max_counters) n = max_counters;
+    for (size_t j = 0; j < n; j++) {
+        if (l2[COUNTERS_OFFSET + j] > l1[COUNTERS_OFFSET + j]) {
+            l1[COUNTERS_OFFSET + j] = l2[COUNTERS_OFFSET + j];
+        }
+    }
 }
 
 static void l2_fuse_attr(uint8_t *attr, uint64_t nodeid, uint64_t cov_size) {
@@ -352,7 +468,9 @@ static size_t l2_handle_fuse(struct l2_virtio_fs *vfs, const uint8_t *req, size_
             plen = 16 + 88;
         }
     } else if (op == 1) { // FUSE_LOOKUP
-        if (node != 1 || strcmp((const char *)body, "cov") != 0) { err = -2; }
+        bool is_cov = (blen == 3 && memcmp(body, "cov", 3) == 0) ||
+                      (blen >= 4 && memcmp(body, "cov\0", 4) == 0);
+        if (node != 1 || !is_cov) { err = -2; }
         else {
             memset(pl, 0, 40 + 88);
             wr64(pl + 0, 2);
@@ -377,10 +495,27 @@ static size_t l2_handle_fuse(struct l2_virtio_fs *vfs, const uint8_t *req, size_
         wr32(pl + 44, 255);
         wr32(pl + 48, 4096);
         plen = 80;
-    } else if (op == 25 || op == 18 || op == 48 || op == 49) { // FLUSH, RELEASE, SETUPMAPPING, REMOVEMAPPING
-        if ((op == 25 || op == 18) && vfs->l1_cov && vfs->l2_cov) {
-            memcpy(vfs->l1_cov, vfs->l2_cov, vfs->cov_size);
+    } else if (op == 25 || op == 18) { // FLUSH, RELEASE
+        l2_sync_cov(vfs);
+        err = 0;
+    } else if (op == 48) { // FUSE_SETUPMAPPING
+        if (node != 2 || blen < 40) {
+            err = -22;
+        } else {
+            uint64_t foff = rd64(body + 8);
+            uint64_t mlen = rd64(body + 16);
+            uint64_t moff = rd64(body + 32);
+            if (mlen == 0 || (foff & 4095) || (moff & 4095) || (mlen & 4095) ||
+                foff > vfs->cov_size || mlen > vfs->cov_size - foff ||
+                moff > vfs->cov_size || mlen > vfs->cov_size - moff) {
+                err = -22;
+            } else if (foff != moff) {
+                err = -95; // EOPNOTSUPP
+            } else {
+                err = 0;
+            }
         }
+    } else if (op == 49) { // FUSE_REMOVEMAPPING
         err = 0;
     } else {
         err = -38; // ENOSYS
@@ -446,11 +581,22 @@ static void l2_vfs_write(struct l2_virtio_fs *vfs, uint16_t off, uint32_t val,
     case 0x064: vfs->isr &= ~val; break;
     case 0x070:
         if (val == 0) {
+            bool prev_irq = vfs->irq_asserted;
+            bool direct = vfs->direct_cov;
             uint64_t cb = vfs->cov_base, cs = vfs->cov_size;
             uint8_t *l1 = vfs->l1_cov, *l2 = vfs->l2_cov;
+            uint64_t mc[1024], mh[1024];
+            uint32_t me = vfs->merged_events;
+            memcpy(mc, vfs->merged_calls, sizeof(mc));
+            memcpy(mh, vfs->merged_hits, sizeof(mh));
             memset(vfs, 0, sizeof(*vfs));
-            vfs->enabled = true; vfs->cov_base = cb; vfs->cov_size = cs;
+            vfs->enabled = true; vfs->direct_cov = direct;
+            vfs->cov_base = cb; vfs->cov_size = cs;
             vfs->l1_cov = l1; vfs->l2_cov = l2;
+            memcpy(vfs->merged_calls, mc, sizeof(mc));
+            memcpy(vfs->merged_hits, mh, sizeof(mh));
+            vfs->merged_events = me;
+            vfs->irq_asserted = prev_irq;
         } else {
             vfs->status = val;
         }
@@ -466,7 +612,7 @@ static void l2_vfs_write(struct l2_virtio_fs *vfs, uint16_t off, uint32_t val,
             while (q->last_avail != aidx) {
                 uint16_t head = rd16(avail + 4 + (q->last_avail % q->num) * 2);
                 q->last_avail++;
-                uint8_t req[512], resp[512];
+                uint8_t req[512] = {0}, resp[512] = {0};
                 size_t rlen = 0;
                 uint64_t out_gpas[8];
                 uint32_t out_lens[8];
@@ -573,25 +719,48 @@ int main(int argc, char **argv) {
     int cov_fd = open("/dev/rewind-cov", O_RDWR);
     if (cov_fd >= 0) {
         void *cov_map = mmap(NULL, L2_COV_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, cov_fd, 0);
-        void *cov_ram = mmap(NULL, L2_COV_SIZE, PROT_READ | PROT_WRITE,
-                             MAP_ANONYMOUS | MAP_SHARED, -1, 0);
-        if (cov_map != MAP_FAILED && cov_ram != MAP_FAILED) {
+        if (cov_map != MAP_FAILED) {
             uint64_t cov_gpa = (RAM_BASE + ram_size + 0x1fffffULL) & ~0x1fffffULL;
             struct kvm_userspace_memory_region cov_mem = {
                 .slot = 1,
                 .flags = 0,
                 .guest_phys_addr = cov_gpa,
                 .memory_size = L2_COV_SIZE,
-                .userspace_addr = (uint64_t)cov_ram,
+                .userspace_addr = (uint64_t)cov_map,
             };
             if (ioctl(vm, KVM_SET_USER_MEMORY_REGION, &cov_mem) == 0) {
                 vfs.enabled = true;
+                vfs.direct_cov = true;
                 vfs.cov_base = cov_gpa;
                 vfs.cov_size = L2_COV_SIZE;
                 vfs.l1_cov = (uint8_t *)cov_map;
-                vfs.l2_cov = (uint8_t *)cov_ram;
-                printf("[l2_vmm] mapped L1 /dev/rewind-cov -> L2 DAX @ 0x%llx\n",
+                vfs.l2_cov = (uint8_t *)cov_map;
+                printf("[l2_vmm] mapped L1 /dev/rewind-cov directly -> L2 DAX @ 0x%llx\n",
                        (unsigned long long)cov_gpa);
+            } else {
+                void *cov_ram = mmap(NULL, L2_COV_SIZE, PROT_READ | PROT_WRITE,
+                                     MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+                if (cov_ram != MAP_FAILED) {
+                    memcpy(cov_ram, cov_map, L2_COV_SIZE);
+                    cov_mem.userspace_addr = (uint64_t)cov_ram;
+                    if (ioctl(vm, KVM_SET_USER_MEMORY_REGION, &cov_mem) == 0) {
+                        vfs.enabled = true;
+                        vfs.direct_cov = false;
+                        vfs.cov_base = cov_gpa;
+                        vfs.cov_size = L2_COV_SIZE;
+                        vfs.l1_cov = (uint8_t *)cov_map;
+                        vfs.l2_cov = (uint8_t *)cov_ram;
+                        /* Snapshot initial L1 site counts and events so l2_sync_cov only merges L2 deltas. */
+                        for (size_t i = 0; i < 1024; i++) {
+                            const uint8_t *s = vfs.l2_cov + 0x1000 + i * 32;
+                            vfs.merged_calls[i] = rd64(s + 16);
+                            vfs.merged_hits[i] = rd64(s + 24);
+                        }
+                        vfs.merged_events = rd32(vfs.l2_cov + 80);
+                        printf("[l2_vmm] mirrored L1 /dev/rewind-cov -> L2 DAX @ 0x%llx\n",
+                               (unsigned long long)cov_gpa);
+                    }
+                }
             }
         }
     }
@@ -790,7 +959,7 @@ int main(int argc, char **argv) {
             break;
         }
         case KVM_EXIT_SYSTEM_EVENT:
-            if (vfs.l1_cov && vfs.l2_cov) memcpy(vfs.l1_cov, vfs.l2_cov, vfs.cov_size);
+            l2_sync_cov(&vfs);
             if (line_len) {
                 fwrite(line_buf, 1, line_len, stdout);
                 line_len = 0;

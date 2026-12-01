@@ -4,13 +4,21 @@
 
 use anyhow::{Context, Result, bail};
 use kvm_bindings::{
-    KVM_REG_ARM_COPROC_MASK, KVM_REG_ARM_DEMUX, KVM_REG_ARM_FW, KVM_REG_ARM_FW_FEAT_BMAP,
-    KVM_REG_SIZE_MASK, KVM_REG_SIZE_SHIFT, RegList,
+    KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
+    KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+    KVM_DEV_ARM_VGIC_GRP_NR_IRQS, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, KVM_REG_ARM_COPROC_MASK,
+    KVM_REG_ARM_DEMUX, KVM_REG_ARM_FW, KVM_REG_ARM_FW_FEAT_BMAP, KVM_REG_ARM64_SYSREG_CRM_SHIFT,
+    KVM_REG_ARM64_SYSREG_CRN_SHIFT, KVM_REG_ARM64_SYSREG_OP0_SHIFT,
+    KVM_REG_ARM64_SYSREG_OP1_SHIFT, KVM_REG_ARM64_SYSREG_OP2_SHIFT, KVM_REG_SIZE_MASK,
+    KVM_REG_SIZE_SHIFT, RegList, VGIC_LEVEL_INFO_LINE_LEVEL, kvm_device_attr,
 };
-use kvm_ioctls::VcpuExit;
+use kvm_ioctls::{DeviceFd, VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
 
-use crate::arm64::layout::{PAGE_SIZE, RAM_BASE};
+use crate::arm64::layout::{
+    PAGE_SIZE, RAM_BASE, VIRTIO_FS_SPI_INTID, VIRTIO_GPU_SPI_INTID, VIRTIO_INPUT_KBD_SPI_INTID,
+    VIRTIO_INPUT_PTR_SPI_INTID, VIRTIO_NET_SPI_INTID, VIRTIO_VSOCK_SPI_INTID,
+};
 use crate::kvm_arm64::state::{is_host_timer_reg, is_id_sysreg, reg_name};
 use crate::pv::Clock;
 use crate::{Config, DirtyLog, Machine};
@@ -62,6 +70,17 @@ impl Keyframe {
             pages,
         }
     }
+
+    /// Out-of-band VirtIO-MMIO device state serialized in versioned envelopes.
+    pub fn virtio_state(&self) -> &crate::virtio_mmio::VirtioDevicesSnapshot {
+        &self.devices.virtio
+    }
+
+    /// Replaces the out-of-band VirtIO-MMIO device state after decoding a
+    /// versioned envelope.
+    pub fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
+        self.devices.virtio = virtio;
+    }
 }
 
 /// Complete architectural ARM64 vCPU state captured from Linux KVM.
@@ -81,18 +100,10 @@ pub(crate) struct DeviceState {
     pub(crate) epoch: u64,
     pub(crate) step: u64,
     pub(crate) branches: u64,
-    #[serde(default)]
-    pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
-    #[serde(default)]
-    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_net: Option<crate::virtio_net::VirtioNetSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
+    /// Out-of-band VirtIO-MMIO device state, skipped from the v1 bincode body
+    /// so historical keyframes remain byte-for-byte decodable.
+    #[serde(skip)]
+    pub(crate) virtio: crate::virtio_mmio::VirtioDevicesSnapshot,
 }
 
 #[cfg(not(test))]
@@ -250,6 +261,387 @@ pub struct PreparedKeyframe {
     pub(crate) devices: DeviceState,
     pub(crate) indices: Vec<usize>,
     pub(crate) data: Vec<u8>,
+}
+
+/// Complete serializable ARM64 KVM vGICv3 state stored in `irqchips[0]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct GicV3Snapshot {
+    nr_irqs: u32,
+    mpidr_aff: u32,
+    gicd_ctlr: u32,
+    gicd_statusr: u32,
+    dist_u32: Vec<(u64, u32)>,
+    dist_isenabler: Vec<(u64, u32)>,
+    dist_ispendr: Vec<(u64, u32)>,
+    dist_isactiver: Vec<(u64, u32)>,
+    dist_irouter: Vec<(u64, u64)>,
+    redist_u32: Vec<(u64, u32)>,
+    redist_u64: Vec<(u64, u64)>,
+    redist_isenabler0: u32,
+    redist_ispendr0: u32,
+    redist_isactiver0: u32,
+    cpu_sysregs: Vec<(u64, u64)>,
+    level_info: Vec<(u32, u32)>,
+}
+
+const GICD_CTLR: u64 = 0x0000;
+const GICD_STATUSR: u64 = 0x0010;
+const GICD_IGROUPR: u64 = 0x0080;
+const GICD_ISENABLER: u64 = 0x0100;
+const GICD_ICENABLER: u64 = 0x0180;
+const GICD_ISPENDR: u64 = 0x0200;
+const GICD_ICPENDR: u64 = 0x0280;
+const GICD_ISACTIVER: u64 = 0x0300;
+const GICD_ICACTIVER: u64 = 0x0380;
+const GICD_IPRIORITYR: u64 = 0x0400;
+const GICD_ICFGR: u64 = 0x0c00;
+const GICD_IGRPMODR: u64 = 0x0d00;
+const GICD_IROUTER: u64 = 0x6000;
+
+const GICR_CTLR: u64 = 0x0000;
+const GICR_STATUSR: u64 = 0x0010;
+const GICR_WAKER: u64 = 0x0014;
+const GICR_PROPBASER: u64 = 0x0070;
+const GICR_PENDBASER: u64 = 0x0078;
+const GICR_SGI_BASE: u64 = 0x1_0000;
+const GICR_IGROUPR0: u64 = GICR_SGI_BASE + 0x0080;
+const GICR_ISENABLER0: u64 = GICR_SGI_BASE + 0x0100;
+const GICR_ICENABLER0: u64 = GICR_SGI_BASE + 0x0180;
+const GICR_ISPENDR0: u64 = GICR_SGI_BASE + 0x0200;
+const GICR_ICPENDR0: u64 = GICR_SGI_BASE + 0x0280;
+const GICR_ISACTIVER0: u64 = GICR_SGI_BASE + 0x0300;
+const GICR_ICACTIVER0: u64 = GICR_SGI_BASE + 0x0380;
+const GICR_IPRIORITYR0: u64 = GICR_SGI_BASE + 0x0400;
+const GICR_ICFGR0: u64 = GICR_SGI_BASE + 0x0c00;
+const GICR_IGRPMODR0: u64 = GICR_SGI_BASE + 0x0d00;
+
+const KVM_REG_MPIDR_EL1: u64 = 0x6030_0000_0013_c005;
+
+const fn icc_sysreg_attr(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+    (op0 << KVM_REG_ARM64_SYSREG_OP0_SHIFT)
+        | (op1 << KVM_REG_ARM64_SYSREG_OP1_SHIFT)
+        | (crn << KVM_REG_ARM64_SYSREG_CRN_SHIFT)
+        | (crm << KVM_REG_ARM64_SYSREG_CRM_SHIFT)
+        | (op2 << KVM_REG_ARM64_SYSREG_OP2_SHIFT)
+}
+
+const ICC_SYSREGS: &[u64] = &[
+    icc_sysreg_attr(3, 0, 12, 12, 5), // ICC_SRE_EL1
+    icc_sysreg_attr(3, 0, 12, 12, 4), // ICC_CTLR_EL1
+    icc_sysreg_attr(3, 0, 4, 6, 0),   // ICC_PMR_EL1
+    icc_sysreg_attr(3, 0, 12, 8, 3),  // ICC_BPR0_EL1
+    icc_sysreg_attr(3, 0, 12, 12, 3), // ICC_BPR1_EL1
+    icc_sysreg_attr(3, 0, 12, 8, 4),  // ICC_AP0R0_EL1
+    icc_sysreg_attr(3, 0, 12, 9, 0),  // ICC_AP1R0_EL1
+    icc_sysreg_attr(3, 0, 12, 12, 6), // ICC_IGRPEN0_EL1
+    icc_sysreg_attr(3, 0, 12, 12, 7), // ICC_IGRPEN1_EL1
+];
+
+fn gic_get_u32(gic: &DeviceFd, group: u32, attr_id: u64) -> Result<u32> {
+    let mut val = 0u32;
+    let mut attr = kvm_device_attr {
+        group,
+        attr: attr_id,
+        addr: (&raw mut val) as u64,
+        flags: 0,
+    };
+    // SAFETY: `val` is an aligned writable `u32` matching KVM's 32-bit GIC attr size.
+    unsafe { gic.get_device_attr(&mut attr) }
+        .with_context(|| format!("reading GICv3 attr group={group} attr={attr_id:#x}"))?;
+    Ok(val)
+}
+
+fn gic_set_u32(gic: &DeviceFd, group: u32, attr_id: u64, mut val: u32) -> Result<()> {
+    let attr = kvm_device_attr {
+        group,
+        attr: attr_id,
+        addr: (&raw mut val) as u64,
+        flags: 0,
+    };
+    gic.set_device_attr(&attr)
+        .with_context(|| format!("writing GICv3 attr group={group} attr={attr_id:#x}"))
+}
+
+fn gic_get_u64(gic: &DeviceFd, group: u32, attr_id: u64) -> Result<u64> {
+    let mut val = 0u64;
+    let mut attr = kvm_device_attr {
+        group,
+        attr: attr_id,
+        addr: (&raw mut val) as u64,
+        flags: 0,
+    };
+    // SAFETY: `val` is an aligned writable `u64` matching KVM's 64-bit GIC attr size.
+    unsafe { gic.get_device_attr(&mut attr) }
+        .with_context(|| format!("reading GICv3 64-bit attr group={group} attr={attr_id:#x}"))?;
+    Ok(val)
+}
+
+fn gic_set_u64(gic: &DeviceFd, group: u32, attr_id: u64, mut val: u64) -> Result<()> {
+    let attr = kvm_device_attr {
+        group,
+        attr: attr_id,
+        addr: (&raw mut val) as u64,
+        flags: 0,
+    };
+    gic.set_device_attr(&attr)
+        .with_context(|| format!("writing GICv3 64-bit attr group={group} attr={attr_id:#x}"))
+}
+
+fn vcpu_mpidr_aff(vcpu: &VcpuFd) -> u32 {
+    let mut buf = [0u8; 8];
+    if vcpu.get_one_reg(KVM_REG_MPIDR_EL1, &mut buf).is_err() {
+        return 0;
+    }
+    let mpidr = u64::from_le_bytes(buf);
+    ((mpidr & 0xff)
+        | (((mpidr >> 8) & 0xff) << 8)
+        | (((mpidr >> 16) & 0xff) << 16)
+        | (((mpidr >> 32) & 0xff) << 24)) as u32
+}
+
+fn capture_gic_v3(gic: &DeviceFd, vcpu: &VcpuFd) -> Result<Vec<u8>> {
+    let nr_irqs = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_NR_IRQS, 0)?.max(64);
+    let mpidr_aff = vcpu_mpidr_aff(vcpu);
+    let mpidr_hi = u64::from(mpidr_aff) << 32;
+
+    let gicd_ctlr = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR)?;
+    let gicd_statusr = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_STATUSR)?;
+
+    let mut dist_u32 = Vec::new();
+    let mut dist_isenabler = Vec::new();
+    let mut dist_ispendr = Vec::new();
+    let mut dist_isactiver = Vec::new();
+    let mut dist_irouter = Vec::new();
+
+    for bank in 1..(nr_irqs / 32) {
+        let off = u64::from(bank) * 4;
+        dist_u32.push((
+            GICD_IGROUPR + off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IGROUPR + off)?,
+        ));
+        dist_u32.push((
+            GICD_IGRPMODR + off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IGRPMODR + off)?,
+        ));
+        dist_isenabler.push((
+            GICD_ISENABLER + off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISENABLER + off)?,
+        ));
+        dist_ispendr.push((
+            GICD_ISPENDR + off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISPENDR + off)?,
+        ));
+        dist_isactiver.push((
+            GICD_ISACTIVER + off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISACTIVER + off)?,
+        ));
+    }
+    for i in 8..(nr_irqs / 4) {
+        let off = GICD_IPRIORITYR + u64::from(i) * 4;
+        dist_u32.push((off, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off)?));
+    }
+    for i in 2..(nr_irqs / 16) {
+        let off = GICD_ICFGR + u64::from(i) * 4;
+        dist_u32.push((off, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off)?));
+    }
+    for irq in 32..nr_irqs {
+        let off = GICD_IROUTER + u64::from(irq) * 8;
+        dist_irouter.push((off, gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off)?));
+    }
+
+    let mut redist_u32 = Vec::new();
+    for off in [GICR_CTLR, GICR_STATUSR, GICR_WAKER, GICR_IGROUPR0, GICR_IGRPMODR0] {
+        redist_u32.push((
+            off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off)?,
+        ));
+    }
+    for i in 0..8u64 {
+        let off = GICR_IPRIORITYR0 + i * 4;
+        redist_u32.push((
+            off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off)?,
+        ));
+    }
+    for i in 0..2u64 {
+        let off = GICR_ICFGR0 + i * 4;
+        redist_u32.push((
+            off,
+            gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off)?,
+        ));
+    }
+    let redist_u64 = vec![
+        (
+            GICR_PROPBASER,
+            gic_get_u64(
+                gic,
+                KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+                mpidr_hi | GICR_PROPBASER,
+            )?,
+        ),
+        (
+            GICR_PENDBASER,
+            gic_get_u64(
+                gic,
+                KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+                mpidr_hi | GICR_PENDBASER,
+            )?,
+        ),
+    ];
+    let redist_isenabler0 = gic_get_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ISENABLER0,
+    )?;
+    let redist_ispendr0 = gic_get_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ISPENDR0,
+    )?;
+    let redist_isactiver0 = gic_get_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ISACTIVER0,
+    )?;
+
+    let mut cpu_sysregs = Vec::with_capacity(ICC_SYSREGS.len());
+    for &reg in ICC_SYSREGS {
+        if let Ok(val) = gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, mpidr_hi | reg) {
+            cpu_sysregs.push((reg, val));
+        }
+    }
+
+    let mut level_info = Vec::new();
+    let mut base = 0u32;
+    while base < nr_irqs {
+        let attr = mpidr_hi | (u64::from(VGIC_LEVEL_INFO_LINE_LEVEL) << 10) | u64::from(base);
+        if let Ok(val) = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr) {
+            level_info.push((base, val));
+        }
+        base += 32;
+    }
+
+    let snap = GicV3Snapshot {
+        nr_irqs,
+        mpidr_aff,
+        gicd_ctlr,
+        gicd_statusr,
+        dist_u32,
+        dist_isenabler,
+        dist_ispendr,
+        dist_isactiver,
+        dist_irouter,
+        redist_u32,
+        redist_u64,
+        redist_isenabler0,
+        redist_ispendr0,
+        redist_isactiver0,
+        cpu_sysregs,
+        level_info,
+    };
+    bincode::serialize(&snap).context("serializing ARM64 KVM GICv3 snapshot")
+}
+
+fn restore_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
+    let snap: GicV3Snapshot =
+        bincode::deserialize(blob).context("deserializing ARM64 KVM GICv3 snapshot")?;
+    let mpidr_hi = u64::from(snap.mpidr_aff) << 32;
+
+    // 1. Disable distributor while loading state.
+    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR, 0)?;
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+        GICD_STATUSR,
+        snap.gicd_statusr,
+    )?;
+    for &(off, val) in &snap.dist_u32 {
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
+    }
+    for &(off, val) in &snap.dist_irouter {
+        gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
+    }
+    // Clear stale enable/pending/active bits before setting saved bits so
+    // in-place rewinds drop later-timeline interrupts cleanly.
+    for &(off, val) in &snap.dist_isenabler {
+        let clear_off = off + (GICD_ICENABLER - GICD_ISENABLER);
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, clear_off, u32::MAX)?;
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
+    }
+    for &(off, val) in &snap.dist_ispendr {
+        let clear_off = off + (GICD_ICPENDR - GICD_ISPENDR);
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, clear_off, u32::MAX)?;
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
+    }
+    for &(off, val) in &snap.dist_isactiver {
+        let clear_off = off + (GICD_ICACTIVER - GICD_ISACTIVER);
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, clear_off, u32::MAX)?;
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
+    }
+
+    // 2. Restore redistributor registers and SGI/PPI state.
+    for &(off, val) in &snap.redist_u64 {
+        gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;
+    }
+    for &(off, val) in &snap.redist_u32 {
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;
+    }
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ICENABLER0,
+        u32::MAX,
+    )?;
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ISENABLER0,
+        snap.redist_isenabler0,
+    )?;
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ICPENDR0,
+        u32::MAX,
+    )?;
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ISPENDR0,
+        snap.redist_ispendr0,
+    )?;
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ICACTIVER0,
+        u32::MAX,
+    )?;
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        mpidr_hi | GICR_ISACTIVER0,
+        snap.redist_isactiver0,
+    )?;
+
+    // 3. Restore level-triggered input line state.
+    for &(base, val) in &snap.level_info {
+        let attr = mpidr_hi | (u64::from(VGIC_LEVEL_INFO_LINE_LEVEL) << 10) | u64::from(base);
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, val)?;
+    }
+
+    // 4. Restore CPU interface system registers (`ICC_*_EL1`).
+    for &(reg, val) in &snap.cpu_sysregs {
+        let _ = gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, mpidr_hi | reg, val);
+    }
+
+    // 5. Re-enable distributor with its saved `GICD_CTLR`.
+    gic_set_u32(
+        gic,
+        KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+        GICD_CTLR,
+        snap.gicd_ctlr,
+    )?;
+    Ok(())
 }
 
 /// Commits a [`PreparedKeyframe`] into `pages`, returning the finalized
@@ -423,29 +815,36 @@ impl Machine {
             epoch: self.dev.epoch,
             step: self.dev.step,
             branches: self.branches(),
-            virtio_fs: self.virtio_fs.clone(),
-            virtio_vsock: self
-                .virtio_vsock
-                .as_ref()
-                .map(crate::virtio_vsock::VirtioVsock::snapshot),
-            virtio_net: self
-                .virtio_net
-                .as_ref()
-                .map(crate::virtio_net::VirtioNet::snapshot),
-            virtio_gpu: self
-                .virtio_gpu
-                .as_ref()
-                .map(crate::virtio_gpu::VirtioGpu::snapshot),
-            virtio_input_ptr: self
-                .virtio_input_ptr
-                .as_ref()
-                .map(crate::virtio_input::VirtioInput::snapshot),
-            virtio_input_kbd: self
-                .virtio_input_kbd
-                .as_ref()
-                .map(crate::virtio_input::VirtioInput::snapshot),
+            virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
+                fs: self.virtio_fs.clone(),
+                vsock: self
+                    .virtio_vsock
+                    .as_ref()
+                    .map(crate::virtio_vsock::VirtioVsock::snapshot),
+                net: self
+                    .virtio_net
+                    .as_ref()
+                    .map(crate::virtio_net::VirtioNet::snapshot),
+                gpu: self
+                    .virtio_gpu
+                    .as_ref()
+                    .map(crate::virtio_gpu::VirtioGpu::snapshot),
+                input_ptr: self
+                    .virtio_input_ptr
+                    .as_ref()
+                    .map(crate::virtio_input::VirtioInput::snapshot),
+                input_kbd: self
+                    .virtio_input_kbd
+                    .as_ref()
+                    .map(crate::virtio_input::VirtioInput::snapshot),
+            },
         };
-        Ok((self.cpu_state()?, Vec::new(), devices))
+        let irqchips = if let Some(gic) = self.gic.as_ref() {
+            vec![capture_gic_v3(gic, &self.vcpu)?]
+        } else {
+            Vec::new()
+        };
+        Ok((self.cpu_state()?, irqchips, devices))
     }
 
     fn cpu_state(&self) -> Result<CpuState> {
@@ -544,7 +943,7 @@ impl Machine {
     pub(crate) fn apply_state(
         &mut self,
         cpu: &CpuState,
-        _irqchips: &[Vec<u8>],
+        irqchips: &[Vec<u8>],
         devices: &DeviceState,
     ) -> Result<()> {
         for (id, bytes) in &cpu.regs {
@@ -559,10 +958,21 @@ impl Machine {
                 Err(e) => return Err(e).with_context(|| format!("restoring {}", reg_name(*id))),
             }
         }
+        let restored_gic = if let Some(gic) = self.gic.as_ref()
+            && let Some(blob) = irqchips.first()
+            && !blob.is_empty()
+        {
+            restore_gic_v3(gic, blob)?;
+            true
+        } else {
+            false
+        };
         self.irq_pending = cpu.irq_pending;
-        self.vm
-            .set_irq_line(self.rewind_irq_line(), self.irq_pending)
-            .context("restoring ARM64 virtual IRQ line")?;
+        if !restored_gic {
+            self.vm
+                .set_irq_line(self.rewind_irq_line(), self.irq_pending)
+                .context("restoring ARM64 virtual IRQ line")?;
+        }
         self.pending_exit = false;
 
         let d = devices;
@@ -608,39 +1018,85 @@ impl Machine {
         self.passing_breakpoint = false;
         self.watching_step = None;
         self.work_base = d.branches;
-        if let Some(vfs) = d.virtio_fs.clone() {
-            self.virtio_fs = Some(vfs);
+        if let Some(vfs) = self.virtio_fs.as_mut() {
+            if let Some(saved) = d.virtio.fs.as_ref() {
+                *vfs = saved.clone();
+            } else {
+                vfs.reset();
+            }
         }
-        if let Some(snap) = d.virtio_vsock.as_ref() {
-            let mut vsock = self.virtio_vsock.take().unwrap_or_default();
-            vsock.restore(snap);
-            self.virtio_vsock = Some(vsock);
+        if let Some(vsock) = self.virtio_vsock.as_mut() {
+            if let Some(snap) = d.virtio.vsock.as_ref() {
+                vsock.restore(snap);
+            } else {
+                vsock.reset();
+            }
         }
-        if let Some(snap) = d.virtio_net.as_ref() {
-            let mut vnet = self.virtio_net.take().unwrap_or_default();
-            vnet.restore(snap);
-            self.virtio_net = Some(vnet);
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            if let Some(snap) = d.virtio.net.as_ref() {
+                vnet.restore(snap);
+            } else {
+                vnet.reset();
+            }
         }
-        if let Some(snap) = d.virtio_gpu.as_ref() {
-            let mut gpu = self.virtio_gpu.take().unwrap_or_default();
-            gpu.restore(snap);
-            self.virtio_gpu = Some(gpu);
+        if let Some(gpu) = self.virtio_gpu.as_mut() {
+            if let Some(snap) = d.virtio.gpu.as_ref() {
+                gpu.restore(snap);
+            } else {
+                gpu.reset();
+            }
         }
-        if let Some(snap) = d.virtio_input_ptr.as_ref() {
-            let mut ptr = self
-                .virtio_input_ptr
-                .take()
-                .unwrap_or_else(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
-            ptr.restore(snap);
-            self.virtio_input_ptr = Some(ptr);
+        if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+            if let Some(snap) = d.virtio.input_ptr.as_ref() {
+                ptr.restore(snap);
+            } else {
+                ptr.reset();
+            }
         }
-        if let Some(snap) = d.virtio_input_kbd.as_ref() {
-            let mut kbd = self
-                .virtio_input_kbd
-                .take()
-                .unwrap_or_else(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
-            kbd.restore(snap);
-            self.virtio_input_kbd = Some(kbd);
+        if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+            if let Some(snap) = d.virtio.input_kbd.as_ref() {
+                kbd.restore(snap);
+            } else {
+                kbd.reset();
+            }
+        }
+        if self.gic.is_some() {
+            let sync_spi = |intid: u32, level: bool| -> Result<()> {
+                let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid;
+                self.vm
+                    .set_irq_line(spi, level)
+                    .with_context(|| format!("syncing ARM64 VirtIO SPI {intid}"))
+            };
+            if let Some(vfs) = self.virtio_fs.as_ref()
+                && (!restored_gic || d.virtio.fs.is_none())
+            {
+                sync_spi(VIRTIO_FS_SPI_INTID, vfs.irq_pending())?;
+            }
+            if let Some(vsock) = self.virtio_vsock.as_ref()
+                && (!restored_gic || d.virtio.vsock.is_none())
+            {
+                sync_spi(VIRTIO_VSOCK_SPI_INTID, vsock.irq_pending())?;
+            }
+            if let Some(vnet) = self.virtio_net.as_ref()
+                && (!restored_gic || d.virtio.net.is_none())
+            {
+                sync_spi(VIRTIO_NET_SPI_INTID, vnet.irq_pending())?;
+            }
+            if let Some(gpu) = self.virtio_gpu.as_ref()
+                && (!restored_gic || d.virtio.gpu.is_none())
+            {
+                sync_spi(VIRTIO_GPU_SPI_INTID, gpu.irq_pending())?;
+            }
+            if let Some(ptr) = self.virtio_input_ptr.as_ref()
+                && (!restored_gic || d.virtio.input_ptr.is_none())
+            {
+                sync_spi(VIRTIO_INPUT_PTR_SPI_INTID, ptr.irq_pending())?;
+            }
+            if let Some(kbd) = self.virtio_input_kbd.as_ref()
+                && (!restored_gic || d.virtio.input_kbd.is_none())
+            {
+                sync_spi(VIRTIO_INPUT_KBD_SPI_INTID, kbd.irq_pending())?;
+            }
         }
         Ok(())
     }

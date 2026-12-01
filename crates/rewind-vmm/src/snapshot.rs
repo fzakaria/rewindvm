@@ -81,6 +81,17 @@ impl Keyframe {
             pages,
         }
     }
+
+    /// Out-of-band VirtIO-MMIO device state serialized in versioned envelopes.
+    pub fn virtio_state(&self) -> &crate::virtio_mmio::VirtioDevicesSnapshot {
+        &self.devices.virtio
+    }
+
+    /// Replaces the out-of-band VirtIO-MMIO device state after decoding a
+    /// versioned envelope.
+    pub fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
+        self.devices.virtio = virtio;
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -105,18 +116,10 @@ pub(crate) struct DeviceState {
     pub(crate) step: u64,
     /// Guest branches counted so far, when virtual time follows them.
     pub(crate) branches: u64,
-    #[serde(default)]
-    pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
-    #[serde(default)]
-    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_net: Option<crate::virtio_net::VirtioNetSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
-    #[serde(default)]
-    pub(crate) virtio_input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
+    /// Out-of-band VirtIO-MMIO device state, skipped from the v1 bincode body
+    /// so historical keyframes remain byte-for-byte decodable.
+    #[serde(skip)]
+    pub(crate) virtio: crate::virtio_mmio::VirtioDevicesSnapshot,
 }
 
 /// XSTATE_BV, the XSAVE header's bitmap of the parts the area holds: the
@@ -438,27 +441,29 @@ impl Machine {
             epoch: self.dev.epoch,
             step: self.dev.step,
             branches: self.branches(),
-            virtio_fs: self.virtio_fs.clone(),
-            virtio_vsock: self
-                .virtio_vsock
-                .as_ref()
-                .map(crate::virtio_vsock::VirtioVsock::snapshot),
-            virtio_net: self
-                .virtio_net
-                .as_ref()
-                .map(crate::virtio_net::VirtioNet::snapshot),
-            virtio_gpu: self
-                .virtio_gpu
-                .as_ref()
-                .map(crate::virtio_gpu::VirtioGpu::snapshot),
-            virtio_input_ptr: self
-                .virtio_input_ptr
-                .as_ref()
-                .map(crate::virtio_input::VirtioInput::snapshot),
-            virtio_input_kbd: self
-                .virtio_input_kbd
-                .as_ref()
-                .map(crate::virtio_input::VirtioInput::snapshot),
+            virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
+                fs: self.virtio_fs.clone(),
+                vsock: self
+                    .virtio_vsock
+                    .as_ref()
+                    .map(crate::virtio_vsock::VirtioVsock::snapshot),
+                net: self
+                    .virtio_net
+                    .as_ref()
+                    .map(crate::virtio_net::VirtioNet::snapshot),
+                gpu: self
+                    .virtio_gpu
+                    .as_ref()
+                    .map(crate::virtio_gpu::VirtioGpu::snapshot),
+                input_ptr: self
+                    .virtio_input_ptr
+                    .as_ref()
+                    .map(crate::virtio_input::VirtioInput::snapshot),
+                input_kbd: self
+                    .virtio_input_kbd
+                    .as_ref()
+                    .map(crate::virtio_input::VirtioInput::snapshot),
+            },
         };
         Ok((self.cpu_state()?, irqchips, devices))
     }
@@ -671,33 +676,65 @@ impl Machine {
         self.dev.input_sent = false;
         self.dev.timer_armed_at = None;
         self.work = None;
-        if let Some(vfs) = d.virtio_fs.clone() {
-            self.virtio_fs = Some(vfs);
+        if let Some(vfs) = self.virtio_fs.as_mut() {
+            if let Some(saved) = d.virtio.fs.as_ref() {
+                *vfs = saved.clone();
+            } else {
+                vfs.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_FS_IRQ, vfs.irq_pending())
+                .context("restoring virtio-fs IRQ line")?;
         }
-        if let Some(snap) = d.virtio_vsock.as_ref() {
-            let mut vsock = self.virtio_vsock.take().unwrap_or_default();
-            vsock.restore(snap);
-            self.virtio_vsock = Some(vsock);
+        if let Some(vsock) = self.virtio_vsock.as_mut() {
+            if let Some(snap) = d.virtio.vsock.as_ref() {
+                vsock.restore(snap);
+            } else {
+                vsock.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_VSOCK_IRQ, vsock.irq_pending())
+                .context("restoring virtio-vsock IRQ line")?;
         }
-        if let Some(snap) = d.virtio_net.as_ref()
-            && let Some(net) = self.virtio_net.as_mut()
-        {
-            net.restore(snap);
+        if let Some(net) = self.virtio_net.as_mut() {
+            if let Some(snap) = d.virtio.net.as_ref() {
+                net.restore(snap);
+            } else {
+                net.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_NET_IRQ, net.irq_pending())
+                .context("restoring virtio-net IRQ line")?;
         }
-        if let Some(snap) = d.virtio_gpu.as_ref()
-            && let Some(gpu) = self.virtio_gpu.as_mut()
-        {
-            gpu.restore(snap);
+        if let Some(gpu) = self.virtio_gpu.as_mut() {
+            if let Some(snap) = d.virtio.gpu.as_ref() {
+                gpu.restore(snap);
+            } else {
+                gpu.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_GPU_IRQ, gpu.irq_pending())
+                .context("restoring virtio-gpu IRQ line")?;
         }
-        if let Some(snap) = d.virtio_input_ptr.as_ref()
-            && let Some(ptr) = self.virtio_input_ptr.as_mut()
-        {
-            ptr.restore(snap);
+        if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+            if let Some(snap) = d.virtio.input_ptr.as_ref() {
+                ptr.restore(snap);
+            } else {
+                ptr.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_INPUT_PTR_IRQ, ptr.irq_pending())
+                .context("restoring virtio-input pointer IRQ line")?;
         }
-        if let Some(snap) = d.virtio_input_kbd.as_ref()
-            && let Some(kbd) = self.virtio_input_kbd.as_mut()
-        {
-            kbd.restore(snap);
+        if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+            if let Some(snap) = d.virtio.input_kbd.as_ref() {
+                kbd.restore(snap);
+            } else {
+                kbd.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_INPUT_KBD_IRQ, kbd.irq_pending())
+                .context("restoring virtio-input keyboard IRQ line")?;
         }
         self.work_base = d.branches;
         self.branch_stop = None;

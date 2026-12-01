@@ -1777,6 +1777,21 @@ diff -ruN a/drivers/char/random.c b/drivers/char/random.c
  /*
   * Interface for in-kernel drivers of true hardware RNGs. Those devices
   * may produce endless random bits, so this function will sleep for
+@@ -1099,5 +1123,14 @@
+ void add_interrupt_randomness(int irq)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	/*
++	 * Rewind VM: the RNG is seeded deterministically from the monitor
++	 * seed and reseeded via rewind_rng_reseed(). Mixing interrupted PCs
++	 * from hardware IRQ delivery would inject delivery-skid jitter into
++	 * the CRNG on ARM64 GICv3 and VirtIO IRQs.
++	 */
++	return;
++#endif
+ 	enum { MIX_INFLIGHT = 1U << 31 };
+ 	unsigned long entropy = random_get_entropy();
+ 	struct fast_pool *fast_pool = this_cpu_ptr(&irq_randomness);
 diff -ruN a/fs/fs-writeback.c b/fs/fs-writeback.c
 --- a/fs/fs-writeback.c	2026-09-25 07:37:14.000000000 -0700
 +++ b/fs/fs-writeback.c	2026-11-10 00:00:00.000000000 -0700

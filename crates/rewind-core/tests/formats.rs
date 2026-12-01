@@ -29,6 +29,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "13b493d68a226b3ded464eed2be9d71163bf0839f00846b7537bb208cc5ba870",
     ),
     (
+        "keyframe-2.kf",
+        "ec2b831ab2fa2411c26749cf93e30d67abd56a9a073db62817cc011eaf9d5d3b",
+    ),
+    (
         "manifest-2.json",
         "1760004634e87ae88359afd7e683f4b59f31070f3a4e2bdad7cafbf076eb29d2",
     ),
@@ -229,6 +233,14 @@ fn the_keyframe_sample_reads_and_writes_back() {
         (want.step, want.parent, &want.pages)
     );
     assert_eq!(keyframes::encode(&kf).unwrap(), bytes);
+
+    // Pre-VirtIO v1 keyframe sample still decodes cleanly.
+    let v1_bytes = fs::read(samples().join("keyframe-1.kf")).expect("v1 keyframe sample");
+    let v1_kf = keyframes::decode(&v1_bytes).unwrap();
+    assert_eq!(
+        (v1_kf.step, v1_kf.parent, &v1_kf.pages),
+        (want.step, want.parent, &want.pages)
+    );
 }
 
 /// A copy of the store sample opens, and gives back every page it holds.

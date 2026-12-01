@@ -165,10 +165,17 @@ pub struct FdtConfig<'a> {
     /// `(gpa, alloc_size, width, height, stride)`.
     pub framebuffer: Option<(u64, u64, u32, u32, u32)>,
     /// Optional ARM GICv3 regions `(dist_base, dist_size, redist_base, redist_size)`
-    /// for EL2 nested virtualization / KVM inside the guest.
+    /// for EL2 nested virtualization or VirtIO SPI delivery.
     pub gic: Option<(u64, u64, u64, u64)>,
+    /// Whether to expose the ARMv8 Generic Timer (`/timer`, `arm,armv8-timer`)
+    /// node. Only enabled for `nested_kvm`; ordinary deterministic VMs use
+    /// `/rewind` as their sole clocksource/clockevent so host wall-clock
+    /// `CNTVCT_EL0` PPI 27 interrupts cannot perturb determinism.
+    pub arch_timer: bool,
     /// Whether to expose the `virtio-mmio` `virtio-fs` coverage DAX device.
     pub virtio_fs: bool,
+    /// Whether to expose the `virtio-mmio` `virtio-vsock` control channel.
+    pub virtio_vsock: bool,
     /// Whether to expose the `virtio-mmio` `virtio-net` device.
     pub virtio_net: bool,
     /// Whether to expose `virtio-gpu` and `virtio-input` devices.
@@ -201,7 +208,9 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
         fdt.prop_u64("linux,initrd-end", cfg.initrd_end);
     }
     fdt.prop_bytes("rng-seed", &cfg.seed);
-    if let Some((fb_addr, fb_alloc_size, width, height, stride)) = cfg.framebuffer {
+    if !cfg.virtio_fb
+        && let Some((fb_addr, fb_alloc_size, width, height, stride)) = cfg.framebuffer
+    {
         fdt.prop_u32("#address-cells", 2);
         fdt.prop_u32("#size-cells", 2);
         fdt.prop_bytes("ranges", &[]);
@@ -255,27 +264,32 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
         // Architectural timer PPIs matching HVF `hv_gic_intid_t`:
         //   S-EL1  = 29 (PPI 13), NS-EL1 = 30 (PPI 14),
         //   Virt   = 27 (PPI 11), NS-EL2 = 26 (PPI 10).
-        fdt.begin_node("timer");
-        fdt.prop_str("compatible", "arm,armv8-timer");
-        fdt.prop_bytes("always-on", &[]);
-        fdt.prop_u32_slice(
-            "interrupts",
-            &[
-                GIC_FDT_IRQ_TYPE_PPI,
-                29 - 16,
-                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
-                GIC_FDT_IRQ_TYPE_PPI,
-                30 - 16,
-                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
-                GIC_FDT_IRQ_TYPE_PPI,
-                27 - 16,
-                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
-                GIC_FDT_IRQ_TYPE_PPI,
-                26 - 16,
-                GIC_FDT_IRQ_FLAGS_LEVEL_HI,
-            ],
-        );
-        fdt.end_node();
+        // Emitted only when `arch_timer` (`nested_kvm`) is requested; exposing
+        // `arm,armv8-timer` on a deterministic VM lets KVM deliver wall-clock
+        // PPI 27 interrupts into the in-kernel vGICv3.
+        if cfg.arch_timer {
+            fdt.begin_node("timer");
+            fdt.prop_str("compatible", "arm,armv8-timer");
+            fdt.prop_bytes("always-on", &[]);
+            fdt.prop_u32_slice(
+                "interrupts",
+                &[
+                    GIC_FDT_IRQ_TYPE_PPI,
+                    29 - 16,
+                    GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                    GIC_FDT_IRQ_TYPE_PPI,
+                    30 - 16,
+                    GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                    GIC_FDT_IRQ_TYPE_PPI,
+                    27 - 16,
+                    GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                    GIC_FDT_IRQ_TYPE_PPI,
+                    26 - 16,
+                    GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                ],
+            );
+            fdt.end_node();
+        }
     }
 
     // /rewind: detected by the Rewind ARM64 Linux platform driver; exposes
@@ -314,12 +328,14 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
         );
     }
     if cfg.gic.is_some() {
-        emit_virtio_mmio_node(
-            &mut fdt,
-            VIRTIO_VSOCK_MMIO_BASE,
-            VIRTIO_VSOCK_MMIO_SIZE,
-            VIRTIO_VSOCK_SPI,
-        );
+        if cfg.virtio_vsock {
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_VSOCK_MMIO_BASE,
+                VIRTIO_VSOCK_MMIO_SIZE,
+                VIRTIO_VSOCK_SPI,
+            );
+        }
         if cfg.virtio_net {
             emit_virtio_mmio_node(
                 &mut fdt,
@@ -384,7 +400,9 @@ mod tests {
             extras: None,
             framebuffer: Some((0x4fc0_0000, 4 << 20, 1280, 720, 1280 * 4)),
             gic: None,
+            arch_timer: false,
             virtio_fs: false,
+            virtio_vsock: false,
             virtio_net: false,
             virtio_fb: false,
         };
@@ -403,12 +421,57 @@ mod tests {
                 .any(|w| w == b"simple-framebuffer")
         );
 
-        let cfg_gic = FdtConfig {
+        let cfg_gic_only = FdtConfig {
             gic: Some((0x0800_0000, 0x1_0000, 0x0a00_0000, 0x2_0000)),
+            arch_timer: false,
             ..cfg
         };
-        let g = build(&cfg_gic);
+        let g_only = build(&cfg_gic_only);
+        assert!(g_only.windows(b"arm,gic-v3".len()).any(|w| w == b"arm,gic-v3"));
+        assert!(
+            !g_only
+                .windows(b"arm,armv8-timer".len())
+                .any(|w| w == b"arm,armv8-timer"),
+            "deterministic VirtIO GICv3 VMs must not expose arm,armv8-timer"
+        );
+
+        let cfg_gic_timer = FdtConfig {
+            arch_timer: true,
+            ..cfg_gic_only
+        };
+        let g = build(&cfg_gic_timer);
         assert!(g.windows(b"arm,gic-v3".len()).any(|w| w == b"arm,gic-v3"));
         assert!(g.windows(b"arm,armv8-timer".len()).any(|w| w == b"arm,armv8-timer"));
+    }
+
+    #[test]
+    fn fdt_omits_simple_framebuffer_when_virtio_fb_is_enabled() {
+        let cfg = FdtConfig {
+            ram_base: 0x4000_0000,
+            ram_size: 256 << 20,
+            cmdline: "console=rewind",
+            initrd_start: 0x4800_0000,
+            initrd_end: 0x4810_0000,
+            seed: [7; 32],
+            pmem: None,
+            extras: None,
+            framebuffer: Some((0x4fc0_0000, 4 << 20, 1280, 720, 1280 * 4)),
+            gic: Some((0x0800_0000, 0x1_0000, 0x0a00_0000, 0x2_0000)),
+            arch_timer: false,
+            virtio_fs: false,
+            virtio_vsock: true,
+            virtio_net: false,
+            virtio_fb: true,
+        };
+        let dtb = build(&cfg);
+        assert!(
+            dtb.windows(b"virtio,mmio".len()).any(|w| w == b"virtio,mmio"),
+            "virtio-gpu/input FDT nodes must be present"
+        );
+        assert!(
+            !dtb.windows(b"simple-framebuffer".len())
+                .any(|w| w == b"simple-framebuffer"),
+            "simple-framebuffer must be omitted when virtio-gpu is active so simpledrm does not claim /dev/fb0"
+        );
     }
 }

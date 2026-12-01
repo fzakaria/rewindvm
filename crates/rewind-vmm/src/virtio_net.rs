@@ -1,94 +1,61 @@
-//! VirtIO-MMIO v2 `virtio-net` device for deterministic cluster networking.
+//! VirtIO-MMIO v2 `virtio-net` device.
 //!
-//! Replaces the custom paravirtual NIC (`rewind-net.patch` / `PORT_NET_TX`)
-//! with a standard VirtIO-MMIO v2 network device (`DEVICE_ID = 1`,
-//! `VIRTIO_NET_F_MAC`). Outbound Ethernet frames transmitted by the guest are
-//! stamped with the post-step virtual clock (`now_ns`) and drained by
-//! [`Cluster`](crate::cluster::Cluster); inbound frames from [`NetSwitch`](crate::net::NetSwitch)
-//! are written into the `rx` virtqueue with a 12-byte `virtio_net_hdr_v1`
-//! prefix.
+//! Replaces the custom paravirtual `rewind-net` driver with a standard
+//! VirtIO-MMIO v2 network interface (`DEVICE_ID = 1`). Linux's mainline
+//! `virtio_net` driver binds directly, while [`VirtioNet::take_tx_frames`] and
+//! [`VirtioNet::push_rx_frame`] bridge directly into the deterministic cluster
+//! [`crate::net::NetSwitch`].
 
 use std::collections::VecDeque;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
+use crate::virtio_mmio::{
+    INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
+    REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
+    REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_MAGIC, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
+    REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
+    REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
+    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, VIRTIO_F_VERSION_1_HIGH,
+    VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION, VIRTIO_VENDOR_ID, VringState, push_used,
+    read_avail_head, read_avail_idx, read_chain_readable, restore_queues, set_high, set_low,
+    walk_chain, write_chain_exact,
+};
 
-const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
-const VIRTIO_MMIO_VERSION: u32 = 2;
 const VIRTIO_ID_NET: u32 = 1;
-const VIRTIO_VENDOR_ID: u32 = 0x5257_4e44;
-
 const VIRTIO_NET_F_MAC: u32 = 1 << 5;
-const VIRTIO_F_VERSION_1_HIGH: u32 = 1 << 0;
-
 const QUEUE_NUM_MAX: u32 = 256;
-const INT_VRING: u32 = 1 << 0;
 
-const VRING_DESC_F_NEXT: u16 = 1 << 0;
-const VRING_DESC_F_WRITE: u16 = 1 << 1;
-
+/// Size of `struct virtio_net_hdr_v1` in VirtIO 1.0 modern mode.
 const VIRTIO_NET_HDR_LEN: usize = 12;
 
-const REG_MAGIC: u16 = 0x000;
-const REG_VERSION: u16 = 0x004;
-const REG_DEVICE_ID: u16 = 0x008;
-const REG_VENDOR_ID: u16 = 0x00c;
-const REG_DEVICE_FEATURES: u16 = 0x010;
-const REG_DEVICE_FEATURES_SEL: u16 = 0x014;
-const REG_DRIVER_FEATURES: u16 = 0x020;
-const REG_DRIVER_FEATURES_SEL: u16 = 0x024;
-const REG_QUEUE_SEL: u16 = 0x030;
-const REG_QUEUE_NUM_MAX: u16 = 0x034;
-const REG_QUEUE_NUM: u16 = 0x038;
-const REG_QUEUE_READY: u16 = 0x044;
-const REG_QUEUE_NOTIFY: u16 = 0x050;
-const REG_INTERRUPT_STATUS: u16 = 0x060;
-const REG_INTERRUPT_ACK: u16 = 0x064;
-const REG_STATUS: u16 = 0x070;
-const REG_QUEUE_DESC_LOW: u16 = 0x080;
-const REG_QUEUE_DESC_HIGH: u16 = 0x084;
-const REG_QUEUE_DRIVER_LOW: u16 = 0x090;
-const REG_QUEUE_DRIVER_HIGH: u16 = 0x094;
-const REG_QUEUE_DEVICE_LOW: u16 = 0x0a0;
-const REG_QUEUE_DEVICE_HIGH: u16 = 0x0a4;
-const REG_CONFIG_GENERATION: u16 = 0x0fc;
-const REG_CONFIG_BASE: u16 = 0x100;
+/// Upper bound on a single guest TX Ethernet frame plus VirtIO net header.
+const MAX_TX_PACKET_BYTES: usize = VIRTIO_NET_HDR_LEN + 65536;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct VringState {
-    num: u32,
-    ready: bool,
-    desc_addr: u64,
-    driver_addr: u64,
-    device_addr: u64,
-    next_avail: u16,
-    next_used: u16,
-}
-
-/// Outcome of a `virtio-net` MMIO write or RX frame delivery.
-#[derive(Clone, Debug, Default)]
+/// Outcome of a `VirtioNet` MMIO write or RX delivery.
+#[derive(Debug, Default)]
 pub struct NetWriteOutcome {
     pub irq_level: bool,
     pub dirty_pages: Vec<usize>,
 }
 
-/// Complete serializable state of [`VirtioNet`].
+/// Serializable snapshot of [`VirtioNet`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtioNetSnapshot {
-    mac: [u8; 6],
-    status: u32,
-    device_features_sel: u32,
-    driver_features_sel: u32,
-    driver_features: u64,
-    queue_sel: u32,
-    interrupt_status: u32,
-    queues: Vec<VringState>,
-    tx_queue: VecDeque<(u64, Vec<u8>)>,
+    pub mac: [u8; 6],
+    pub status: u32,
+    pub device_features_sel: u32,
+    pub driver_features_sel: u32,
+    pub driver_features: u64,
+    pub queue_sel: u32,
+    pub interrupt_status: u32,
+    pub queues: Vec<VringState>,
+    pub tx_queue: Vec<(u64, Vec<u8>)>,
 }
 
-/// VirtIO-MMIO v2 `virtio-net` device.
+/// VirtIO-MMIO v2 `virtio-net` device (queue 0 = RX, queue 1 = TX).
 #[derive(Clone, Debug)]
 pub struct VirtioNet {
     mac: [u8; 6],
@@ -98,7 +65,6 @@ pub struct VirtioNet {
     driver_features: u64,
     queue_sel: u32,
     interrupt_status: u32,
-    /// Queue 0 = rx, Queue 1 = tx.
     queues: [VringState; 2],
     tx_queue: VecDeque<(u64, Vec<u8>)>,
 }
@@ -110,7 +76,6 @@ impl Default for VirtioNet {
 }
 
 impl VirtioNet {
-    /// Creates a new `virtio-net` device with the given guest MAC address.
     pub fn new(mac: [u8; 6]) -> Self {
         Self {
             mac,
@@ -125,7 +90,6 @@ impl VirtioNet {
         }
     }
 
-    /// Captures a deterministic snapshot of the device state.
     pub fn snapshot(&self) -> VirtioNetSnapshot {
         VirtioNetSnapshot {
             mac: self.mac,
@@ -136,11 +100,10 @@ impl VirtioNet {
             queue_sel: self.queue_sel,
             interrupt_status: self.interrupt_status,
             queues: self.queues.to_vec(),
-            tx_queue: self.tx_queue.clone(),
+            tx_queue: self.tx_queue.iter().cloned().collect(),
         }
     }
 
-    /// Restores device state from a snapshot.
     pub fn restore(&mut self, snap: &VirtioNetSnapshot) {
         self.mac = snap.mac;
         self.status = snap.status;
@@ -149,66 +112,114 @@ impl VirtioNet {
         self.driver_features = snap.driver_features;
         self.queue_sel = snap.queue_sel;
         self.interrupt_status = snap.interrupt_status;
-        for (dst, src) in self.queues.iter_mut().zip(snap.queues.iter()) {
-            *dst = src.clone();
-        }
-        self.tx_queue = snap.tx_queue.clone();
+        restore_queues(&mut self.queues, &snap.queues);
+        self.tx_queue = snap.tx_queue.iter().cloned().collect();
     }
 
-    /// Drains all outbound Ethernet frames queued by the guest.
+    pub fn irq_pending(&self) -> bool {
+        self.interrupt_status != 0
+    }
+
+    /// Resets volatile device state while preserving the configured MAC.
+    pub fn reset(&mut self) {
+        self.status = 0;
+        self.device_features_sel = 0;
+        self.driver_features_sel = 0;
+        self.driver_features = 0;
+        self.queue_sel = 0;
+        self.interrupt_status = 0;
+        for q in &mut self.queues {
+            q.reset();
+        }
+        self.tx_queue.clear();
+    }
+
+    /// Returns true if the guest `rx` ring is ready.
+    pub fn rx_ready(&self) -> bool {
+        self.queues[0].is_valid(QUEUE_NUM_MAX)
+    }
+
+    /// Drains all Ethernet frames transmitted by the guest since the last call.
     pub fn take_tx_frames(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.tx_queue.drain(..).collect()
     }
 
     /// Delivers one inbound Ethernet frame to the guest `rx` ring if a
-    /// descriptor is available. Returns `(delivered, outcome)`.
+    /// suitably sized descriptor is available. Undersized posted RX chains are
+    /// completed with `used_len = 0` without mutating guest RAM so the queue
+    /// continues making forward progress.
     pub fn push_rx_frame(
         &mut self,
         frame: &[u8],
         ram_base: u64,
         ram: &mut Mapping,
     ) -> Result<(bool, NetWriteOutcome)> {
-        let q = &self.queues[0];
-        if !q.ready || q.num == 0 {
+        if !self.queues[0].is_valid(QUEUE_NUM_MAX) {
             return Ok((false, NetWriteOutcome::default()));
         }
-        let q_num = q.num as u16;
-        let desc_addr = q.desc_addr;
-        let driver_addr = q.driver_addr;
-        let device_addr = q.device_addr;
-
-        let avail_idx = read_u16(ram, ram_base, driver_addr + 2)?;
-        if self.queues[0].next_avail == avail_idx {
-            return Ok((false, NetWriteOutcome::default()));
-        }
-        let ring_slot = self.queues[0].next_avail % q_num;
-        let head = read_u16(ram, ram_base, driver_addr + 4 + u64::from(ring_slot) * 2)?;
 
         let mut raw = Vec::with_capacity(VIRTIO_NET_HDR_LEN + frame.len());
         raw.extend_from_slice(&[0u8; VIRTIO_NET_HDR_LEN]);
         raw.extend_from_slice(frame);
 
         let mut dirty_pages = Vec::new();
-        let written = write_desc_chain(ram, ram_base, desc_addr, q_num, head, &raw, &mut dirty_pages)?;
-        if written < raw.len() {
-            return Ok((false, NetWriteOutcome::default()));
+        let max_steps = self.queues[0].num;
+        let mut raised = false;
+
+        for _ in 0..max_steps {
+            let avail_idx = read_avail_idx(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
+            if self.queues[0].next_avail == avail_idx {
+                break;
+            }
+            let head = read_avail_head(
+                &self.queues[0],
+                QUEUE_NUM_MAX,
+                self.queues[0].next_avail,
+                ram_base,
+                ram,
+            )?;
+            let chain = walk_chain(&self.queues[0], QUEUE_NUM_MAX, head, ram_base, ram)?;
+            let fits = write_chain_exact(&chain, &raw, ram_base, ram, &mut dirty_pages)?;
+            self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
+            if fits {
+                push_used(
+                    &mut self.queues[0],
+                    QUEUE_NUM_MAX,
+                    head,
+                    raw.len() as u32,
+                    ram_base,
+                    ram,
+                    &mut dirty_pages,
+                )?;
+                self.interrupt_status |= INT_VRING;
+                return Ok((
+                    true,
+                    NetWriteOutcome {
+                        irq_level: true,
+                        dirty_pages,
+                    },
+                ));
+            }
+            // Undersized buffer: no guest RAM was touched; return it with len 0 and try next.
+            push_used(
+                &mut self.queues[0],
+                QUEUE_NUM_MAX,
+                head,
+                0,
+                ram_base,
+                ram,
+                &mut dirty_pages,
+            )?;
+            raised = true;
         }
-        self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
 
-        let used_idx = self.queues[0].next_used;
-        let used_slot = used_idx % q_num;
-        let elem_addr = device_addr + 4 + u64::from(used_slot) * 8;
-        write_u32(ram, ram_base, elem_addr, u32::from(head), &mut dirty_pages)?;
-        write_u32(ram, ram_base, elem_addr + 4, written as u32, &mut dirty_pages)?;
-        let next_used = used_idx.wrapping_add(1);
-        self.queues[0].next_used = next_used;
-        write_u16(ram, ram_base, device_addr + 2, next_used, &mut dirty_pages)?;
-
-        self.interrupt_status |= INT_VRING;
+        if raised {
+            self.interrupt_status |= INT_VRING;
+        }
         Ok((
-            true,
+            false,
             NetWriteOutcome {
-                irq_level: true,
+                irq_level: self.interrupt_status != 0,
                 dirty_pages,
             },
         ))
@@ -250,6 +261,7 @@ impl VirtioNet {
                 .map_or(0, |q| u32::from(q.ready)),
             REG_INTERRUPT_STATUS => self.interrupt_status,
             REG_STATUS => self.status,
+            REG_SHM_LEN_LOW | REG_SHM_LEN_HIGH => u32::MAX,
             REG_CONFIG_GENERATION => 0,
             _ => 0,
         };
@@ -329,19 +341,6 @@ impl VirtioNet {
         })
     }
 
-    fn reset(&mut self) {
-        self.status = 0;
-        self.device_features_sel = 0;
-        self.driver_features_sel = 0;
-        self.driver_features = 0;
-        self.queue_sel = 0;
-        self.interrupt_status = 0;
-        for q in &mut self.queues {
-            *q = VringState::default();
-        }
-        self.tx_queue.clear();
-    }
-
     fn process_tx(
         &mut self,
         now_ns: u64,
@@ -349,39 +348,31 @@ impl VirtioNet {
         ram: &mut Mapping,
         dirty: &mut Vec<usize>,
     ) -> Result<()> {
-        let q = &self.queues[1];
-        if !q.ready || q.num == 0 {
+        if !self.queues[1].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
         }
-        let q_num = q.num as u16;
-        let desc_addr = q.desc_addr;
-        let driver_addr = q.driver_addr;
-        let device_addr = q.device_addr;
-
+        let max_steps = self.queues[1].num;
         let mut raised = false;
-        loop {
-            let avail_idx = read_u16(ram, ram_base, driver_addr + 2)?;
+        for _ in 0..max_steps {
+            let avail_idx = read_avail_idx(&self.queues[1], QUEUE_NUM_MAX, ram_base, ram)?;
             if self.queues[1].next_avail == avail_idx {
                 break;
             }
-            let ring_slot = self.queues[1].next_avail % q_num;
-            let head = read_u16(ram, ram_base, driver_addr + 4 + u64::from(ring_slot) * 2)?;
+            let head = read_avail_head(
+                &self.queues[1],
+                QUEUE_NUM_MAX,
+                self.queues[1].next_avail,
+                ram_base,
+                ram,
+            )?;
+            let chain = walk_chain(&self.queues[1], QUEUE_NUM_MAX, head, ram_base, ram)?;
+            let pkt = read_chain_readable(&chain, MAX_TX_PACKET_BYTES, ram_base, ram)?;
             self.queues[1].next_avail = self.queues[1].next_avail.wrapping_add(1);
-
-            let pkt = read_desc_chain(ram, ram_base, desc_addr, q_num, head)?;
             if pkt.len() > VIRTIO_NET_HDR_LEN {
                 self.tx_queue
                     .push_back((now_ns, pkt[VIRTIO_NET_HDR_LEN..].to_vec()));
             }
-
-            let used_idx = self.queues[1].next_used;
-            let used_slot = used_idx % q_num;
-            let elem_addr = device_addr + 4 + u64::from(used_slot) * 8;
-            write_u32(ram, ram_base, elem_addr, u32::from(head), dirty)?;
-            write_u32(ram, ram_base, elem_addr + 4, 0, dirty)?;
-            let next_used = used_idx.wrapping_add(1);
-            self.queues[1].next_used = next_used;
-            write_u16(ram, ram_base, device_addr + 2, next_used, dirty)?;
+            push_used(&mut self.queues[1], QUEUE_NUM_MAX, head, 0, ram_base, ram, dirty)?;
             raised = true;
         }
         if raised {
@@ -391,174 +382,10 @@ impl VirtioNet {
     }
 }
 
-fn set_low(
-    queues: &mut [VringState; 2],
-    sel: u32,
-    field: impl FnOnce(&mut VringState) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & !0xffff_ffff) | u64::from(v);
-    }
-}
-
-fn set_high(
-    queues: &mut [VringState; 2],
-    sel: u32,
-    field: impl FnOnce(&mut VringState) -> &mut u64,
-    v: u32,
-) {
-    if let Some(q) = queues.get_mut(sel as usize) {
-        let f = field(q);
-        *f = (*f & 0xffff_ffff) | (u64::from(v) << 32);
-    }
-}
-
-fn record_dirty(dirty: &mut Vec<usize>, ram_base: u64, gpa: u64, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let off = (gpa - ram_base) as usize;
-    let first = off / 4096;
-    let last = (off + len - 1) / 4096;
-    dirty.extend(first..=last);
-}
-
-fn gpa_slice_mut(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    len: usize,
-) -> Result<&mut [u8]> {
-    let off = gpa
-        .checked_sub(ram_base)
-        .ok_or_else(|| anyhow::anyhow!("virtio-net GPA {gpa:#x} below ram_base {ram_base:#x}"))?;
-    let off = usize::try_from(off)?;
-    let end = off
-        .checked_add(len)
-        .ok_or_else(|| anyhow::anyhow!("virtio-net GPA range overflow"))?;
-    let slice = ram.as_mut_slice();
-    if end > slice.len() {
-        bail!("virtio-net GPA {gpa:#x}+{len} out of RAM bounds");
-    }
-    Ok(&mut slice[off..end])
-}
-
-fn gpa_slice(ram: &Mapping, ram_base: u64, gpa: u64, len: usize) -> Result<&[u8]> {
-    let off = gpa
-        .checked_sub(ram_base)
-        .ok_or_else(|| anyhow::anyhow!("virtio-net GPA {gpa:#x} below ram_base {ram_base:#x}"))?;
-    let off = usize::try_from(off)?;
-    let end = off
-        .checked_add(len)
-        .ok_or_else(|| anyhow::anyhow!("virtio-net GPA range overflow"))?;
-    let slice = ram.as_slice();
-    if end > slice.len() {
-        bail!("virtio-net GPA {gpa:#x}+{len} out of RAM bounds");
-    }
-    Ok(&slice[off..end])
-}
-
-fn read_u16(ram: &Mapping, ram_base: u64, gpa: u64) -> Result<u16> {
-    let b = gpa_slice(ram, ram_base, gpa, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn write_u16(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    v: u16,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    gpa_slice_mut(ram, ram_base, gpa, 2)?.copy_from_slice(&v.to_le_bytes());
-    record_dirty(dirty, ram_base, gpa, 2);
-    Ok(())
-}
-
-fn write_u32(
-    ram: &mut Mapping,
-    ram_base: u64,
-    gpa: u64,
-    v: u32,
-    dirty: &mut Vec<usize>,
-) -> Result<()> {
-    gpa_slice_mut(ram, ram_base, gpa, 4)?.copy_from_slice(&v.to_le_bytes());
-    record_dirty(dirty, ram_base, gpa, 4);
-    Ok(())
-}
-
-struct Desc {
-    addr: u64,
-    len: u32,
-    flags: u16,
-    next: u16,
-}
-
-fn read_desc(ram: &Mapping, ram_base: u64, desc_addr: u64, idx: u16) -> Result<Desc> {
-    let b = gpa_slice(ram, ram_base, desc_addr + u64::from(idx) * 16, 16)?;
-    Ok(Desc {
-        addr: u64::from_le_bytes(b[0..8].try_into()?),
-        len: u32::from_le_bytes(b[8..12].try_into()?),
-        flags: u16::from_le_bytes(b[12..14].try_into()?),
-        next: u16::from_le_bytes(b[14..16].try_into()?),
-    })
-}
-
-fn read_desc_chain(
-    ram: &Mapping,
-    ram_base: u64,
-    desc_addr: u64,
-    q_num: u16,
-    head: u16,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut idx = head;
-    for _ in 0..q_num {
-        let d = read_desc(ram, ram_base, desc_addr, idx)?;
-        if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
-            out.extend_from_slice(gpa_slice(ram, ram_base, d.addr, d.len as usize)?);
-        }
-        if (d.flags & VRING_DESC_F_NEXT) == 0 {
-            break;
-        }
-        idx = d.next;
-    }
-    Ok(out)
-}
-
-fn write_desc_chain(
-    ram: &mut Mapping,
-    ram_base: u64,
-    desc_addr: u64,
-    q_num: u16,
-    head: u16,
-    data: &[u8],
-    dirty: &mut Vec<usize>,
-) -> Result<usize> {
-    let mut off = 0usize;
-    let mut idx = head;
-    for _ in 0..q_num {
-        let d = read_desc(ram, ram_base, desc_addr, idx)?;
-        if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 && off < data.len() {
-            let take = (d.len as usize).min(data.len() - off);
-            gpa_slice_mut(ram, ram_base, d.addr, take)?
-                .copy_from_slice(&data[off..off + take]);
-            record_dirty(dirty, ram_base, d.addr, take);
-            off += take;
-        }
-        if (d.flags & VRING_DESC_F_NEXT) == 0 {
-            break;
-        }
-        idx = d.next;
-    }
-    Ok(off)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio_mmio::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
     #[test]
     fn virtio_net_rx_tx_and_snapshot_roundtrip() {
@@ -598,5 +425,68 @@ mod tests {
         let mut dev2 = VirtioNet::default();
         dev2.restore(&snap);
         assert_eq!(dev2.snapshot(), snap);
+    }
+
+    #[test]
+    fn short_rx_buffer_does_not_corrupt_ram_or_wedge_queue() {
+        let mut dev = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x05]);
+        let mut ram = Mapping::anonymous(65536).unwrap();
+        dev.write(REG_QUEUE_SEL, 0, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DESC_LOW, 0x1000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+
+        let s = ram.as_mut_slice();
+        // Sentinel fill on buffer 0 (only 16 bytes, too small for 12B hdr + 60B frame).
+        s[0x4000..0x4010].fill(0x55);
+        s[0x1000..0x1008].copy_from_slice(&0x4000u64.to_le_bytes());
+        s[0x1008..0x100c].copy_from_slice(&16u32.to_le_bytes());
+        s[0x100c..0x100e].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+        // Descriptor 1: valid 2048-byte buffer at 0x5000.
+        s[0x1010..0x1018].copy_from_slice(&0x5000u64.to_le_bytes());
+        s[0x1018..0x101c].copy_from_slice(&2048u32.to_le_bytes());
+        s[0x101c..0x101e].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+        // Post both descriptors in avail ring.
+        s[0x2002..0x2004].copy_from_slice(&2u16.to_le_bytes());
+        s[0x2004..0x2006].copy_from_slice(&0u16.to_le_bytes());
+        s[0x2006..0x2008].copy_from_slice(&1u16.to_le_bytes());
+
+        let frame = vec![0xbb; 60];
+        let (delivered, outcome) = dev.push_rx_frame(&frame, 0, &mut ram).unwrap();
+        assert!(delivered, "RX queue wedged on short descriptor instead of advancing");
+        assert_eq!(
+            &ram.as_slice()[0x4000..0x4010],
+            &[0x55; 16],
+            "short descriptor buffer was partially overwritten"
+        );
+        assert_eq!(&ram.as_slice()[0x500c..0x500c + 60], frame.as_slice());
+        assert!(!outcome.dirty_pages.is_empty());
+    }
+
+    #[test]
+    fn tx_rejects_cyclic_and_oob_descriptors() {
+        let mut dev = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x05]);
+        let mut ram = Mapping::anonymous(65536).unwrap();
+        dev.write(REG_QUEUE_SEL, 1, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DESC_LOW, 0x1000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+
+        // Self-cyclic descriptor 0 -> 0 with VRING_DESC_F_NEXT.
+        let s = ram.as_mut_slice();
+        s[0x1000..0x1008].copy_from_slice(&0x4000u64.to_le_bytes());
+        s[0x1008..0x100c].copy_from_slice(&32u32.to_le_bytes());
+        s[0x100c..0x100e].copy_from_slice(&VRING_DESC_F_NEXT.to_le_bytes());
+        s[0x100e..0x1010].copy_from_slice(&0u16.to_le_bytes());
+        s[0x2002..0x2004].copy_from_slice(&1u16.to_le_bytes());
+        s[0x2004..0x2006].copy_from_slice(&0u16.to_le_bytes());
+
+        let res = dev.write(REG_QUEUE_NOTIFY, 1, 100, 0, &mut ram);
+        assert!(res.is_err(), "cyclic TX descriptor chain must be rejected");
+        assert!(dev.take_tx_frames().is_empty());
     }
 }

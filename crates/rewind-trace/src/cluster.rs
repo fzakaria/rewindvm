@@ -303,7 +303,16 @@ pub struct ClusterNodeManifest {
     /// nodes recorded before it existed.
     #[serde(default)]
     pub coverage: bool,
+    /// Whether the node exposes standard VirtIO-MMIO devices (`virtio-fs`,
+    /// `virtio-vsock`, `virtio-net`, `virtio-gpu`, `virtio-input`) and uses
+    /// 2 MiB DAX coverage alignment. False for legacy pre-VirtIO recordings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtio_devices: bool,
     pub spec: Spec,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Recorded outcome of a cluster execution.

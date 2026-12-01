@@ -350,6 +350,7 @@ struct SliceReply {
     events: SliceEvents,
     tx_frames: Vec<(u64, Vec<u8>)>,
     vsock_requests: Vec<(u64, u64, Vec<u8>)>,
+    vsock_closed: Vec<u64>,
 }
 
 type EncodersPair = (
@@ -1271,6 +1272,7 @@ fn worker_loop(
                                 let outcome = SliceOutcome::from_outcome(outcome)?;
                                 let tx_frames = m.take_tx_frames();
                                 let vsock_requests = m.take_vsock_requests();
+                                let vsock_closed = m.take_vsock_closed_conns();
                                 let meta = NodeMeta::from_machine(m);
                                 Ok(SliceReply {
                                     outcome,
@@ -1278,6 +1280,7 @@ fn worker_loop(
                                     events: obs.events,
                                     tx_frames,
                                     vsock_requests,
+                                    vsock_closed,
                                 })
                             })
                     }
@@ -1780,6 +1783,39 @@ mod proc_worker {
     use std::io::{BufReader, BufWriter, Read, Write};
     use std::process::{Child, ChildStdin, Command, Stdio};
 
+    /// Worker-IPC wrapper preserving out-of-band VirtIO device snapshots across
+    /// `bincode` serialization while keeping [`Keyframe`]'s v1 bincode body frozen.
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct IpcKeyframe(Keyframe, crate::virtio_mmio::VirtioDevicesSnapshot);
+
+    impl IpcKeyframe {
+        fn pack(kf: Keyframe) -> Self {
+            let virtio = kf.virtio_state().clone();
+            Self(kf, virtio)
+        }
+        fn unpack(mut self) -> Keyframe {
+            self.0.set_virtio_state(self.1);
+            self.0
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct IpcPreparedKeyframe(
+        PreparedKeyframe,
+        crate::virtio_mmio::VirtioDevicesSnapshot,
+    );
+
+    impl IpcPreparedKeyframe {
+        fn pack(pkf: PreparedKeyframe) -> Self {
+            let virtio = pkf.virtio_state().clone();
+            Self(pkf, virtio)
+        }
+        fn unpack(mut self) -> PreparedKeyframe {
+            self.0.set_virtio_state(self.1);
+            self.0
+        }
+    }
+
     #[derive(Serialize, Deserialize)]
     pub(super) enum WireReq {
         Boot {
@@ -1790,7 +1826,7 @@ mod proc_worker {
         },
         Restore {
             config: Box<Config>,
-            chain: Vec<Keyframe>,
+            chain: Vec<IpcKeyframe>,
             pages: PageSource,
             trace: Vec<(u64, Vec<u8>)>,
             dirty_log: DirtyLog,
@@ -1799,10 +1835,10 @@ mod proc_worker {
             vm_gen: u64,
         },
         NeededInPlaceHashes {
-            chain: Vec<Keyframe>,
+            chain: Vec<IpcKeyframe>,
         },
         StageRestoreInPlace {
-            chain: Vec<Keyframe>,
+            chain: Vec<IpcKeyframe>,
             pages: PageSource,
             trace: Vec<(u64, Vec<u8>)>,
             idle: bool,
@@ -1919,10 +1955,10 @@ mod proc_worker {
         Slice(Box<std::result::Result<SliceReply, String>>),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
         DeliverVsock(std::result::Result<NodeMeta, String>),
-        Keyframe(Box<std::result::Result<Option<(Keyframe, bool)>, String>>),
+        Keyframe(Box<std::result::Result<Option<(IpcKeyframe, bool)>, String>>),
         NeededHashes(std::result::Result<Vec<[u8; 32]>, String>),
-        PreparedKeyframe(Box<std::result::Result<Option<PreparedKeyframe>, String>>),
-        NonDestructive(Box<std::result::Result<(Keyframe, MemPages, NodeEncoders), String>>),
+        PreparedKeyframe(Box<std::result::Result<Option<IpcPreparedKeyframe>, String>>),
+        NonDestructive(Box<std::result::Result<(IpcKeyframe, MemPages, NodeEncoders), String>>),
         Encoders(Box<NodeEncoders>),
         DiskStats(Option<crate::disk::DiskStats>),
         DiskSnapshot(Box<std::result::Result<Option<DiskSnapshotPayload>, String>>),
@@ -2043,17 +2079,24 @@ mod proc_worker {
                                     WireResp::DeliverVsock(r) => {
                                         WorkerResp::DeliverVsock(r.map_err(|e| anyhow!(e)))
                                     }
-                                    WireResp::Keyframe(r) => {
-                                        WorkerResp::Keyframe(Box::new((*r).map_err(|e| anyhow!(e))))
-                                    }
+                                    WireResp::Keyframe(r) => WorkerResp::Keyframe(Box::new(
+                                        (*r).map(|opt| opt.map(|(kf, c)| (kf.unpack(), c)))
+                                            .map_err(|e| anyhow!(e)),
+                                    )),
                                     WireResp::NeededHashes(r) => {
                                         WorkerResp::NeededHashes(r.map_err(|e| anyhow!(e)))
                                     }
                                     WireResp::PreparedKeyframe(r) => WorkerResp::PreparedKeyframe(
-                                        Box::new((*r).map_err(|e| anyhow!(e))),
+                                        Box::new(
+                                            (*r).map(|opt| opt.map(IpcPreparedKeyframe::unpack))
+                                                .map_err(|e| anyhow!(e)),
+                                        ),
                                     ),
                                     WireResp::NonDestructive(r) => WorkerResp::NonDestructive(
-                                        Box::new((*r).map_err(|e| anyhow!(e))),
+                                        Box::new(
+                                            (*r).map(|(kf, pages, enc)| (kf.unpack(), pages, enc))
+                                                .map_err(|e| anyhow!(e)),
+                                        ),
                                     ),
                                     WireResp::Encoders(e) => WorkerResp::Encoders(e),
                                     WireResp::DiskStats(s) => WorkerResp::DiskStats(s),
@@ -2137,7 +2180,7 @@ mod proc_worker {
                     vm_gen,
                 } => WireReq::Restore {
                     config,
-                    chain,
+                    chain: chain.into_iter().map(IpcKeyframe::pack).collect(),
                     pages,
                     trace,
                     dirty_log,
@@ -2145,7 +2188,9 @@ mod proc_worker {
                     net_rx_pending,
                     vm_gen,
                 },
-                WorkerReq::NeededInPlaceHashes { chain } => WireReq::NeededInPlaceHashes { chain },
+                WorkerReq::NeededInPlaceHashes { chain } => WireReq::NeededInPlaceHashes {
+                    chain: chain.into_iter().map(IpcKeyframe::pack).collect(),
+                },
                 WorkerReq::StageRestoreInPlace {
                     chain,
                     pages,
@@ -2153,7 +2198,7 @@ mod proc_worker {
                     idle,
                     net_rx_pending,
                 } => WireReq::StageRestoreInPlace {
-                    chain,
+                    chain: chain.into_iter().map(IpcKeyframe::pack).collect(),
                     pages,
                     trace,
                     idle,
@@ -2484,6 +2529,8 @@ mod proc_worker {
                     net_rx_pending,
                     vm_gen,
                 } => {
+                    let chain: Vec<Keyframe> =
+                        chain.into_iter().map(IpcKeyframe::unpack).collect();
                     let res = worker_restore_full(
                         &mut machine,
                         &mut vm_live,
@@ -2503,6 +2550,8 @@ mod proc_worker {
                     WireResp::Meta(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::NeededInPlaceHashes { chain } => {
+                    let chain: Vec<Keyframe> =
+                        chain.into_iter().map(IpcKeyframe::unpack).collect();
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => {
                             let chain_refs: Vec<&Keyframe> = chain.iter().collect();
@@ -2519,6 +2568,8 @@ mod proc_worker {
                     idle,
                     net_rx_pending,
                 } => {
+                    let chain: Vec<Keyframe> =
+                        chain.into_iter().map(IpcKeyframe::unpack).collect();
                     in_place_rollback = None;
                     let res = if vm_live {
                         worker_stage_restore_in_place(
@@ -2601,6 +2652,7 @@ mod proc_worker {
                                     let outcome = SliceOutcome::from_outcome(outcome)?;
                                     let tx_frames = m.take_tx_frames();
                                     let vsock_requests = m.take_vsock_requests();
+                                    let vsock_closed = m.take_vsock_closed_conns();
                                     let meta = NodeMeta::from_machine(m);
                                     Ok(SliceReply {
                                         outcome,
@@ -2608,6 +2660,7 @@ mod proc_worker {
                                         events: obs.events,
                                         tx_frames,
                                         vsock_requests,
+                                        vsock_closed,
                                     })
                                 })
                         }
@@ -2687,7 +2740,7 @@ mod proc_worker {
                             let mut sp = StoreMutPages(store);
                             let kf = m.keyframe(&mut sp, parent)?;
                             sp.0.sync()?;
-                            Ok(Some((kf, m.can_restore_in_place())))
+                            Ok(Some((IpcKeyframe::pack(kf), m.can_restore_in_place())))
                         }),
                         None => Ok(None),
                     };
@@ -2695,7 +2748,9 @@ mod proc_worker {
                 }
                 WireReq::PrepareKeyframe { parent } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
-                        Some(m) => m.prepare_keyframe(parent).map(Some),
+                        Some(m) => m
+                            .prepare_keyframe(parent)
+                            .map(|pkf| Some(IpcPreparedKeyframe::pack(pkf))),
                         None => Ok(None),
                     };
                     WireResp::PreparedKeyframe(Box::new(res.map_err(|e| format!("{e:#}"))))
@@ -2717,7 +2772,7 @@ mod proc_worker {
                             let enc = m.encoders();
                             let mut mem_pages = MemPages::default();
                             m.snapshot_non_destructive(&mut mem_pages)
-                                .map(|kf| (kf, mem_pages, Some(enc)))
+                                .map(|kf| (IpcKeyframe::pack(kf), mem_pages, Some(enc)))
                         }
                         None => Err(anyhow!("node is currently crashed")),
                     };
@@ -8625,6 +8680,9 @@ impl Cluster {
                     let tx_cns = self.nodes[idx].local_to_cluster_ns(tx_local_ns);
                     all_tx.push((tx_cns, idx, seq, frame));
                 }
+                if !reply.vsock_closed.is_empty() {
+                    self.switch.on_vsock_closed(idx, &reply.vsock_closed);
+                }
                 for (seq, (vs_local_ns, conn_id, req)) in
                     reply.vsock_requests.into_iter().enumerate()
                 {
@@ -8720,6 +8778,7 @@ impl Cluster {
                     )?)?;
                     let tx_frames = m.take_tx_frames();
                     let vsock_requests = m.take_vsock_requests();
+                    let vsock_closed = m.take_vsock_closed_conns();
                     let meta = NodeMeta::from_machine(m);
                     results.insert(
                         idx,
@@ -8729,6 +8788,7 @@ impl Cluster {
                             events: buf.events,
                             tx_frames,
                             vsock_requests,
+                            vsock_closed,
                         },
                     );
                 }
@@ -8796,6 +8856,7 @@ impl Cluster {
                         )?)?;
                         let tx_frames = m.take_tx_frames();
                         let vsock_requests = m.take_vsock_requests();
+                        let vsock_closed = m.take_vsock_closed_conns();
                         let meta = NodeMeta::from_machine(m);
                         SliceReply {
                             outcome,
@@ -8803,6 +8864,7 @@ impl Cluster {
                             events: buf.events,
                             tx_frames,
                             vsock_requests,
+                            vsock_closed,
                         }
                     }
                     NodeBackend::Worker(w) => {
@@ -9363,6 +9425,7 @@ mod tests {
                 disk_dir: None,
                 nested_kvm: false,
                 coverage: true,
+                virtio_devices: true,
             },
             base_seed: 1,
             clock_skew_ns: 0,

@@ -200,31 +200,36 @@ impl Machine {
         let immediate_exit = &raw mut vcpu.get_kvm_run().immediate_exit;
         let interrupt = interrupt::Shared::new(immediate_exit);
 
-        let gic = if config.coverage || config.net.is_some() || config.fb.is_some() {
+        let gic = if config.nested_kvm || config.virtio_devices {
             Some(create_gic_v3(&vm)?)
         } else {
             None
         };
-        let top = crate::top_of_ram(RAM_BASE, ram.len() as u64, config.fb, config.coverage)?;
-        let virtio_fs = top
-            .coverage
-            .filter(|_| gic.is_some())
+        let top = crate::top_of_ram(
+            RAM_BASE,
+            ram.len() as u64,
+            config.fb,
+            config.coverage,
+            config.virtio_devices,
+        )?;
+        let virtio_fs = (config.virtio_devices && gic.is_some())
+            .then_some(())
+            .and(top.coverage)
             .map(|(info, _)| crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
-        let virtio_vsock = gic
-            .is_some()
+        let virtio_vsock = (config.virtio_devices && gic.is_some())
             .then(crate::virtio_vsock::VirtioVsock::default);
-        let virtio_net = config
-            .net
+        let virtio_net = (config.virtio_devices && gic.is_some())
+            .then_some(())
+            .and(config.net)
             .map(|n| crate::virtio_net::VirtioNet::new(n.mac));
-        let virtio_gpu = config
-            .fb
-            .map(|fb| crate::virtio_gpu::VirtioGpu::new(fb.width, fb.height));
-        let virtio_input_ptr = config
-            .fb
-            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
-        let virtio_input_kbd = config
-            .fb
-            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
+        let virtio_gpu = (config.virtio_devices && gic.is_some())
+            .then_some(())
+            .and(top.fb)
+            .map(|(info, _, _)| crate::virtio_gpu::VirtioGpu::new(info.width, info.height));
+        let virtio_input_ptr = (config.virtio_devices && gic.is_some() && config.fb.is_some())
+            .then(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
+        let virtio_input_kbd = (config.virtio_devices && gic.is_some() && config.fb.is_some())
+            .then(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
 
         Ok(Machine {
             vcpu,
@@ -342,7 +347,9 @@ impl Machine {
             fb: config.fb,
             coverage: config.coverage,
             net: config.net.is_some(),
+            virtio_devices: config.virtio_devices,
             gic,
+            nested_kvm: config.nested_kvm,
         }
     }
 
@@ -519,6 +526,12 @@ impl Machine {
             .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_http_requests)
     }
 
+    pub fn take_vsock_closed_conns(&mut self) -> Vec<u64> {
+        self.virtio_vsock
+            .as_mut()
+            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_closed_conns)
+    }
+
     pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
         let Some(vsock) = self.virtio_vsock.as_mut() else {
             return Ok(());
@@ -532,6 +545,9 @@ impl Machine {
             self.vm
                 .set_irq_line(spi, true)
                 .context("setting ARM64 virtio-vsock SPI")?;
+        }
+        if outcome.woke {
+            self.dev.idle = false;
         }
         Ok(())
     }
@@ -633,31 +649,35 @@ impl Machine {
         }
         if self.virtio_input_ptr.is_some() || self.virtio_input_kbd.is_some() {
             if let Some(ptr) = self.virtio_input_ptr.as_mut() {
-                let ptr_evs: Vec<_> = events.iter().filter(|e| ptr.matches_event(e)).cloned().collect();
-                let outcome = ptr.push_events(&ptr_evs, RAM_BASE, &mut self.dev.ram)?;
-                if self.dev.dirty_log_enabled {
-                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                }
-                if outcome.irq_level {
-                    let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                        | VIRTIO_INPUT_PTR_SPI_INTID;
-                    self.vm
-                        .set_irq_line(spi, true)
-                        .context("setting ARM64 virtio-input pointer SPI")?;
+                let ptr_evs = ptr.filter_batch(events);
+                if !ptr_evs.is_empty() {
+                    let outcome = ptr.push_events(&ptr_evs, RAM_BASE, &mut self.dev.ram)?;
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    if outcome.irq_level {
+                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                            | VIRTIO_INPUT_PTR_SPI_INTID;
+                        self.vm
+                            .set_irq_line(spi, true)
+                            .context("setting ARM64 virtio-input pointer SPI")?;
+                    }
                 }
             }
             if let Some(kbd) = self.virtio_input_kbd.as_mut() {
-                let kbd_evs: Vec<_> = events.iter().filter(|e| kbd.matches_event(e)).cloned().collect();
-                let outcome = kbd.push_events(&kbd_evs, RAM_BASE, &mut self.dev.ram)?;
-                if self.dev.dirty_log_enabled {
-                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                }
-                if outcome.irq_level {
-                    let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                        | VIRTIO_INPUT_KBD_SPI_INTID;
-                    self.vm
-                        .set_irq_line(spi, true)
-                        .context("setting ARM64 virtio-input keyboard SPI")?;
+                let kbd_evs = kbd.filter_batch(events);
+                if !kbd_evs.is_empty() {
+                    let outcome = kbd.push_events(&kbd_evs, RAM_BASE, &mut self.dev.ram)?;
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    if outcome.irq_level {
+                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                            | VIRTIO_INPUT_KBD_SPI_INTID;
+                        self.vm
+                            .set_irq_line(spi, true)
+                            .context("setting ARM64 virtio-input keyboard SPI")?;
+                    }
                 }
             }
             self.dev.idle = false;
@@ -827,7 +847,20 @@ impl Machine {
                     {
                         let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
                         let val = read_le_u64(data);
-                        let outcome = vfs.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
+                        let outcome = vfs.write_with_dax(
+                            offset,
+                            val,
+                            RAM_BASE,
+                            &mut self.dev.ram,
+                            HOST_PAGE_SIZE as u64,
+                            |mappings| {
+                                if mappings.is_empty() {
+                                    Ok(())
+                                } else {
+                                    bail!("non-identity virtio-fs DAX remap not yet configured")
+                                }
+                            },
+                        )?;
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
@@ -837,9 +870,6 @@ impl Machine {
                             self.vm
                                 .set_irq_line(spi, level)
                                 .context("setting ARM64 virtio-fs SPI")?;
-                        }
-                        if !outcome.dax_remaps.is_empty() {
-                            bail!("non-identity virtio-fs DAX remap is not supported on ARM64 KVM");
                         }
                         None
                     } else if (VIRTIO_VSOCK_MMIO_BASE
@@ -1407,6 +1437,7 @@ mod tests {
             disk_dir: None,
             nested_kvm: false,
             coverage: false,
+            virtio_devices: false,
         }
     }
 
@@ -1576,5 +1607,116 @@ mod tests {
             Outcome::Stopped(Stop::Guest(GuestExit::PowerOff))
         );
         assert_eq!(obs.0, b"K");
+    }
+
+    #[test]
+    fn kvm_arm64_gicv3_snapshot_preserves_spi_state_across_cold_and_inplace_restore() {
+        let mut cfg = test_config();
+        cfg.coverage = true; // creates GICv3
+        cfg.virtio_devices = true;
+
+        #[derive(Default)]
+        struct TestPages(std::collections::HashMap<[u8; 32], Vec<u8>>);
+        impl crate::snapshot::Pages for TestPages {
+            fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                let mut hashes = Vec::with_capacity(pages.len());
+                for p in pages {
+                    let h: [u8; 32] = blake3::hash(p).into();
+                    self.0.entry(h).or_insert_with(|| p.to_vec());
+                    hashes.push(h);
+                }
+                Ok(hashes)
+            }
+            fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+                let data = self
+                    .0
+                    .get(hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing test page"))?;
+                out.copy_from_slice(data);
+                Ok(())
+            }
+        }
+
+        let read_dist_u32 = |gic: &DeviceFd, off: u64| -> u32 {
+            let mut val = 0u32;
+            let mut attr = kvm_device_attr {
+                group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                attr: off,
+                addr: (&raw mut val) as u64,
+                flags: 0,
+            };
+            // SAFETY: `val` is a valid aligned `u32` for `KVM_DEV_ARM_VGIC_GRP_DIST_REGS`.
+            unsafe { gic.get_device_attr(&mut attr) }.unwrap();
+            val
+        };
+        let write_dist_u32 = |gic: &DeviceFd, off: u64, mut val: u32| {
+            let attr = kvm_device_attr {
+                group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                attr: off,
+                addr: (&raw mut val) as u64,
+                flags: 0,
+            };
+            gic.set_device_attr(&attr).unwrap();
+        };
+
+        let vsock_bit = 1u32 << (VIRTIO_VSOCK_SPI_INTID - 32);
+        let net_bit = 1u32 << (VIRTIO_NET_SPI_INTID - 32);
+
+        let mut pages = TestPages::default();
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+        let _ = m.drain_dirty_log().unwrap();
+        let gic = m.gic.as_ref().expect("GICv3 must be created");
+
+        // Enable distributor Group 1 NS + enable SPI 49 (virtio-vsock) + assert its line.
+        write_dist_u32(gic, 0x0000, 0x3); // GICD_CTLR: EnableGrp0 | EnableGrp1NS
+        write_dist_u32(gic, 0x0104, vsock_bit); // GICD_ISENABLER1
+        let vsock_spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_VSOCK_SPI_INTID;
+        m.vm.set_irq_line(vsock_spi, true).unwrap();
+        assert_eq!(read_dist_u32(gic, 0x0104) & vsock_bit, vsock_bit);
+        assert_eq!(read_dist_u32(gic, 0x0204) & vsock_bit, vsock_bit);
+
+        // Capture full keyframe; irqchips must hold GICv3 state!
+        let kf = m.keyframe(&mut pages, None).unwrap();
+        assert!(
+            !kf.irqchips.is_empty(),
+            "ARM64 KVM keyframe with GICv3 must capture non-empty irqchips state"
+        );
+
+        // Mutate live GIC state as a later timeline would: disable/deassert vsock,
+        // enable/pend net instead.
+        m.vm.set_irq_line(vsock_spi, false).unwrap();
+        let gic = m.gic.as_ref().unwrap();
+        write_dist_u32(gic, 0x0184, vsock_bit); // GICD_ICENABLER1
+        write_dist_u32(gic, 0x0284, vsock_bit); // GICD_ICPENDR1
+        write_dist_u32(gic, 0x0104, net_bit);
+        write_dist_u32(gic, 0x0204, net_bit);
+
+        // 1. In-place rewind must restore vsock enable/pending and clear net!
+        m.apply_state(&kf.cpu, &kf.irqchips, &kf.devices).unwrap();
+        let gic = m.gic.as_ref().unwrap();
+        assert_eq!(
+            read_dist_u32(gic, 0x0104) & (vsock_bit | net_bit),
+            vsock_bit,
+            "in-place rewind must restore GICD_ISENABLER1 and clear later-timeline SPI enables"
+        );
+        assert_eq!(
+            read_dist_u32(gic, 0x0204) & (vsock_bit | net_bit),
+            vsock_bit,
+            "in-place rewind must restore GICD_ISPENDR1 and clear later-timeline pending SPIs"
+        );
+
+        // 2. Cold restore must also restore vsock enable/pending!
+        let cold = Machine::restore(&cfg, &[kf], &pages, &[], DirtyLog::Off).unwrap();
+        let cold_gic = cold.gic.as_ref().unwrap();
+        assert_eq!(
+            read_dist_u32(cold_gic, 0x0104) & vsock_bit,
+            vsock_bit,
+            "cold restore must restore GICD_ISENABLER1"
+        );
+        assert_eq!(
+            read_dist_u32(cold_gic, 0x0204) & vsock_bit,
+            vsock_bit,
+            "cold restore must restore GICD_ISPENDR1"
+        );
     }
 }
