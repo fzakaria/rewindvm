@@ -597,7 +597,7 @@ fn cached_images(home: &Home) -> Result<Vec<PathBuf>> {
 /// the recorded ones and the kept ones, read one file at a time.
 fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
     let mut live = PageSet::default();
-    let mut unreadable = 0;
+    let unreadable = 0;
     for dir in run_dirs(home)? {
         let recorded = dir.join(crate::keyframes::DIR);
         let kept = recorded.join(crate::keyframes::KEPT);
@@ -619,10 +619,12 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
                 }
                 let bytes =
                     fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                let Ok(kf) = crate::keyframes::decode(&bytes) else {
-                    unreadable += 1;
-                    continue;
-                };
+                let kf = crate::keyframes::decode(&bytes).with_context(|| {
+                    format!(
+                        "decoding standalone keyframe {} (repair or remove corrupt keyframe before running gc)",
+                        path.display()
+                    )
+                })?;
                 live.extend(
                     kf.pages
                         .into_iter()
@@ -971,8 +973,7 @@ mod tests {
     fn pages_no_keyframe_names_go() {
         // r names pages 0 and 1, and its fork f reads r's keyframes and
         // names page 2 in its own and page 3 in one kept where something
-        // looked inside f. Page 4 is named by no keyframe and goes; a
-        // keyframe that does not read back keeps nothing and is counted.
+        // looked inside f. Page 4 is named by no keyframe and goes.
         // A dry run counts the same and removes nothing.
         let home = home("pages");
         let hashes = pages(&home, &[1, 2, 3, 4, 5]);
@@ -983,11 +984,6 @@ mod tests {
             &[(256, &hashes[..1]), (512, &hashes[1..2])],
         );
         let fork = run(&home, "f", None, &[(1024, &hashes[2..3])]);
-        fs::write(
-            fork.join(crate::keyframes::DIR).join("0000000000002048.kf"),
-            b"old",
-        )
-        .unwrap();
         let mut looked = Keyframe::default();
         looked.step = 1500;
         looked.parent = Some(1024);
@@ -997,7 +993,7 @@ mod tests {
         let planned = settled(&home, Act::DryRun);
         assert_eq!(planned.pages.pages, 1);
         assert!(planned.pages.bytes > 0);
-        assert_eq!(planned.unreadable_keyframes, 1);
+        assert_eq!(planned.unreadable_keyframes, 0);
         assert!(Store::open(&home.store()).unwrap().contains(&hashes[4]));
 
         let collected = settled(&home, Act::Remove);
@@ -1008,6 +1004,39 @@ mod tests {
             store.get(hash, &mut out).unwrap();
         }
         assert!(!store.contains(&hashes[4]));
+        drop(store);
+        fs::remove_dir_all(home.root()).unwrap();
+    }
+
+    #[test]
+    fn gc_fails_closed_on_corrupt_standalone_keyframe_and_v2_trailer() {
+        let home = home("corrupt-kf-fail-closed");
+        let hashes = pages(&home, &[1, 2, 3]);
+        let r = run(&home, "r", None, &[(256, &hashes[..1])]);
+
+        // Write a valid v2 keyframe referencing page 1, then corrupt its VirtIO trailer.
+        let mut kf2 = Keyframe::default();
+        kf2.step = 512;
+        kf2.pages = vec![(0, hashes[1])];
+        kf2.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+            ..Default::default()
+        });
+        let mut v2_bytes = crate::keyframes::encode(&kf2).unwrap();
+        // Flip the final byte inside the VirtIO trailer.
+        *v2_bytes.last_mut().unwrap() ^= 0xff;
+        // Ensure it fails decoding (or append trailing garbage).
+        v2_bytes.push(0x42);
+        fs::write(r.join(crate::keyframes::DIR).join("0000000000000512.kf"), &v2_bytes).unwrap();
+
+        // GC must refuse to run and must NOT sweep page 1 or page 2.
+        let err = collect(&home, Act::Remove)
+            .expect_err("GC must fail closed when a standalone keyframe has a corrupt v2 trailer");
+        assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
+        let store = Store::open(&home.store()).unwrap();
+        assert!(store.contains(&hashes[0]));
+        assert!(store.contains(&hashes[1]));
+        assert!(store.contains(&hashes[2]));
         drop(store);
         fs::remove_dir_all(home.root()).unwrap();
     }
@@ -1286,6 +1315,7 @@ mod tests {
                     rng_state: 0,
                 }),
                 pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
             }],
             switch_config: None,
@@ -1514,6 +1544,7 @@ mod tests {
                     reset_io_next: false,
                     disk: None,
                     pending_rx: Vec::new(),
+                    pending_vsock_responses: Vec::new(),
                     coverage_carry: None,
                 }],
                 switch_config: None,

@@ -536,7 +536,7 @@ impl Machine {
         // Start the dirty log, when there is one, afresh from the restored
         // memory.
         if m.dirty_log == DirtyLog::On {
-            crate::read_dirty_log(&m.vm, m.dev.ram.len())?;
+            let _ = m.drain_dirty_log()?;
         }
 
         m.apply_state(&last.cpu, &last.irqchips, &last.devices)?;
@@ -572,7 +572,7 @@ impl Machine {
         &self,
         cpu: &CpuState,
         _irqchips: &[Vec<u8>],
-        _devices: &DeviceState,
+        devices: &DeviceState,
     ) -> Result<()> {
         let _ = unpod::<kvm_mp_state>(&cpu.mp_state)?;
         let _ = unpod::<kvm_regs>(&cpu.regs)?;
@@ -581,6 +581,14 @@ impl Machine {
         let _ = unpod::<kvm_xcrs>(&cpu.xcrs)?;
         let _ = unpod::<kvm_debugregs>(&cpu.debugregs)?;
         let _ = unpod::<kvm_lapic_state>(&cpu.lapic)?;
+        devices.virtio.validate()?;
+        if let Some(saved) = devices.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(cov.addr, u64::from(cov.size), PAGE_SIZE as u64)?;
+            } else {
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
+            }
+        }
         Ok(())
     }
 
@@ -593,6 +601,7 @@ impl Machine {
         irqchips: &[Vec<u8>],
         devices: &DeviceState,
     ) -> Result<()> {
+        self.validate_state(cpu, irqchips, devices)?;
         // The vCPU, in the order Firecracker restores it: the MSRs after
         // the local APIC, the pending events last. Of the MSRs, the ones
         // this host's KVM can hold (see [`msrs_to_restore`]).
@@ -676,6 +685,36 @@ impl Machine {
         self.dev.input_sent = false;
         self.dev.timer_armed_at = None;
         self.work = None;
+        let prev_dax = self
+            .virtio_fs
+            .as_ref()
+            .map(|vfs| vfs.dax_mappings().clone())
+            .unwrap_or_default();
+        let next_dax = if self.virtio_fs.is_some() {
+            d.virtio
+                .fs
+                .as_ref()
+                .map(|vfs| vfs.dax_mappings().clone())
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        if prev_dax != next_dax
+            && let Some(cov) = self.dev.cov_region
+        {
+            crate::apply_kvm_dax_mappings(
+                &self.vm,
+                &mut self.dax_slots,
+                self.dirty_log,
+                &mut self.dev.monitor_dirty_pages,
+                &mut self.checkpoints.since,
+                cov,
+                self.dev.ram.host_addr(),
+                self.dev.ram.len(),
+                &prev_dax,
+                &next_dax,
+            )?;
+        }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
                 *vfs = saved.clone();

@@ -237,6 +237,11 @@ pub struct ClusterNodeKeyframe {
     pub reset_io_next: bool,
     pub disk: Option<crate::disk::DiskSnapshot>,
     pub pending_rx: Vec<InFlightFrame>,
+    /// Deferred `virtio-vsock` control responses queued while this node was
+    /// paused. Stored out-of-band in `ClusterVirtioExtension` (`.ckf` v9 /
+    /// saved snapshot v9) to keep v3..v8 bincode layout untouched.
+    #[serde(skip)]
+    pub pending_vsock_responses: Vec<(u64, Vec<u8>)>,
     /// Coverage of the node's earlier boots, which a crash wiped from its
     /// region; see [`Cluster::coverage`]. Not in the keyframe's bincode,
     /// which keeps the layout keyframes had before coverage regions: the
@@ -3395,6 +3400,7 @@ struct NodeCheckpointState {
     reset_io_next: bool,
     last_stop: Option<Stop>,
     pending_rx: VecDeque<InFlightFrame>,
+    pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
     coverage_carry: Option<Box<Coverage>>,
     base_seed: u64,
 }
@@ -3464,6 +3470,8 @@ struct LiveNode {
     last_stop: Option<Stop>,
     /// Frames that arrived while the guest RX ring was full, before setup, or while paused.
     pending_rx: VecDeque<InFlightFrame>,
+    /// Deferred `virtio-vsock` control responses queued while this node is paused.
+    pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
     /// Coverage of the node's earlier boots: a crash takes the node's RAM,
     /// coverage region included, so its counts are kept here and added to
     /// what the next boot counts.
@@ -3800,6 +3808,7 @@ impl LiveNode {
         self.meta = None;
         self.paused = false;
         self.pending_rx.clear();
+        self.pending_vsock_responses.clear();
         Ok(())
     }
 
@@ -4327,6 +4336,7 @@ impl LiveNode {
         self.reset_io_next = self.boot_count > 1;
         self.last_stop = None;
         self.pending_rx.clear();
+        self.pending_vsock_responses.clear();
         // Seed carried probe sites into the freshly booted VM's coverage
         // region so subsequent guest increments cross cumulative AFL buckets
         // at their exact slice timestamps (#1358). Stage into a clone first
@@ -4776,6 +4786,7 @@ impl Cluster {
                     reset_io_next: false,
                     last_stop: None,
                     pending_rx: VecDeque::new(),
+                    pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
                 });
             }
@@ -4826,6 +4837,7 @@ impl Cluster {
                     reset_io_next: false,
                     last_stop: None,
                     pending_rx: VecDeque::new(),
+                    pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
                 });
             }
@@ -4965,6 +4977,11 @@ impl Cluster {
                     reset_io_next: last_nk.reset_io_next,
                     last_stop: None,
                     pending_rx: last_nk.pending_rx.iter().cloned().collect(),
+                    pending_vsock_responses: last_nk
+                        .pending_vsock_responses
+                        .iter()
+                        .cloned()
+                        .collect(),
                     coverage_carry: last_nk.coverage_carry.clone(),
                 };
                 if last_nk.disk.is_some() {
@@ -5092,6 +5109,7 @@ impl Cluster {
                 reset_io_next: last_nk.reset_io_next,
                 last_stop: None,
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
+                pending_vsock_responses: last_nk.pending_vsock_responses.iter().cloned().collect(),
                 coverage_carry: last_nk.coverage_carry.clone(),
             };
             if last_nk.disk.is_some() {
@@ -5278,6 +5296,7 @@ impl Cluster {
                 reset_io_next: node.reset_io_next,
                 last_stop: node.last_stop,
                 pending_rx: node.pending_rx.clone(),
+                pending_vsock_responses: node.pending_vsock_responses.clone(),
                 coverage_carry: node.coverage_carry.clone(),
                 base_seed: node.cfg.base_seed,
             });
@@ -6167,6 +6186,7 @@ impl Cluster {
             node.reset_io_next = ncp.reset_io_next;
             node.last_stop = ncp.last_stop;
             node.pending_rx = ncp.pending_rx.clone();
+            node.pending_vsock_responses = ncp.pending_vsock_responses.clone();
             node.coverage_carry = ncp.coverage_carry.clone();
             node.cfg.base_seed = node_base_seeds[idx];
         }
@@ -7421,6 +7441,8 @@ impl Cluster {
             node.reset_io_next = last_nk.reset_io_next;
             node.last_stop = None;
             node.pending_rx = last_nk.pending_rx.iter().cloned().collect();
+            node.pending_vsock_responses =
+                last_nk.pending_vsock_responses.iter().cloned().collect();
             node.coverage_carry = last_nk.coverage_carry.clone();
             if let Some((_, local_staged)) = staged_disks[idx].take() {
                 node.commit_staged_disk(local_staged)?;
@@ -7693,6 +7715,7 @@ impl Cluster {
                 reset_io_next: node.reset_io_next,
                 disk,
                 pending_rx: node.pending_rx.iter().cloned().collect(),
+                pending_vsock_responses: node.pending_vsock_responses.iter().cloned().collect(),
                 coverage_carry: node.coverage_carry.clone(),
             });
         }
@@ -8619,17 +8642,12 @@ impl Cluster {
             //    dedicated worker threads when workers are enabled).
             let replies = self.execute_batch(&batch, deadline)?;
 
-            // Check for wall-clock deadline expiration or external SIGTERM
-            // interruption before committing partial rounds.
+            // Record whether any node hit a wall-clock deadline or external
+            // SIGTERM interrupt. Commit every worker reply first so no drained
+            // vsock requests, TX frames, or trace records are lost on resume.
             let any_interrupted = replies
                 .iter()
                 .any(|(_, r)| r.outcome == SliceOutcome::Interrupted);
-            if any_interrupted {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return Ok(self.outcome(ClusterStop::TimedOut));
-                }
-                return Ok(self.outcome(ClusterStop::Paused));
-            }
 
             // 5. Commit round outputs in strict deterministic order.
             let mut all_tx: Vec<(u64, usize, usize, Vec<u8>)> = Vec::new();
@@ -8717,14 +8735,23 @@ impl Cluster {
                     obs.control_signal(sig);
                 }
                 for (dst, cid, resp) in resps {
-                    self.nodes[dst].deliver_vsock_response(cid, resp)?;
+                    self.deliver_or_defer_vsock_response(dst, vs_cns, cid, resp)?;
                 }
             }
             self.flush_net_events(&mut net_events, obs);
 
             // Advance monotone cluster_ns to the post-round GVT floor.
             self.advance_cluster_ns_after_round();
-            self.cluster_step += 1;
+            if made_progress {
+                self.cluster_step += 1;
+            }
+
+            if any_interrupted {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Ok(self.outcome(ClusterStop::TimedOut));
+                }
+                return Ok(self.outcome(ClusterStop::Paused));
+            }
 
             if !made_progress {
                 bail!(
@@ -9069,6 +9096,7 @@ impl Cluster {
                     self.nodes[idx].cluster_ns = wake_ns;
                     self.nodes[idx].advance_idle_to(target_local)?;
                     self.drain_pending_rx(idx, events)?;
+                    self.drain_pending_vsock_responses(idx)?;
                 }
             }
             FaultAction::StepClock(idx, delta_ns) => {
@@ -9117,10 +9145,41 @@ impl Cluster {
             }
             FaultAction::Buggify => self.push_buggify()?,
             FaultAction::VsockResponse(idx, conn_id, resp) => {
-                if self.nodes[idx].is_alive() {
-                    self.nodes[idx].deliver_vsock_response(conn_id, resp)?;
-                }
+                self.deliver_or_defer_vsock_response(idx, at_ns, conn_id, resp)?;
             }
+        }
+        Ok(())
+    }
+
+    fn deliver_or_defer_vsock_response(
+        &mut self,
+        idx: usize,
+        at_ns: u64,
+        conn_id: u64,
+        resp: Vec<u8>,
+    ) -> Result<()> {
+        if idx >= self.nodes.len() || !self.nodes[idx].is_alive() {
+            return Ok(());
+        }
+        if self.nodes[idx].paused {
+            if self.nodes[idx].pending_vsock_responses.len() < 512 {
+                self.nodes[idx]
+                    .pending_vsock_responses
+                    .push_back((conn_id, resp));
+            }
+            return Ok(());
+        }
+        if !self.nodes[idx].is_runnable() {
+            let wake_ns = at_ns.max(self.cluster_ns);
+            self.advance_idle_node_to(idx, wake_ns)?;
+        }
+        self.nodes[idx].deliver_vsock_response(conn_id, resp)?;
+        Ok(())
+    }
+
+    fn drain_pending_vsock_responses(&mut self, idx: usize) -> Result<()> {
+        while let Some((conn_id, resp)) = self.nodes[idx].pending_vsock_responses.pop_front() {
+            self.nodes[idx].deliver_vsock_response(conn_id, resp)?;
         }
         Ok(())
     }
@@ -9476,6 +9535,7 @@ mod tests {
             reset_io_next: false,
             last_stop: None,
             pending_rx: VecDeque::new(),
+            pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
         };
         Cluster {
@@ -9897,6 +9957,7 @@ mod tests {
             reset_io_next: false,
             last_stop: None,
             pending_rx: VecDeque::new(),
+            pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
         }
     }

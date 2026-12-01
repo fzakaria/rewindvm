@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
@@ -54,6 +54,8 @@ const HOST_BUF_ALLOC: u32 = 64 * 1024;
 const MAX_REQ_BYTES: usize = 64 * 1024;
 const MAX_TX_PACKET_BYTES: usize = VSOCK_HDR_LEN + MAX_REQ_BYTES;
 const MAX_VSOCK_CONNS: usize = 256;
+const MAX_RX_QUEUE_PACKETS: usize = 256;
+const MAX_RX_QUEUE_BYTES: usize = 2 << 20;
 const DEFAULT_PEER_BUF_ALLOC: u32 = 64 * 1024;
 const MAX_RX_CHUNK: usize = 4096 - VSOCK_HDR_LEN;
 
@@ -157,6 +159,32 @@ pub struct VirtioVsockSnapshot {
     rx_queue: VecDeque<VsockPacket>,
     pending_http_requests: Vec<(u64, u64, Vec<u8>)>,
     closed_conns: Vec<u64>,
+}
+
+impl VirtioVsockSnapshot {
+    /// Validates serialized vsock state bounds (shared across restore and GC).
+    pub fn validate(&self) -> Result<()> {
+        if self.conns.len() > MAX_VSOCK_CONNS {
+            bail!(
+                "virtio-vsock snapshot conn count ({}) exceeds limit ({MAX_VSOCK_CONNS})",
+                self.conns.len()
+            );
+        }
+        if self.rx_queue.len() > MAX_RX_QUEUE_PACKETS * 2 {
+            bail!(
+                "virtio-vsock snapshot rx_queue packet count ({}) exceeds limit",
+                self.rx_queue.len()
+            );
+        }
+        let total_bytes: usize = self
+            .rx_queue
+            .iter()
+            .fold(0usize, |acc, p| acc.saturating_add(VSOCK_HDR_LEN + p.payload.len()));
+        if total_bytes > MAX_RX_QUEUE_BYTES * 2 {
+            bail!("virtio-vsock snapshot rx_queue bytes ({total_bytes}) exceeds limit");
+        }
+        Ok(())
+    }
 }
 
 /// Outcome of a `virtio-vsock` MMIO write or host response push.
@@ -424,6 +452,10 @@ impl VirtioVsock {
             REG_QUEUE_NOTIFY => match v {
                 0 => {
                     self.flush_rx_ring(ram_base, ram, &mut dirty_pages)?;
+                    if self.rx_has_tx_headroom() {
+                        self.process_tx(now_ns, ram_base, ram, &mut dirty_pages)?;
+                        self.flush_rx_ring(ram_base, ram, &mut dirty_pages)?;
+                    }
                 }
                 1 => {
                     self.process_tx(now_ns, ram_base, ram, &mut dirty_pages)?;
@@ -450,6 +482,16 @@ impl VirtioVsock {
         })
     }
 
+    fn rx_queue_bytes(&self) -> usize {
+        self.rx_queue
+            .iter()
+            .fold(0usize, |acc, p| acc.saturating_add(VSOCK_HDR_LEN + p.payload.len()))
+    }
+
+    fn rx_has_tx_headroom(&self) -> bool {
+        self.rx_queue.len() < MAX_RX_QUEUE_PACKETS && self.rx_queue_bytes() < MAX_RX_QUEUE_BYTES
+    }
+
     fn process_tx(
         &mut self,
         now_ns: u64,
@@ -463,6 +505,9 @@ impl VirtioVsock {
         let max_steps = self.queues[1].num;
         let mut raised = false;
         for _ in 0..max_steps {
+            if !self.rx_has_tx_headroom() {
+                break;
+            }
             let avail_idx = read_avail_idx(&self.queues[1], QUEUE_NUM_MAX, ram_base, ram)?;
             if self.queues[1].next_avail == avail_idx {
                 break;
@@ -638,10 +683,13 @@ impl VirtioVsock {
     }
 
     fn queue_tx_chunks(&mut self, peer_port: u32) {
-        let Some(conn) = self.conns.get_mut(&peer_port) else {
-            return;
-        };
-        while conn.tx_offset < conn.tx_buf.len() {
+        while self.rx_has_tx_headroom() {
+            let Some(conn) = self.conns.get_mut(&peer_port) else {
+                return;
+            };
+            if conn.tx_offset >= conn.tx_buf.len() {
+                break;
+            }
             let in_flight = conn.tx_cnt.wrapping_sub(conn.peer_fwd_cnt);
             let avail = conn.peer_buf_alloc.saturating_sub(in_flight) as usize;
             if avail == 0 {
@@ -652,7 +700,7 @@ impl VirtioVsock {
             let payload = conn.tx_buf[conn.tx_offset..conn.tx_offset + chunk_len].to_vec();
             conn.tx_offset += chunk_len;
             conn.tx_cnt = conn.tx_cnt.wrapping_add(chunk_len as u32);
-            self.rx_queue.push_back(VsockPacket {
+            let pkt = VsockPacket {
                 src_cid: VSOCK_HOST_CID,
                 dst_cid: conn.peer_cid,
                 src_port: conn.local_port,
@@ -662,15 +710,22 @@ impl VirtioVsock {
                 buf_alloc: HOST_BUF_ALLOC,
                 fwd_cnt: conn.host_fwd_cnt,
                 payload,
-            });
+            };
+            self.rx_queue.push_back(pkt);
         }
+        if !self.rx_has_tx_headroom() {
+            return;
+        }
+        let Some(conn) = self.conns.get_mut(&peer_port) else {
+            return;
+        };
         if conn.request_dispatched
             && !conn.tx_buf.is_empty()
             && conn.tx_offset == conn.tx_buf.len()
             && !conn.host_shutdown_sent
         {
             conn.host_shutdown_sent = true;
-            self.rx_queue.push_back(VsockPacket {
+            let pkt = VsockPacket {
                 src_cid: VSOCK_HOST_CID,
                 dst_cid: conn.peer_cid,
                 src_port: conn.local_port,
@@ -680,7 +735,32 @@ impl VirtioVsock {
                 buf_alloc: HOST_BUF_ALLOC,
                 fwd_cnt: conn.host_fwd_cnt,
                 payload: Vec::new(),
-            });
+            };
+            self.rx_queue.push_back(pkt);
+        }
+    }
+
+    fn pump_pending_tx_chunks(&mut self) {
+        if !self.rx_has_tx_headroom() {
+            return;
+        }
+        let ports: Vec<u32> = self
+            .conns
+            .iter()
+            .filter_map(|(&port, c)| {
+                let pending_data = c.tx_offset < c.tx_buf.len();
+                let pending_fin = c.request_dispatched
+                    && !c.tx_buf.is_empty()
+                    && c.tx_offset == c.tx_buf.len()
+                    && !c.host_shutdown_sent;
+                (pending_data || pending_fin).then_some(port)
+            })
+            .collect();
+        for port in ports {
+            if !self.rx_has_tx_headroom() {
+                break;
+            }
+            self.queue_tx_chunks(port);
         }
     }
 
@@ -690,6 +770,7 @@ impl VirtioVsock {
         ram: &mut Mapping,
         dirty: &mut Vec<usize>,
     ) -> Result<bool> {
+        self.pump_pending_tx_chunks();
         if !self.queues[0].is_valid(QUEUE_NUM_MAX) || self.rx_queue.is_empty() {
             return Ok(false);
         }
@@ -697,6 +778,7 @@ impl VirtioVsock {
         let mut raised = false;
 
         for _ in 0..max_steps {
+            self.pump_pending_tx_chunks();
             if self.rx_queue.is_empty() {
                 break;
             }
@@ -957,5 +1039,88 @@ mod tests {
         };
         dev.handle_tx_packet(113, &rst_hdr.encode());
         assert!(!dev.take_closed_conns().is_empty());
+    }
+
+    #[test]
+    fn virtio_vsock_bounds_rx_queue_and_applies_tx_backpressure() {
+        let mut ram = Mapping::anonymous(256 * 1024).unwrap();
+        let mut dev = VirtioVsock::default();
+
+        // Configure TX queue (queue 1) with 64 descriptors, RX queue (queue 0) with 64 descriptors.
+        for (q, desc, avail, used) in [
+            (0u32, 0x1000u64, 0x2000u64, 0x3000u64),
+            (1u32, 0x4000u64, 0x5000u64, 0x6000u64),
+        ] {
+            dev.write(REG_QUEUE_SEL, u64::from(q), 0, 0, &mut ram).unwrap();
+            dev.write(REG_QUEUE_NUM, 64, 0, 0, &mut ram).unwrap();
+            dev.write(REG_QUEUE_DESC_LOW, desc, 0, 0, &mut ram).unwrap();
+            dev.write(REG_QUEUE_DRIVER_LOW, avail, 0, 0, &mut ram).unwrap();
+            dev.write(REG_QUEUE_DEVICE_LOW, used, 0, 0, &mut ram).unwrap();
+            dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+        }
+
+        // Write a bogus-port REQUEST packet into guest RAM at 0x10000 (triggers RST into rx_queue).
+        let bad_req = VsockHdr {
+            src_cid: VSOCK_DEFAULT_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 20000,
+            dst_port: 9999,
+            len: 0,
+            sock_type: VSOCK_TYPE_STREAM,
+            op: VSOCK_OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 0,
+        }
+        .encode();
+        ram.as_mut_slice()[0x10000..0x10000 + VSOCK_HDR_LEN].copy_from_slice(&bad_req);
+
+        // Flood 400 TX kicks without posting any RX buffers: rx_queue must stop at MAX_RX_QUEUE_PACKETS.
+        let mut avail_idx = 0u16;
+        for round in 0..8 {
+            for i in 0..50u16 {
+                let slot = (avail_idx % 64) as usize;
+                let s = ram.as_mut_slice();
+                let d_off = 0x4000 + slot * 16;
+                s[d_off..d_off + 8].copy_from_slice(&0x10000u64.to_le_bytes());
+                s[d_off + 8..d_off + 12].copy_from_slice(&(VSOCK_HDR_LEN as u32).to_le_bytes());
+                s[d_off + 12..d_off + 14].copy_from_slice(&0u16.to_le_bytes());
+                let a_off = 0x5000 + 4 + slot * 2;
+                s[a_off..a_off + 2].copy_from_slice(&(slot as u16).to_le_bytes());
+                avail_idx = avail_idx.wrapping_add(1);
+                let _ = (round, i);
+            }
+            ram.as_mut_slice()[0x5002..0x5004].copy_from_slice(&avail_idx.to_le_bytes());
+            dev.write(REG_QUEUE_NOTIFY, 1, 100 + round, 0, &mut ram).unwrap();
+        }
+        assert_eq!(
+            dev.rx_queue.len(),
+            MAX_RX_QUEUE_PACKETS,
+            "rx_queue must be capped at MAX_RX_QUEUE_PACKETS under TX flood"
+        );
+        assert!(
+            dev.queues[1].next_avail < avail_idx,
+            "excess TX descriptors must remain unconsumed as VirtIO backpressure"
+        );
+        assert!(dev.snapshot().validate().is_ok());
+
+        // Posting RX descriptors and kicking queue 0 drains rx_queue and resumes TX.
+        let before_tx = dev.queues[1].next_avail;
+        let s = ram.as_mut_slice();
+        for i in 0..16u16 {
+            let d_off = 0x1000 + (i as usize) * 16;
+            let buf = 0x20000 + u64::from(i) * 128;
+            s[d_off..d_off + 8].copy_from_slice(&buf.to_le_bytes());
+            s[d_off + 8..d_off + 12].copy_from_slice(&128u32.to_le_bytes());
+            s[d_off + 12..d_off + 14].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+            let a_off = 0x2000 + 4 + (i as usize) * 2;
+            s[a_off..a_off + 2].copy_from_slice(&i.to_le_bytes());
+        }
+        s[0x2002..0x2004].copy_from_slice(&16u16.to_le_bytes());
+        dev.write(REG_QUEUE_NOTIFY, 0, 200, 0, &mut ram).unwrap();
+        assert!(
+            dev.queues[1].next_avail > before_tx,
+            "backpressured TX descriptors must resume once RX drains"
+        );
     }
 }

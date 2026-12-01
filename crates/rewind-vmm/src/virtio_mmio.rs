@@ -486,6 +486,30 @@ pub struct VirtioDevicesSnapshot {
     pub input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
 }
 
+impl VirtioDevicesSnapshot {
+    /// Returns true if no VirtIO devices are present in this snapshot.
+    pub fn is_empty(&self) -> bool {
+        self.fs.is_none()
+            && self.vsock.is_none()
+            && self.net.is_none()
+            && self.gpu.is_none()
+            && self.input_ptr.is_none()
+            && self.input_kbd.is_none()
+    }
+
+    /// Validates structural invariants of all serialized VirtIO device states
+    /// (shared across restore paths and `rewind gc`).
+    pub fn validate(&self) -> Result<()> {
+        if let Some(fs) = self.fs.as_ref() {
+            fs.validate(4096)?;
+        }
+        if let Some(vsock) = self.vsock.as_ref() {
+            vsock.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

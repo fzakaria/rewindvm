@@ -79,6 +79,7 @@ const CKF_VERSION: u32 = 9;
 pub(crate) struct ClusterVirtioExtension {
     pub(crate) node_virtio: Vec<Option<rewind_vmm::virtio_mmio::VirtioDevicesSnapshot>>,
     pub(crate) vsock_barriers: BTreeMap<(usize, u64), String>,
+    pub(crate) pending_vsock_responses: Vec<Vec<(u64, Vec<u8>)>>,
 }
 
 pub(crate) fn extract_virtio_ext(ckf: &ClusterKeyframe) -> ClusterVirtioExtension {
@@ -89,6 +90,11 @@ pub(crate) fn extract_virtio_ext(ckf: &ClusterKeyframe) -> ClusterVirtioExtensio
             .map(|n| n.keyframe.as_ref().map(|kf| kf.virtio_state().clone()))
             .collect(),
         vsock_barriers: ckf.switch.control.vsock_barriers().clone(),
+        pending_vsock_responses: ckf
+            .nodes
+            .iter()
+            .map(|n| n.pending_vsock_responses.clone())
+            .collect(),
     }
 }
 
@@ -103,12 +109,36 @@ pub(crate) fn restore_virtio_ext(
             ckf.nodes.len()
         );
     }
-    for (i, (node, virtio)) in ckf.nodes.iter_mut().zip(ext.node_virtio).enumerate() {
+    if ext.pending_vsock_responses.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe pending_vsock_responses has {} nodes, expected {}",
+            ext.pending_vsock_responses.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (i, ((node, virtio), pending)) in ckf
+        .nodes
+        .iter_mut()
+        .zip(ext.node_virtio)
+        .zip(ext.pending_vsock_responses)
+        .enumerate()
+    {
+        if pending.len() > 512 {
+            bail!(
+                "cluster keyframe node {i} pending_vsock_responses count ({}) exceeds limit",
+                pending.len()
+            );
+        }
         match (node.keyframe.as_mut(), virtio) {
-            (Some(kf), Some(v)) => kf.set_virtio_state(v),
+            (Some(kf), Some(v)) => {
+                v.validate()
+                    .with_context(|| format!("cluster keyframe node {i} invalid VirtIO state"))?;
+                kf.set_virtio_state(v);
+            }
             (None, None) => {}
             _ => bail!("cluster keyframe node {i} VirtIO extension presence mismatch"),
         }
+        node.pending_vsock_responses = pending;
     }
     for &(node_idx, _) in ext.vsock_barriers.keys() {
         if node_idx >= ckf.nodes.len() {
@@ -598,6 +628,7 @@ pub(crate) fn convert_v3_keyframe(
             reset_io_next: ln.reset_io_next,
             disk,
             pending_rx: ln.pending_rx,
+            pending_vsock_responses: Vec::new(),
             coverage_carry: None,
         });
     }
@@ -1958,6 +1989,9 @@ pub(crate) fn compute_cluster_id(
         }
         if n.coverage {
             hasher.update(b"coverage=1");
+        }
+        if n.nested_kvm {
+            hasher.update(b"nested_kvm=1");
         }
         if n.virtio_devices {
             hasher.update(b"virtio_devices=1");
@@ -5214,6 +5248,7 @@ mod keyframe_file_tests {
                 reset_io_next: false,
                 disk: None,
                 pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
                 coverage_carry: carry,
             }],
             switch_config: None,
@@ -5652,8 +5687,18 @@ mod keyframe_file_tests {
             prepared.manifest.max_virtual_ns,
             prepared.manifest.slice_ns,
         );
+        let mut nested_nodes = virtio_nodes.clone();
+        nested_nodes[0].nested_kvm = true;
+        let id_nested = compute_cluster_id(
+            &nested_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
         assert_ne!(id_legacy, id_cov, "coverage-enabled cluster must have distinct ID");
         assert_ne!(id_cov, id_virtio, "virtio_devices cluster must have distinct ID");
+        assert_ne!(id_virtio, id_nested, "nested_kvm cluster must have distinct ID");
         assert_eq!(id_virtio, prepared.id);
         let _ = fs::remove_dir_all(&dir);
     }

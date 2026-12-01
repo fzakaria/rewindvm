@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::hvf::layout::PAGE_SIZE;
+use crate::hvf::layout::{HOST_PAGE_SIZE, PAGE_SIZE};
 use crate::hvf::state::{
     SAVED_EL2_SYS_REGS, SAVED_GIC_ICC_REGS, SAVED_GIC_ICH_REGS, SAVED_GIC_ICV_REGS, SAVED_SYS_REGS,
 };
@@ -554,7 +554,7 @@ impl Machine {
         &self,
         cpu: &CpuState,
         _irqchips: &[Vec<u8>],
-        _devices: &DeviceState,
+        devices: &DeviceState,
     ) -> Result<()> {
         if cpu.regs.len() != 35 {
             bail!(
@@ -567,6 +567,19 @@ impl Machine {
                 "ARM64 keyframe holds {} SIMD registers; expected 32",
                 cpu.simd.len()
             );
+        }
+        // Validate VirtIO snapshot payloads before mutating any live state.
+        devices.virtio.validate()?;
+        if let Some(saved) = devices.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(
+                    cov.addr,
+                    u64::from(cov.size),
+                    HOST_PAGE_SIZE as u64,
+                )?;
+            } else {
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
+            }
         }
         Ok(())
     }
@@ -588,6 +601,19 @@ impl Machine {
                 "ARM64 keyframe holds {} SIMD registers; expected 32",
                 cpu.simd.len()
             );
+        }
+        // Validate VirtIO snapshot payloads before mutating any live state.
+        devices.virtio.validate()?;
+        if let Some(saved) = devices.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(
+                    cov.addr,
+                    u64::from(cov.size),
+                    HOST_PAGE_SIZE as u64,
+                )?;
+            } else {
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
+            }
         }
         if self.vm.gic_enabled()
             && let Some(blob) = irqchips.first()
@@ -660,18 +686,28 @@ impl Machine {
             .as_ref()
             .map(|vfs| vfs.dax_mappings().clone())
             .unwrap_or_default();
-        if let Some(vfs) = self.virtio_fs.as_mut() {
-            if let Some(saved) = d.virtio.fs.as_ref() {
-                *vfs = saved.clone();
+        // Validate any restored VirtioFs state and apply stage-2 DAX mappings
+        // BEFORE mutating live device state (stage-then-commit).
+        if let Some(saved) = d.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(
+                    cov.addr,
+                    u64::from(cov.size),
+                    HOST_PAGE_SIZE as u64,
+                )?;
             } else {
-                vfs.reset();
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
             }
         }
-        let next_dax = self
-            .virtio_fs
-            .as_ref()
-            .map(|vfs| vfs.dax_mappings().clone())
-            .unwrap_or_default();
+        let next_dax = if self.virtio_fs.is_some() {
+            d.virtio
+                .fs
+                .as_ref()
+                .map(|vfs| vfs.dax_mappings().clone())
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         if prev_dax != next_dax
             && let Some(cov) = self.dev.cov_region
         {
@@ -680,8 +716,17 @@ impl Machine {
                 &mut self.dirty,
                 cov,
                 self.dev.ram.host_addr(),
+                self.dev.ram.len(),
+                &prev_dax,
                 &next_dax,
             )?;
+        }
+        if let Some(vfs) = self.virtio_fs.as_mut() {
+            if let Some(saved) = d.virtio.fs.as_ref() {
+                *vfs = saved.clone();
+            } else {
+                vfs.reset();
+            }
         }
         if let Some(vsock) = self.virtio_vsock.as_mut() {
             if let Some(snap) = d.virtio.vsock.as_ref() {

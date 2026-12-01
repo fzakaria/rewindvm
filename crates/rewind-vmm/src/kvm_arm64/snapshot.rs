@@ -515,9 +515,8 @@ fn capture_gic_v3(gic: &DeviceFd, vcpu: &VcpuFd) -> Result<Vec<u8>> {
     let mut base = 0u32;
     while base < nr_irqs {
         let attr = mpidr_hi | (u64::from(VGIC_LEVEL_INFO_LINE_LEVEL) << 10) | u64::from(base);
-        if let Ok(val) = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr) {
-            level_info.push((base, val));
-        }
+        let val = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr)?;
+        level_info.push((base, val));
         base += 32;
     }
 
@@ -562,7 +561,9 @@ fn restore_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
         gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
     }
     // Clear stale enable/pending/active bits before setting saved bits so
-    // in-place rewinds drop later-timeline interrupts cleanly.
+    // in-place rewinds drop later-timeline interrupts cleanly. On KVM vGICv3,
+    // userspace `GICD_ISPENDR` reads/writes `irq->pending_latch` independently
+    // of `irq->line_level` (`KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO`).
     for &(off, val) in &snap.dist_isenabler {
         let clear_off = off + (GICD_ICENABLER - GICD_ISENABLER);
         gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, clear_off, u32::MAX)?;
@@ -629,9 +630,10 @@ fn restore_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
         gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, val)?;
     }
 
-    // 4. Restore CPU interface system registers (`ICC_*_EL1`).
+    // 4. Restore CPU interface system registers (`ICC_*_EL1`), propagating
+    //    errors on every supported register captured from the source GICv3.
     for &(reg, val) in &snap.cpu_sysregs {
-        let _ = gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, mpidr_hi | reg, val);
+        gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, mpidr_hi | reg, val)?;
     }
 
     // 5. Re-enable distributor with its saved `GICD_CTLR`.
@@ -932,10 +934,22 @@ impl Machine {
         &self,
         cpu: &CpuState,
         _irqchips: &[Vec<u8>],
-        _devices: &DeviceState,
+        devices: &DeviceState,
     ) -> Result<()> {
         if cpu.regs.is_empty() {
             bail!("ARM64 KVM keyframe holds no CPU registers");
+        }
+        devices.virtio.validate()?;
+        if let Some(saved) = devices.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(
+                    cov.addr,
+                    u64::from(cov.size),
+                    crate::arm64::layout::HOST_PAGE_SIZE as u64,
+                )?;
+            } else {
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
+            }
         }
         Ok(())
     }
@@ -946,6 +960,7 @@ impl Machine {
         irqchips: &[Vec<u8>],
         devices: &DeviceState,
     ) -> Result<()> {
+        self.validate_state(cpu, irqchips, devices)?;
         for (id, bytes) in &cpu.regs {
             if is_host_timer_reg(*id) {
                 continue;
@@ -1018,6 +1033,36 @@ impl Machine {
         self.passing_breakpoint = false;
         self.watching_step = None;
         self.work_base = d.branches;
+        let prev_dax = self
+            .virtio_fs
+            .as_ref()
+            .map(|vfs| vfs.dax_mappings().clone())
+            .unwrap_or_default();
+        let next_dax = if self.virtio_fs.is_some() {
+            d.virtio
+                .fs
+                .as_ref()
+                .map(|vfs| vfs.dax_mappings().clone())
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        if prev_dax != next_dax
+            && let Some(cov) = self.dev.cov_region
+        {
+            crate::kvm_arm64::machine::apply_kvm_dax_mappings(
+                &self.vm,
+                &mut self.dax_slots,
+                self.dirty_log,
+                &mut self.dev.monitor_dirty_pages,
+                &mut self.checkpoints.since,
+                cov,
+                self.dev.ram.host_addr(),
+                self.dev.ram.len(),
+                &prev_dax,
+                &next_dax,
+            )?;
+        }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
                 *vfs = saved.clone();

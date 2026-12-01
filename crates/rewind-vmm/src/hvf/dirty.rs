@@ -50,18 +50,20 @@ impl DirtyTracker {
         self.enabled
     }
 
-    /// Write-protects all of guest RAM and clears the dirty bitmaps.
+    /// Write-protects all of guest RAM and clears the dirty bitmaps only after
+    /// `hv_vm_protect` succeeds.
     pub(crate) fn arm_all(&mut self, vm: &HvfVm) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        self.bits.fill(0);
-        self.unprotected.fill(0);
         vm.protect(
             RAM_BASE,
             self.host_pages * HOST_PAGE_SIZE,
             HV_MEMORY_READ | HV_MEMORY_EXEC,
-        )
+        )?;
+        self.bits.fill(0);
+        self.unprotected.fill(0);
+        Ok(())
     }
 
     /// Clears `unprotected` bits for guest IPA range `[ipa, ipa + len)` after
@@ -110,17 +112,14 @@ impl DirtyTracker {
 
     /// Drains all dirtied canonical backing pages (as 4 KiB guest page numbers
     /// relative to `RAM_BASE`), re-protects all unprotected IPA pages back to
-    /// `RX`, and clears both bitmaps.
+    /// `RX`, and clears tracking bits only after each `protect` call succeeds.
     pub(crate) fn drain(&mut self, vm: &HvfVm, ram_len: usize) -> Result<Vec<usize>> {
         let max_guest_pages = ram_len / PAGE_SIZE;
 
+        // Collect currently unprotected IPA pages without clearing bookkeeping yet.
         let mut unprotected_hosts = Vec::new();
-        for (word_idx, word) in self.unprotected.iter_mut().enumerate() {
-            let mut bits = *word;
-            if bits == 0 {
-                continue;
-            }
-            *word = 0;
+        for (word_idx, &word) in self.unprotected.iter().enumerate() {
+            let mut bits = word;
             while bits != 0 {
                 let h = word_idx * WORD_BITS + bits.trailing_zeros() as usize;
                 if h < self.host_pages {
@@ -130,7 +129,9 @@ impl DirtyTracker {
             }
         }
 
-        // Re-protect contiguous runs of host pages to minimize syscalls.
+        // Re-protect contiguous runs of host pages; clear each run's tracking
+        // bits only after `vm.protect` succeeds so a failed call never leaves
+        // writable pages untracked.
         let mut i = 0;
         while i < unprotected_hosts.len() {
             let start = unprotected_hosts[i];
@@ -142,6 +143,9 @@ impl DirtyTracker {
             let ipa = RAM_BASE + (start * HOST_PAGE_SIZE) as u64;
             let len = (end - start) * HOST_PAGE_SIZE;
             vm.protect(ipa, len, HV_MEMORY_READ | HV_MEMORY_EXEC)?;
+            for h in start..end {
+                self.unprotected[h / WORD_BITS] &= !(1u64 << (h % WORD_BITS));
+            }
             i += 1;
         }
 

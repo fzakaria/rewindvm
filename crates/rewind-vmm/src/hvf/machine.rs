@@ -965,6 +965,7 @@ impl Machine {
                         let val = if srt < 31 { self.vcpu.get_reg(srt)? } else { 0 };
                         let cov_region = self.dev.cov_region;
                         let ram_host_addr = self.dev.ram.host_addr();
+                        let ram_len = self.dev.ram.len();
                         let vm = &self.vm;
                         let dirty = &mut self.dirty;
                         let Some(vfs) = self.virtio_fs.as_mut() else {
@@ -976,7 +977,7 @@ impl Machine {
                             RAM_BASE,
                             &mut self.dev.ram,
                             HOST_PAGE_SIZE as u64,
-                            |staged_mappings| {
+                            |prev_mappings, staged_mappings| {
                                 let Some(cov) = cov_region else {
                                     bail!("virtio-fs DAX remap requested without coverage region");
                                 };
@@ -985,6 +986,8 @@ impl Machine {
                                     dirty,
                                     cov,
                                     ram_host_addr,
+                                    ram_len,
+                                    prev_mappings,
                                     staged_mappings,
                                 )
                             },
@@ -1459,33 +1462,94 @@ impl Machine {
     }
 }
 
-/// Applies a complete set of `virtio-fs` DAX window mappings to the HVF
-/// stage-2 page tables without clearing accumulated dirty bits.
+/// Validates and applies a complete set of `virtio-fs` DAX window mappings to
+/// the HVF stage-2 page tables without clearing accumulated dirty bits. On any
+/// mid-update failure, rolls back the coverage window to `prev_mappings`.
 pub(crate) fn apply_hvf_dax_mappings(
     vm: &HvfVm,
     dirty: &mut DirtyTracker,
     cov: crate::coverage::CoverageInfo,
     ram_host_addr: u64,
+    ram_len: usize,
+    prev_mappings: &std::collections::BTreeMap<u64, crate::virtio_fs::DaxMapping>,
     mappings: &std::collections::BTreeMap<u64, crate::virtio_fs::DaxMapping>,
 ) -> Result<()> {
-    let cov_off = (cov.addr - RAM_BASE) as usize;
+    let cov_size = u64::from(cov.size);
+    let align = HOST_PAGE_SIZE as u64;
+    let Some(cov_off) = cov.addr.checked_sub(RAM_BASE) else {
+        bail!("coverage region {:#x} lies below RAM_BASE {RAM_BASE:#x}", cov.addr);
+    };
+    if !cov_off.is_multiple_of(align)
+        || !cov_size.is_multiple_of(align)
+        || cov_off
+            .checked_add(cov_size)
+            .is_none_or(|end| end > ram_len as u64)
+    {
+        bail!(
+            "coverage region {:#x}+{cov_size:#x} is unaligned or exceeds RAM ({ram_len:#x})",
+            cov.addr
+        );
+    }
+    crate::virtio_fs::validate_dax_mappings(cov_size, mappings, align)?;
+    crate::virtio_fs::validate_dax_mappings(cov_size, prev_mappings, align)?;
+
     let flags = if dirty.is_enabled() {
         sys::HV_MEMORY_READ | sys::HV_MEMORY_EXEC
     } else {
         sys::HV_MEMORY_READ | sys::HV_MEMORY_WRITE | sys::HV_MEMORY_EXEC
     };
-    for seg in crate::virtio_fs::dax_segments_for(u64::from(cov.size), mappings) {
-        let ipa_dst = cov.addr + seg.moffset;
-        let len = seg.len as usize;
-        // SAFETY: `dev.ram` outlives `vm`, and `foffset + len <= cov.size`.
+    let new_segs = crate::virtio_fs::dax_segments_for(cov_size, mappings);
+
+    let install = |segs: &[crate::virtio_fs::DaxSegment]| -> Result<()> {
+        for seg in segs {
+            let ipa_dst = cov
+                .addr
+                .checked_add(seg.moffset)
+                .ok_or_else(|| anyhow::anyhow!("DAX IPA overflow"))?;
+            let host_off = cov_off
+                .checked_add(seg.foffset)
+                .ok_or_else(|| anyhow::anyhow!("DAX host offset overflow"))?;
+            let host_end = host_off
+                .checked_add(seg.len)
+                .ok_or_else(|| anyhow::anyhow!("DAX host end overflow"))?;
+            if host_end > ram_len as u64 {
+                bail!("DAX segment backing offset {host_off:#x}+{:#x} exceeds RAM", seg.len);
+            }
+            let host_src = ram_host_addr
+                .checked_add(host_off)
+                .ok_or_else(|| anyhow::anyhow!("DAX host pointer overflow"))?;
+            let len = seg.len as usize;
+            // SAFETY: `dev.ram` outlives `vm`, and `host_off + len <= ram_len`
+            // was verified above against the live allocation.
+            unsafe {
+                vm.unmap(ipa_dst, len)?;
+                vm.map(host_src, ipa_dst, len, flags)?;
+            }
+        }
+        Ok(())
+    };
+
+    if let Err(err) = install(&new_segs) {
+        // Roll back the entire coverage window to `prev_mappings` so a failed
+        // unmap/map never leaves the guest with missing stage-2 translations.
+        let prev_segs = crate::virtio_fs::dax_segments_for(cov_size, prev_mappings);
+        // SAFETY: `cov` lies inside `dev.ram`, and `prev_mappings` was validated above.
         unsafe {
-            vm.unmap(ipa_dst, len)?;
-            let host_src = ram_host_addr + (cov_off as u64) + seg.foffset;
-            vm.map(host_src, ipa_dst, len, flags)?;
+            let _ = vm.unmap(cov.addr, cov_size as usize);
+            for seg in &prev_segs {
+                let ipa_dst = cov.addr + seg.moffset;
+                let host_src = ram_host_addr + cov_off + seg.foffset;
+                let _ = vm.map(host_src, ipa_dst, seg.len as usize, flags);
+            }
         }
         if dirty.is_enabled() {
-            dirty.mark_ipa_protected(ipa_dst, len);
+            dirty.mark_ipa_protected(cov.addr, cov_size as usize);
         }
+        return Err(err);
+    }
+
+    if dirty.is_enabled() {
+        dirty.mark_ipa_protected(cov.addr, cov_size as usize);
     }
     Ok(())
 }
@@ -2253,5 +2317,19 @@ mod tests {
             0,
             "apply_state with virtio_fs=None must reset live VirtioFs instead of leaving stale state"
         );
+
+        // Corrupt VirtioFs snapshot (mismatched cov_addr / out-of-bounds DAX)
+        // must fail closed BEFORE calling hv_vm_map and leave live VM intact.
+        let mut dev_bad = kf.devices.clone();
+        dev_bad.virtio.fs = Some(crate::virtio_fs::VirtioFs::new(
+            restored.dev.cov_region.unwrap().addr + 0x1_0000,
+            u64::from(restored.dev.cov_region.unwrap().size),
+        ));
+        assert!(
+            restored.apply_state(&kf.cpu, &kf.irqchips, &dev_bad).is_err(),
+            "apply_state must reject VirtioFs with mismatched cov_addr"
+        );
+        // Live VM remains usable after rejected restore.
+        let _ = restored.vcpu.get_sys_reg(sys::HV_SYS_REG_MPIDR_EL1).unwrap();
     }
 }

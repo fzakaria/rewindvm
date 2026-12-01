@@ -32,6 +32,199 @@ use crate::{
 const SLOT_RAM: u32 = 0;
 const SLOT_PMEM: u32 = 1;
 const SLOT_EXTRAS: u32 = 2;
+const SLOT_RAM_TAIL: u32 = 3;
+const SLOT_DAX_BASE: u32 = 8;
+
+/// One active KVM memslot mapping a contiguous segment of the `virtio-fs` DAX
+/// coverage window `[gpa, gpa + len)` to canonical backing offset `foffset`
+/// inside the coverage region.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KvmDaxSlot {
+    pub slot: u32,
+    pub gpa: u64,
+    pub foffset: u64,
+    pub len: u64,
+}
+
+fn kvm_host_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions or side effects.
+    match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        n if n > 0 => n as usize,
+        _ => PAGE_SIZE,
+    }
+}
+
+/// Builds static RAM slots for `[RAM_BASE, RAM_BASE + ram_len)`, carving out
+/// `dax_cov` when `virtio-fs` DAX manages the coverage window dynamically.
+fn build_static_ram_slots(
+    ram_len: u64,
+    dax_cov: Option<crate::coverage::CoverageInfo>,
+) -> Vec<(u32, u64, u64)> {
+    let Some(cov) = dax_cov else {
+        return vec![(SLOT_RAM, RAM_BASE, ram_len)];
+    };
+    let cov_start = cov.addr;
+    let cov_end = cov.addr + u64::from(cov.size);
+    let ram_end = RAM_BASE + ram_len;
+    let mut out = Vec::new();
+    if cov_start > RAM_BASE {
+        out.push((SLOT_RAM, RAM_BASE, cov_start - RAM_BASE));
+    }
+    if cov_end < ram_end {
+        out.push((SLOT_RAM_TAIL, cov_end, ram_end - cov_end));
+    }
+    out
+}
+
+fn read_slot_dirty_pages(
+    vm: &VmFd,
+    slot: u32,
+    len: usize,
+    canonical_base_guest_page: usize,
+    max_guest_pages: usize,
+) -> Result<Vec<usize>> {
+    let host_page = kvm_host_page_size();
+    let guest_per_host = (host_page / PAGE_SIZE).max(1);
+    let host_pages = len.div_ceil(host_page);
+    let dirty = vm
+        .get_dirty_log(slot, len)
+        .with_context(|| format!("reading ARM64 KVM dirty log for slot {slot}"))?;
+    let mut pages = Vec::new();
+    for (word_idx, &word) in dirty.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let h = word_idx * 64 + bits.trailing_zeros() as usize;
+            if h < host_pages {
+                let first = canonical_base_guest_page + h * guest_per_host;
+                let last = (first + guest_per_host).min(max_guest_pages);
+                pages.extend(first..last);
+            }
+            bits &= bits - 1;
+        }
+    }
+    Ok(pages)
+}
+
+/// Validates and applies a complete set of `virtio-fs` DAX window mappings to
+/// ARM64 KVM memslots, preserving dirty pages and rolling back on error.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "splits borrows of Machine fields while virtio_fs is mutably borrowed"
+)]
+pub(crate) fn apply_kvm_dax_mappings(
+    vm: &VmFd,
+    dax_slots: &mut Vec<KvmDaxSlot>,
+    dirty_log: DirtyLog,
+    monitor_dirty_pages: &mut std::collections::BTreeSet<usize>,
+    checkpoints_since: &mut std::collections::BTreeSet<u32>,
+    cov: crate::coverage::CoverageInfo,
+    ram_host_addr: u64,
+    ram_len: usize,
+    prev_mappings: &std::collections::BTreeMap<u64, crate::virtio_fs::DaxMapping>,
+    mappings: &std::collections::BTreeMap<u64, crate::virtio_fs::DaxMapping>,
+) -> Result<()> {
+    let cov_size = u64::from(cov.size);
+    let align = (HOST_PAGE_SIZE as u64).max(kvm_host_page_size() as u64);
+    let Some(cov_off) = cov.addr.checked_sub(RAM_BASE) else {
+        bail!("coverage region {:#x} lies below RAM_BASE {RAM_BASE:#x}", cov.addr);
+    };
+    if !cov_off.is_multiple_of(align)
+        || !cov_size.is_multiple_of(align)
+        || cov_off
+            .checked_add(cov_size)
+            .is_none_or(|end| end > ram_len as u64)
+    {
+        bail!(
+            "coverage region {:#x}+{cov_size:#x} is unaligned or exceeds RAM ({ram_len:#x})",
+            cov.addr
+        );
+    }
+    crate::virtio_fs::validate_dax_mappings(cov_size, mappings, align)?;
+    crate::virtio_fs::validate_dax_mappings(cov_size, prev_mappings, align)?;
+
+    let ram_flags = match dirty_log {
+        DirtyLog::On => KVM_MEM_LOG_DIRTY_PAGES,
+        DirtyLog::Off => 0,
+    };
+
+    if dirty_log == DirtyLog::On && !dax_slots.is_empty() {
+        let max_guest_pages = ram_len / PAGE_SIZE;
+        for ds in dax_slots.iter() {
+            let base_page = ((cov_off + ds.foffset) as usize) / PAGE_SIZE;
+            for p in read_slot_dirty_pages(vm, ds.slot, ds.len as usize, base_page, max_guest_pages)?
+            {
+                monitor_dirty_pages.insert(p);
+                checkpoints_since.insert(p as u32);
+            }
+        }
+    }
+
+    let delete_slots = |slots: &[KvmDaxSlot]| {
+        for ds in slots {
+            // SAFETY: deleting a previously registered KVM memslot by setting memory_size = 0.
+            let _ = unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot: ds.slot,
+                    flags: 0,
+                    guest_phys_addr: ds.gpa,
+                    memory_size: 0,
+                    userspace_addr: 0,
+                })
+            };
+        }
+    };
+
+    let install_segs = |segs: &[crate::virtio_fs::DaxSegment]| -> Result<Vec<KvmDaxSlot>> {
+        let mut installed = Vec::with_capacity(segs.len());
+        for (i, seg) in segs.iter().enumerate() {
+            let slot = SLOT_DAX_BASE + i as u32;
+            let gpa = cov.addr + seg.moffset;
+            let host_off = cov_off + seg.foffset;
+            let userspace_addr = ram_host_addr
+                .checked_add(host_off)
+                .ok_or_else(|| anyhow::anyhow!("DAX host address overflow"))?;
+            // SAFETY: `dev.ram` outlives `vm`, and `host_off + seg.len <= ram_len`
+            // was verified above.
+            if let Err(err) = unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot,
+                    flags: ram_flags,
+                    guest_phys_addr: gpa,
+                    memory_size: seg.len,
+                    userspace_addr,
+                })
+            } {
+                delete_slots(&installed);
+                return Err(err).context("installing ARM64 KVM virtio-fs DAX memslot");
+            }
+            installed.push(KvmDaxSlot {
+                slot,
+                gpa,
+                foffset: seg.foffset,
+                len: seg.len,
+            });
+        }
+        Ok(installed)
+    };
+
+    delete_slots(dax_slots);
+    let new_segs = crate::virtio_fs::dax_segments_for(cov_size, mappings);
+    match install_segs(&new_segs) {
+        Ok(installed) => {
+            *dax_slots = installed;
+            Ok(())
+        }
+        Err(err) => {
+            let prev_segs = crate::virtio_fs::dax_segments_for(cov_size, prev_mappings);
+            if let Ok(restored) = install_segs(&prev_segs) {
+                *dax_slots = restored;
+            } else {
+                dax_slots.clear();
+            }
+            Err(err)
+        }
+    }
+}
 
 const PMEM_ALIGN: usize = 2 << 20;
 
@@ -88,6 +281,8 @@ pub struct Machine {
     pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpu>,
     pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInput>,
     pub(crate) virtio_input_kbd: Option<crate::virtio_input::VirtioInput>,
+    pub(crate) static_ram_slots: Vec<(u32, u64, u64)>,
+    pub(crate) dax_slots: Vec<KvmDaxSlot>,
 }
 
 impl Drop for Machine {
@@ -159,7 +354,51 @@ impl Machine {
             DirtyLog::On => KVM_MEM_LOG_DIRTY_PAGES,
             DirtyLog::Off => 0,
         };
-        map_region(&vm, SLOT_RAM, RAM_BASE, &ram, ram_flags)?;
+        let top = crate::top_of_ram(
+            RAM_BASE,
+            ram.len() as u64,
+            config.fb,
+            config.coverage,
+            config.virtio_devices,
+        )?;
+        let dax_cov = if config.virtio_devices {
+            top.coverage.map(|(info, _)| info)
+        } else {
+            None
+        };
+        let static_ram_slots = build_static_ram_slots(ram.len() as u64, dax_cov);
+        for &(slot, start, len) in &static_ram_slots {
+            // SAFETY: `ram` outlives `vm`, and `[start - RAM_BASE, start - RAM_BASE + len)`
+            // lies inside `ram`.
+            unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot,
+                    flags: ram_flags,
+                    guest_phys_addr: start,
+                    memory_size: len,
+                    userspace_addr: ram.host_addr() + (start - RAM_BASE),
+                })
+                .with_context(|| format!("mapping KVM RAM slot {slot} at {start:#x}"))?;
+            }
+        }
+        let mut dax_slots = Vec::new();
+        if let Some(cov) = dax_cov {
+            let empty = std::collections::BTreeMap::new();
+            let mut scratch_dirty = std::collections::BTreeSet::new();
+            let mut scratch_since = std::collections::BTreeSet::new();
+            apply_kvm_dax_mappings(
+                &vm,
+                &mut dax_slots,
+                dirty_log,
+                &mut scratch_dirty,
+                &mut scratch_since,
+                cov,
+                ram.host_addr(),
+                ram.len(),
+                &empty,
+                &empty,
+            )?;
+        }
 
         let pmem = match &config.image {
             Some(path) => {
@@ -200,18 +439,14 @@ impl Machine {
         let immediate_exit = &raw mut vcpu.get_kvm_run().immediate_exit;
         let interrupt = interrupt::Shared::new(immediate_exit);
 
-        let gic = if config.nested_kvm || config.virtio_devices {
+        // Base ARM64 KVM always booted without a GICv3 (using direct CPU IRQ);
+        // keep legacy (`virtio_devices = false`) manifests on that historical
+        // topology even if `nested_kvm` was set.
+        let gic = if config.virtio_devices {
             Some(create_gic_v3(&vm)?)
         } else {
             None
         };
-        let top = crate::top_of_ram(
-            RAM_BASE,
-            ram.len() as u64,
-            config.fb,
-            config.coverage,
-            config.virtio_devices,
-        )?;
         let virtio_fs = (config.virtio_devices && gic.is_some())
             .then_some(())
             .and(top.coverage)
@@ -298,6 +533,8 @@ impl Machine {
             virtio_gpu,
             virtio_input_ptr,
             virtio_input_kbd,
+            static_ram_slots,
+            dax_slots,
         })
     }
 
@@ -367,33 +604,35 @@ impl Machine {
         Ok(())
     }
 
-    /// Reads and clears the KVM dirty log, expanding host pages (4 KiB or
-    /// 16 KiB on Apple Silicon Linux) into 4 KiB guest page indices relative to
-    /// `RAM_BASE`.
+    /// Reads and clears the KVM dirty log across static RAM and dynamic
+    /// `virtio-fs` DAX memslots, expanding host pages into canonical 4 KiB
+    /// backing guest page indices relative to `RAM_BASE`.
     pub(crate) fn drain_dirty_log(&mut self) -> Result<Vec<usize>> {
-        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions or side effects.
-        let host_page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-            n if n > 0 => n as usize,
-            _ => PAGE_SIZE,
-        };
-        let guest_per_host = (host_page / PAGE_SIZE).max(1);
         let max_guest_pages = self.dev.ram.len() / PAGE_SIZE;
-        let host_pages = self.dev.ram.len().div_ceil(host_page);
-        let dirty = self
-            .vm
-            .get_dirty_log(SLOT_RAM, self.dev.ram.len())
-            .context("reading the ARM64 KVM dirty log")?;
         let mut pages = Vec::new();
-        for (word_idx, &word) in dirty.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                let h = word_idx * 64 + bits.trailing_zeros() as usize;
-                if h < host_pages {
-                    let first = h * guest_per_host;
-                    let last = (first + guest_per_host).min(max_guest_pages);
-                    pages.extend(first..last);
-                }
-                bits &= bits - 1;
+        for &(slot, start, len) in &self.static_ram_slots {
+            let base_page = ((start - RAM_BASE) as usize) / PAGE_SIZE;
+            pages.extend(read_slot_dirty_pages(
+                &self.vm,
+                slot,
+                len as usize,
+                base_page,
+                max_guest_pages,
+            )?);
+        }
+        if !self.dax_slots.is_empty()
+            && let Some(cov) = self.dev.cov_region
+            && let Some(cov_off) = cov.addr.checked_sub(RAM_BASE)
+        {
+            for ds in &self.dax_slots {
+                let base_page = ((cov_off + ds.foffset) as usize) / PAGE_SIZE;
+                pages.extend(read_slot_dirty_pages(
+                    &self.vm,
+                    ds.slot,
+                    ds.len as usize,
+                    base_page,
+                    max_guest_pages,
+                )?);
             }
         }
         Ok(pages)
@@ -843,22 +1082,44 @@ impl Machine {
                         }
                     } else if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
                         .contains(&addr)
-                        && let Some(vfs) = self.virtio_fs.as_mut()
+                        && self.virtio_fs.is_some()
                     {
                         let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
                         let val = read_le_u64(data);
+                        let cov_region = self.dev.cov_region;
+                        let ram_host_addr = self.dev.ram.host_addr();
+                        let ram_len = self.dev.ram.len();
+                        let dirty_log = self.dirty_log;
+                        let vm = &self.vm;
+                        let dax_slots = &mut self.dax_slots;
+                        let monitor_dirty_pages = &mut self.dev.monitor_dirty_pages;
+                        let checkpoints_since = &mut self.checkpoints.since;
+                        let align = (HOST_PAGE_SIZE as u64).max(kvm_host_page_size() as u64);
+                        let Some(vfs) = self.virtio_fs.as_mut() else {
+                            unreachable!()
+                        };
                         let outcome = vfs.write_with_dax(
                             offset,
                             val,
                             RAM_BASE,
                             &mut self.dev.ram,
-                            HOST_PAGE_SIZE as u64,
-                            |mappings| {
-                                if mappings.is_empty() {
-                                    Ok(())
-                                } else {
-                                    bail!("non-identity virtio-fs DAX remap not yet configured")
-                                }
+                            align,
+                            |prev_mappings, staged_mappings| {
+                                let Some(cov) = cov_region else {
+                                    bail!("virtio-fs DAX remap requested without coverage region");
+                                };
+                                apply_kvm_dax_mappings(
+                                    vm,
+                                    dax_slots,
+                                    dirty_log,
+                                    monitor_dirty_pages,
+                                    checkpoints_since,
+                                    cov,
+                                    ram_host_addr,
+                                    ram_len,
+                                    prev_mappings,
+                                    staged_mappings,
+                                )
                             },
                         )?;
                         if self.dev.dirty_log_enabled {
@@ -1659,21 +1920,44 @@ mod tests {
             gic.set_device_attr(&attr).unwrap();
         };
 
+        let read_level_u32 = |gic: &DeviceFd, base: u32| -> u32 {
+            let mut val = 0u32;
+            let mut attr = kvm_device_attr {
+                group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+                attr: (u64::from(kvm_bindings::VGIC_LEVEL_INFO_LINE_LEVEL) << 10)
+                    | u64::from(base),
+                addr: (&raw mut val) as u64,
+                flags: 0,
+            };
+            // SAFETY: `val` is a valid aligned `u32` for `KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO`.
+            unsafe { gic.get_device_attr(&mut attr) }.unwrap();
+            val
+        };
+
         let vsock_bit = 1u32 << (VIRTIO_VSOCK_SPI_INTID - 32);
         let net_bit = 1u32 << (VIRTIO_NET_SPI_INTID - 32);
+        let fs_bit = 1u32 << (VIRTIO_FS_SPI_INTID - 32);
 
         let mut pages = TestPages::default();
         let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
         let _ = m.drain_dirty_log().unwrap();
         let gic = m.gic.as_ref().expect("GICv3 must be created");
 
-        // Enable distributor Group 1 NS + enable SPI 49 (virtio-vsock) + assert its line.
+        // Enable distributor Group 1 NS, configure SPIs 32..47 as level-sensitive
+        // (matching `GIC_FDT_IRQ_FLAGS_LEVEL_HI` in the FDT), and verify the
+        // input line (`LEVEL_INFO`) and software pending latch (`GICD_ISPENDR1`)
+        // independently:
+        //   - vsock SPI: level-triggered input line asserted (line_level=1, pending_latch=0)
+        //   - fs SPI: software-pended via GICD_ISPENDR1 (line_level=0, pending_latch=1)
         write_dist_u32(gic, 0x0000, 0x3); // GICD_CTLR: EnableGrp0 | EnableGrp1NS
-        write_dist_u32(gic, 0x0104, vsock_bit); // GICD_ISENABLER1
+        write_dist_u32(gic, 0x0c08, 0x0); // GICD_ICFGR2: SPIs 32..47 level-sensitive
+        write_dist_u32(gic, 0x0104, vsock_bit | fs_bit); // GICD_ISENABLER1
+        write_dist_u32(gic, 0x0204, fs_bit); // software pending latch on fs SPI
         let vsock_spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_VSOCK_SPI_INTID;
         m.vm.set_irq_line(vsock_spi, true).unwrap();
-        assert_eq!(read_dist_u32(gic, 0x0104) & vsock_bit, vsock_bit);
-        assert_eq!(read_dist_u32(gic, 0x0204) & vsock_bit, vsock_bit);
+        assert_eq!(read_dist_u32(gic, 0x0104) & (vsock_bit | fs_bit), vsock_bit | fs_bit);
+        assert_eq!(read_dist_u32(gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
+        assert_eq!(read_level_u32(gic, 32) & (vsock_bit | fs_bit), vsock_bit);
 
         // Capture full keyframe; irqchips must hold GICv3 state!
         let kf = m.keyframe(&mut pages, None).unwrap();
@@ -1682,41 +1966,58 @@ mod tests {
             "ARM64 KVM keyframe with GICv3 must capture non-empty irqchips state"
         );
 
-        // Mutate live GIC state as a later timeline would: disable/deassert vsock,
+        // Mutate live GIC state as a later timeline would: disable/deassert vsock+fs,
         // enable/pend net instead.
         m.vm.set_irq_line(vsock_spi, false).unwrap();
         let gic = m.gic.as_ref().unwrap();
-        write_dist_u32(gic, 0x0184, vsock_bit); // GICD_ICENABLER1
-        write_dist_u32(gic, 0x0284, vsock_bit); // GICD_ICPENDR1
+        write_dist_u32(gic, 0x0184, vsock_bit | fs_bit); // GICD_ICENABLER1
+        write_dist_u32(gic, 0x0284, vsock_bit | fs_bit); // GICD_ICPENDR1
         write_dist_u32(gic, 0x0104, net_bit);
         write_dist_u32(gic, 0x0204, net_bit);
 
-        // 1. In-place rewind must restore vsock enable/pending and clear net!
+        // 1. In-place rewind must restore vsock line_level + fs pending_latch independently!
         m.apply_state(&kf.cpu, &kf.irqchips, &kf.devices).unwrap();
         let gic = m.gic.as_ref().unwrap();
         assert_eq!(
-            read_dist_u32(gic, 0x0104) & (vsock_bit | net_bit),
-            vsock_bit,
+            read_dist_u32(gic, 0x0104) & (vsock_bit | fs_bit | net_bit),
+            vsock_bit | fs_bit,
             "in-place rewind must restore GICD_ISENABLER1 and clear later-timeline SPI enables"
         );
         assert_eq!(
-            read_dist_u32(gic, 0x0204) & (vsock_bit | net_bit),
-            vsock_bit,
-            "in-place rewind must restore GICD_ISPENDR1 and clear later-timeline pending SPIs"
+            read_dist_u32(gic, 0x0204) & (vsock_bit | fs_bit | net_bit),
+            fs_bit,
+            "in-place rewind must restore software pending_latch without setting a spurious latch on vsock"
         );
+        assert_eq!(
+            read_level_u32(gic, 32) & (vsock_bit | fs_bit | net_bit),
+            vsock_bit,
+            "in-place rewind must restore level-triggered vsock line_level"
+        );
+        m.vm.set_irq_line(vsock_spi, false).unwrap();
+        let gic = m.gic.as_ref().unwrap();
+        assert_eq!(read_level_u32(gic, 32) & (vsock_bit | fs_bit), 0);
+        assert_eq!(read_dist_u32(gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
 
-        // 2. Cold restore must also restore vsock enable/pending!
+        // 2. Cold restore must also distinguish line_level vs pending_latch!
         let cold = Machine::restore(&cfg, &[kf], &pages, &[], DirtyLog::Off).unwrap();
         let cold_gic = cold.gic.as_ref().unwrap();
         assert_eq!(
-            read_dist_u32(cold_gic, 0x0104) & vsock_bit,
-            vsock_bit,
+            read_dist_u32(cold_gic, 0x0104) & (vsock_bit | fs_bit),
+            vsock_bit | fs_bit,
             "cold restore must restore GICD_ISENABLER1"
         );
         assert_eq!(
-            read_dist_u32(cold_gic, 0x0204) & vsock_bit,
-            vsock_bit,
-            "cold restore must restore GICD_ISPENDR1"
+            read_dist_u32(cold_gic, 0x0204) & (vsock_bit | fs_bit),
+            fs_bit,
+            "cold restore must restore software pending_latch without spurious latch on vsock"
         );
+        assert_eq!(
+            read_level_u32(cold_gic, 32) & (vsock_bit | fs_bit),
+            vsock_bit,
+            "cold restore must restore level-triggered vsock line_level"
+        );
+        cold.vm.set_irq_line(vsock_spi, false).unwrap();
+        assert_eq!(read_level_u32(cold_gic, 32) & (vsock_bit | fs_bit), 0);
+        assert_eq!(read_dist_u32(cold_gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
     }
 }

@@ -407,15 +407,76 @@ static void l2_sync_cov(struct l2_virtio_fs *vfs) {
     }
     if (ev2 > vfs->merged_events) vfs->merged_events = ev2;
 
-    /* Max-merge sanitizer edge counters claimed in both regions. */
-    uint32_t c1 = rd32(l1 + HDR_COUNTERS_USED);
-    uint32_t c2 = rd32(l2 + HDR_COUNTERS_USED);
+    /* Merge sanitizer edge counters by module identity (MOD_KEY) and translate
+     * counter ranges so L2-only modules are allocated into L1 and independently
+     * ordered modules never collide. */
+    enum {
+        MODULES_OFFSET = 0x800,
+        MODULE_SIZE = 32,
+        MODULES = 64,
+        MOD_KEY = 0,
+        MOD_OFFSET = 8,
+        MOD_LEN = 12,
+        MOD_STATE = 16,
+        MODULE_READY = 1,
+    };
     size_t max_counters = (size_t)(vfs->cov_size - COUNTERS_OFFSET);
-    size_t n = c1 < c2 ? c1 : c2;
-    if (n > max_counters) n = max_counters;
-    for (size_t j = 0; j < n; j++) {
-        if (l2[COUNTERS_OFFSET + j] > l1[COUNTERS_OFFSET + j]) {
-            l1[COUNTERS_OFFSET + j] = l2[COUNTERS_OFFSET + j];
+    for (size_t mi = 0; mi < MODULES; mi++) {
+        const uint8_t *m2 = l2 + MODULES_OFFSET + mi * MODULE_SIZE;
+        uint64_t key = rd64(m2 + MOD_KEY);
+        uint32_t off2 = rd32(m2 + MOD_OFFSET);
+        uint32_t len2 = rd32(m2 + MOD_LEN);
+        uint32_t st2 = rd32(m2 + MOD_STATE);
+        if (key == 0 || st2 != MODULE_READY || len2 == 0) continue;
+        if ((size_t)off2 > max_counters || (size_t)len2 > max_counters - (size_t)off2) continue;
+
+        /* Find matching module in L1 or claim an empty slot. */
+        uint32_t off1 = 0, len1 = 0;
+        bool have_dst = false;
+        size_t empty_slot = MODULES;
+        for (size_t mj = 0; mj < MODULES; mj++) {
+            uint8_t *m1 = l1 + MODULES_OFFSET + mj * MODULE_SIZE;
+            uint64_t k1 = rd64(m1 + MOD_KEY);
+            if (k1 == 0) {
+                if (empty_slot == MODULES) empty_slot = mj;
+                continue;
+            }
+            if (k1 == key) {
+                if (rd32(m1 + MOD_STATE) == MODULE_READY) {
+                    off1 = rd32(m1 + MOD_OFFSET);
+                    len1 = rd32(m1 + MOD_LEN);
+                    have_dst = true;
+                }
+                empty_slot = MODULES;
+                break;
+            }
+        }
+        if (!have_dst && empty_slot < MODULES) {
+            uint32_t used = rd32(l1 + HDR_COUNTERS_USED);
+            uint32_t aligned_used = (used + 4095U) & ~4095U;
+            uint32_t alloc = (len2 + 4095U) & ~4095U;
+            if (aligned_used >= used && alloc >= len2
+                && (size_t)aligned_used <= max_counters
+                && (size_t)alloc <= max_counters - (size_t)aligned_used) {
+                uint8_t *m1 = l1 + MODULES_OFFSET + empty_slot * MODULE_SIZE;
+                wr32(l1 + HDR_COUNTERS_USED, aligned_used + alloc);
+                wr32(m1 + MOD_OFFSET, aligned_used);
+                wr32(m1 + MOD_LEN, len2);
+                wr32(m1 + MOD_STATE, MODULE_READY);
+                __atomic_store_n((uint64_t *)(m1 + MOD_KEY), key, __ATOMIC_RELEASE);
+                off1 = aligned_used;
+                len1 = len2;
+                have_dst = true;
+            }
+        }
+        if (!have_dst) continue;
+        if ((size_t)off1 > max_counters || (size_t)len1 > max_counters - (size_t)off1) continue;
+        size_t n = len1 < len2 ? (size_t)len1 : (size_t)len2;
+        for (size_t j = 0; j < n; j++) {
+            uint8_t v = l2[COUNTERS_OFFSET + off2 + j];
+            if (v > l1[COUNTERS_OFFSET + off1 + j]) {
+                l1[COUNTERS_OFFSET + off1 + j] = v;
+            }
         }
     }
 }

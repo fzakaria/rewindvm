@@ -30,7 +30,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ),
     (
         "keyframe-2.kf",
-        "ec2b831ab2fa2411c26749cf93e30d67abd56a9a073db62817cc011eaf9d5d3b",
+        "1f359abd2bde91ab5c2580b7645c9ea4416dffbacc1b25f1d3bc19cf2047a7f9",
     ),
     (
         "manifest-2.json",
@@ -107,12 +107,17 @@ fn store_sample() -> PathBuf {
 const STORE_FILES: [&str; 3] = ["format", "index", "packs/00000000.pack"];
 
 /// The keyframe the keyframe sample holds: every field its default but the
-/// step, the parent and a few pages, so the sample stays small.
+/// step, the parent, a few pages, and a minimal VirtIO device so v2 encodes
+/// the VirtIO extension trailer while v1 encodes the standalone base format.
 fn sample_keyframe() -> Keyframe {
     let mut kf = Keyframe::default();
     kf.step = 4096;
     kf.parent = Some(2048);
     kf.pages = vec![(0, [1; 32]), (7, [2; 32])];
+    kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+        fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+        ..Default::default()
+    });
     kf
 }
 
@@ -234,13 +239,14 @@ fn the_keyframe_sample_reads_and_writes_back() {
     );
     assert_eq!(keyframes::encode(&kf).unwrap(), bytes);
 
-    // Pre-VirtIO v1 keyframe sample still decodes cleanly.
+    // Pre-VirtIO v1 keyframe sample decodes cleanly and re-encodes back as v1.
     let v1_bytes = fs::read(samples().join("keyframe-1.kf")).expect("v1 keyframe sample");
     let v1_kf = keyframes::decode(&v1_bytes).unwrap();
     assert_eq!(
         (v1_kf.step, v1_kf.parent, &v1_kf.pages),
         (want.step, want.parent, &want.pages)
     );
+    assert_eq!(keyframes::encode(&v1_kf).unwrap(), v1_bytes);
 }
 
 /// A copy of the store sample opens, and gives back every page it holds.

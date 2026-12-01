@@ -23,7 +23,7 @@ use crate::virtio_mmio::{
     REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, VIRTIO_F_VERSION_1_HIGH,
     VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION, VIRTIO_VENDOR_ID, VringState, gpa_slice, push_used,
     read_avail_head, read_avail_idx, read_chain_readable, restore_queues, set_high, set_low,
-    walk_chain, write_chain_prefix,
+    validate_gpa_range, walk_chain, write_chain_prefix,
 };
 
 const VIRTIO_ID_GPU: u32 = 16;
@@ -50,6 +50,7 @@ const MAX_SCANOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CTRL_REQ_BYTES: usize = 1024 * 1024;
 const MAX_RESOURCES: usize = 64;
 const MAX_TOTAL_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BACKING_ENTRIES: usize = 4096;
 
 /// Outcome of a `VirtioGpu` MMIO write.
 #[derive(Debug, Default)]
@@ -442,6 +443,9 @@ impl VirtioGpu {
                 let b = &req[GPU_CTRL_HDR_LEN..];
                 let res_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                 let nr_entries = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+                if nr_entries > MAX_BACKING_ENTRIES {
+                    return ctrl_hdr_for(req, RESP_ERR_OUT_OF_MEMORY);
+                }
                 let entries_start = GPU_CTRL_HDR_LEN + 8;
                 let Some(entries_bytes) = nr_entries.checked_mul(16) else {
                     return ctrl_hdr_for(req, RESP_ERR_UNSPEC);
@@ -449,16 +453,32 @@ impl VirtioGpu {
                 if req.len() < entries_start.saturating_add(entries_bytes) {
                     return ctrl_hdr_for(req, RESP_ERR_UNSPEC);
                 }
-                let Some(res) = self.resources.get_mut(&res_id) else {
+                if !self.resources.contains_key(&res_id) {
                     return ctrl_hdr_for(req, RESP_ERR_UNSPEC);
-                };
-                res.backing.clear();
-                res.backing.reserve(nr_entries);
+                }
+                // Stage and validate every backing entry against guest RAM
+                // before mutating the resource.
+                let ram_len = ram.as_slice().len();
+                let mut staged = Vec::with_capacity(nr_entries);
+                let mut total_len = 0u64;
                 for i in 0..nr_entries {
                     let e = &req[entries_start + i * 16..];
                     let addr = u64::from_le_bytes(e[0..8].try_into().unwrap_or([0; 8]));
                     let len = u32::from_le_bytes(e[8..12].try_into().unwrap_or([0; 4]));
-                    res.backing.push((addr, len));
+                    if len == 0 {
+                        continue;
+                    }
+                    if validate_gpa_range(ram_len, ram_base, addr, len as usize).is_err() {
+                        return ctrl_hdr_for(req, RESP_ERR_UNSPEC);
+                    }
+                    let Some(next_total) = total_len.checked_add(u64::from(len)) else {
+                        return ctrl_hdr_for(req, RESP_ERR_UNSPEC);
+                    };
+                    total_len = next_total;
+                    staged.push((addr, len));
+                }
+                if let Some(res) = self.resources.get_mut(&res_id) {
+                    res.backing = staged;
                 }
                 ctrl_hdr_for(req, RESP_OK_NODATA)
             }
@@ -507,6 +527,22 @@ fn transfer_2d(
     ram: &Mapping,
 ) {
     let stride = (res.width as usize).saturating_mul(4);
+    let x = rx as usize;
+    if x >= res.width as usize || rw == 0 || rh == 0 {
+        return;
+    }
+    let copy_px = (rw as usize).min(res.width as usize - x);
+    let row_bytes = copy_px.saturating_mul(4);
+    if row_bytes == 0 {
+        return;
+    }
+
+    // Because `src_off = offset + row * stride` advances monotonically across
+    // rows, maintain a single forward cursor `(seg_idx, seg_base)` through
+    // `res.backing` so the whole transfer runs in O(rh + backing.len()).
+    let mut seg_idx = 0usize;
+    let mut seg_base = 0u64;
+
     for row in 0..rh {
         let Some(y_u32) = ry.checked_add(row) else {
             break;
@@ -515,12 +551,6 @@ fn transfer_2d(
         if y >= res.height as usize {
             break;
         }
-        let x = rx as usize;
-        if x >= res.width as usize {
-            continue;
-        }
-        let copy_px = (rw as usize).min(res.width as usize - x);
-        let row_bytes = copy_px.saturating_mul(4);
         let Some(dst_off) = y.checked_mul(stride).and_then(|o| o.checked_add(x * 4)) else {
             break;
         };
@@ -536,8 +566,27 @@ fn transfer_2d(
         else {
             break;
         };
-        read_backing(
+
+        // Advance cursor to the segment containing `src_off_u64`.
+        while seg_idx < res.backing.len() {
+            let seg_len = u64::from(res.backing[seg_idx].1);
+            let Some(seg_end) = seg_base.checked_add(seg_len) else {
+                return;
+            };
+            if src_off_u64 < seg_end {
+                break;
+            }
+            seg_base = seg_end;
+            seg_idx += 1;
+        }
+        if seg_idx >= res.backing.len() {
+            break;
+        }
+
+        read_backing_from(
             &res.backing,
+            seg_idx,
+            seg_base,
             src_off_u64,
             &mut res.pixels[dst_off..dst_end],
             ram_base,
@@ -546,31 +595,34 @@ fn transfer_2d(
     }
 }
 
-fn read_backing(
+fn read_backing_from(
     backing: &[(u64, u32)],
-    mut src_off: u64,
+    start_idx: usize,
+    start_base: u64,
+    src_off: u64,
     dst: &mut [u8],
     ram_base: u64,
     ram: &Mapping,
 ) {
     let mut dst_off = 0usize;
-    for &(addr, len) in backing {
+    let mut cur_off = src_off.saturating_sub(start_base);
+    for &(addr, len) in &backing[start_idx..] {
         if dst_off >= dst.len() {
             break;
         }
         let seg_len = u64::from(len);
-        if src_off >= seg_len {
-            src_off -= seg_len;
+        if cur_off >= seg_len {
+            cur_off -= seg_len;
             continue;
         }
-        let avail = (seg_len - src_off).min((dst.len() - dst_off) as u64) as usize;
-        if let Some(gpa) = addr.checked_add(src_off)
+        let avail = (seg_len - cur_off).min((dst.len() - dst_off) as u64) as usize;
+        if let Some(gpa) = addr.checked_add(cur_off)
             && let Ok(slice) = gpa_slice(ram, ram_base, gpa, avail)
         {
             dst[dst_off..dst_off + avail].copy_from_slice(slice);
         }
         dst_off += avail;
-        src_off = 0;
+        cur_off = 0;
     }
 }
 
@@ -690,6 +742,71 @@ mod tests {
             } else {
                 assert_eq!(code, RESP_ERR_OUT_OF_MEMORY);
             }
+        }
+    }
+
+    #[test]
+    fn virtio_gpu_transfer_2d_fragmented_backing_and_attach_validation() {
+        let mut gpu = VirtioGpu::new(4, 256);
+        let mut ram = Mapping::anonymous(64 * 1024).unwrap();
+
+        // Create 4x256 resource (16 bytes per row, 4096 bytes total).
+        let mut create = vec![0u8; GPU_CTRL_HDR_LEN + 16];
+        create[0..4].copy_from_slice(&CMD_RESOURCE_CREATE_2D.to_le_bytes());
+        create[24..28].copy_from_slice(&1u32.to_le_bytes());
+        create[28..32].copy_from_slice(&1u32.to_le_bytes());
+        create[32..36].copy_from_slice(&4u32.to_le_bytes());
+        create[36..40].copy_from_slice(&256u32.to_le_bytes());
+        let r = gpu.handle_control(&create, 0, &ram);
+        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), RESP_OK_NODATA);
+
+        // Reject out-of-bounds backing entry at attach time without clobbering state.
+        let mut bad_attach = vec![0u8; GPU_CTRL_HDR_LEN + 8 + 16];
+        bad_attach[0..4].copy_from_slice(&CMD_RESOURCE_ATTACH_BACKING.to_le_bytes());
+        bad_attach[24..28].copy_from_slice(&1u32.to_le_bytes());
+        bad_attach[28..32].copy_from_slice(&1u32.to_le_bytes());
+        bad_attach[32..40].copy_from_slice(&(128 * 1024u64).to_le_bytes());
+        bad_attach[40..44].copy_from_slice(&4096u32.to_le_bytes());
+        let r = gpu.handle_control(&bad_attach, 0, &ram);
+        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), RESP_ERR_UNSPEC);
+
+        // Attach 512 fragmented 8-byte entries (two entries per row) with unique row signatures.
+        let nr_entries = 512usize;
+        let mut attach = vec![0u8; GPU_CTRL_HDR_LEN + 8 + nr_entries * 16];
+        attach[0..4].copy_from_slice(&CMD_RESOURCE_ATTACH_BACKING.to_le_bytes());
+        attach[24..28].copy_from_slice(&1u32.to_le_bytes());
+        attach[28..32].copy_from_slice(&(nr_entries as u32).to_le_bytes());
+        for i in 0..nr_entries {
+            let gpa = 0x1000u64 + (i as u64) * 16;
+            let row = (i / 2) as u8;
+            let half = (i % 2) as u8;
+            ram.as_mut_slice()[gpa as usize..gpa as usize + 8].fill(row.wrapping_add(half * 17));
+            let off = GPU_CTRL_HDR_LEN + 8 + i * 16;
+            attach[off..off + 8].copy_from_slice(&gpa.to_le_bytes());
+            attach[off + 8..off + 12].copy_from_slice(&8u32.to_le_bytes());
+        }
+        let r = gpu.handle_control(&attach, 0, &ram);
+        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), RESP_OK_NODATA);
+
+        // Transfer all 256 rows and verify every byte matches its fragmented backing.
+        let mut xfer = vec![0u8; GPU_CTRL_HDR_LEN + 32];
+        xfer[0..4].copy_from_slice(&CMD_TRANSFER_TO_HOST_2D.to_le_bytes());
+        xfer[32..36].copy_from_slice(&4u32.to_le_bytes());
+        xfer[36..40].copy_from_slice(&256u32.to_le_bytes());
+        xfer[40..48].copy_from_slice(&0u64.to_le_bytes());
+        xfer[48..52].copy_from_slice(&1u32.to_le_bytes());
+        let r = gpu.handle_control(&xfer, 0, &ram);
+        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), RESP_OK_NODATA);
+
+        let res = &gpu.resources[&1];
+        for row in 0..256usize {
+            let start = row * 16;
+            assert!(res.pixels[start..start + 8].iter().all(|&b| b == row as u8));
+            assert!(
+                res.pixels[start + 8..start + 16]
+                    .iter()
+                    .all(|&b| b == (row as u8).wrapping_add(17))
+            );
         }
     }
 }

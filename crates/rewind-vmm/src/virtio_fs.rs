@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
@@ -164,6 +164,56 @@ impl VirtioFs {
         &self.dax_mappings
     }
 
+    /// Validates all structural invariants of a deserialized `VirtioFs` device
+    /// (shared across snapshot restore and `rewind gc`).
+    pub fn validate(&self, min_align: u64) -> Result<()> {
+        if min_align == 0 || !min_align.is_power_of_two() {
+            bail!("invalid virtio-fs alignment {min_align}");
+        }
+        if self.cov_size == 0 {
+            if self.cov_addr != 0 || !self.dax_mappings.is_empty() {
+                bail!("virtio-fs has non-empty cov_addr/dax_mappings with zero cov_size");
+            }
+            return Ok(());
+        }
+        if self.cov_addr.checked_add(self.cov_size).is_none() {
+            bail!("virtio-fs coverage region overflows u64");
+        }
+        if !self.cov_size.is_multiple_of(min_align) {
+            bail!(
+                "virtio-fs cov_size ({}) is not aligned to {min_align}",
+                self.cov_size
+            );
+        }
+        if self.open_fhs.len() > MAX_OPEN_FHS {
+            bail!(
+                "virtio-fs open_fhs count ({}) exceeds limit ({MAX_OPEN_FHS})",
+                self.open_fhs.len()
+            );
+        }
+        validate_dax_mappings(self.cov_size, &self.dax_mappings, min_align)
+    }
+
+    /// Validates that this snapshot matches the live coverage region geometry
+    /// and satisfies all DAX mapping bounds and alignment checks.
+    pub fn validate_against_region(
+        &self,
+        expected_addr: u64,
+        expected_size: u64,
+        min_align: u64,
+    ) -> Result<()> {
+        if self.cov_addr != expected_addr || self.cov_size != expected_size {
+            bail!(
+                "virtio-fs coverage region mismatch: snapshot has {:#x}+{:#x}, live VM has {:#x}+{:#x}",
+                self.cov_addr,
+                self.cov_size,
+                expected_addr,
+                expected_size
+            );
+        }
+        self.validate(min_align)
+    }
+
     /// Partitions the entire DAX window `[0, cov_size)` into contiguous
     /// non-overlapping [`DaxSegment`]s (combining identity gaps and active
     /// non-identity remappings).
@@ -299,7 +349,7 @@ impl VirtioFs {
         mut on_dax_change: F,
     ) -> Result<MmioWriteOutcome>
     where
-        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+        F: FnMut(&BTreeMap<u64, DaxMapping>, &BTreeMap<u64, DaxMapping>) -> Result<()>,
     {
         let v = val as u32;
         let mut outcome = MmioWriteOutcome::default();
@@ -351,7 +401,7 @@ impl VirtioFs {
                 if v == 0 {
                     if !self.dax_mappings.is_empty() {
                         let empty = BTreeMap::new();
-                        on_dax_change(&empty)?;
+                        on_dax_change(&self.dax_mappings, &empty)?;
                     }
                     // Keep `irq_asserted` intact so the transition check below
                     // emits `Some(false)` when an IRQ was active before reset.
@@ -393,7 +443,7 @@ impl VirtioFs {
         ram_base: u64,
         ram: &mut Mapping,
     ) -> Result<MmioWriteOutcome> {
-        self.write_with_dax(offset, val, ram_base, ram, 4096, |_| Ok(()))
+        self.write_with_dax(offset, val, ram_base, ram, 4096, |_, _| Ok(()))
     }
 
     fn process_queue<F>(
@@ -406,7 +456,7 @@ impl VirtioFs {
         outcome: &mut MmioWriteOutcome,
     ) -> Result<()>
     where
-        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+        F: FnMut(&BTreeMap<u64, DaxMapping>, &BTreeMap<u64, DaxMapping>) -> Result<()>,
     {
         if !self.queues[qidx].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
@@ -453,7 +503,7 @@ impl VirtioFs {
 
     fn handle_fuse<F>(&mut self, req: &[u8], dax_align: u64, on_dax_change: &mut F) -> Vec<u8>
     where
-        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+        F: FnMut(&BTreeMap<u64, DaxMapping>, &BTreeMap<u64, DaxMapping>) -> Result<()>,
     {
         if req.len() < FUSE_IN_HEADER_LEN {
             return fuse_error(0, -EINVAL);
@@ -572,7 +622,7 @@ impl VirtioFs {
                     return fuse_error(unique, -ENOSPC);
                 }
                 if staged != self.dax_mappings {
-                    if on_dax_change(&staged).is_err() {
+                    if on_dax_change(&self.dax_mappings, &staged).is_err() {
                         return fuse_error(unique, -EOPNOTSUPP);
                     }
                     self.dax_mappings = staged;
@@ -606,7 +656,7 @@ impl VirtioFs {
                     clear_dax_range(&mut staged, moffset, len);
                 }
                 if staged != self.dax_mappings {
-                    if on_dax_change(&staged).is_err() {
+                    if on_dax_change(&self.dax_mappings, &staged).is_err() {
                         return fuse_error(unique, -EOPNOTSUPP);
                     }
                     self.dax_mappings = staged;
@@ -673,8 +723,65 @@ fn clear_dax_range(mappings: &mut BTreeMap<u64, DaxMapping>, start: u64, len: u6
     }
 }
 
+/// Validates a DAX mapping table against `cov_size` and `min_align` (bounds,
+/// non-zero length, alignment, non-overlap, and maximum entry count).
+pub fn validate_dax_mappings(
+    cov_size: u64,
+    mappings: &BTreeMap<u64, DaxMapping>,
+    min_align: u64,
+) -> Result<()> {
+    if min_align == 0 || !min_align.is_power_of_two() {
+        bail!("invalid DAX alignment {min_align}");
+    }
+    if mappings.len() > MAX_DAX_MAPPINGS {
+        bail!(
+            "virtio-fs DAX mapping count ({}) exceeds limit ({MAX_DAX_MAPPINGS})",
+            mappings.len()
+        );
+    }
+    let mut prev_end = 0u64;
+    for (&moffset, &m) in mappings {
+        if m.len == 0 {
+            bail!("virtio-fs DAX mapping at moffset={moffset:#x} has zero length");
+        }
+        if !moffset.is_multiple_of(min_align)
+            || !m.foffset.is_multiple_of(min_align)
+            || !m.len.is_multiple_of(min_align)
+        {
+            bail!(
+                "virtio-fs DAX mapping (moffset={moffset:#x}, foffset={:#x}, len={:#x}) \
+                 is not aligned to {min_align:#x}",
+                m.foffset,
+                m.len
+            );
+        }
+        let Some(m_end) = moffset.checked_add(m.len) else {
+            bail!("virtio-fs DAX mapping moffset+len overflow");
+        };
+        let Some(f_end) = m.foffset.checked_add(m.len) else {
+            bail!("virtio-fs DAX mapping foffset+len overflow");
+        };
+        if m_end > cov_size || f_end > cov_size {
+            bail!(
+                "virtio-fs DAX mapping (moffset={moffset:#x}, foffset={:#x}, len={:#x}) \
+                 exceeds coverage window ({cov_size:#x})",
+                m.foffset,
+                m.len
+            );
+        }
+        if moffset < prev_end {
+            bail!(
+                "virtio-fs DAX mapping at moffset={moffset:#x} overlaps previous end {prev_end:#x}"
+            );
+        }
+        prev_end = m_end;
+    }
+    Ok(())
+}
+
 /// Partitions `[0, cov_size)` into contiguous [`DaxSegment`]s from a map of
-/// active non-identity remappings.
+/// active non-identity remappings. Callers must validate `mappings` with
+/// [`validate_dax_mappings`] first.
 pub fn dax_segments_for(cov_size: u64, mappings: &BTreeMap<u64, DaxMapping>) -> Vec<DaxSegment> {
     let mut segs = Vec::new();
     let mut cursor = 0u64;
@@ -691,7 +798,7 @@ pub fn dax_segments_for(cov_size: u64, mappings: &BTreeMap<u64, DaxMapping>) -> 
             len: m.len,
             foffset: m.foffset,
         });
-        cursor = moffset + m.len;
+        cursor = moffset.saturating_add(m.len);
     }
     if cursor < cov_size {
         segs.push(DaxSegment {
@@ -784,7 +891,7 @@ mod tests {
         on_dax: F,
     ) -> (i32, Vec<u8>, MmioWriteOutcome)
     where
-        F: FnMut(&BTreeMap<u64, DaxMapping>) -> Result<()>,
+        F: FnMut(&BTreeMap<u64, DaxMapping>, &BTreeMap<u64, DaxMapping>) -> Result<()>,
     {
         let req_gpa = RAM_BASE + 0x10_0000;
         let resp_gpa = RAM_BASE + 0x11_0000;
@@ -837,7 +944,7 @@ mod tests {
         nodeid: u64,
         body: &[u8],
     ) -> (i32, Vec<u8>, MmioWriteOutcome) {
-        submit_fuse_with_dax(vfs, ram, q, slot, opcode, nodeid, body, |_| Ok(()))
+        submit_fuse_with_dax(vfs, ram, q, slot, opcode, nodeid, body, |_, _| Ok(()))
     }
 
     #[test]
@@ -907,7 +1014,7 @@ mod tests {
             FUSE_SETUPMAPPING,
             FUSE_COV_ID,
             &map_in,
-            |m| {
+            |_, m| {
                 applied = m.len();
                 Ok(())
             },
@@ -928,7 +1035,7 @@ mod tests {
             FUSE_SETUPMAPPING,
             FUSE_COV_ID,
             &map_in,
-            |_| anyhow::bail!("backend rejected remap"),
+            |_, _| anyhow::bail!("backend rejected remap"),
         );
         assert_eq!(err, -EOPNOTSUPP);
         assert_eq!(vfs.dax_mappings().len(), 1);
@@ -986,5 +1093,67 @@ mod tests {
             Some(false),
             "device reset while IRQ is asserted must emit Some(false)"
         );
+    }
+
+    #[test]
+    fn validate_rejects_malformed_snapshot_dax_mappings_and_region_mismatch() {
+        const COV_ADDR: u64 = 0x4fc0_0000;
+        const COV_SIZE: u64 = 4 << 20;
+
+        let mut vfs = VirtioFs::new(COV_ADDR, COV_SIZE);
+        assert!(vfs.validate(16384).is_ok());
+        assert!(vfs.validate_against_region(COV_ADDR, COV_SIZE, 16384).is_ok());
+        assert!(vfs.validate_against_region(COV_ADDR + 0x1000, COV_SIZE, 16384).is_err());
+
+        // Out-of-bounds foffset (would construct host_src past dev.ram).
+        vfs.dax_mappings.insert(
+            0,
+            DaxMapping {
+                foffset: COV_SIZE,
+                len: 16384,
+            },
+        );
+        assert!(vfs.validate(16384).is_err());
+        vfs.dax_mappings.clear();
+
+        // Overlapping moffset ranges.
+        vfs.dax_mappings.insert(
+            0,
+            DaxMapping {
+                foffset: 2 << 20,
+                len: 2 << 20,
+            },
+        );
+        vfs.dax_mappings.insert(
+            1 << 20,
+            DaxMapping {
+                foffset: 0,
+                len: 1 << 20,
+            },
+        );
+        assert!(vfs.validate(16384).is_err());
+        vfs.dax_mappings.clear();
+
+        // Unaligned mapping (4 KiB aligned, not 16 KiB aligned).
+        vfs.dax_mappings.insert(
+            4096,
+            DaxMapping {
+                foffset: 2 << 20,
+                len: 4096,
+            },
+        );
+        assert!(vfs.validate(4096).is_ok());
+        assert!(vfs.validate(16384).is_err());
+        vfs.dax_mappings.clear();
+
+        // Overflowing foffset + len.
+        vfs.dax_mappings.insert(
+            0,
+            DaxMapping {
+                foffset: u64::MAX - 4095,
+                len: 16384,
+            },
+        );
+        assert!(vfs.validate(4096).is_err());
     }
 }

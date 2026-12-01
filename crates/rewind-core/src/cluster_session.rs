@@ -3209,6 +3209,7 @@ mod saved_snapshot_tests {
             reset_io_next: false,
             disk: None,
             pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
             coverage_carry: carry,
         }
     }
@@ -3668,6 +3669,7 @@ mod saved_snapshot_tests {
                 reset_io_next: false,
                 disk: None,
                 pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
             }
         };
@@ -3875,6 +3877,7 @@ mod saved_snapshot_tests {
             reset_io_next: false,
             disk: None,
             pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
             coverage_carry: None,
         }]);
         let switch_cfg = NetSwitchConfig {

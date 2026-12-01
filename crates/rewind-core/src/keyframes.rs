@@ -85,11 +85,22 @@ pub const KEYFRAME_VERSION: u32 = 2;
 const HEADER_LEN: usize = KEYFRAME_MAGIC.len() + 4;
 
 /// A keyframe as its file holds it.
+///
+/// Keyframes without VirtIO device state are written in format 1 so standalone
+/// recordings remain compatible with older collectors and base binaries;
+/// keyframes carrying VirtIO device state use format 2.
 pub fn encode(kf: &Keyframe) -> Result<Vec<u8>> {
+    let virtio = kf.virtio_state();
     let mut bytes = KEYFRAME_MAGIC.to_vec();
-    bytes.extend(KEYFRAME_VERSION.to_le_bytes());
-    bytes.extend(bincode::serialize(kf)?);
-    bytes.extend(bincode::serialize(kf.virtio_state())?);
+    if virtio.is_empty() {
+        bytes.extend(KEYFRAME_VERSION_V1.to_le_bytes());
+        bytes.extend(bincode::serialize(kf)?);
+    } else {
+        virtio.validate()?;
+        bytes.extend(KEYFRAME_VERSION.to_le_bytes());
+        bytes.extend(bincode::serialize(kf)?);
+        bytes.extend(bincode::serialize(virtio)?);
+    }
     Ok(bytes)
 }
 
@@ -129,6 +140,7 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     } else {
         let virtio: rewind_vmm::virtio_mmio::VirtioDevicesSnapshot =
             crate::cluster::bincode_deserialize_exact(trailing)?;
+        virtio.validate()?;
         kf.set_virtio_state(virtio);
     }
     Ok(kf)
@@ -1093,7 +1105,22 @@ mod format_tests {
     fn a_keyframe_names_its_format_first() {
         let mut kf = Keyframe::default();
         kf.step = 4;
-        let bytes = encode(&kf).unwrap();
+        // Keyframes without VirtIO state stay on v1 for backward compatibility.
+        let v1_bytes = encode(&kf).unwrap();
+        assert_eq!(&v1_bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
+        assert_eq!(
+            v1_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
+            KEYFRAME_VERSION_V1.to_le_bytes()
+        );
+        assert_eq!(decode(&v1_bytes).unwrap().step, 4);
+
+        // Keyframes with VirtIO state use v2.
+        let mut v2_kf = kf.clone();
+        v2_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+            ..Default::default()
+        });
+        let bytes = encode(&v2_kf).unwrap();
         assert_eq!(&bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
         assert_eq!(
             bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],

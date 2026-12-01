@@ -120,7 +120,7 @@ source "arch/arm64/kvm/Kconfig"''',
         "config REWIND_GUEST",
     )
 
-    # 1b. arch/arm64/include/asm/fixmap.h — permanent fixmap slot for Rewind MMIO page.
+    # 1b. arch/arm64/include/asm/fixmap.h: permanent fixmap slot for Rewind MMIO page.
     insert_once(
         src,
         "arch/arm64/include/asm/fixmap.h",
@@ -151,6 +151,31 @@ unsigned long rewind_get_entropy(void);
 #define get_cycles()\tarch_timer_read_counter()
 #endif""",
         "CONFIG_REWIND_GUEST",
+    )
+
+    # 3b. arch/arm64/include/asm/archrandom.h: disable hardware RNDR/RNDRRS and
+    # SMCCC TRNG entropy sources on RNDR-capable ARM64 hosts so the guest RNG
+    # is driven solely by the deterministic monitor seed and rewind_rng_reseed().
+    insert_once(
+        src,
+        "arch/arm64/include/asm/archrandom.h",
+        "static inline size_t __must_check arch_get_random_longs(unsigned long *v, size_t max_longs)\n{",
+        "static inline size_t __must_check arch_get_random_longs(unsigned long *v, size_t max_longs)\n{\n#ifdef CONFIG_REWIND_GUEST\n\t/* arch_get_random_longs_rewind */\n\treturn 0;\n#endif",
+        "arch_get_random_longs_rewind",
+    )
+    insert_once(
+        src,
+        "arch/arm64/include/asm/archrandom.h",
+        "static inline size_t __must_check arch_get_random_seed_longs(unsigned long *v, size_t max_longs)\n{",
+        "static inline size_t __must_check arch_get_random_seed_longs(unsigned long *v, size_t max_longs)\n{\n#ifdef CONFIG_REWIND_GUEST\n\t/* arch_get_random_seed_longs_rewind */\n\treturn 0;\n#endif",
+        "arch_get_random_seed_longs_rewind",
+    )
+    insert_once(
+        src,
+        "arch/arm64/include/asm/archrandom.h",
+        "static inline bool __init __early_cpu_has_rndr(void)\n{",
+        "static inline bool __init __early_cpu_has_rndr(void)\n{\n#ifdef CONFIG_REWIND_GUEST\n\t/* __early_cpu_has_rndr_rewind */\n\treturn false;\n#endif",
+        "__early_cpu_has_rndr_rewind",
     )
 
     # 4. arch/arm64/kernel/setup.c
