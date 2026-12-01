@@ -61,6 +61,26 @@ pub const VIRTIO_VSOCK_MMIO_SIZE: u64 = 4096;
 /// Legacy PIC / GSI IRQ line used by VirtIO-MMIO `virtio-vsock` on x86_64.
 pub const VIRTIO_VSOCK_IRQ: u32 = 6;
 
+/// Guest physical address of the VirtIO-MMIO `virtio-net` device.
+pub const VIRTIO_NET_MMIO_BASE: u64 = 0xd000_2000;
+pub const VIRTIO_NET_MMIO_SIZE: u64 = 4096;
+pub const VIRTIO_NET_IRQ: u32 = 10;
+
+/// Guest physical address of the VirtIO-MMIO `virtio-gpu` device.
+pub const VIRTIO_GPU_MMIO_BASE: u64 = 0xd000_3000;
+pub const VIRTIO_GPU_MMIO_SIZE: u64 = 4096;
+pub const VIRTIO_GPU_IRQ: u32 = 11;
+
+/// Guest physical address of the VirtIO-MMIO `virtio-input` pointer device.
+pub const VIRTIO_INPUT_PTR_MMIO_BASE: u64 = 0xd000_4000;
+pub const VIRTIO_INPUT_PTR_MMIO_SIZE: u64 = 4096;
+pub const VIRTIO_INPUT_PTR_IRQ: u32 = 12;
+
+/// Guest physical address of the VirtIO-MMIO `virtio-input` keyboard device.
+pub const VIRTIO_INPUT_KBD_MMIO_BASE: u64 = 0xd000_5000;
+pub const VIRTIO_INPUT_KBD_MMIO_SIZE: u64 = 4096;
+pub const VIRTIO_INPUT_KBD_IRQ: u32 = 14;
+
 /// Where RAM resumes above the 32-bit MMIO hole, for a guest with more
 /// memory than fits below it.
 pub const HIGH_RAM_START: u64 = 0x1_0000_0000;

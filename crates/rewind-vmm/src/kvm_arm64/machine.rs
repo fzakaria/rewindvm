@@ -84,6 +84,10 @@ pub struct Machine {
     pub(crate) gic: Option<DeviceFd>,
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
     pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
+    pub(crate) virtio_net: Option<crate::virtio_net::VirtioNet>,
+    pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpu>,
+    pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInput>,
+    pub(crate) virtio_input_kbd: Option<crate::virtio_input::VirtioInput>,
 }
 
 impl Drop for Machine {
@@ -196,7 +200,7 @@ impl Machine {
         let immediate_exit = &raw mut vcpu.get_kvm_run().immediate_exit;
         let interrupt = interrupt::Shared::new(immediate_exit);
 
-        let gic = if config.coverage {
+        let gic = if config.coverage || config.net.is_some() || config.fb.is_some() {
             Some(create_gic_v3(&vm)?)
         } else {
             None
@@ -209,6 +213,18 @@ impl Machine {
         let virtio_vsock = gic
             .is_some()
             .then(crate::virtio_vsock::VirtioVsock::default);
+        let virtio_net = config
+            .net
+            .map(|n| crate::virtio_net::VirtioNet::new(n.mac));
+        let virtio_gpu = config
+            .fb
+            .map(|fb| crate::virtio_gpu::VirtioGpu::new(fb.width, fb.height));
+        let virtio_input_ptr = config
+            .fb
+            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
+        let virtio_input_kbd = config
+            .fb
+            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
 
         Ok(Machine {
             vcpu,
@@ -273,6 +289,10 @@ impl Machine {
             gic,
             virtio_fs,
             virtio_vsock,
+            virtio_net,
+            virtio_gpu,
+            virtio_input_ptr,
+            virtio_input_kbd,
         })
     }
 
@@ -321,6 +341,7 @@ impl Machine {
             extras_len: extras.map_or(0, |e| e.len() as u64),
             fb: config.fb,
             coverage: config.coverage,
+            net: config.net.is_some(),
             gic,
         }
     }
@@ -485,7 +506,11 @@ impl Machine {
     }
 
     pub fn take_tx_frames(&mut self) -> Vec<(u64, Vec<u8>)> {
-        self.dev.tx_queue.drain(..).collect()
+        let mut out: Vec<(u64, Vec<u8>)> = self.dev.tx_queue.drain(..).collect();
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            out.extend(vnet.take_tx_frames());
+        }
+        out
     }
 
     pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
@@ -512,6 +537,20 @@ impl Machine {
     }
 
     pub fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            let (delivered, outcome) = vnet.push_rx_frame(frame, RAM_BASE, &mut self.dev.ram)?;
+            if self.dev.dirty_log_enabled {
+                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+            }
+            if outcome.irq_level {
+                let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_NET_SPI_INTID;
+                self.vm
+                    .set_irq_line(spi, true)
+                    .context("setting ARM64 virtio-net SPI")?;
+                self.dev.idle = false;
+            }
+            return Ok(delivered);
+        }
         let (Some(shared), Some(ring)) = (self.dev.shared, self.dev.net_rx_ring) else {
             return Ok(false);
         };
@@ -592,6 +631,38 @@ impl Machine {
         if events.is_empty() {
             return Ok(());
         }
+        if self.virtio_input_ptr.is_some() || self.virtio_input_kbd.is_some() {
+            if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+                let ptr_evs: Vec<_> = events.iter().filter(|e| ptr.matches_event(e)).cloned().collect();
+                let outcome = ptr.push_events(&ptr_evs, RAM_BASE, &mut self.dev.ram)?;
+                if self.dev.dirty_log_enabled {
+                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                }
+                if outcome.irq_level {
+                    let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                        | VIRTIO_INPUT_PTR_SPI_INTID;
+                    self.vm
+                        .set_irq_line(spi, true)
+                        .context("setting ARM64 virtio-input pointer SPI")?;
+                }
+            }
+            if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+                let kbd_evs: Vec<_> = events.iter().filter(|e| kbd.matches_event(e)).cloned().collect();
+                let outcome = kbd.push_events(&kbd_evs, RAM_BASE, &mut self.dev.ram)?;
+                if self.dev.dirty_log_enabled {
+                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                }
+                if outcome.irq_level {
+                    let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                        | VIRTIO_INPUT_KBD_SPI_INTID;
+                    self.vm
+                        .set_irq_line(spi, true)
+                        .context("setting ARM64 virtio-input keyboard SPI")?;
+                }
+            }
+            self.dev.idle = false;
+            return Ok(());
+        }
         let shared = self.dev.push_hid_events(events)?;
         if self.dirty_log == DirtyLog::On
             && let Some(off) = shared.checked_sub(RAM_BASE)
@@ -606,6 +677,9 @@ impl Machine {
     }
 
     pub fn read_framebuffer(&self) -> Result<Option<(crate::FramebufferInfo, Vec<u8>)>> {
+        if let Some(gpu) = self.virtio_gpu.as_ref() {
+            return Ok(Some(gpu.read_framebuffer()));
+        }
         self.dev.read_framebuffer()
     }
 
@@ -787,6 +861,73 @@ impl Machine {
                             .set_irq_line(spi, outcome.irq_level)
                             .context("setting ARM64 virtio-vsock SPI")?;
                         None
+                    } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(vnet) = self.virtio_net.as_mut()
+                    {
+                        let offset = (addr - VIRTIO_NET_MMIO_BASE) as u16;
+                        let val = read_le_u64(data);
+                        let now_ns = self.dev.clock.now;
+                        let outcome = vnet.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                            | VIRTIO_NET_SPI_INTID;
+                        self.vm
+                            .set_irq_line(spi, outcome.irq_level)
+                            .context("setting ARM64 virtio-net SPI")?;
+                        None
+                    } else if (VIRTIO_GPU_MMIO_BASE..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(gpu) = self.virtio_gpu.as_mut()
+                    {
+                        let offset = (addr - VIRTIO_GPU_MMIO_BASE) as u16;
+                        let val = read_le_u64(data);
+                        let outcome = gpu.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                            | VIRTIO_GPU_SPI_INTID;
+                        self.vm
+                            .set_irq_line(spi, outcome.irq_level)
+                            .context("setting ARM64 virtio-gpu SPI")?;
+                        None
+                    } else if (VIRTIO_INPUT_PTR_MMIO_BASE
+                        ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(ptr) = self.virtio_input_ptr.as_mut()
+                    {
+                        let offset = (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16;
+                        let val = read_le_u64(data);
+                        let outcome = ptr.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                            | VIRTIO_INPUT_PTR_SPI_INTID;
+                        self.vm
+                            .set_irq_line(spi, outcome.irq_level)
+                            .context("setting ARM64 virtio-input ptr SPI")?;
+                        None
+                    } else if (VIRTIO_INPUT_KBD_MMIO_BASE
+                        ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(kbd) = self.virtio_input_kbd.as_mut()
+                    {
+                        let offset = (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16;
+                        let val = read_le_u64(data);
+                        let outcome = kbd.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                        }
+                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
+                            | VIRTIO_INPUT_KBD_SPI_INTID;
+                        self.vm
+                            .set_irq_line(spi, outcome.irq_level)
+                            .context("setting ARM64 virtio-input kbd SPI")?;
+                        None
                     } else {
                         // Unmapped MMIO write: ignore.
                         self.dev.step += 1;
@@ -836,6 +977,48 @@ impl Machine {
                     {
                         let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
                         let val = vsock.read(offset, data.len());
+                        let bytes = val.to_le_bytes();
+                        let n = data.len().min(bytes.len());
+                        data[..n].copy_from_slice(&bytes[..n]);
+                        None
+                    } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(vnet) = self.virtio_net.as_ref()
+                    {
+                        let offset = (addr - VIRTIO_NET_MMIO_BASE) as u16;
+                        let val = vnet.read(offset, data.len());
+                        let bytes = val.to_le_bytes();
+                        let n = data.len().min(bytes.len());
+                        data[..n].copy_from_slice(&bytes[..n]);
+                        None
+                    } else if (VIRTIO_GPU_MMIO_BASE..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(gpu) = self.virtio_gpu.as_ref()
+                    {
+                        let offset = (addr - VIRTIO_GPU_MMIO_BASE) as u16;
+                        let val = gpu.read(offset, data.len());
+                        let bytes = val.to_le_bytes();
+                        let n = data.len().min(bytes.len());
+                        data[..n].copy_from_slice(&bytes[..n]);
+                        None
+                    } else if (VIRTIO_INPUT_PTR_MMIO_BASE
+                        ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(ptr) = self.virtio_input_ptr.as_ref()
+                    {
+                        let offset = (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16;
+                        let val = ptr.read(offset, data.len());
+                        let bytes = val.to_le_bytes();
+                        let n = data.len().min(bytes.len());
+                        data[..n].copy_from_slice(&bytes[..n]);
+                        None
+                    } else if (VIRTIO_INPUT_KBD_MMIO_BASE
+                        ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
+                        .contains(&addr)
+                        && let Some(kbd) = self.virtio_input_kbd.as_ref()
+                    {
+                        let offset = (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16;
+                        let val = kbd.read(offset, data.len());
                         let bytes = val.to_le_bytes();
                         let n = data.len().min(bytes.len());
                         data[..n].copy_from_slice(&bytes[..n]);

@@ -659,229 +659,6 @@ static void rewind_take_input(void)
 }
 
 /*
- * Paravirtual Ethernet NIC (eth0) for multi-node cluster runs.
- */
-#define REWIND_NET_FRAME_MAX	1536
-#define REWIND_NET_SLOT_SIZE	2048
-#define REWIND_NET_RX_SLOTS	256
-
-struct rewind_net_slot {
-	u32 len;
-	u8 data[REWIND_NET_SLOT_SIZE - sizeof(u32)];
-} __packed;
-
-static struct rewind_net_slot rewind_net_tx __aligned(PAGE_SIZE);
-static struct rewind_net_slot rewind_net_rx[REWIND_NET_RX_SLOTS] __aligned(PAGE_SIZE);
-static struct net_device *rewind_netdev;
-
-static void rewind_net_rx_irq(void)
-{
-	u32 prod = READ_ONCE(rewind_shared.net_rx_prod);
-	u32 cons = READ_ONCE(rewind_shared.net_rx_cons);
-	struct net_device *dev = READ_ONCE(rewind_netdev);
-
-	while (cons != prod) {
-		struct rewind_net_slot *slot =
-			&rewind_net_rx[cons % REWIND_NET_RX_SLOTS];
-		u32 len = READ_ONCE(slot->len);
-
-		if (dev && netif_running(dev) &&
-		    len >= ETH_HLEN && len <= REWIND_NET_FRAME_MAX) {
-			struct sk_buff *skb = netdev_alloc_skb_ip_align(dev, len);
-
-			if (skb) {
-				memcpy(skb_put(skb, len), slot->data, len);
-				skb->protocol = eth_type_trans(skb, dev);
-				dev->stats.rx_packets++;
-				dev->stats.rx_bytes += len;
-				netif_rx(skb);
-			} else {
-				dev->stats.rx_dropped++;
-			}
-		}
-		cons++;
-		WRITE_ONCE(rewind_shared.net_rx_cons, cons);
-	}
-}
-
-static int rewind_net_open(struct net_device *dev)
-{
-	netif_start_queue(dev);
-	return 0;
-}
-
-static int rewind_net_stop(struct net_device *dev)
-{
-	netif_stop_queue(dev);
-	return 0;
-}
-
-static netdev_tx_t rewind_net_xmit(struct sk_buff *skb, struct net_device *dev)
-{
-	unsigned long irqflags;
-	u32 len = skb->len;
-
-	if (len < ETH_HLEN || len > REWIND_NET_FRAME_MAX || skb_linearize(skb)) {
-		dev->stats.tx_dropped++;
-		dev_kfree_skb_any(skb);
-		return NETDEV_TX_OK;
-	}
-
-	local_irq_save(irqflags);
-	rewind_net_tx.len = len;
-	memcpy(rewind_net_tx.data, skb->data, len);
-	rewind_hvc_net_tx(__pa_symbol(&rewind_net_tx));
-	local_irq_restore(irqflags);
-	isb();
-	rewind_sync_irq();
-
-	dev->stats.tx_packets++;
-	dev->stats.tx_bytes += len;
-	dev_kfree_skb_any(skb);
-	return NETDEV_TX_OK;
-}
-
-static const struct net_device_ops rewind_netdev_ops = {
-	.ndo_open	= rewind_net_open,
-	.ndo_stop	= rewind_net_stop,
-	.ndo_start_xmit	= rewind_net_xmit,
-};
-
-static int __init rewind_net_init(void)
-{
-	struct net_device *dev = alloc_etherdev(0);
-	int err;
-
-	if (!dev)
-		return -ENOMEM;
-	eth_hw_addr_set(dev, rewind_shared.net_mac);
-	dev->netdev_ops = &rewind_netdev_ops;
-	dev->mtu = ETH_DATA_LEN;
-	err = register_netdev(dev);
-	if (err) {
-		free_netdev(dev);
-		return err;
-	}
-	WRITE_ONCE(rewind_netdev, dev);
-	return 0;
-}
-
-/*
- * Paravirtual HID input devices (/dev/input/event0 absolute pointer and
- * /dev/input/event1 keyboard) driven deterministically via rewind_shared.hid_ring.
- */
-static struct input_dev *rewind_ptr_dev;
-static struct input_dev *rewind_kbd_dev;
-
-static bool rewind_hid_is_pointer(u16 type, u16 code)
-{
-	if (type == EV_ABS || type == EV_REL)
-		return true;
-	if (type == EV_KEY && code >= BTN_MOUSE && code <= BTN_TASK)
-		return true;
-	return false;
-}
-
-static void rewind_hid_irq(void)
-{
-	u32 prod = READ_ONCE(rewind_shared.hid_prod);
-	u32 cons = READ_ONCE(rewind_shared.hid_cons);
-	struct input_dev *ptr = READ_ONCE(rewind_ptr_dev);
-	struct input_dev *kbd = READ_ONCE(rewind_kbd_dev);
-	bool ptr_dirty = false;
-	bool kbd_dirty = false;
-
-	while (cons != prod) {
-		struct rewind_hid_event ev =
-			rewind_shared.hid_ring[cons % REWIND_HID_SLOTS];
-
-		if (ev.type == EV_SYN) {
-			if (ptr && ptr_dirty) {
-				input_sync(ptr);
-				ptr_dirty = false;
-			}
-			if (kbd && kbd_dirty) {
-				input_sync(kbd);
-				kbd_dirty = false;
-			}
-		} else if (rewind_hid_is_pointer(ev.type, ev.code)) {
-			if (ptr) {
-				input_event(ptr, ev.type, ev.code, ev.value);
-				ptr_dirty = true;
-			}
-		} else {
-			if (kbd) {
-				input_event(kbd, ev.type, ev.code, ev.value);
-				kbd_dirty = true;
-			}
-		}
-		cons++;
-		WRITE_ONCE(rewind_shared.hid_cons, cons);
-	}
-	if (ptr && ptr_dirty)
-		input_sync(ptr);
-	if (kbd && kbd_dirty)
-		input_sync(kbd);
-}
-
-static int __init rewind_hid_init(void)
-{
-	struct input_dev *ptr, *kbd;
-	int err, code;
-
-	ptr = input_allocate_device();
-	if (!ptr)
-		return -ENOMEM;
-	ptr->name = "Rewind Paravirtual Pointer";
-	ptr->phys = "rewind/input0";
-	ptr->id.bustype = BUS_VIRTUAL;
-	ptr->id.vendor = 0x1d6b;
-	ptr->id.product = 0x0001;
-	ptr->id.version = 1;
-	__set_bit(EV_KEY, ptr->evbit);
-	__set_bit(EV_ABS, ptr->evbit);
-	__set_bit(EV_REL, ptr->evbit);
-	__set_bit(BTN_LEFT, ptr->keybit);
-	__set_bit(BTN_RIGHT, ptr->keybit);
-	__set_bit(BTN_MIDDLE, ptr->keybit);
-	__set_bit(REL_WHEEL, ptr->relbit);
-	__set_bit(REL_HWHEEL, ptr->relbit);
-	input_set_abs_params(ptr, ABS_X, 0, 32767, 0, 0);
-	input_set_abs_params(ptr, ABS_Y, 0, 32767, 0, 0);
-	err = input_register_device(ptr);
-	if (err) {
-		input_free_device(ptr);
-		return err;
-	}
-
-	kbd = input_allocate_device();
-	if (!kbd) {
-		input_unregister_device(ptr);
-		return -ENOMEM;
-	}
-	kbd->name = "Rewind Paravirtual Keyboard";
-	kbd->phys = "rewind/input1";
-	kbd->id.bustype = BUS_VIRTUAL;
-	kbd->id.vendor = 0x1d6b;
-	kbd->id.product = 0x0002;
-	kbd->id.version = 1;
-	__set_bit(EV_KEY, kbd->evbit);
-	__set_bit(EV_REP, kbd->evbit);
-	for (code = KEY_ESC; code <= 248; code++)
-		__set_bit(code, kbd->keybit);
-	err = input_register_device(kbd);
-	if (err) {
-		input_free_device(kbd);
-		input_unregister_device(ptr);
-		return err;
-	}
-
-	WRITE_ONCE(rewind_ptr_dev, ptr);
-	WRITE_ONCE(rewind_kbd_dev, kbd);
-	return 0;
-}
-
-/*
  * Paravirtual crash-consistent block device (/dev/rwd0).
  *
  * Exposes a volatile write cache (BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA) backed
@@ -1068,12 +845,6 @@ static void rewind_dispatch_pending(void)
 	if (pending & REWIND_PENDING_RESEED)
 		rewind_rng_reseed(rewind_shared.reseed,
 				  sizeof(rewind_shared.reseed));
-
-	if (pending & REWIND_PENDING_NET)
-		rewind_net_rx_irq();
-
-	if (pending & REWIND_PENDING_HID)
-		rewind_hid_irq();
 
 	if (pending & REWIND_PENDING_INSPECT) {
 		WRITE_ONCE(rewind_inspecting, true);
@@ -1270,8 +1041,6 @@ void __init rewind_init_platform(void)
 	rewind_shared.interface = REWIND_INTERFACE;
 	rewind_shared.io_buf = __pa_symbol(rewind_io_buf);
 	rewind_shared.io_size = REWIND_IO_BUF_SIZE;
-	rewind_shared.net_rx_ring = __pa_symbol(rewind_net_rx);
-	rewind_shared.net_rx_slots = REWIND_NET_RX_SLOTS;
 	rewind_hvc_setup(__pa_symbol(&rewind_shared));
 
 	pm_power_off = rewind_power_off;
@@ -1927,18 +1696,6 @@ static int __init rewind_events_init(void)
 	err = rewind_tty_init();
 	if (err)
 		return err;
-
-	if (READ_ONCE(rewind_shared.net_enabled)) {
-		err = rewind_net_init();
-		if (err)
-			return err;
-	}
-
-	if (READ_ONCE(rewind_shared.fb_enabled)) {
-		err = rewind_hid_init();
-		if (err)
-			return err;
-	}
 
 	if (READ_ONCE(rewind_shared.blk_enabled)) {
 		err = rewind_blk_init();

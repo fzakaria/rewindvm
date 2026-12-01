@@ -109,6 +109,14 @@ pub(crate) struct DeviceState {
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
     #[serde(default)]
     pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_net: Option<crate::virtio_net::VirtioNetSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
 }
 
 /// XSTATE_BV, the XSAVE header's bitmap of the parts the area holds: the
@@ -435,6 +443,22 @@ impl Machine {
                 .virtio_vsock
                 .as_ref()
                 .map(crate::virtio_vsock::VirtioVsock::snapshot),
+            virtio_net: self
+                .virtio_net
+                .as_ref()
+                .map(crate::virtio_net::VirtioNet::snapshot),
+            virtio_gpu: self
+                .virtio_gpu
+                .as_ref()
+                .map(crate::virtio_gpu::VirtioGpu::snapshot),
+            virtio_input_ptr: self
+                .virtio_input_ptr
+                .as_ref()
+                .map(crate::virtio_input::VirtioInput::snapshot),
+            virtio_input_kbd: self
+                .virtio_input_kbd
+                .as_ref()
+                .map(crate::virtio_input::VirtioInput::snapshot),
         };
         Ok((self.cpu_state()?, irqchips, devices))
     }
@@ -654,6 +678,26 @@ impl Machine {
             let mut vsock = self.virtio_vsock.take().unwrap_or_default();
             vsock.restore(snap);
             self.virtio_vsock = Some(vsock);
+        }
+        if let Some(snap) = d.virtio_net.as_ref()
+            && let Some(net) = self.virtio_net.as_mut()
+        {
+            net.restore(snap);
+        }
+        if let Some(snap) = d.virtio_gpu.as_ref()
+            && let Some(gpu) = self.virtio_gpu.as_mut()
+        {
+            gpu.restore(snap);
+        }
+        if let Some(snap) = d.virtio_input_ptr.as_ref()
+            && let Some(ptr) = self.virtio_input_ptr.as_mut()
+        {
+            ptr.restore(snap);
+        }
+        if let Some(snap) = d.virtio_input_kbd.as_ref()
+            && let Some(kbd) = self.virtio_input_kbd.as_mut()
+        {
+            kbd.restore(snap);
         }
         self.work_base = d.branches;
         self.branch_stop = None;

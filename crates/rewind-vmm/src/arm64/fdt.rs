@@ -5,7 +5,11 @@ use std::collections::HashMap;
 
 use crate::arm64::layout::{
     REWIND_GIC_SPI, REWIND_MMIO_BASE, REWIND_MMIO_SIZE, VIRTIO_FS_MMIO_BASE, VIRTIO_FS_MMIO_SIZE,
-    VIRTIO_FS_SPI, VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_MMIO_SIZE, VIRTIO_VSOCK_SPI,
+    VIRTIO_FS_SPI, VIRTIO_GPU_MMIO_BASE, VIRTIO_GPU_MMIO_SIZE, VIRTIO_GPU_SPI,
+    VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_MMIO_SIZE, VIRTIO_INPUT_KBD_SPI,
+    VIRTIO_INPUT_PTR_MMIO_BASE, VIRTIO_INPUT_PTR_MMIO_SIZE, VIRTIO_INPUT_PTR_SPI,
+    VIRTIO_NET_MMIO_BASE, VIRTIO_NET_MMIO_SIZE, VIRTIO_NET_SPI, VIRTIO_VSOCK_MMIO_BASE,
+    VIRTIO_VSOCK_MMIO_SIZE, VIRTIO_VSOCK_SPI,
 };
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -165,6 +169,10 @@ pub struct FdtConfig<'a> {
     pub gic: Option<(u64, u64, u64, u64)>,
     /// Whether to expose the `virtio-mmio` `virtio-fs` coverage DAX device.
     pub virtio_fs: bool,
+    /// Whether to expose the `virtio-mmio` `virtio-net` device.
+    pub virtio_net: bool,
+    /// Whether to expose `virtio-gpu` and `virtio-input` devices.
+    pub virtio_fb: bool,
 }
 
 /// GIC FDT interrupt specifier constants (from `arm,gic-v3.yaml`).
@@ -312,6 +320,34 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
             VIRTIO_VSOCK_MMIO_SIZE,
             VIRTIO_VSOCK_SPI,
         );
+        if cfg.virtio_net {
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_NET_MMIO_BASE,
+                VIRTIO_NET_MMIO_SIZE,
+                VIRTIO_NET_SPI,
+            );
+        }
+        if cfg.virtio_fb {
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_GPU_MMIO_BASE,
+                VIRTIO_GPU_MMIO_SIZE,
+                VIRTIO_GPU_SPI,
+            );
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_INPUT_PTR_MMIO_BASE,
+                VIRTIO_INPUT_PTR_MMIO_SIZE,
+                VIRTIO_INPUT_PTR_SPI,
+            );
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_INPUT_KBD_MMIO_BASE,
+                VIRTIO_INPUT_KBD_MMIO_SIZE,
+                VIRTIO_INPUT_KBD_SPI,
+            );
+        }
     }
 
     fdt.end_node();
@@ -349,6 +385,8 @@ mod tests {
             framebuffer: Some((0x4fc0_0000, 4 << 20, 1280, 720, 1280 * 4)),
             gic: None,
             virtio_fs: false,
+            virtio_net: false,
+            virtio_fb: false,
         };
         let a = build(&cfg);
         let b = build(&cfg);

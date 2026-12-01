@@ -90,6 +90,10 @@ pub struct Machine {
     pub(crate) interrupt: Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
     pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
+    pub(crate) virtio_net: Option<crate::virtio_net::VirtioNet>,
+    pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpu>,
+    pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInput>,
+    pub(crate) virtio_input_kbd: Option<crate::virtio_input::VirtioInput>,
 }
 
 impl Drop for Machine {
@@ -122,7 +126,10 @@ impl Machine {
             bail!("branch-count preemption is not supported on macOS Hypervisor.framework");
         }
 
-        let vm = HvfVm::create_with_options(config.nested_kvm, config.coverage)?;
+        let vm = HvfVm::create_with_options(
+            config.nested_kvm,
+            config.coverage || config.net.is_some() || config.fb.is_some(),
+        )?;
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
         let ram = Mapping::anonymous(ram_len)?;
         let _advice = ram.prefer_huge_pages();
@@ -182,6 +189,18 @@ impl Machine {
         let virtio_vsock = vm
             .gic_enabled()
             .then(crate::virtio_vsock::VirtioVsock::default);
+        let virtio_net = config
+            .net
+            .map(|n| crate::virtio_net::VirtioNet::new(n.mac));
+        let virtio_gpu = config
+            .fb
+            .map(|fb| crate::virtio_gpu::VirtioGpu::new(fb.width, fb.height));
+        let virtio_input_ptr = config
+            .fb
+            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
+        let virtio_input_kbd = config
+            .fb
+            .map(|_| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
 
         Ok(Machine {
             vcpu,
@@ -244,6 +263,10 @@ impl Machine {
             interrupt,
             virtio_fs,
             virtio_vsock,
+            virtio_net,
+            virtio_gpu,
+            virtio_input_ptr,
+            virtio_input_kbd,
         })
     }
 
@@ -288,6 +311,7 @@ impl Machine {
             extras_len: extras.map_or(0, |e| e.len() as u64),
             fb: config.fb,
             coverage: config.coverage,
+            net: config.net.is_some(),
             gic,
         }
     }
@@ -424,7 +448,11 @@ impl Machine {
     }
 
     pub fn take_tx_frames(&mut self) -> Vec<(u64, Vec<u8>)> {
-        self.dev.tx_queue.drain(..).collect()
+        let mut out: Vec<(u64, Vec<u8>)> = self.dev.tx_queue.drain(..).collect();
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            out.extend(vnet.take_tx_frames());
+        }
+        out
     }
 
     pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
@@ -448,6 +476,17 @@ impl Machine {
     }
 
     pub fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            let (delivered, outcome) = vnet.push_rx_frame(frame, RAM_BASE, &mut self.dev.ram)?;
+            if self.dev.dirty_log_enabled {
+                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+            }
+            if outcome.irq_level {
+                self.vm.set_gic_spi(VIRTIO_NET_SPI_INTID, true)?;
+                self.dev.idle = false;
+            }
+            return Ok(delivered);
+        }
         let (Some(shared), Some(ring)) = (self.dev.shared, self.dev.net_rx_ring) else {
             return Ok(false);
         };
@@ -545,6 +584,30 @@ impl Machine {
         if events.is_empty() {
             return Ok(());
         }
+        if self.virtio_input_ptr.is_some() || self.virtio_input_kbd.is_some() {
+            if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+                let ptr_evs: Vec<_> = events.iter().filter(|e| ptr.matches_event(e)).cloned().collect();
+                let outcome = ptr.push_events(&ptr_evs, RAM_BASE, &mut self.dev.ram)?;
+                if self.dev.dirty_log_enabled {
+                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                }
+                if outcome.irq_level {
+                    self.vm.set_gic_spi(VIRTIO_INPUT_PTR_SPI_INTID, true)?;
+                }
+            }
+            if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+                let kbd_evs: Vec<_> = events.iter().filter(|e| kbd.matches_event(e)).cloned().collect();
+                let outcome = kbd.push_events(&kbd_evs, RAM_BASE, &mut self.dev.ram)?;
+                if self.dev.dirty_log_enabled {
+                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                }
+                if outcome.irq_level {
+                    self.vm.set_gic_spi(VIRTIO_INPUT_KBD_SPI_INTID, true)?;
+                }
+            }
+            self.dev.idle = false;
+            return Ok(());
+        }
         let shared = self.dev.push_hid_events(events)?;
         if self.dirty_log == DirtyLog::On
             && let Some(off) = shared.checked_sub(RAM_BASE)
@@ -559,6 +622,9 @@ impl Machine {
     }
 
     pub fn read_framebuffer(&self) -> Result<Option<(crate::FramebufferInfo, Vec<u8>)>> {
+        if let Some(gpu) = self.virtio_gpu.as_ref() {
+            return Ok(Some(gpu.read_framebuffer()));
+        }
         self.dev.read_framebuffer()
     }
 
@@ -946,6 +1012,120 @@ impl Machine {
                         && let Some(vsock) = self.virtio_vsock.as_ref()
                     {
                         let val = vsock.read(offset, size);
+                        self.vcpu.set_reg(srt, val)?;
+                    }
+                    return Ok(ExitAction::Continue);
+                }
+                if let Some((spi, is_hit)) = if (VIRTIO_NET_MMIO_BASE
+                    ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                    .contains(&ipa)
+                    && self.virtio_net.is_some()
+                {
+                    Some((VIRTIO_NET_SPI_INTID, 0u8))
+                } else if (VIRTIO_GPU_MMIO_BASE..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
+                    .contains(&ipa)
+                    && self.virtio_gpu.is_some()
+                {
+                    Some((VIRTIO_GPU_SPI_INTID, 1u8))
+                } else if (VIRTIO_INPUT_PTR_MMIO_BASE
+                    ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
+                    .contains(&ipa)
+                    && self.virtio_input_ptr.is_some()
+                {
+                    Some((VIRTIO_INPUT_PTR_SPI_INTID, 2u8))
+                } else if (VIRTIO_INPUT_KBD_MMIO_BASE
+                    ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
+                    .contains(&ipa)
+                    && self.virtio_input_kbd.is_some()
+                {
+                    Some((VIRTIO_INPUT_KBD_SPI_INTID, 3u8))
+                } else {
+                    None
+                } {
+                    if !isv {
+                        bail!(
+                            "VirtIO MMIO access at {ipa:#x} without valid syndrome (ESR={:#x})",
+                            ex.syndrome
+                        );
+                    }
+                    let base = match is_hit {
+                        0 => VIRTIO_NET_MMIO_BASE,
+                        1 => VIRTIO_GPU_MMIO_BASE,
+                        2 => VIRTIO_INPUT_PTR_MMIO_BASE,
+                        _ => VIRTIO_INPUT_KBD_MMIO_BASE,
+                    };
+                    let offset = (ipa - base) as u16;
+                    let size = 1usize << ((ex.syndrome >> 22) & 3);
+                    self.advance_pc()?;
+                    if is_write {
+                        let val = if srt < 31 { self.vcpu.get_reg(srt)? } else { 0 };
+                        let now_ns = self.dev.clock.now;
+                        let (level, dirty) = match is_hit {
+                            0 => {
+                                if let Some(net) = self.virtio_net.as_mut() {
+                                    let o = net.write(
+                                        offset,
+                                        val,
+                                        now_ns,
+                                        RAM_BASE,
+                                        &mut self.dev.ram,
+                                    )?;
+                                    (o.irq_level, o.dirty_pages)
+                                } else {
+                                    (false, Vec::new())
+                                }
+                            }
+                            1 => {
+                                if let Some(gpu) = self.virtio_gpu.as_mut() {
+                                    let o = gpu.write(
+                                        offset,
+                                        val,
+                                        RAM_BASE,
+                                        &mut self.dev.ram,
+                                    )?;
+                                    (o.irq_level, o.dirty_pages)
+                                } else {
+                                    (false, Vec::new())
+                                }
+                            }
+                            2 => {
+                                if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+                                    let o = ptr.write(
+                                        offset,
+                                        val,
+                                        RAM_BASE,
+                                        &mut self.dev.ram,
+                                    )?;
+                                    (o.irq_level, o.dirty_pages)
+                                } else {
+                                    (false, Vec::new())
+                                }
+                            }
+                            _ => {
+                                if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+                                    let o = kbd.write(
+                                        offset,
+                                        val,
+                                        RAM_BASE,
+                                        &mut self.dev.ram,
+                                    )?;
+                                    (o.irq_level, o.dirty_pages)
+                                } else {
+                                    (false, Vec::new())
+                                }
+                            }
+                        };
+                        if self.dev.dirty_log_enabled {
+                            self.dev.monitor_dirty_pages.extend(dirty);
+                        }
+                        self.vm.set_gic_spi(spi, level)?;
+                    } else if srt < 31 {
+                        let val = match is_hit {
+                            0 => self.virtio_net.as_ref().map_or(0, |d| d.read(offset, size)),
+                            1 => self.virtio_gpu.as_ref().map_or(0, |d| d.read(offset, size)),
+                            2 => self.virtio_input_ptr.as_ref().map_or(0, |d| d.read(offset, size)),
+                            _ => self.virtio_input_kbd.as_ref().map_or(0, |d| d.read(offset, size)),
+                        };
                         self.vcpu.set_reg(srt, val)?;
                     }
                     return Ok(ExitAction::Continue);

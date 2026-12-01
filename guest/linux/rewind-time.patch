@@ -26,7 +26,7 @@ index fc1a5845b..9d0897f36 100644
 + * records' buffer.
   */
 -#define REWIND_INTERFACE	6
-+#define REWIND_INTERFACE	7
++#define REWIND_INTERFACE	8
  
  /* Values written to REWIND_PORT_EXIT. */
  enum rewind_exit {

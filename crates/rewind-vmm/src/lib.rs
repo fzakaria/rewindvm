@@ -21,6 +21,9 @@ pub mod cluster;
 pub mod control;
 pub mod coverage;
 pub mod virtio_fs;
+pub mod virtio_gpu;
+pub mod virtio_input;
+pub mod virtio_net;
 pub mod virtio_vsock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cpu;
@@ -703,6 +706,10 @@ pub struct Machine {
     pub(crate) interrupt: std::sync::Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<virtio_fs::VirtioFs>,
     pub(crate) virtio_vsock: Option<virtio_vsock::VirtioVsock>,
+    pub(crate) virtio_net: Option<virtio_net::VirtioNet>,
+    pub(crate) virtio_gpu: Option<virtio_gpu::VirtioGpu>,
+    pub(crate) virtio_input_ptr: Option<virtio_input::VirtioInput>,
+    pub(crate) virtio_input_kbd: Option<virtio_input::VirtioInput>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -840,6 +847,16 @@ impl Machine {
             .coverage
             .map(|(info, _)| virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
         let virtio_vsock = Some(virtio_vsock::VirtioVsock::default());
+        let virtio_net = config.net.map(|n| virtio_net::VirtioNet::new(n.mac));
+        let virtio_gpu = config
+            .fb
+            .map(|fb| virtio_gpu::VirtioGpu::new(fb.width, fb.height));
+        let virtio_input_ptr = config
+            .fb
+            .map(|_| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Pointer));
+        let virtio_input_kbd = config
+            .fb
+            .map(|_| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Keyboard));
 
         Ok(Machine {
             kvm,
@@ -905,6 +922,10 @@ impl Machine {
             interrupt: interrupt::Shared::new(immediate_exit),
             virtio_fs,
             virtio_vsock,
+            virtio_net,
+            virtio_gpu,
+            virtio_input_ptr,
+            virtio_input_kbd,
         })
     }
 
@@ -952,6 +973,7 @@ impl Machine {
             extras_len: extras.map_or(0, |e| e.len() as u64),
             fb: config.fb,
             coverage: config.coverage,
+            net: config.net.is_some(),
         }
     }
 
@@ -1133,7 +1155,11 @@ impl Machine {
     /// Takes all outbound Ethernet frames transmitted by the guest since the
     /// last call, each paired with its guest virtual clock timestamp (`now`).
     pub fn take_tx_frames(&mut self) -> Vec<(u64, Vec<u8>)> {
-        self.dev.tx_queue.drain(..).collect()
+        let mut out: Vec<(u64, Vec<u8>)> = self.dev.tx_queue.drain(..).collect();
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            out.extend(vnet.take_tx_frames());
+        }
+        out
     }
 
     pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
@@ -1162,6 +1188,19 @@ impl Machine {
     /// `PENDING_NET`. Returns `Ok(false)` if the guest's RX ring is currently
     /// full or the guest has not completed `PORT_SETUP` yet.
     pub fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            let (delivered, outcome) = vnet.push_rx_frame(frame, 0, &mut self.dev.ram)?;
+            if self.dev.dirty_log_enabled {
+                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+            }
+            if outcome.irq_level {
+                self.vm
+                    .set_irq_line(VIRTIO_NET_IRQ, true)
+                    .context("setting virtio-net IRQ line")?;
+                self.dev.idle = false;
+            }
+            return Ok(delivered);
+        }
         let (Some(shared), Some(ring)) = (self.dev.shared, self.dev.net_rx_ring) else {
             return Ok(false);
         };
@@ -1213,13 +1252,44 @@ impl Machine {
     /// Reads the current paravirtual framebuffer (`XRGB8888`, `bgr0` byte order)
     /// directly from guest RAM, if the guest has initialized `/dev/fb0`.
     pub fn read_framebuffer(&self) -> Result<Option<(FramebufferInfo, Vec<u8>)>> {
+        if let Some(gpu) = self.virtio_gpu.as_ref() {
+            return Ok(Some(gpu.read_framebuffer()));
+        }
         self.dev.read_framebuffer()
     }
 
     /// Injects deterministic Linux `evdev` HID events into the guest's
-    /// `rewind_shared.hid_ring` and signals `PENDING_HID`.
+    /// `virtio-input` rings (or `rewind_shared.hid_ring` fallback).
     pub fn send_hid_events(&mut self, events: &[net::HidEvent]) -> Result<()> {
         if events.is_empty() {
+            return Ok(());
+        }
+        if self.virtio_input_ptr.is_some() || self.virtio_input_kbd.is_some() {
+            if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+                let ptr_evs: Vec<_> = events.iter().filter(|e| ptr.matches_event(e)).cloned().collect();
+                let outcome = ptr.push_events(&ptr_evs, 0, &mut self.dev.ram)?;
+                if self.dev.dirty_log_enabled {
+                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                }
+                if outcome.irq_level {
+                    self.vm
+                        .set_irq_line(VIRTIO_INPUT_PTR_IRQ, true)
+                        .context("setting virtio-input pointer IRQ line")?;
+                }
+            }
+            if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+                let kbd_evs: Vec<_> = events.iter().filter(|e| kbd.matches_event(e)).cloned().collect();
+                let outcome = kbd.push_events(&kbd_evs, 0, &mut self.dev.ram)?;
+                if self.dev.dirty_log_enabled {
+                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                }
+                if outcome.irq_level {
+                    self.vm
+                        .set_irq_line(VIRTIO_INPUT_KBD_IRQ, true)
+                        .context("setting virtio-input keyboard IRQ line")?;
+                }
+            }
+            self.dev.idle = false;
             return Ok(());
         }
         let shared = self.dev.push_hid_events(events)?;
@@ -1482,6 +1552,50 @@ impl Machine {
                             let n = data.len().min(bytes.len());
                             data[..n].copy_from_slice(&bytes[..n]);
                             None
+                        } else if (VIRTIO_NET_MMIO_BASE
+                            ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(net) = self.virtio_net.as_ref()
+                        {
+                            let offset = (addr - VIRTIO_NET_MMIO_BASE) as u16;
+                            let val = net.read(offset, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
+                        } else if (VIRTIO_GPU_MMIO_BASE
+                            ..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(gpu) = self.virtio_gpu.as_ref()
+                        {
+                            let offset = (addr - VIRTIO_GPU_MMIO_BASE) as u16;
+                            let val = gpu.read(offset, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
+                        } else if (VIRTIO_INPUT_PTR_MMIO_BASE
+                            ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(ptr) = self.virtio_input_ptr.as_ref()
+                        {
+                            let offset = (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16;
+                            let val = ptr.read(offset, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
+                        } else if (VIRTIO_INPUT_KBD_MMIO_BASE
+                            ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(kbd) = self.virtio_input_kbd.as_ref()
+                        {
+                            let offset = (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16;
+                            let val = kbd.read(offset, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
                         } else {
                             self.dev.step += 1;
                             self.dev.drain_io(obs)?;
@@ -1531,6 +1645,80 @@ impl Machine {
                             self.vm
                                 .set_irq_line(VIRTIO_VSOCK_IRQ, outcome.irq_level)
                                 .context("setting virtio-vsock IRQ line")?;
+                            None
+                        } else if (VIRTIO_NET_MMIO_BASE
+                            ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(net) = self.virtio_net.as_mut()
+                        {
+                            let offset = (addr - VIRTIO_NET_MMIO_BASE) as u16;
+                            let mut buf = [0u8; 8];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u64::from_le_bytes(buf);
+                            let now_ns = self.dev.clock.now;
+                            let outcome =
+                                net.write(offset, val, now_ns, 0, &mut self.dev.ram)?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_NET_IRQ, outcome.irq_level)
+                                .context("setting virtio-net IRQ line")?;
+                            None
+                        } else if (VIRTIO_GPU_MMIO_BASE
+                            ..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(gpu) = self.virtio_gpu.as_mut()
+                        {
+                            let offset = (addr - VIRTIO_GPU_MMIO_BASE) as u16;
+                            let mut buf = [0u8; 8];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u64::from_le_bytes(buf);
+                            let outcome = gpu.write(offset, val, 0, &mut self.dev.ram)?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_GPU_IRQ, outcome.irq_level)
+                                .context("setting virtio-gpu IRQ line")?;
+                            None
+                        } else if (VIRTIO_INPUT_PTR_MMIO_BASE
+                            ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(ptr) = self.virtio_input_ptr.as_mut()
+                        {
+                            let offset = (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16;
+                            let mut buf = [0u8; 8];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u64::from_le_bytes(buf);
+                            let outcome = ptr.write(offset, val, 0, &mut self.dev.ram)?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_INPUT_PTR_IRQ, outcome.irq_level)
+                                .context("setting virtio-input-ptr IRQ line")?;
+                            None
+                        } else if (VIRTIO_INPUT_KBD_MMIO_BASE
+                            ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(kbd) = self.virtio_input_kbd.as_mut()
+                        {
+                            let offset = (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16;
+                            let mut buf = [0u8; 8];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u64::from_le_bytes(buf);
+                            let outcome = kbd.write(offset, val, 0, &mut self.dev.ram)?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_INPUT_KBD_IRQ, outcome.irq_level)
+                                .context("setting virtio-input-kbd IRQ line")?;
                             None
                         } else {
                             self.dev.step += 1;
@@ -2203,15 +2391,19 @@ impl Devices {
                         .read_gpa(shared + pv::SHARED_NET_RX_SLOTS, &mut slots_b)?;
                     let ring = u64::from_le_bytes(ring_b);
                     let slots = u32::from_le_bytes(slots_b);
-                    if ring == 0 || !(1..=pv::NET_RX_SLOTS_MAX).contains(&slots) {
+                    if ring == 0 && slots == 0 {
+                        // Standard virtio-net guest: no PV net_rx_ring.
+                        self.net_rx_ring = None;
+                    } else if ring == 0 || !(1..=pv::NET_RX_SLOTS_MAX).contains(&slots) {
                         bail!(
                             "guest advertised invalid net_rx_ring={ring:#x} slots={slots}"
                         );
+                    } else {
+                        self.ram_write(shared + pv::SHARED_NET_ENABLED, &1u32.to_le_bytes())?;
+                        self.ram_write(shared + pv::SHARED_NET_MAC, &net.mac)?;
+                        self.net_rx_ring = Some(ring);
+                        self.net_rx_slots = slots;
                     }
-                    self.ram_write(shared + pv::SHARED_NET_ENABLED, &1u32.to_le_bytes())?;
-                    self.ram_write(shared + pv::SHARED_NET_MAC, &net.mac)?;
-                    self.net_rx_ring = Some(ring);
-                    self.net_rx_slots = slots;
                 } else {
                     self.ram_write(shared + pv::SHARED_NET_ENABLED, &0u32.to_le_bytes())?;
                 }

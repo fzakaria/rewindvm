@@ -114,6 +114,8 @@ pub struct BootSpec<'a> {
     pub fb: Option<crate::FramebufferConfig>,
     /// Whether the coverage region is reserved below the framebuffer.
     pub coverage: bool,
+    /// Whether `virtio-net` is attached.
+    pub net: bool,
 }
 
 /// A loadable segment of the kernel's ELF: `filesz` bytes of the file at
@@ -281,17 +283,37 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
         [_, (_, 0)] => spec.cmdline.to_owned(),
         _ => format!("{NO_BOUNCE_BUFFER} {}", spec.cmdline),
     };
+    let mut virtio_devs = vec![format!(
+        "virtio_mmio.device=4K@{:#x}:{}",
+        VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_IRQ
+    )];
     if spec.coverage {
-        cmdline = format!(
-            "noapic virtio_mmio.device=4K@{:#x}:{} virtio_mmio.device=4K@{:#x}:{} {cmdline}",
-            VIRTIO_FS_MMIO_BASE, VIRTIO_FS_IRQ, VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_IRQ
-        );
-    } else {
-        cmdline = format!(
-            "noapic virtio_mmio.device=4K@{:#x}:{} {cmdline}",
-            VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_IRQ
-        );
+        virtio_devs.push(format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_FS_MMIO_BASE, VIRTIO_FS_IRQ
+        ));
     }
+    if spec.net {
+        virtio_devs.push(format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_NET_MMIO_BASE, VIRTIO_NET_IRQ
+        ));
+    }
+    if spec.fb.is_some() {
+        virtio_devs.push(format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_GPU_MMIO_BASE, VIRTIO_GPU_IRQ
+        ));
+        virtio_devs.push(format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_INPUT_PTR_MMIO_BASE, VIRTIO_INPUT_PTR_IRQ
+        ));
+        virtio_devs.push(format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_IRQ
+        ));
+    }
+    cmdline = format!("noapic {} {cmdline}", virtio_devs.join(" "));
     if cmdline.len() >= CMDLINE_MAX {
         bail!("kernel command line is longer than {CMDLINE_MAX} bytes");
     }
@@ -452,6 +474,7 @@ mod tests {
             extras_len: 0,
             fb: None,
             coverage: false,
+            net: false,
         }
     }
 
@@ -614,10 +637,16 @@ mod tests {
 
         let mut high = Mapping::anonymous(ram_span(5 << 30) as usize).unwrap();
         load(&mut high, &spec(&kernel, &[])).unwrap();
-        assert_eq!(cmdline_of(&high), "swiotlb=noforce console=ttyS0");
+        assert_eq!(
+            cmdline_of(&high),
+            "noapic virtio_mmio.device=4K@0xd0001000:6 swiotlb=noforce console=ttyS0"
+        );
 
         let mut low = Mapping::anonymous(RAM).unwrap();
         load(&mut low, &spec(&kernel, &[])).unwrap();
-        assert_eq!(cmdline_of(&low), "console=ttyS0");
+        assert_eq!(
+            cmdline_of(&low),
+            "noapic virtio_mmio.device=4K@0xd0001000:6 console=ttyS0"
+        );
     }
 }

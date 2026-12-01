@@ -95,6 +95,14 @@ pub(crate) struct DeviceState {
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
     #[serde(default)]
     pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_net: Option<crate::virtio_net::VirtioNetSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
+    #[serde(default)]
+    pub(crate) virtio_input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
 }
 
 #[cfg(not(test))]
@@ -399,6 +407,22 @@ impl Machine {
                 .virtio_vsock
                 .as_ref()
                 .map(crate::virtio_vsock::VirtioVsock::snapshot),
+            virtio_net: self
+                .virtio_net
+                .as_ref()
+                .map(crate::virtio_net::VirtioNet::snapshot),
+            virtio_gpu: self
+                .virtio_gpu
+                .as_ref()
+                .map(crate::virtio_gpu::VirtioGpu::snapshot),
+            virtio_input_ptr: self
+                .virtio_input_ptr
+                .as_ref()
+                .map(crate::virtio_input::VirtioInput::snapshot),
+            virtio_input_kbd: self
+                .virtio_input_kbd
+                .as_ref()
+                .map(crate::virtio_input::VirtioInput::snapshot),
         };
         let irqchips = if self.vm.gic_enabled() {
             vec![self.vm.capture_gic_state()?]
@@ -623,6 +647,32 @@ impl Machine {
             let mut vsock = self.virtio_vsock.take().unwrap_or_default();
             vsock.restore(snap);
             self.virtio_vsock = Some(vsock);
+        }
+        if let Some(snap) = d.virtio_net.as_ref() {
+            let mut vnet = self.virtio_net.take().unwrap_or_default();
+            vnet.restore(snap);
+            self.virtio_net = Some(vnet);
+        }
+        if let Some(snap) = d.virtio_gpu.as_ref() {
+            let mut gpu = self.virtio_gpu.take().unwrap_or_default();
+            gpu.restore(snap);
+            self.virtio_gpu = Some(gpu);
+        }
+        if let Some(snap) = d.virtio_input_ptr.as_ref() {
+            let mut ptr = self
+                .virtio_input_ptr
+                .take()
+                .unwrap_or_else(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
+            ptr.restore(snap);
+            self.virtio_input_ptr = Some(ptr);
+        }
+        if let Some(snap) = d.virtio_input_kbd.as_ref() {
+            let mut kbd = self
+                .virtio_input_kbd
+                .take()
+                .unwrap_or_else(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
+            kbd.restore(snap);
+            self.virtio_input_kbd = Some(kbd);
         }
         self.dev.monitor_dirty_pages.clear();
         self.dev.record_buffer.clear();

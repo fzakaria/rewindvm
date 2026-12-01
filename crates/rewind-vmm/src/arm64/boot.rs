@@ -33,6 +33,8 @@ pub struct BootSpec<'a> {
     pub fb: Option<crate::FramebufferConfig>,
     /// Whether the coverage region is reserved below the framebuffer.
     pub coverage: bool,
+    /// Whether `virtio-net` is attached.
+    pub net: bool,
     /// Optional GICv3 region layout `(dist_base, dist_size, redist_base, redist_size)`
     /// for nested virtualization (EL2 + GICv3).
     pub gic: Option<(u64, u64, u64, u64)>,
@@ -141,6 +143,8 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         framebuffer,
         gic: spec.gic,
         virtio_fs: spec.coverage && spec.gic.is_some(),
+        virtio_net: spec.net,
+        virtio_fb: spec.fb.is_some(),
     });
 
     // Place the DTB directly below the initrd, aligned to FDT_ALIGN.
