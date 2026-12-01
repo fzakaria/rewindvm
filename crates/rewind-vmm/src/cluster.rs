@@ -6108,15 +6108,20 @@ impl Cluster {
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 let at_step = node.meta.as_ref().map_or(0, |m| m.step);
                 let nb = NodeBranch::new(branch, idx, at_step, node.cfg.base_seed);
-                let has_live_vm = match &node.backend {
-                    NodeBackend::Local(opt) => opt.is_some(),
+                // Mark irreversible BEFORE calling set_branch so a lost worker
+                // ACK or a disk-fault mutation on a crashed local node still
+                // poisons fail-closed (#1586).
+                let touches_vm_or_disk = match &node.backend {
+                    NodeBackend::Local(opt) => {
+                        opt.is_some() || (nb.disk_faults.is_some() && node.disk.is_some())
+                    }
                     NodeBackend::Worker(_) => true,
                 };
-                node.cfg.base_seed = nb.base_seed;
-                node.set_branch(nb.schedule, nb.disk_faults)?;
-                if has_live_vm {
+                if touches_vm_or_disk {
                     any_irreversible = true;
                 }
+                node.cfg.base_seed = nb.base_seed;
+                node.set_branch(nb.schedule, nb.disk_faults)?;
             }
             self.branch_switch(branch, obs, &mut any_irreversible)
         })();
@@ -6172,19 +6177,20 @@ impl Cluster {
             NodeBackend::Worker(_) => true,
         });
         if b.buggify_enabled {
-            self.reset_buggify_sites()?;
             if any_live_vm {
                 *any_irreversible = true;
             }
+            self.reset_buggify_sites()?;
         }
-        self.push_buggify()?;
         if any_live_vm {
             *any_irreversible = true;
         }
+        self.push_buggify()?;
         for &(hash, active) in &b.force_buggify {
-            if self.force_buggify_site(hash, active)? > 0 {
+            if any_live_vm {
                 *any_irreversible = true;
             }
+            self.force_buggify_site(hash, active)?;
         }
         if !b.faults.is_empty() || !b.delayed_faults.is_empty() {
             let mut net_events = Vec::new();
@@ -7734,19 +7740,34 @@ impl Cluster {
     /// Zeroes active sanitizer edge counters in every live node's coverage
     /// region and clears carried pre-fork edges so a post-fork divergence trace
     /// detects every subsequent hit even on wrapping 8-bit or already-set
-    /// Boolean counters (#1573).
+    /// Boolean counters (#1573). Stages all reads before writing and poisons
+    /// fail-closed if a write fails mid-commit (#1588).
     pub fn clear_edge_counters_for_trace(&mut self) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        let mut plan: Vec<usize> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let len = match node.read_coverage_region()? {
+                Some(region) => crate::coverage::active_counters_len(&region),
+                None => 0,
+            };
+            plan.push(len);
+        }
+        for (node, len) in self.nodes.iter_mut().zip(plan) {
+            if len > 0 {
+                let zeros = vec![0u8; len];
+                if let Err(err) =
+                    node.write_coverage_region(crate::coverage::COUNTERS_OFFSET, &zeros)
+                {
+                    self.poisoned = Some(format!(
+                        "mid-commit clear_edge_counters_for_trace failure: {err:#}"
+                    ));
+                    return Err(err);
+                }
+            }
+        }
         for node in &mut self.nodes {
             if let Some(carry) = node.coverage_carry.as_deref_mut() {
                 carry.edges.clear();
-            }
-            let Some(region) = node.read_coverage_region()? else {
-                continue;
-            };
-            let len = crate::coverage::active_counters_len(&region);
-            if len > 0 {
-                let zeros = vec![0u8; len];
-                node.write_coverage_region(crate::coverage::COUNTERS_OFFSET, &zeros)?;
             }
         }
         Ok(())

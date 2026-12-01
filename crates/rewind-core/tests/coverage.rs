@@ -1486,12 +1486,40 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         "pinned image fallback must reproduce exact failure: {fallback_outcome:?}"
     );
 
-    // Effective overrides carried in the artifact (e.g. max_virtual_ms_override)
-    // must be honored on replay (re-pinning base_cluster_id cleared to test
-    // override application explicitly).
+    // Missing base_cluster_id must fail closed on replay (#1584).
+    let mut missing_id = loaded.clone();
+    missing_id.base_cluster_id.clear();
+    assert!(
+        replay_minimized_reproducer(&home, &guest, &missing_id, None).is_err(),
+        "reproducer missing base_cluster_id must be rejected fail-closed (#1584)"
+    );
+
+    // Effective overrides carried in a valid artifact (e.g. max_virtual_ms_override)
+    // must be honored on replay.
+    let mut capped_spec = loaded.spec.clone();
+    capped_spec.nodes[0].root = Some(PathBuf::from(
+        loaded.node_inputs[0]
+            .root_image
+            .as_deref()
+            .expect("pinned root image"),
+    ));
+    let capped_opts = ClusterRunOptions {
+        max_virtual_ms_override: Some(15),
+        ..base_opts
+    };
+    let capped_prepared = PreparedClusterTemplate::prepare(
+        &home,
+        &guest,
+        &capped_spec,
+        &dir.0,
+        &loaded.spec_source,
+        &capped_opts,
+    )
+    .expect("prepare capped template");
     let mut capped = loaded;
+    capped.spec = capped_spec;
     capped.max_virtual_ms_override = Some(15);
-    capped.base_cluster_id.clear();
+    capped.base_cluster_id = capped_prepared.base_id().as_str().to_string();
     let capped_outcome = replay_minimized_reproducer(&home, &guest, &capped, None)
         .expect("replay capped reproducer");
     assert_eq!(

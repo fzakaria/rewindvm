@@ -260,28 +260,47 @@ fn extract_cross_node_pairs(
     }
     let node_count = coverage.len();
     let mut restart_times: Vec<Vec<u64>> = vec![Vec::new(); node_count];
-    let mut cur_boot_epoch: Vec<u32> = vec![0; node_count];
-    let mut timeline: Vec<(u64, u32, usize, PairTimelineEvent)> = Vec::new();
+    let mut crash_times: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); node_count];
+    let mut same_ts_restart: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); node_count];
     for &(ns, node, kind) in lifecycle_resets {
         if node >= node_count {
             continue;
         }
         match kind {
             LifecycleResetKind::Crash => {
-                timeline.push((ns, cur_boot_epoch[node], node, PairTimelineEvent::Crash));
+                crash_times[node].insert(ns);
             }
             LifecycleResetKind::Restart => {
-                cur_boot_epoch[node] = cur_boot_epoch[node].saturating_add(1);
                 restart_times[node].push(ns);
-                timeline.push((ns, cur_boot_epoch[node], node, PairTimelineEvent::Restart));
+                if crash_times[node].contains(&ns) {
+                    same_ts_restart[node].insert(ns);
+                }
+            }
+        }
+    }
+    // Use per-timestamp `same_ts_phase` (0 normally; 1 only for the rare case
+    // where the SAME node both crashed and restarted at the exact same ns) so
+    // equal-time ordering across peers is completely independent of peer reboot
+    // counts (#1590).
+    let mut timeline: Vec<(u64, u8, usize, PairTimelineEvent)> = Vec::new();
+    for &(ns, node, kind) in lifecycle_resets {
+        if node >= node_count {
+            continue;
+        }
+        match kind {
+            LifecycleResetKind::Crash => {
+                timeline.push((ns, 0, node, PairTimelineEvent::Crash));
+            }
+            LifecycleResetKind::Restart => {
+                let phase = u8::from(same_ts_restart[node].contains(&ns));
+                timeline.push((ns, phase, node, PairTimelineEvent::Restart));
             }
         }
     }
     let mut probe_count = 0usize;
     for (node, cov) in coverage.iter().enumerate() {
-        let restarts = &restart_times[node];
-        let last_restart = restarts.last().copied();
-        let final_epoch = cur_boot_epoch[node];
+        let last_restart = restart_times[node].last().copied();
+        let has_live = live_coverage.get(node).and_then(|o| o.as_ref()).is_some();
 
         if let Some(cov) = cov {
             for (ord, ev) in cov.events.iter().enumerate() {
@@ -293,16 +312,15 @@ fn extract_cross_node_pairs(
                     continue;
                 }
                 if let Some(lr) = last_restart
-                    && live_coverage.get(node).and_then(|o| o.as_ref()).is_some()
+                    && has_live
                     && ev.time_ns >= lr
                 {
                     continue;
                 }
-                let epoch = restarts.partition_point(|&rt| rt <= ev.time_ns) as u32;
                 probe_count += 1;
                 timeline.push((
                     ev.time_ns,
-                    epoch,
+                    0,
                     node,
                     PairTimelineEvent::Probe {
                         ord,
@@ -322,10 +340,11 @@ fn extract_cross_node_pairs(
                 {
                     continue;
                 }
+                let phase = u8::from(same_ts_restart[node].contains(&ev.time_ns));
                 probe_count += 1;
                 timeline.push((
                     ev.time_ns,
-                    final_epoch,
+                    phase,
                     node,
                     PairTimelineEvent::Probe {
                         ord,
@@ -338,12 +357,13 @@ fn extract_cross_node_pairs(
     if probe_count < 2 {
         return Vec::new();
     }
-    // Sort chronologically; on equal timestamps order by boot epoch, then
-    // Restart(0) < Probe(1) < Crash(2), then node index, then emission ordinal.
-    timeline.sort_unstable_by_key(|&(t, epoch, node, ev)| match ev {
-        PairTimelineEvent::Restart => (t, epoch, 0u8, node, 0usize),
-        PairTimelineEvent::Probe { ord, .. } => (t, epoch, 1u8, node, ord),
-        PairTimelineEvent::Crash => (t, epoch, 2u8, node, usize::MAX),
+    // Sort chronologically; on equal timestamps order Restart(0) < Probe(1) < Crash(2),
+    // with `same_ts_phase = 1` only for a node's post-restart events at the exact
+    // same ns as its own crash, keeping peer ordering independent of reboot counts (#1590).
+    timeline.sort_unstable_by_key(|&(t, phase, node, ev)| match ev {
+        PairTimelineEvent::Restart => (t, phase, 0u8, node, 0usize),
+        PairTimelineEvent::Probe { ord, .. } => (t, phase, 1u8, node, ord),
+        PairTimelineEvent::Crash => (t, phase, 2u8, node, usize::MAX),
     });
     let mut last_on_node: Vec<Option<(u64, u64)>> = vec![None; node_count];
     let mut pairs: BTreeMap<(u64, u64), (u64, u16)> = BTreeMap::new();
@@ -952,6 +972,7 @@ fn build_run_trace(
     cluster: &Cluster,
     reached_fork_boundary: bool,
     actual_fork_ns: u64,
+    baseline_probe_counts: &[usize],
     observer: &mut InMemoryJudgeObserver,
 ) -> Result<RunTrace> {
     let captured = observer.take_trace().unwrap_or_default();
@@ -985,7 +1006,10 @@ fn build_run_trace(
             edges_truncated = true;
         }
         let node16 = node as u16;
-        for ev in &cov.events {
+        // Skip events already present in the probe log at trace activation so
+        // pre-fork crossings stamped at `actual_fork_ns` are excluded (#1594).
+        let skip_events = baseline_probe_counts.get(node).copied().unwrap_or(0);
+        for ev in cov.events.iter().skip(skip_events) {
             if ev.time_ns < actual_fork_ns {
                 continue;
             }
@@ -1079,13 +1103,20 @@ impl WarmCluster {
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut trace_enabled = false;
         let mut actual_fork_ns = capture_trace_from_ns.unwrap_or(0);
+        let mut baseline_probe_counts: Vec<usize> = Vec::new();
         let activate_trace = |cluster: &mut Cluster,
                               observer: &mut InMemoryJudgeObserver,
                               trace_enabled: &mut bool,
-                              actual_fork_ns: &mut u64|
+                              actual_fork_ns: &mut u64,
+                              baseline_probe_counts: &mut Vec<usize>|
          -> Result<()> {
             let now_ns = cluster.cluster_ns();
             *actual_fork_ns = now_ns;
+            *baseline_probe_counts = cluster
+                .coverage()?
+                .into_iter()
+                .map(|c| c.map_or(0, |cov| cov.events.len()))
+                .collect();
             cluster.clear_edge_counters_for_trace()?;
             observer.enable_trace(now_ns);
             *trace_enabled = true;
@@ -1102,6 +1133,7 @@ impl WarmCluster {
                     &mut observer,
                     &mut trace_enabled,
                     &mut actual_fork_ns,
+                    &mut baseline_probe_counts,
                 )?;
             }
             if *at_ns > self.cluster.cluster_ns() {
@@ -1126,6 +1158,7 @@ impl WarmCluster {
                         &mut observer,
                         &mut trace_enabled,
                         &mut actual_fork_ns,
+                        &mut baseline_probe_counts,
                     )?;
                 }
                 let out = run_sampled(
@@ -1162,6 +1195,7 @@ impl WarmCluster {
                     &mut observer,
                     &mut trace_enabled,
                     &mut actual_fork_ns,
+                    &mut baseline_probe_counts,
                 )?;
             }
             // Deliver committed immediate and zero-delay branch fault events to
@@ -1194,6 +1228,7 @@ impl WarmCluster {
                             &mut observer,
                             &mut trace_enabled,
                             &mut actual_fork_ns,
+                            &mut baseline_probe_counts,
                         )?;
                     }
                 }
@@ -1235,6 +1270,7 @@ impl WarmCluster {
                 &self.cluster,
                 trace_enabled,
                 actual_fork_ns,
+                &baseline_probe_counts,
                 &mut observer,
             )?),
             None => None,
@@ -3536,15 +3572,19 @@ impl ExplorePool {
     }
 
     /// Evaluates a batch of candidate multi-step lineages across the warm worker
-    /// pool, returning outcomes in the exact input order.
+    /// pool, returning completed outcomes in input order alongside any worker
+    /// transport error so surviving workers' verified reductions are kept (#1593).
     fn run_lineages(
         &mut self,
         lineages: &[Vec<LineageStep>],
         template: &BranchConfig,
         wall_timeout: Option<Duration>,
-    ) -> Result<Vec<BranchOutcome>> {
+    ) -> BatchEval {
         if lineages.is_empty() {
-            return Ok(Vec::new());
+            return BatchEval {
+                outcomes: Vec::new(),
+                transport_error: None,
+            };
         }
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
@@ -3597,14 +3637,15 @@ impl ExplorePool {
                 }
             }
         });
-        if let Some(e) = first_err {
-            return Err(e);
+        if first_err.is_none()
+            && let Some(idx) = results.iter().position(Option::is_none)
+        {
+            first_err = Some(anyhow!("missing lineage result for candidate {idx}"));
         }
-        results
-            .into_iter()
-            .enumerate()
-            .map(|(idx, o)| o.ok_or_else(|| anyhow!("missing lineage result for candidate {idx}")))
-            .collect()
+        BatchEval {
+            outcomes: results,
+            transport_error: first_err.map(|e| e.to_string()),
+        }
     }
 
     /// Replays a single lineage on worker 0 while capturing post-fork probe,
@@ -3899,19 +3940,60 @@ pub struct MinimizedReproducer {
 }
 
 impl MinimizedReproducer {
+    /// Single authority validating schema version and required immutable replay
+    /// identity fields on both load and replay (#1584).
+    pub fn validate(&self) -> Result<()> {
+        if self.format_version != MINIMIZED_REPRODUCER_VERSION {
+            bail!(
+                "unsupported minimized reproducer format_version {} (expected {})",
+                self.format_version,
+                MINIMIZED_REPRODUCER_VERSION
+            );
+        }
+        if self.base_cluster_id.trim().is_empty() {
+            bail!("minimized reproducer is missing required base_cluster_id");
+        }
+        if self.node_inputs.len() != self.spec.nodes.len() {
+            bail!(
+                "minimized reproducer node_inputs count ({}) does not match spec.nodes ({})",
+                self.node_inputs.len(),
+                self.spec.nodes.len()
+            );
+        }
+        for (spec_node, inp) in self.spec.nodes.iter().zip(&self.node_inputs) {
+            if inp.name != spec_node.name {
+                bail!(
+                    "minimized reproducer node_inputs name mismatch: expected {:?}, got {:?}",
+                    spec_node.name,
+                    inp.name
+                );
+            }
+            let needs_root_image = spec_node.root.is_some()
+                || !spec_node.packages.is_empty()
+                || !self.spec.packages.is_empty();
+            if needs_root_image && inp.root_image_hash.is_none() {
+                bail!(
+                    "minimized reproducer missing required root_image_hash for node {:?}",
+                    spec_node.name
+                );
+            }
+            if spec_node.disk_image.is_some() && inp.disk_image_hash.is_none() {
+                bail!(
+                    "minimized reproducer missing required disk_image_hash for node {:?}",
+                    spec_node.name
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Loads and validates a [`MinimizedReproducer`] JSON file from disk.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("reading minimized reproducer {}", path.display()))?;
         let repro: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("decoding minimized reproducer {}", path.display()))?;
-        if repro.format_version != MINIMIZED_REPRODUCER_VERSION {
-            bail!(
-                "unsupported minimized reproducer format_version {} (expected {})",
-                repro.format_version,
-                MINIMIZED_REPRODUCER_VERSION
-            );
-        }
+        repro.validate()?;
         Ok(repro)
     }
 }
@@ -3919,21 +4001,16 @@ impl MinimizedReproducer {
 /// Replays a standalone [`MinimizedReproducer`] from its embedded cluster
 /// specification, resolved epoch, pinned input hashes, effective timeout,
 /// machine/branch configuration, and lineage steps, returning the observed
-/// [`BranchOutcome`]. Fails closed if any referenced input image or cluster
-/// identity changed since export (#1569, #1570, #1571).
+/// [`BranchOutcome`]. Fails closed if required identity fields are missing or
+/// any referenced input image or cluster identity changed since export
+/// (#1569, #1570, #1571, #1584).
 pub fn replay_minimized_reproducer(
     home: &Home,
     guest: &Guest,
     repro: &MinimizedReproducer,
     wall_timeout: Option<Duration>,
 ) -> Result<BranchOutcome> {
-    if repro.format_version != MINIMIZED_REPRODUCER_VERSION {
-        bail!(
-            "unsupported minimized reproducer format_version {} (expected {})",
-            repro.format_version,
-            MINIMIZED_REPRODUCER_VERSION
-        );
-    }
+    repro.validate()?;
     let effective_timeout =
         wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
     let run_opts = ClusterRunOptions {
@@ -3997,35 +4074,26 @@ pub fn replay_minimized_reproducer(
         &repro.spec_source,
         &run_opts,
     )?;
-    if !repro.node_inputs.is_empty() {
-        let actual_nodes = &template.base_manifest().nodes;
-        if actual_nodes.len() != repro.node_inputs.len() {
+    let actual_nodes = &template.base_manifest().nodes;
+    for (actual, expected) in actual_nodes.iter().zip(&repro.node_inputs) {
+        if actual.spec.image_hash != expected.root_image_hash {
             bail!(
-                "reproducer node_inputs count mismatch: expected {}, prepared {}",
-                repro.node_inputs.len(),
-                actual_nodes.len()
+                "reproducer root image hash mismatch for node {:?}: expected {:?}, got {:?}",
+                actual.name,
+                expected.root_image_hash,
+                actual.spec.image_hash
             );
         }
-        for (actual, expected) in actual_nodes.iter().zip(&repro.node_inputs) {
-            if actual.spec.image_hash != expected.root_image_hash {
-                bail!(
-                    "reproducer root image hash mismatch for node {:?}: expected {:?}, got {:?}",
-                    actual.name,
-                    expected.root_image_hash,
-                    actual.spec.image_hash
-                );
-            }
-            if actual.disk_image_hash != expected.disk_image_hash {
-                bail!(
-                    "reproducer disk image hash mismatch for node {:?}: expected {:?}, got {:?}",
-                    actual.name,
-                    expected.disk_image_hash,
-                    actual.disk_image_hash
-                );
-            }
+        if actual.disk_image_hash != expected.disk_image_hash {
+            bail!(
+                "reproducer disk image hash mismatch for node {:?}: expected {:?}, got {:?}",
+                actual.name,
+                expected.disk_image_hash,
+                actual.disk_image_hash
+            );
         }
     }
-    if !repro.base_cluster_id.is_empty() && template.base_id().as_str() != repro.base_cluster_id {
+    if template.base_id().as_str() != repro.base_cluster_id {
         bail!(
             "reproducer base_cluster_id mismatch: expected {}, prepared {} (inputs or guest kernel/initrd changed since export)",
             repro.base_cluster_id,
@@ -4048,6 +4116,13 @@ pub fn replay_minimized_reproducer(
     run.outcome.lineage = repro.lineage.clone();
     run.outcome.depth = repro.lineage.len().saturating_sub(1);
     Ok(run.outcome)
+}
+
+/// Completed outcomes and optional worker transport error from evaluating one
+/// minimization candidate batch (#1593).
+struct BatchEval {
+    outcomes: Vec<Option<BranchOutcome>>,
+    transport_error: Option<String>,
 }
 
 /// Internal result of [`minimize_lineage_with`], keeping trial, error, and
@@ -4087,14 +4162,14 @@ fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
 /// `LineageStep`s (including collapsing to the empty unbranched warm root when
 /// the failure reproduces without any branch step, #1581), immediate `faults`,
 /// `delayed_faults`, `force_buggify` overrides, unnecessary `nemesis`/`buggify`
-/// flags, and redundant pre-step baseline waits while verifying exact failure
-/// equivalence via `eval_batch`. Preserves verified reductions if `eval_batch`
-/// returns a worker/pool transport error (#1582).
+/// flags, and redundant pre-step baseline waits in a fixpoint loop until no
+/// reduction succeeds (#1595). Preserves verified reductions from completed
+/// candidates even if another worker fails in the same batch (#1582, #1593).
 fn minimize_lineage_with(
     root_ns: u64,
     fail: &BranchOutcome,
     max_trials: usize,
-    eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> Result<Vec<BranchOutcome>>,
+    eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
 ) -> MinimizeSummary {
     let mut best_outcome = fail.clone();
     let mut best = fail.lineage.clone();
@@ -4151,17 +4226,14 @@ fn minimize_lineage_with(
             *budget_exhausted = true;
             all_unique.truncate(budget);
         }
-        *trials += all_unique.len();
-        let outcomes = match eval_batch(&all_unique) {
-            Ok(o) => o,
-            Err(err) => {
-                *error_trials += all_unique.len();
-                *transport_error = Some(err.to_string());
-                return false;
-            }
-        };
+        let batch = eval_batch(&all_unique);
+        let mut completed = 0usize;
         let mut picked: Option<(Vec<LineageStep>, BranchOutcome)> = None;
-        for (cand, mut out) in all_unique.into_iter().zip(outcomes) {
+        for (cand, maybe_out) in all_unique.into_iter().zip(batch.outcomes) {
+            let Some(mut out) = maybe_out else {
+                continue;
+            };
+            completed += 1;
             if out.error.is_some() {
                 *error_trials += 1;
                 continue;
@@ -4191,181 +4263,201 @@ fn minimize_lineage_with(
                 picked = Some((cand, out));
             }
         }
+        *trials += completed;
         if let Some((cand, out)) = picked {
             *best = cand;
             *best_outcome = out;
-            true
-        } else {
-            false
+            if let Some(err) = batch.transport_error {
+                *error_trials += 1;
+                *transport_error = Some(err);
+                return false;
+            }
+            return true;
         }
+        if let Some(err) = batch.transport_error {
+            *error_trials += 1;
+            *transport_error = Some(err);
+        }
+        false
     };
 
-    // Pass 1: drop redundant LineageSteps, including checking whether the
-    // unbranched warm root (`Vec::new()`) already reproduces the failure (#1581).
+    // Fixpoint outer loop so simplifying a surviving step revisits step
+    // deletion and earlier passes until convergence or budget cap (#1595).
     let mut tried_empty = false;
-    while !best.is_empty() && transport_error.is_none() {
-        let mut cands = Vec::new();
-        if !tried_empty {
-            cands.push(Vec::new());
-            tried_empty = true;
-        }
-        if best.len() > 1 {
-            if let Some(last) = best.last() {
-                cands.push(vec![last.clone()]);
-                if last.from_ns > root_ns {
-                    let mut at_root = last.clone();
-                    at_root.from_ns = root_ns;
-                    cands.push(vec![at_root]);
+    loop {
+        let round_start = best.clone();
+
+        // Pass 1: drop redundant LineageSteps, including checking whether the
+        // unbranched warm root (`Vec::new()`) already reproduces the failure (#1581).
+        while !best.is_empty() && transport_error.is_none() {
+            let mut cands = Vec::new();
+            if !tried_empty {
+                cands.push(Vec::new());
+                tried_empty = true;
+            }
+            if best.len() > 1 {
+                if let Some(last) = best.last() {
+                    cands.push(vec![last.clone()]);
+                    if last.from_ns > root_ns {
+                        let mut at_root = last.clone();
+                        at_root.from_ns = root_ns;
+                        cands.push(vec![at_root]);
+                    }
+                }
+                for i in 0..best.len() {
+                    let mut reduced = best.clone();
+                    reduced.remove(i);
+                    cands.push(reduced);
                 }
             }
+            if !run_candidates(
+                cands,
+                &mut best,
+                &mut best_outcome,
+                &mut trials,
+                &mut error_trials,
+                &mut budget_exhausted,
+                &mut transport_error,
+            ) {
+                break;
+            }
+        }
+
+        // Pass 2a: coarse clear of entire faults / delayed_faults / force_buggify
+        // vectors on each remaining step.
+        while !best.is_empty() && transport_error.is_none() {
+            let mut cands = Vec::new();
             for i in 0..best.len() {
-                let mut reduced = best.clone();
-                reduced.remove(i);
-                cands.push(reduced);
-            }
-        }
-        if !run_candidates(
-            cands,
-            &mut best,
-            &mut best_outcome,
-            &mut trials,
-            &mut error_trials,
-            &mut budget_exhausted,
-            &mut transport_error,
-        ) {
-            break;
-        }
-    }
-
-    // Pass 2a: coarse clear of entire faults / delayed_faults / force_buggify
-    // vectors on each remaining step.
-    while !best.is_empty() && transport_error.is_none() {
-        let mut cands = Vec::new();
-        for i in 0..best.len() {
-            let s = &best[i];
-            if !s.faults.is_empty() && !s.delayed_faults.is_empty() {
-                let mut c = best.clone();
-                c[i].faults.clear();
-                c[i].delayed_faults.clear();
-                c[i].force_buggify.clear();
-                cands.push(c);
-            }
-            if !s.faults.is_empty() {
-                let mut c = best.clone();
-                c[i].faults.clear();
-                cands.push(c);
-            }
-            if !s.delayed_faults.is_empty() {
-                let mut c = best.clone();
-                c[i].delayed_faults.clear();
-                cands.push(c);
-            }
-            if !s.force_buggify.is_empty() {
-                let mut c = best.clone();
-                c[i].force_buggify.clear();
-                cands.push(c);
-            }
-        }
-        if !run_candidates(
-            cands,
-            &mut best,
-            &mut best_outcome,
-            &mut trials,
-            &mut error_trials,
-            &mut budget_exhausted,
-            &mut transport_error,
-        ) {
-            break;
-        }
-    }
-
-    // Pass 2b: fine element-wise removal for any remaining vector with > 1 item.
-    while !best.is_empty() && transport_error.is_none() {
-        let mut cands = Vec::new();
-        for i in 0..best.len() {
-            if best[i].faults.len() > 1 {
-                for j in 0..best[i].faults.len() {
+                let s = &best[i];
+                if !s.faults.is_empty() && !s.delayed_faults.is_empty() {
                     let mut c = best.clone();
-                    c[i].faults.remove(j);
+                    c[i].faults.clear();
+                    c[i].delayed_faults.clear();
+                    c[i].force_buggify.clear();
+                    cands.push(c);
+                }
+                if !s.faults.is_empty() {
+                    let mut c = best.clone();
+                    c[i].faults.clear();
+                    cands.push(c);
+                }
+                if !s.delayed_faults.is_empty() {
+                    let mut c = best.clone();
+                    c[i].delayed_faults.clear();
+                    cands.push(c);
+                }
+                if !s.force_buggify.is_empty() {
+                    let mut c = best.clone();
+                    c[i].force_buggify.clear();
                     cands.push(c);
                 }
             }
-            if best[i].delayed_faults.len() > 1 {
-                for j in 0..best[i].delayed_faults.len() {
+            if !run_candidates(
+                cands,
+                &mut best,
+                &mut best_outcome,
+                &mut trials,
+                &mut error_trials,
+                &mut budget_exhausted,
+                &mut transport_error,
+            ) {
+                break;
+            }
+        }
+
+        // Pass 2b: fine element-wise removal for any remaining vector with > 1 item.
+        while !best.is_empty() && transport_error.is_none() {
+            let mut cands = Vec::new();
+            for i in 0..best.len() {
+                if best[i].faults.len() > 1 {
+                    for j in 0..best[i].faults.len() {
+                        let mut c = best.clone();
+                        c[i].faults.remove(j);
+                        cands.push(c);
+                    }
+                }
+                if best[i].delayed_faults.len() > 1 {
+                    for j in 0..best[i].delayed_faults.len() {
+                        let mut c = best.clone();
+                        c[i].delayed_faults.remove(j);
+                        cands.push(c);
+                    }
+                }
+                if best[i].force_buggify.len() > 1 {
+                    for j in 0..best[i].force_buggify.len() {
+                        let mut c = best.clone();
+                        c[i].force_buggify.remove(j);
+                        cands.push(c);
+                    }
+                }
+            }
+            if !run_candidates(
+                cands,
+                &mut best,
+                &mut best_outcome,
+                &mut trials,
+                &mut error_trials,
+                &mut budget_exhausted,
+                &mut transport_error,
+            ) {
+                break;
+            }
+        }
+
+        // Pass 3: turn off unnecessary nemesis / buggify flags on remaining steps.
+        // Always try disabling `buggify` together with clearing `force_buggify` so
+        // an override only needed while `buggify` was enabled does not pin `buggify`
+        // on (#1563).
+        while !best.is_empty() && transport_error.is_none() {
+            let mut cands = Vec::new();
+            for i in 0..best.len() {
+                if best[i].nemesis {
                     let mut c = best.clone();
-                    c[i].delayed_faults.remove(j);
+                    c[i].nemesis = false;
+                    cands.push(c);
+                }
+                if best[i].buggify {
+                    let mut c = best.clone();
+                    c[i].buggify = false;
+                    c[i].force_buggify.clear();
                     cands.push(c);
                 }
             }
-            if best[i].force_buggify.len() > 1 {
-                for j in 0..best[i].force_buggify.len() {
-                    let mut c = best.clone();
-                    c[i].force_buggify.remove(j);
-                    cands.push(c);
-                }
+            if !run_candidates(
+                cands,
+                &mut best,
+                &mut best_outcome,
+                &mut trials,
+                &mut error_trials,
+                &mut budget_exhausted,
+                &mut transport_error,
+            ) {
+                break;
             }
         }
-        if !run_candidates(
-            cands,
-            &mut best,
-            &mut best_outcome,
-            &mut trials,
-            &mut error_trials,
-            &mut budget_exhausted,
-            &mut transport_error,
-        ) {
+
+        // Pass 4: tighten first step's from_ns back to root_ns if baseline wait is unused.
+        if transport_error.is_none()
+            && let Some(first) = best.first()
+            && first.from_ns > root_ns
+        {
+            let mut c = best.clone();
+            c[0].from_ns = root_ns;
+            let _ = run_candidates(
+                vec![c],
+                &mut best,
+                &mut best_outcome,
+                &mut trials,
+                &mut error_trials,
+                &mut budget_exhausted,
+                &mut transport_error,
+            );
+        }
+
+        if best == round_start || best.is_empty() || transport_error.is_some() || trials >= max_trials
+        {
             break;
         }
-    }
-
-    // Pass 3: turn off unnecessary nemesis / buggify flags on remaining steps.
-    // Always try disabling `buggify` together with clearing `force_buggify` so
-    // an override only needed while `buggify` was enabled does not pin `buggify`
-    // on (#1563).
-    while !best.is_empty() && transport_error.is_none() {
-        let mut cands = Vec::new();
-        for i in 0..best.len() {
-            if best[i].nemesis {
-                let mut c = best.clone();
-                c[i].nemesis = false;
-                cands.push(c);
-            }
-            if best[i].buggify {
-                let mut c = best.clone();
-                c[i].buggify = false;
-                c[i].force_buggify.clear();
-                cands.push(c);
-            }
-        }
-        if !run_candidates(
-            cands,
-            &mut best,
-            &mut best_outcome,
-            &mut trials,
-            &mut error_trials,
-            &mut budget_exhausted,
-            &mut transport_error,
-        ) {
-            break;
-        }
-    }
-
-    // Pass 4: tighten first step's from_ns back to root_ns if baseline wait is unused.
-    if transport_error.is_none()
-        && let Some(first) = best.first()
-        && first.from_ns > root_ns
-    {
-        let mut c = best.clone();
-        c[0].from_ns = root_ns;
-        let _ = run_candidates(
-            vec![c],
-            &mut best,
-            &mut best_outcome,
-            &mut trials,
-            &mut error_trials,
-            &mut budget_exhausted,
-            &mut transport_error,
-        );
     }
 
     best_outcome.lineage = best.clone();
@@ -6949,6 +7041,40 @@ mod tests {
             vec![(100, 900, 20_000_000, 1)],
             "post-restart repeated probe in live_coverage must pair with live peer"
         );
+
+        // Peer reboot count must NOT reorder equal-time probes vs crashes (#1590):
+        // Node 0 rebooted twice before t=50ms; Node 1 never rebooted and both
+        // emit at t=50ms right before Node 1 crashes at t=50ms. Node 0 and Node 1
+        // must still pair at t=50ms before Node 1's crash takes effect.
+        let mut r0 = Coverage::default();
+        r0.events.push(Event {
+            hash: 111,
+            bucket: 1,
+            time_ns: 50_000_000,
+        });
+        let mut r1 = Coverage::default();
+        r1.events.push(Event {
+            hash: 222,
+            bucket: 1,
+            time_ns: 50_000_000,
+        });
+        let peer_reboots = extract_cross_node_pairs(
+            &[Some(r0.clone()), Some(r1.clone())],
+            &[Some(r0), Some(r1)],
+            &[
+                (10_000_000, 0, LifecycleResetKind::Crash),
+                (12_000_000, 0, LifecycleResetKind::Restart),
+                (20_000_000, 0, LifecycleResetKind::Crash),
+                (22_000_000, 0, LifecycleResetKind::Restart),
+                (50_000_000, 1, LifecycleResetKind::Crash),
+            ],
+            50_000_000,
+        );
+        assert_eq!(
+            peer_reboots,
+            vec![(111, 222, 50_000_000, 1)],
+            "peer reboot count must not push node 0's equal-time probe behind node 1's crash (#1590)"
+        );
     }
 
     #[test]
@@ -7175,8 +7301,8 @@ mod tests {
         };
 
         let fail = mk_outcome(&original, true, &target_reason);
-        let summary = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
-            Ok(batch
+        let summary = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+            outcomes: batch
                 .iter()
                 .map(|lin| {
                     let has_fault = lin
@@ -7185,9 +7311,10 @@ mod tests {
                     let has_delayed = lin
                         .iter()
                         .any(|s| s.delayed_faults.contains(&essential_delayed));
-                    mk_outcome(lin, has_fault && has_delayed, &target_reason)
+                    Some(mk_outcome(lin, has_fault && has_delayed, &target_reason))
                 })
-                .collect())
+                .collect(),
+            transport_error: None,
         });
 
         assert!(summary.trials > 0 && summary.trials <= 64);
@@ -7207,11 +7334,12 @@ mod tests {
 
         // Warm-up failure reproducible on the unbranched root must collapse to
         // an empty 0-step lineage (#1581).
-        let root_fail = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
-            Ok(batch
+        let root_fail = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+            outcomes: batch
                 .iter()
-                .map(|lin| mk_outcome(lin, true, &target_reason))
-                .collect())
+                .map(|lin| Some(mk_outcome(lin, true, &target_reason)))
+                .collect(),
+            transport_error: None,
         });
         assert!(
             root_fail.outcome.lineage.is_empty(),
@@ -7219,27 +7347,25 @@ mod tests {
         );
         assert!(!root_fail.incomplete);
 
-        // Losing a worker mid-minimization (eval_batch Err on batch 2) must
-        // preserve verified reductions from batch 1 and surface incomplete +
-        // error (#1582).
-        let mut batches = 0usize;
+        // Partial batch failure (#1582, #1593): worker 1 completes a verified
+        // 1-step reduction in the same batch where worker 2 dies; the verified
+        // reduction from the surviving worker must be kept!
         let partial = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
-            batches += 1;
-            if batches >= 2 {
-                anyhow::bail!("explore worker pipe broken");
+            let mut outcomes = vec![None; batch.len()];
+            for (i, lin) in batch.iter().enumerate() {
+                if lin.len() == 1 && lin[0].faults.contains(&essential_fault) {
+                    outcomes[i] = Some(mk_outcome(lin, true, &target_reason));
+                }
             }
-            Ok(batch
-                .iter()
-                .map(|lin| {
-                    let has_fault = lin.iter().any(|s| s.faults.contains(&essential_fault));
-                    mk_outcome(lin, has_fault, &target_reason)
-                })
-                .collect())
+            BatchEval {
+                outcomes,
+                transport_error: Some("explore worker pipe broken".into()),
+            }
         });
         assert_eq!(
             partial.outcome.lineage.len(),
             1,
-            "verified step reduction before worker loss must be preserved"
+            "verified reduction completed by surviving worker in a partially failed batch must be preserved (#1593)"
         );
         assert!(partial.incomplete);
         assert!(partial.error_trials > 0);
@@ -7249,6 +7375,53 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("worker pipe broken"))
         );
+
+        // Fixpoint outer loop (#1595): step 0 cannot be dropped while step 1
+        // still has `nemesis = true`, but once Pass 3 clears `nemesis` on step 1,
+        // revisiting Pass 1 drops step 0 cleanly.
+        let fixpoint_orig = vec![
+            LineageStep {
+                from_ns: 50_000_000,
+                seed: 1,
+                schedule: 1,
+                buggify: false,
+                nemesis: false,
+                force_buggify: Vec::new(),
+                faults: Vec::new(),
+                delayed_faults: Vec::new(),
+            },
+            LineageStep {
+                from_ns: 90_000_000,
+                seed: 2,
+                schedule: 2,
+                buggify: false,
+                nemesis: true,
+                force_buggify: Vec::new(),
+                faults: Vec::new(),
+                delayed_faults: Vec::new(),
+            },
+        ];
+        let fp_fail = mk_outcome(&fixpoint_orig, true, &target_reason);
+        let fp_min = minimize_lineage_with(50_000_000, &fp_fail, 64, &mut |batch| BatchEval {
+            outcomes: batch
+                .iter()
+                .map(|lin| {
+                    let reproduces = match lin.as_slice() {
+                        [a, b] => a.seed == 1 && b.seed == 2,
+                        [b] => b.seed == 2 && !b.nemesis,
+                        _ => false,
+                    };
+                    Some(mk_outcome(lin, reproduces, &target_reason))
+                })
+                .collect(),
+            transport_error: None,
+        });
+        assert_eq!(
+            fp_min.outcome.lineage.len(),
+            1,
+            "fixpoint pass must revisit step deletion after Pass 3 simplifies step 1 (#1595)"
+        );
+        assert!(!fp_min.outcome.lineage[0].nemesis);
     }
 
     #[test]
@@ -7288,8 +7461,8 @@ mod tests {
         // passes when `buggify` is true without the override, and passes on the
         // empty lineage. Pass 3 must disable `buggify` + clear `force_buggify`
         // together (#1563).
-        let coupled = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
-            Ok(batch
+        let coupled = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+            outcomes: batch
                 .iter()
                 .map(|lin| {
                     let reproduces = lin.first().is_some_and(|s| {
@@ -7301,9 +7474,10 @@ mod tests {
                     if !reproduces {
                         out.failure_reasons.clear();
                     }
-                    out
+                    Some(out)
                 })
-                .collect())
+                .collect(),
+            transport_error: None,
         });
         assert_eq!(coupled.outcome.lineage.len(), 1);
         assert!(!coupled.outcome.lineage[0].buggify);
@@ -7313,11 +7487,12 @@ mod tests {
 
         // Worker errors during minimization must be counted and mark the
         // summary incomplete (#1562).
-        let errored = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
-            Ok(batch
+        let errored = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+            outcomes: batch
                 .iter()
-                .map(|lin| BranchOutcome::errored(lin.clone(), "worker timed out".into()))
-                .collect())
+                .map(|lin| Some(BranchOutcome::errored(lin.clone(), "worker timed out".into())))
+                .collect(),
+            transport_error: None,
         });
         assert!(errored.error_trials > 0);
         assert!(errored.incomplete);
@@ -7358,16 +7533,17 @@ mod tests {
 
         // Any shrunk candidate triggers a different failure ("bug B"), so the
         // minimizer must reject it and keep the original 2-step lineage.
-        let kept = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
-            Ok(batch
+        let kept = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+            outcomes: batch
                 .iter()
                 .map(|lin| {
                     let mut out = fail.clone();
                     out.lineage = lin.clone();
                     out.failure_reasons = vec!["node driver: bug B".into()];
-                    out
+                    Some(out)
                 })
-                .collect())
+                .collect(),
+            transport_error: None,
         });
         assert_eq!(kept.outcome.lineage, original);
         assert!(!kept.incomplete);
@@ -7376,16 +7552,19 @@ mod tests {
         let mut evaluated = 0usize;
         let capped = minimize_lineage_with(50_000_000, &fail, 2, &mut |batch| {
             evaluated += batch.len();
-            Ok(batch
-                .iter()
-                .map(|lin| {
-                    let mut out = fail.clone();
-                    out.passed = true;
-                    out.failure_reasons.clear();
-                    out.lineage = lin.clone();
-                    out
-                })
-                .collect())
+            BatchEval {
+                outcomes: batch
+                    .iter()
+                    .map(|lin| {
+                        let mut out = fail.clone();
+                        out.passed = true;
+                        out.failure_reasons.clear();
+                        out.lineage = lin.clone();
+                        Some(out)
+                    })
+                    .collect(),
+                transport_error: None,
+            }
         });
         assert!(capped.trials <= 2 && evaluated <= 2);
         assert!(capped.incomplete);
@@ -7854,6 +8033,16 @@ mod tests {
         assert_eq!(decoded.branch_template.jitter_ns, Some(250_000));
         assert_eq!(decoded.mem_mib_override, Some(256));
         assert_eq!(decoded.lineage.len(), 2);
+
+        // Missing base_cluster_id must fail closed on load (#1584).
+        let mut missing_id = decoded;
+        missing_id.base_cluster_id.clear();
+        let bad_path = dir.join("nested/bad_repro.json");
+        write_reproducer_atomic(&bad_path, &missing_id).expect("write bad repro");
+        assert!(
+            MinimizedReproducer::load(&bad_path).is_err(),
+            "reproducer without base_cluster_id must fail closed on load (#1584)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
