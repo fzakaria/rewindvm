@@ -99,6 +99,10 @@ pub(crate) struct DeviceState {
     pub(crate) step: u64,
     /// Guest branches counted so far, when virtual time follows them.
     pub(crate) branches: u64,
+    /// Whether the guest's last exit said nothing is runnable with no
+    /// timer armed. A keyframe taken right at that exit restores a machine
+    /// that stops there as stalled, as the recording did.
+    pub(crate) idle: bool,
 }
 
 /// XSTATE_BV, the XSAVE header's bitmap of the parts the area holds: the
@@ -290,6 +294,7 @@ impl Machine {
             epoch: self.dev.epoch,
             step: self.dev.step,
             branches: self.branches(),
+            idle: self.dev.idle,
         };
         Ok((self.cpu_state()?, irqchips, devices))
     }
@@ -457,7 +462,7 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.inspect = false;
-        self.dev.idle = false;
+        self.dev.idle = d.idle;
         self.dev.input_sent = false;
         self.dev.timer_armed_at = None;
         self.work = None;

@@ -150,9 +150,6 @@ struct Checkpoint {
     /// the switches up to the checkpoint that no batch holds yet pending.
     io: Option<rewind_trace::io_records::Encoder>,
     switches: Option<rewind_trace::switches::Encoder>,
-    /// Whether the guest's last exit said nothing is runnable with no
-    /// timer armed, which a run from here stops as stalled for.
-    idle: bool,
     pages: KeptPages,
 }
 
@@ -225,7 +222,6 @@ impl Machine {
             devices,
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
-            idle: self.dev.idle,
             pages,
         });
         self.checkpoints.anchor = Some(id);
@@ -305,18 +301,16 @@ impl Machine {
         // state set here are not. The log starts afresh from the
         // checkpoint's memory as it stands.
         let checkpoint = &self.checkpoints.taken[id.0];
-        let (cpu, irqchips, devices, io, switches, idle) = (
+        let (cpu, irqchips, devices, io, switches) = (
             checkpoint.cpu.clone(),
             checkpoint.irqchips.clone(),
             checkpoint.devices.clone(),
             checkpoint.io.clone(),
             checkpoint.switches.clone(),
-            checkpoint.idle,
         );
         self.apply_state(&cpu, &irqchips, &devices)?;
         self.dev.io = io;
         self.dev.switches = switches;
-        self.dev.idle = idle;
         self.checkpoints.since.clear();
         self.checkpoints.anchor = Some(id);
         Ok(())

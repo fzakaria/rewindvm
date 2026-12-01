@@ -70,8 +70,9 @@ impl Pages for ReadPages<'_> {
 
 /// What a keyframe file starts with: this magic, then the version of its
 /// format as a little-endian u32. The keyframe follows, in bincode.
+/// Version 2 adds the monitor's idle flag to the device state.
 pub const KEYFRAME_MAGIC: &[u8; 8] = b"rwkeyfr\0";
-pub const KEYFRAME_VERSION: u32 = 1;
+pub const KEYFRAME_VERSION: u32 = 2;
 const HEADER_LEN: usize = KEYFRAME_MAGIC.len() + 4;
 
 /// A keyframe as its file holds it.

@@ -29,6 +29,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "13b493d68a226b3ded464eed2be9d71163bf0839f00846b7537bb208cc5ba870",
     ),
     (
+        "keyframe-2.kf",
+        "139734d4b761fd875da0fd3447902a07c416d4cbae5459239bf6df466e7fec59",
+    ),
+    (
         "manifest-2.json",
         "1760004634e87ae88359afd7e683f4b59f31070f3a4e2bdad7cafbf076eb29d2",
     ),

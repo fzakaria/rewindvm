@@ -234,12 +234,13 @@ impl Keyframe {
         }
 
         let v = &self.devices;
-        let devices: [(&str, u64); 5] = [
+        let devices: [(&str, u64); 6] = [
             ("monitor clock", v.now),
             ("monitor timer", v.deadline.unwrap_or(u64::MAX)),
             ("monitor shared page", v.shared.unwrap_or(u64::MAX)),
             ("monitor step", v.step),
             ("monitor branch count", v.branches),
+            ("monitor idle", u64::from(v.idle)),
         ];
         for (name, value) in devices {
             fields.push((name.to_string(), value.to_le_bytes().to_vec()));

@@ -2256,6 +2256,42 @@ mod machine_tests {
         assert_eq!(m.step(), IDLE_STEP);
     }
 
+    /// A machine restored from a keyframe taken right at an idle exit
+    /// stops as stalled at that step, as the recording did, instead of
+    /// running the guest into another idle exit first. The idle guest
+    /// runs to its first idle exit and a full keyframe is taken there;
+    /// the recording then stops as stalled without a step more. A
+    /// machine restored from the keyframe must stop the same way at the
+    /// same step. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn a_keyframe_at_an_idle_exit_restores_a_machine_that_stalls_there() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+
+        // The recording: paused at the idle exit, a keyframe there, then
+        // stalled at that step.
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        let ended = recorded.run(None, &mut Ignore).unwrap();
+        assert_eq!(ended, Outcome::Stopped(Stop::Stalled));
+        assert_eq!(recorded.step(), IDLE_STEP);
+        drop(recorded);
+
+        // The machine restored from the keyframe ends as the recording did.
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        let restored = m.run(None, &mut Ignore).unwrap();
+        assert_eq!(restored, Outcome::Stopped(Stop::Stalled));
+        assert_eq!(m.step(), IDLE_STEP);
+    }
+
     /// The page the tests below write as the monitor does, far from the
     /// idle guest's code, and the bytes they write there.
     const SCRATCH_PAGE: u32 = 0x40;
