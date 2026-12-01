@@ -301,8 +301,9 @@ struct UsesLayer {
 }
 
 /// The images the run in `dir` boots, its image and its layers. A
-/// directory with no manifest names none. A manifest that does not say is an error, since
-/// collecting could otherwise remove the image the run needs.
+/// directory with no manifest names none. A manifest that does not say is
+/// an error, since collecting could otherwise remove an image the run
+/// needs.
 fn named_images(dir: &Path) -> Result<Vec<PathBuf>> {
     let path = dir.join(crate::run::MANIFEST);
     let bytes = match fs::read(&path) {

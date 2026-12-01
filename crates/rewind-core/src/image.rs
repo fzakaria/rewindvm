@@ -196,7 +196,7 @@ pub fn store_paths_of(image: &Path) -> Result<Vec<PathBuf>> {
         .map(|names| {
             names
                 .into_iter()
-                .map(|n| Path::new("/nix/store").join(n))
+                .map(|n| Path::new(crate::nix::STORE).join(n))
                 .collect()
         })
 }
@@ -426,16 +426,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn root_names_reads_the_table_of_dump_erofs() {
-        let listing = "Path : /\nSize: 61  On-disk size: 61  directory\n\n       NID TYPE  FILENAME\n        36    2  .\n        36    2  ..\n        39    2  aaa-x\n        42    1  bbb-y\n";
-        assert_eq!(root_names(listing).unwrap(), ["aaa-x", "bbb-y"]);
-        assert!(root_names("Path : /\n").is_err());
-    }
-
     // Temporary names beside a file: two writers of the same file, in one
     // process or two, never share one.
     use super::*;
+
+    #[test]
+    fn root_names_reads_the_table_of_dump_erofs() {
+        // What `dump.erofs --ls --path=/` prints for an image of two store
+        // paths: the names are the table's rows after its header, without
+        // `.` and `..`. Output with no table is refused, so an image that
+        // could not be listed is never taken for an empty layer.
+        let listing = "\
+Path : /
+Size: 61  On-disk size: 61  directory
+
+       NID TYPE  FILENAME
+        36    2  .
+        36    2  ..
+        39    2  aaa-x
+        42    1  bbb-y
+";
+        assert_eq!(root_names(listing).unwrap(), ["aaa-x", "bbb-y"]);
+        assert!(root_names("Path : /\n").is_err());
+    }
 
     /// mkfs.erofs and tar read SOURCE_DATE_EPOCH ahead of the timestamps
     /// they are given, and a Nix development shell sets it, so the

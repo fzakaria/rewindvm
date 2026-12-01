@@ -1459,8 +1459,9 @@ fn main_process() -> Option<i32> {
 /// Mounts the extras slot's image, filled by Rewind for `--with`, and makes
 /// each store path in it appear in the store of the view at `root`. The
 /// slot is the persistent memory device after the input image and its
-/// layers when the job has an input image, the first otherwise. The boot's partition scan read the empty
-/// slot through the block device's cache, so that cache is dropped first.
+/// layers when the job has an input image, the first otherwise. The boot's
+/// partition scan read the empty slot through the block device's cache, so
+/// that cache is dropped first.
 fn mount_extras(root: &str, job: &Job) -> Result<()> {
     use std::os::fd::AsRawFd;
 

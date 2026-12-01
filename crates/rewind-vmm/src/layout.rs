@@ -87,10 +87,12 @@ pub const fn pmem_start(span: u64) -> u64 {
 
 /// Where each persistent memory region goes, for RAM of span `span` and
 /// regions of lengths `lens`: the first at [`pmem_start`], each next one
-/// a [`PMEM_GAP`] after the end of the one before. Linux merges adjacent
-/// memory map entries of one type into one region, and so into one
-/// `/dev/pmemN`; the gap keeps one device for each region, in the order
-/// of `lens`.
+/// a [`PMEM_GAP`] after the end of the one before. Linux makes one
+/// `/dev/pmemN` for each memory map entry of legacy persistent memory,
+/// numbered in the order of the entries' addresses, so the devices are in
+/// the order of `lens`. Linux does not merge two such entries that touch
+/// (`e820_type_mergeable` in arch/x86/kernel/e820.c), and the gap keeps
+/// the regions apart all the same.
 pub fn pmem_starts(span: u64, lens: &[u64]) -> Vec<u64> {
     let mut at = pmem_start(span);
     lens.iter()

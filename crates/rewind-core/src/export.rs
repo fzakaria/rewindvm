@@ -407,9 +407,9 @@ fn has_inputs(manifest: &Manifest) -> bool {
         && spec.id() == manifest.id
 }
 
-/// Moves the kernel, initramfs, image and layers staged in `staging` into the
-/// home's inputs, where replays will look for them, and makes `manifest`
-/// name them there.
+/// Moves the kernel, initramfs, image and layers staged in `staging` into
+/// the home's inputs, where replays will look for them, and makes
+/// `manifest` name them there.
 fn place_inputs(home: &Home, staging: &Path, manifest: &mut Manifest) -> Result<()> {
     let inputs = home.inputs().join(&manifest.id);
     fs::create_dir_all(&inputs)?;
@@ -442,9 +442,10 @@ fn place_inputs(home: &Home, staging: &Path, manifest: &mut Manifest) -> Result<
 /// Checks that the kernel, initramfs, image and layers staged in
 /// `staging` are the inputs of the run `manifest` names: with them the
 /// manifest's spec hashes to the manifest's run id, and the image and
-/// each layer have the hash the spec names. An export whose inputs were changed after it was written, or
-/// that lacks one, is refused, so no replay here boots other inputs under
-/// the run's id. `source` names the export in errors.
+/// each layer have the hash the spec names. An export whose inputs were
+/// changed after it was written, or that lacks one, is refused, so no
+/// replay here boots other inputs under the run's id. `source` names the
+/// export in errors.
 fn verify_inputs(manifest: &Manifest, staging: &Path, source: &str) -> Result<()> {
     let id = &manifest.id;
 

@@ -427,6 +427,11 @@ impl Sandbox {
     }
 }
 
+/// Whether a job has no store layers, and so leaves [`Job::layers`] out.
+fn is_zero(layers: &u32) -> bool {
+    *layers == 0
+}
+
 /// The first id outside a [`Sandbox::UidRange`] job's user namespace that
 /// the job's ids map to: nix-daemon's default `start-id` for
 /// auto-allocate-uids.
@@ -1329,8 +1334,4 @@ mod tests {
         answer.extend(b"short");
         assert_eq!(sections(&answer), None);
     }
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
 }

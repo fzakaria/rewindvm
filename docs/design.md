@@ -768,6 +768,13 @@ persistent memory, so the guest sees `/dev/pmem0` and mounts it without any
 disk emulation. The image never enters a keyframe; it is an input, named by
 its hash.
 
+A run can also mount store layers, which are images of store paths that
+many runs share. Each layer is a region of persistent memory of its own
+after the input image, `/dev/pmem1` and on, and a lower layer of the store's
+overlay under the image. A layer is an input like the image: the run's id
+holds each layer's hash, and an export carries the layers. The device of the
+extras slot follows the layers.
+
 The job travels as a second cpio archive appended to the initramfs, which the
 kernel unpacks over the first. It holds `/rewind/job.json`: argv, environment,
 working directory, user, and how the image becomes the root.
