@@ -42,6 +42,13 @@ const STDOUT_TERMINAL: &str = "/dev/rewind-tty0";
 const STDERR_TERMINAL: &str = "/dev/rewind-tty1";
 const MARK_DEVICE: &str = "/dev/rewind";
 
+/// The node a program opens to make a TUN or TAP device, and the mode
+/// udev's static node rule gives the node on a host: every user may open
+/// the node, and the kernel then asks for CAP_NET_ADMIN over the opener's
+/// network namespace before it makes a device.
+const TUN_DEVICE: &str = "/dev/net/tun";
+const TUN_MODE: u32 = 0o666;
+
 type Result<T> = std::result::Result<T, String>;
 
 /// Threads and atomic additions per thread in the self-test.
@@ -134,7 +141,7 @@ fn run() -> Result<()> {
     mkdir("/dev/shm")?;
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777")?;
     dev_links()?;
-    open_tun()?;
+    share_tun()?;
 
     let job: Job = serde_json::from_slice(
         &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
@@ -1757,12 +1764,13 @@ fn device_report() -> String {
 /// a host. devtmpfs makes the node with mode 0600, owned by init's root.
 /// A uid-range build runs as root of a user namespace that does not map
 /// init's root, so it cannot open the node: `vde_plug2tap` then makes no
-/// TAP device, and systemd-nspawn gives the container no /dev/net.
-fn open_tun() -> Result<()> {
-    if Path::new("/dev/net/tun").exists() {
-        chmod("/dev/net/tun", 0o666)?;
+/// TAP device, and systemd-nspawn gives the container no /dev/net. A
+/// kernel without TUN devices makes no node, and the job runs without one.
+fn share_tun() -> Result<()> {
+    if !Path::new(TUN_DEVICE).exists() {
+        return Ok(());
     }
-    Ok(())
+    chmod(TUN_DEVICE, TUN_MODE)
 }
 
 /// The links the Nix sandbox and most programs expect under /dev.

@@ -183,12 +183,13 @@
           has no cgroup hierarchy mounted.
         </p>
         <p>
-          The guest kernel has user namespaces, veth, bridge and TUN devices, and nf_tables. Thus a
-          builder can start containers with <code>systemd-nspawn</code>, for example a NixOS test
-          that defines <code>containers</code> but no <code>nodes</code>. The NixOS firewall works
-          in such a container with <code>iptables-nft</code> or with
-          <code>networking.nftables</code>. The kernel also keeps x86_64_defconfig's legacy iptables
-          filter table.
+          The guest kernel has user namespaces, veth, bridge, dummy and TUN devices, and nf_tables.
+          Init gives /dev/net/tun the mode 0666, as udev does on a host, so root of the build's user
+          namespace can open it. Thus a builder can start containers with
+          <code>systemd-nspawn</code>, for example a NixOS test that defines
+          <code>containers</code> but no <code>nodes</code>. The NixOS firewall works in such a
+          container with <code>iptables-nft</code> or with <code>networking.nftables</code>. The
+          kernel also keeps x86_64_defconfig's legacy iptables filter table.
         </p>
         <p>
           <code>inRewind</code> and <code>onRewind</code> take <code>uid-range</code> out of the
