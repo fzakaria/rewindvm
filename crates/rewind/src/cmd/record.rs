@@ -103,7 +103,7 @@ pub(crate) fn nix(home: &Home, args: NixArgs) -> Result<ExitCode> {
     let guest = Guest::from_env()?;
     let workload = Workload::Nix {
         installable,
-        layers,
+        layers: resolved_layers(&layers)?,
     };
     let run = run_workload(home, &guest, &workload, &machine, Report::of(json))?;
     let lookup = if no_compare {
@@ -2576,6 +2576,20 @@ fn prepare_build(
     Ok((build.name.clone(), source, Some(image), job))
 }
 
+/// The store layers a command line names, each by the absolute path of
+/// its file with every symlink followed. The run's manifest names the
+/// layers by these paths, and a replay started in another directory, or
+/// after a `result` link is gone, reads them there.
+fn resolved_layers(layers: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    layers
+        .iter()
+        .map(|layer| {
+            std::fs::canonicalize(layer)
+                .with_context(|| format!("resolving the store layer {}", layer.display()))
+        })
+        .collect()
+}
+
 /// The store path a file is in, as /nix/store/<name> of
 /// <store>/<name>/<more>, where `store` is the directory this machine
 /// keeps the store in; nothing for a file outside the store.
@@ -2978,6 +2992,33 @@ pub(super) fn exit_status(run: &Run) -> ExitCode {
 mod tests {
     // How a run echoes, from its flags and where its output goes.
     use super::*;
+
+    #[test]
+    fn a_layer_is_named_by_the_file_it_resolves_to() {
+        // A layer given by a path from the working directory, which cargo
+        // makes the crate's directory, and one given through a symlink:
+        // each is named by the absolute path of its file, which a replay
+        // started in another directory still finds. A layer that is not
+        // there is refused by its name.
+        let relative = resolved_layers(&[PathBuf::from("Cargo.toml")]).unwrap();
+        assert!(relative[0].is_absolute(), "{relative:?}");
+        assert!(relative[0].ends_with("Cargo.toml"), "{relative:?}");
+
+        let dir = std::env::temp_dir().join(format!("rewind-layer-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(dir.join("layer.erofs"), b"layer").unwrap();
+        std::os::unix::fs::symlink("layer.erofs", dir.join("result")).unwrap();
+        assert_eq!(
+            resolved_layers(&[dir.join("result")]).unwrap(),
+            [dir.join("layer.erofs")]
+        );
+
+        let missing = resolved_layers(&[dir.join("gone.erofs")]).unwrap_err();
+        assert!(format!("{missing:#}").contains("gone.erofs"), "{missing:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_layer_file_names_the_store_path_that_holds_it() {
