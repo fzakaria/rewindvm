@@ -78,23 +78,33 @@ impl Pages for ReadPages<'_> {
 /// format as a little-endian u32. The keyframe follows, in bincode.
 ///
 /// Format 1: pre-VirtIO keyframe bincode (head + pages).
-/// Format 2: format 1 followed by bincode-encoded [`VirtioDevicesSnapshot`].
+/// Format 2: format 1 followed by bincode-encoded [`VirtioDevicesSnapshotV1`]
+/// (6 devices: fs, vsock, net, gpu, input_ptr, input_kbd).
+/// Format 3: format 1 followed by bincode-encoded [`VirtioDevicesSnapshot`]
+/// (adds blk, console, rng).
 pub const KEYFRAME_MAGIC: &[u8; 8] = b"rwkeyfr\0";
 pub const KEYFRAME_VERSION_V1: u32 = 1;
-pub const KEYFRAME_VERSION: u32 = 2;
+pub const KEYFRAME_VERSION_V2: u32 = 2;
+pub const KEYFRAME_VERSION: u32 = 3;
 const HEADER_LEN: usize = KEYFRAME_MAGIC.len() + 4;
 
 /// A keyframe as its file holds it.
 ///
 /// Keyframes without VirtIO device state are written in format 1 so standalone
 /// recordings remain compatible with older collectors and base binaries;
-/// keyframes carrying VirtIO device state use format 2.
+/// keyframes with only v1 VirtIO devices use format 2; keyframes carrying
+/// v2 VirtIO devices (`blk`, `console`, `rng`) use format 3.
 pub fn encode(kf: &Keyframe) -> Result<Vec<u8>> {
     let virtio = kf.virtio_state();
     let mut bytes = KEYFRAME_MAGIC.to_vec();
     if virtio.is_empty() {
         bytes.extend(KEYFRAME_VERSION_V1.to_le_bytes());
         bytes.extend(bincode::serialize(kf)?);
+    } else if !virtio.has_v2_devices() {
+        virtio.validate()?;
+        bytes.extend(KEYFRAME_VERSION_V2.to_le_bytes());
+        bytes.extend(bincode::serialize(kf)?);
+        bytes.extend(bincode::serialize(&virtio.to_v1())?);
     } else {
         virtio.validate()?;
         bytes.extend(KEYFRAME_VERSION.to_le_bytes());
@@ -115,7 +125,10 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     }
     let version = &bytes[KEYFRAME_MAGIC.len()..HEADER_LEN];
     let version = u32::from_le_bytes(version.try_into().expect("four bytes"));
-    if version != KEYFRAME_VERSION && version != KEYFRAME_VERSION_V1 {
+    if version != KEYFRAME_VERSION
+        && version != KEYFRAME_VERSION_V2
+        && version != KEYFRAME_VERSION_V1
+    {
         bail!(
             "a keyframe of format {version}; this build of rewind reads format {KEYFRAME_VERSION}"
         );
@@ -129,19 +142,30 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     let head: KeyframeHead = bincode::deserialize_from(&mut rest)?;
     let (pages, trailing) = decode_pages_prefix(rest)?;
     let mut kf = Keyframe::from_head(head, pages);
-    if version == KEYFRAME_VERSION_V1 {
-        if !trailing.is_empty() {
-            bail!(
-                "a keyframe of {} pages holds {} unexpected trailing byte(s)",
-                kf.pages.len(),
-                trailing.len()
-            );
+    match version {
+        KEYFRAME_VERSION_V1 => {
+            if !trailing.is_empty() {
+                bail!(
+                    "a keyframe of {} pages holds {} unexpected trailing byte(s)",
+                    kf.pages.len(),
+                    trailing.len()
+                );
+            }
         }
-    } else {
-        let virtio: rewind_vmm::virtio_mmio::VirtioDevicesSnapshot =
-            crate::cluster::bincode_deserialize_exact(trailing)?;
-        virtio.validate()?;
-        kf.set_virtio_state(virtio);
+        KEYFRAME_VERSION_V2 => {
+            let v1: rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1 =
+                crate::cluster::bincode_deserialize_exact(trailing)?;
+            let virtio: rewind_vmm::virtio_mmio::VirtioDevicesSnapshot = v1.into();
+            virtio.validate()?;
+            kf.set_virtio_state(virtio);
+        }
+        KEYFRAME_VERSION => {
+            let virtio: rewind_vmm::virtio_mmio::VirtioDevicesSnapshot =
+                crate::cluster::bincode_deserialize_exact(trailing)?;
+            virtio.validate()?;
+            kf.set_virtio_state(virtio);
+        }
+        _ => unreachable!(),
     }
     Ok(kf)
 }
@@ -1114,19 +1138,38 @@ mod format_tests {
         );
         assert_eq!(decode(&v1_bytes).unwrap().step, 4);
 
-        // Keyframes with VirtIO state use v2.
+        // Keyframes with only v1 VirtIO state use v2.
         let mut v2_kf = kf.clone();
         v2_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
             fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
             ..Default::default()
         });
-        let bytes = encode(&v2_kf).unwrap();
+        let v2_bytes = encode(&v2_kf).unwrap();
+        assert_eq!(&v2_bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
+        assert_eq!(
+            v2_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
+            KEYFRAME_VERSION_V2.to_le_bytes()
+        );
+        assert_eq!(decode(&v2_bytes).unwrap().step, 4);
+
+        // Keyframes with v2 VirtIO devices (`blk`/`console`/`rng`) use v3.
+        let mut v3_kf = v2_kf.clone();
+        v3_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+            blk: Some(rewind_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        let bytes = encode(&v3_kf).unwrap();
         assert_eq!(&bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
         assert_eq!(
             bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
             KEYFRAME_VERSION.to_le_bytes()
         );
-        assert_eq!(decode(&bytes).unwrap().step, 4);
+        let decoded_v3 = decode(&bytes).unwrap();
+        assert_eq!(decoded_v3.step, 4);
+        assert!(decoded_v3.virtio_state().has_v2_devices());
 
         let mut other = bytes.clone();
         other[KEYFRAME_MAGIC.len()..HEADER_LEN]

@@ -20,11 +20,14 @@ pub mod checkpoint;
 pub mod cluster;
 pub mod control;
 pub mod coverage;
+pub mod virtio_blk;
+pub mod virtio_console;
 pub mod virtio_fs;
 pub mod virtio_gpu;
 pub mod virtio_input;
 pub mod virtio_mmio;
 pub mod virtio_net;
+pub mod virtio_rng;
 pub mod virtio_vsock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cpu;
@@ -550,6 +553,12 @@ pub struct Config {
     /// (avoids Linux RAM-backed `/tmp` `tmpfs` for multi-GiB disks).
     #[serde(default)]
     pub disk_dir: Option<PathBuf>,
+    /// Advertise the `virtio-blk` MMIO slot at boot time even when the backing
+    /// [`disk::VirtualDisk`] is attached externally via [`Machine::set_disk`]
+    /// (e.g. by [`cluster::Cluster`], which strips `disk_mib`/`disk_image`
+    /// before calling [`Machine::boot`] to reuse an already-open disk).
+    #[serde(default)]
+    pub disk_attached: bool,
     /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF /
     /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
     #[serde(default)]
@@ -565,6 +574,11 @@ pub struct Config {
     /// cmdline, FDT, memory layout, and PV device dispatch.
     #[serde(default)]
     pub virtio_devices: bool,
+    /// Expose v2 VirtIO-MMIO devices (`virtio-blk`, `virtio-console`,
+    /// `virtio-rng`) alongside `virtio_devices`. Defaults to `false` so
+    /// pre-v2 VirtIO recordings replay with their original device topology.
+    #[serde(default)]
+    pub virtio_devices_v2: bool,
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -818,6 +832,9 @@ pub(crate) struct Devices {
     /// as `net_rx_ring` slots) since the last keyframe, so delta keyframes
     /// capture them even though KVM's dirty log only tracks guest writes.
     pub monitor_dirty_pages: std::collections::BTreeSet<usize>,
+    /// True when `virtio-blk` owns the attached disk, suppressing legacy
+    /// `SHARED_BLK_ENABLED` advertisement during `PORT_SETUP`.
+    pub virtio_blk_enabled: bool,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -881,6 +898,9 @@ pub struct Machine {
     pub(crate) virtio_gpu: Option<virtio_gpu::VirtioGpu>,
     pub(crate) virtio_input_ptr: Option<virtio_input::VirtioInput>,
     pub(crate) virtio_input_kbd: Option<virtio_input::VirtioInput>,
+    pub(crate) virtio_blk: Option<virtio_blk::VirtioBlk>,
+    pub(crate) virtio_console: Option<virtio_console::VirtioConsole>,
+    pub(crate) virtio_rng: Option<virtio_rng::VirtioRng>,
     pub(crate) static_ram_slots: Vec<(u32, u64, u64)>,
     pub(crate) dax_slots: Vec<KvmDaxSlot>,
 }
@@ -1063,6 +1083,27 @@ impl Machine {
             .then(|| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Pointer));
         let virtio_input_kbd = (config.virtio_devices && config.fb.is_some())
             .then(|| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Keyboard));
+        let disk = disk::VirtualDisk::from_config(
+            config.disk_mib,
+            config.disk_image.as_deref(),
+            config.disk_image_hash,
+            config.disk_dir.as_deref(),
+        )?
+        .map(|d| std::sync::Arc::new(std::sync::Mutex::new(d)));
+        let virtio_v2 = config.virtio_devices && config.virtio_devices_v2;
+        let has_disk_slot = disk.is_some() || config.disk_attached;
+        let virtio_blk = if virtio_v2 && has_disk_slot {
+            let cap = disk
+                .as_ref()
+                .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()))
+                .unwrap_or(0);
+            Some(virtio_blk::VirtioBlk::new(cap))
+        } else {
+            None
+        };
+        let virtio_console = virtio_v2.then(virtio_console::VirtioConsole::new);
+        let virtio_rng = virtio_v2.then(|| virtio_rng::VirtioRng::new(config.seed));
+        let virtio_blk_enabled = virtio_blk.is_some();
 
         Ok(Machine {
             kvm,
@@ -1090,13 +1131,7 @@ impl Machine {
                 net_config: config.net,
                 fb_region: top.fb.map(|(info, _, _)| info),
                 cov_region: top.coverage.map(|(info, _)| info),
-                disk: disk::VirtualDisk::from_config(
-                    config.disk_mib,
-                    config.disk_image.as_deref(),
-                    config.disk_image_hash,
-                    config.disk_dir.as_deref(),
-                )?
-                .map(|d| std::sync::Arc::new(std::sync::Mutex::new(d))),
+                disk,
                 net_rx_ring: None,
                 net_rx_slots: 0,
                 tx_queue: std::collections::VecDeque::new(),
@@ -1105,6 +1140,7 @@ impl Machine {
                 net_rx_pending: false,
                 dirty_log_enabled: dirty_log == DirtyLog::On,
                 monitor_dirty_pages: std::collections::BTreeSet::new(),
+                virtio_blk_enabled,
             },
             pmem,
             extras,
@@ -1132,6 +1168,9 @@ impl Machine {
             virtio_gpu,
             virtio_input_ptr,
             virtio_input_kbd,
+            virtio_blk,
+            virtio_console,
+            virtio_rng,
             static_ram_slots,
             dax_slots,
         })
@@ -1182,7 +1221,9 @@ impl Machine {
             fb: config.fb,
             coverage: config.coverage,
             net: config.net.is_some(),
+            disk: config.disk_mib.is_some() || config.disk_image.is_some() || config.disk_attached,
             virtio_devices: config.virtio_devices,
+            virtio_devices_v2: config.virtio_devices_v2,
         }
     }
 
@@ -1319,6 +1360,10 @@ impl Machine {
     }
 
     pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>) {
+        let cap = disk.lock().ok().map(|g| g.capacity_bytes()).unwrap_or(0);
+        if let Some(blk) = self.virtio_blk.as_mut() {
+            blk.set_capacity_bytes(cap);
+        }
         self.dev.disk = Some(disk);
     }
 
@@ -1552,6 +1597,22 @@ impl Machine {
     /// to dispatch deterministic commands into a running or restored guest).
     pub fn send_console_input(&mut self, data: &[u8]) -> Result<()> {
         if data.is_empty() {
+            return Ok(());
+        }
+        if let Some(con) = self.virtio_console.as_mut() {
+            let outcome = con.push_input(data, 0, &mut self.dev.ram)?;
+            if self.dirty_log == DirtyLog::On {
+                for &page in &outcome.dirty_pages {
+                    self.dev.monitor_dirty_pages.insert(page);
+                    self.checkpoints.since.insert(page as u32);
+                }
+            }
+            if outcome.irq_level {
+                self.vm
+                    .set_irq_line(VIRTIO_CONSOLE_IRQ, true)
+                    .context("setting virtio-console IRQ line")?;
+            }
+            self.dev.idle = false;
             return Ok(());
         }
         if data.len() > pv::INPUT_MAX {
@@ -1838,6 +1899,39 @@ impl Machine {
                             let n = data.len().min(bytes.len());
                             data[..n].copy_from_slice(&bytes[..n]);
                             None
+                        } else if (VIRTIO_BLK_MMIO_BASE
+                            ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(blk) = self.virtio_blk.as_ref()
+                        {
+                            let val =
+                                blk.read_mmio((addr - VIRTIO_BLK_MMIO_BASE) as u16, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
+                        } else if (VIRTIO_CONSOLE_MMIO_BASE
+                            ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(con) = self.virtio_console.as_ref()
+                        {
+                            let val = con
+                                .read_mmio((addr - VIRTIO_CONSOLE_MMIO_BASE) as u16, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
+                        } else if (VIRTIO_RNG_MMIO_BASE
+                            ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(rng) = self.virtio_rng.as_ref()
+                        {
+                            let val =
+                                rng.read_mmio((addr - VIRTIO_RNG_MMIO_BASE) as u16, data.len());
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
                         } else {
                             self.dev.step += 1;
                             self.dev.drain_io(obs)?;
@@ -1993,6 +2087,85 @@ impl Machine {
                                 .set_irq_line(VIRTIO_INPUT_KBD_IRQ, outcome.irq_level)
                                 .context("setting virtio-input-kbd IRQ line")?;
                             None
+                        } else if (VIRTIO_BLK_MMIO_BASE
+                            ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(blk) = self.virtio_blk.as_mut()
+                        {
+                            let mut buf = [0u8; 4];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u32::from_le_bytes(buf);
+                            let outcome = blk.write_mmio(
+                                (addr - VIRTIO_BLK_MMIO_BASE) as u16,
+                                val,
+                                self.dev.disk.as_ref(),
+                                0,
+                                &mut self.dev.ram,
+                            )?;
+                            if outcome.delay_ns > 0 {
+                                self.dev.clock.now =
+                                    self.dev.clock.now.saturating_add(outcome.delay_ns);
+                            }
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_BLK_IRQ, outcome.irq_level)
+                                .context("setting virtio-blk IRQ line")?;
+                            None
+                        } else if (VIRTIO_CONSOLE_MMIO_BASE
+                            ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(con) = self.virtio_console.as_mut()
+                        {
+                            let mut buf = [0u8; 4];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u32::from_le_bytes(buf);
+                            let outcome = con.write_mmio(
+                                (addr - VIRTIO_CONSOLE_MMIO_BASE) as u16,
+                                val,
+                                0,
+                                &mut self.dev.ram,
+                            )?;
+                            for chunk in &outcome.tx_chunks {
+                                virtio_console::emit_console_output(
+                                    self.dev.step,
+                                    self.dev.clock.now,
+                                    chunk,
+                                    obs,
+                                );
+                            }
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_CONSOLE_IRQ, outcome.irq_level)
+                                .context("setting virtio-console IRQ line")?;
+                            None
+                        } else if (VIRTIO_RNG_MMIO_BASE
+                            ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(rng) = self.virtio_rng.as_mut()
+                        {
+                            let mut buf = [0u8; 4];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u32::from_le_bytes(buf);
+                            let outcome = rng.write_mmio(
+                                (addr - VIRTIO_RNG_MMIO_BASE) as u16,
+                                val,
+                                0,
+                                &mut self.dev.ram,
+                            )?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_RNG_IRQ, outcome.irq_level)
+                                .context("setting virtio-rng IRQ line")?;
+                            None
                         } else {
                             self.dev.step += 1;
                             self.dev.drain_io(obs)?;
@@ -2144,12 +2317,15 @@ impl Machine {
                 .write(shared + pv::SHARED_STALL_NS, &(ns as u32).to_le_bytes())?;
             reasons |= pv::PENDING_STALL;
         }
-        if let (Some(seed), Some(shared)) =
-            (self.dev.schedule.reseed_at(self.dev.step), self.dev.shared)
-        {
+        if let Some(seed) = self.dev.schedule.reseed_at(self.dev.step) {
             let bytes = Schedule::reseed_bytes(seed, self.dev.step);
-            self.dev.ram.write(shared + pv::SHARED_RESEED, &bytes)?;
-            reasons |= pv::PENDING_RESEED;
+            if let Some(rng) = self.virtio_rng.as_mut() {
+                rng.reseed(&bytes);
+            }
+            if let Some(shared) = self.dev.shared {
+                self.dev.ram.write(shared + pv::SHARED_RESEED, &bytes)?;
+                reasons |= pv::PENDING_RESEED;
+            }
         }
         if self.dev.inspect {
             reasons |= pv::PENDING_INSPECT;
@@ -2233,6 +2409,30 @@ impl Machine {
         {
             let bytes = input.wait(Some(std::time::Duration::ZERO));
             self.dev.typed.extend(bytes);
+        }
+        if let Some(con) = self.virtio_console.as_mut() {
+            if self.dev.typed.is_empty() {
+                return Ok(false);
+            }
+            let room = virtio_console::MAX_RX_QUEUE_BYTES.saturating_sub(con.rx_buffered());
+            if room == 0 {
+                return Ok(false);
+            }
+            let n = self.dev.typed.len().min(room);
+            let chunk: Vec<u8> = self.dev.typed.drain(..n).collect();
+            let outcome = con.push_input(&chunk, 0, &mut self.dev.ram)?;
+            if self.dirty_log == DirtyLog::On {
+                for &page in &outcome.dirty_pages {
+                    self.dev.monitor_dirty_pages.insert(page);
+                    self.checkpoints.since.insert(page as u32);
+                }
+            }
+            if outcome.irq_level {
+                self.vm
+                    .set_irq_line(VIRTIO_CONSOLE_IRQ, true)
+                    .context("setting virtio-console IRQ line")?;
+            }
+            return Ok(false);
         }
         if self.dev.input_sent {
             return Ok(true);
@@ -2690,7 +2890,9 @@ impl Devices {
                 } else {
                     self.ram_write(shared + pv::SHARED_FB_ENABLED, &0u32.to_le_bytes())?;
                 }
-                if let Some(disk_arc) = self.disk.clone() {
+                if !self.virtio_blk_enabled
+                    && let Some(disk_arc) = self.disk.clone()
+                {
                     let sectors = disk_arc
                         .lock()
                         .map_err(|_| anyhow::anyhow!("virtual disk lock poisoned"))?
@@ -3083,6 +3285,7 @@ mod tests {
             net_rx_pending: false,
             dirty_log_enabled: false,
             monitor_dirty_pages: std::collections::BTreeSet::new(),
+            virtio_blk_enabled: false,
         }
     }
 
@@ -3603,9 +3806,11 @@ mod machine_tests {
             disk_image: None,
             disk_image_hash: None,
             disk_dir: None,
+            disk_attached: false,
             nested_kvm: false,
             coverage: false,
             virtio_devices: false,
+            virtio_devices_v2: false,
         }
     }
 

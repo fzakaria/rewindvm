@@ -140,9 +140,11 @@ impl SpecExt for Spec {
             disk_image: None,
             disk_image_hash: None,
             disk_dir: None,
+            disk_attached: false,
             nested_kvm: false,
             coverage: false,
             virtio_devices: false,
+            virtio_devices_v2: false,
         })
     }
 }

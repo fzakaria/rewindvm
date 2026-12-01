@@ -308,6 +308,10 @@ pub struct ClusterNodeManifest {
     /// 2 MiB DAX coverage alignment. False for legacy pre-VirtIO recordings.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtio_devices: bool,
+    /// Whether the node also exposes v2 VirtIO-MMIO devices (`virtio-blk`,
+    /// `virtio-console`, `virtio-rng`). False for legacy and v1-VirtIO recordings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtio_devices_v2: bool,
     pub spec: Spec,
 }
 

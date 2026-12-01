@@ -1014,12 +1014,15 @@ mod tests {
         let hashes = pages(&home, &[1, 2, 3]);
         let r = run(&home, "r", None, &[(256, &hashes[..1])]);
 
-        // Write a valid v2 keyframe referencing page 1, then corrupt its VirtIO trailer.
+        // Write a valid v3 keyframe referencing page 1, then corrupt its VirtIO trailer.
         let mut kf2 = Keyframe::default();
         kf2.step = 512;
         kf2.pages = vec![(0, hashes[1])];
         kf2.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
             fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+            blk: Some(rewind_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([9u8; 32]).snapshot()),
             ..Default::default()
         });
         let mut v2_bytes = crate::keyframes::encode(&kf2).unwrap();

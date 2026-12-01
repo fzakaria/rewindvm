@@ -151,12 +151,11 @@ CONFIG_NFT_FIB_IPV6=y
 CONFIG_CMDLINE="sysctl.vm.compaction_proactiveness=0 sysctl.vm.overcommit_memory=1"
 CONFIG_CMDLINE_EXTEND=y
 
-# Everything built in, no PMU/HW_RANDOM/ACPI/PCI/watchdogs.
+# Everything built in, no PMU/ACPI/PCI/watchdogs.
 # CONFIG_MODULES is not set
 # CONFIG_ACPI is not set
 # CONFIG_PCI is not set
 # CONFIG_ARM_PMU is not set
-# CONFIG_HW_RANDOM is not set
 # CONFIG_DEBUG_WX is not set
 # CONFIG_SUSPEND is not set
 # CONFIG_HIBERNATION is not set
@@ -169,6 +168,10 @@ CONFIG_ARM_ARCH_TIMER=y
 CONFIG_VIRTUALIZATION=y
 CONFIG_KVM=y
 # CONFIG_XEN is not set
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_CONSOLE=y
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
 CONFIG_VIRTIO_NET=y
 CONFIG_VIRTIO_INPUT=y
 CONFIG_DRM_VIRTIO_GPU=y

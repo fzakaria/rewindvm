@@ -43,6 +43,12 @@ pub const VIRTIO_INPUT_PTR_MMIO_BASE: u64 = 0x0905_0000;
 pub const VIRTIO_INPUT_PTR_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 pub const VIRTIO_INPUT_KBD_MMIO_BASE: u64 = 0x0906_0000;
 pub const VIRTIO_INPUT_KBD_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_BLK_MMIO_BASE: u64 = 0x0907_0000;
+pub const VIRTIO_BLK_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_CONSOLE_MMIO_BASE: u64 = 0x0908_0000;
+pub const VIRTIO_CONSOLE_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_RNG_MMIO_BASE: u64 = 0x0909_0000;
+pub const VIRTIO_RNG_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 
 /// Guest physical address of the ARM GICv3 distributor (`GICD`) when nested
 /// virtualization / GICv3 is enabled (64 KiB aligned).
@@ -84,6 +90,12 @@ pub const VIRTIO_INPUT_PTR_SPI: u32 = 6;
 pub const VIRTIO_INPUT_PTR_SPI_INTID: u32 = 32 + VIRTIO_INPUT_PTR_SPI;
 pub const VIRTIO_INPUT_KBD_SPI: u32 = 7;
 pub const VIRTIO_INPUT_KBD_SPI_INTID: u32 = 32 + VIRTIO_INPUT_KBD_SPI;
+pub const VIRTIO_BLK_SPI: u32 = 8;
+pub const VIRTIO_BLK_SPI_INTID: u32 = 32 + VIRTIO_BLK_SPI;
+pub const VIRTIO_CONSOLE_SPI: u32 = 9;
+pub const VIRTIO_CONSOLE_SPI_INTID: u32 = 32 + VIRTIO_CONSOLE_SPI;
+pub const VIRTIO_RNG_SPI: u32 = 10;
+pub const VIRTIO_RNG_SPI_INTID: u32 = 32 + VIRTIO_RNG_SPI;
 
 /// 8-byte aligned paravirtual MMIO register offsets inside `REWIND_MMIO_BASE`.
 pub const MMIO_EMIT: u16 = 0x00;

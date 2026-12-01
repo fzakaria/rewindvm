@@ -16,8 +16,9 @@ use kvm_ioctls::{DeviceFd, VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
 
 use crate::arm64::layout::{
-    PAGE_SIZE, RAM_BASE, VIRTIO_FS_SPI_INTID, VIRTIO_GPU_SPI_INTID, VIRTIO_INPUT_KBD_SPI_INTID,
-    VIRTIO_INPUT_PTR_SPI_INTID, VIRTIO_NET_SPI_INTID, VIRTIO_VSOCK_SPI_INTID,
+    PAGE_SIZE, RAM_BASE, VIRTIO_BLK_SPI_INTID, VIRTIO_CONSOLE_SPI_INTID, VIRTIO_FS_SPI_INTID,
+    VIRTIO_GPU_SPI_INTID, VIRTIO_INPUT_KBD_SPI_INTID, VIRTIO_INPUT_PTR_SPI_INTID,
+    VIRTIO_NET_SPI_INTID, VIRTIO_RNG_SPI_INTID, VIRTIO_VSOCK_SPI_INTID,
 };
 use crate::kvm_arm64::state::{is_host_timer_reg, is_id_sysreg, reg_name};
 use crate::pv::Clock;
@@ -839,6 +840,18 @@ impl Machine {
                     .virtio_input_kbd
                     .as_ref()
                     .map(crate::virtio_input::VirtioInput::snapshot),
+                blk: self
+                    .virtio_blk
+                    .as_ref()
+                    .map(crate::virtio_blk::VirtioBlk::snapshot),
+                console: self
+                    .virtio_console
+                    .as_ref()
+                    .map(crate::virtio_console::VirtioConsole::snapshot),
+                rng: self
+                    .virtio_rng
+                    .as_ref()
+                    .map(crate::virtio_rng::VirtioRng::snapshot),
             },
         };
         let irqchips = if let Some(gic) = self.gic.as_ref() {
@@ -1105,6 +1118,32 @@ impl Machine {
                 kbd.reset();
             }
         }
+        if let Some(snap) = d.virtio.blk.as_ref() {
+            let blk = self.virtio_blk.get_or_insert_with(|| {
+                crate::virtio_blk::VirtioBlk::new(
+                    snap.capacity_sectors
+                        .saturating_mul(crate::disk::SECTOR_SIZE as u64),
+                )
+            });
+            blk.restore(snap);
+            self.dev.virtio_blk_enabled = true;
+        } else if let Some(blk) = self.virtio_blk.as_mut() {
+            blk.reset();
+        }
+        if let Some(con) = self.virtio_console.as_mut() {
+            if let Some(snap) = d.virtio.console.as_ref() {
+                con.restore(snap);
+            } else {
+                con.reset();
+            }
+        }
+        if let Some(rng) = self.virtio_rng.as_mut() {
+            if let Some(snap) = d.virtio.rng.as_ref() {
+                rng.restore(snap);
+            } else {
+                rng.reset();
+            }
+        }
         if self.gic.is_some() {
             let sync_spi = |intid: u32, level: bool| -> Result<()> {
                 let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid;
@@ -1141,6 +1180,21 @@ impl Machine {
                 && (!restored_gic || d.virtio.input_kbd.is_none())
             {
                 sync_spi(VIRTIO_INPUT_KBD_SPI_INTID, kbd.irq_pending())?;
+            }
+            if let Some(blk) = self.virtio_blk.as_ref()
+                && (!restored_gic || d.virtio.blk.is_none())
+            {
+                sync_spi(VIRTIO_BLK_SPI_INTID, blk.irq_pending())?;
+            }
+            if let Some(con) = self.virtio_console.as_ref()
+                && (!restored_gic || d.virtio.console.is_none())
+            {
+                sync_spi(VIRTIO_CONSOLE_SPI_INTID, con.irq_pending())?;
+            }
+            if let Some(rng) = self.virtio_rng.as_ref()
+                && (!restored_gic || d.virtio.rng.is_none())
+            {
+                sync_spi(VIRTIO_RNG_SPI_INTID, rng.irq_pending())?;
             }
         }
         Ok(())

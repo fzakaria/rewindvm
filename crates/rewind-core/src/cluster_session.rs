@@ -520,15 +520,18 @@ const SAVED_SNAP_VERSION_V3: u32 = 3;
 pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
 const SAVED_SNAP_VERSION_V7: u32 = 7;
 const SAVED_SNAP_VERSION_V8: u32 = 8;
+const SAVED_SNAP_VERSION_V9: u32 = 9;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
 /// followed by per-keyframe optional JSON-encoded `NetSwitchConfig` so active
 /// branch network settings survive snapshot export/reopen. 9: v8 followed by
-/// per-keyframe [`crate::cluster::ClusterVirtioExtension`] carrying VirtIO
-/// device state and pending vsock barrier waiters. Unshipped dev versions 5
-/// and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 9;
+/// per-keyframe [`crate::cluster::ClusterVirtioExtensionV9`] carrying 6-device
+/// VirtIO state and pending vsock barrier waiters. 10: v8 followed by
+/// per-keyframe [`crate::cluster::ClusterVirtioExtension`] adding `virtio-blk`,
+/// `virtio-console`, and `virtio-rng`. Unshipped dev versions 5 and 6 are
+/// rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 10;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -760,7 +763,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             .expect("four bytes"),
     );
     let raw = match version {
-        SAVED_SNAP_VERSION => {
+        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V9 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
@@ -768,7 +771,13 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             let switch_configs_json: Vec<Option<String>> =
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
-                crate::cluster::bincode_deserialize_exact(rest)?;
+                if version == SAVED_SNAP_VERSION_V9 {
+                    let v9: Vec<crate::cluster::ClusterVirtioExtensionV9> =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    v9.into_iter().map(Into::into).collect()
+                } else {
+                    crate::cluster::bincode_deserialize_exact(rest)?
+                };
             if carries.len() != snap.keyframes.len() {
                 bail!(
                     "cluster snapshot carries coverage for {} keyframes, has {}",
@@ -3110,6 +3119,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
             nested_kvm: false,
             coverage: true,
             virtio_devices: true,
+            virtio_devices_v2: true,
             spec: Spec {
                 kernel: PathBuf::from("/tmp/fake-kernel"),
                 initrd: PathBuf::from("/tmp/fake-initrd"),

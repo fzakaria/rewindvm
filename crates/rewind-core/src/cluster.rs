@@ -61,19 +61,41 @@ const CKF_VERSION_V3: u32 = 3;
 const CKF_VERSION_V4: u32 = 4;
 const CKF_VERSION_V7: u32 = 7;
 const CKF_VERSION_V8: u32 = 8;
+const CKF_VERSION_V9: u32 = 9;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
 /// (edges, exact probe counts, bucket-crossing events). 8: v7 followed by
 /// optional JSON-encoded effective [`rewind_vmm::net::NetSwitchConfig`] so
 /// active branch network settings survive snapshot/keyframe round-trips. 9: v8
-/// followed by [`ClusterVirtioExtension`] carrying per-node VirtIO-MMIO device
-/// snapshots and pending vsock barrier waiters.
+/// followed by [`ClusterVirtioExtensionV9`] carrying 6-device VirtIO-MMIO
+/// snapshots and pending vsock barrier waiters. 10: v8 followed by
+/// [`ClusterVirtioExtension`] adding `virtio-blk`, `virtio-console`, and
+/// `virtio-rng` snapshots.
 /// Unshipped dev versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 9;
+const CKF_VERSION: u32 = 10;
+
+/// Historical `.ckf` v9 / saved snapshot v9 extension carrying the 6-device
+/// [`rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1`] layout.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterVirtioExtensionV9 {
+    pub(crate) node_virtio: Vec<Option<rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1>>,
+    pub(crate) vsock_barriers: BTreeMap<(usize, u64), String>,
+    pub(crate) pending_vsock_responses: Vec<Vec<(u64, Vec<u8>)>>,
+}
+
+impl From<ClusterVirtioExtensionV9> for ClusterVirtioExtension {
+    fn from(v9: ClusterVirtioExtensionV9) -> Self {
+        Self {
+            node_virtio: v9.node_virtio.into_iter().map(|v| v.map(Into::into)).collect(),
+            vsock_barriers: v9.vsock_barriers,
+            pending_vsock_responses: v9.pending_vsock_responses,
+        }
+    }
+}
 
 /// Out-of-band VirtIO-MMIO device state and vsock barrier waiters appended in
-/// `.ckf` v9 and saved cluster snapshot v9 so v3..v8 files keep their exact
+/// `.ckf` v10 and saved cluster snapshot v10 so v3..v9 files keep their exact
 /// bincode layout.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClusterVirtioExtension {
@@ -308,12 +330,17 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION => {
+        CKF_VERSION | CKF_VERSION_V9 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
-            let virtio_ext: ClusterVirtioExtension = bincode_deserialize_exact(rest)?;
+            let virtio_ext: ClusterVirtioExtension = if version == CKF_VERSION_V9 {
+                let v9: ClusterVirtioExtensionV9 = bincode_deserialize_exact(rest)?;
+                v9.into()
+            } else {
+                bincode_deserialize_exact(rest)?
+            };
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
                     serde_json::from_str(&json)
@@ -1875,6 +1902,7 @@ pub fn prepare_cluster(
             // BUGGIFY sites and sanitizer counters are what exploration reads.
             coverage: true,
             virtio_devices: true,
+            virtio_devices_v2: true,
             spec,
         });
         let cfg = node_machine_config(
@@ -1996,6 +2024,9 @@ pub(crate) fn compute_cluster_id(
         if n.virtio_devices {
             hasher.update(b"virtio_devices=1");
         }
+        if n.virtio_devices_v2 {
+            hasher.update(b"virtio_devices_v2=1");
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -2064,6 +2095,7 @@ fn node_machine_config(
     cfg.nested_kvm = n.nested_kvm;
     cfg.coverage = n.coverage;
     cfg.virtio_devices = n.virtio_devices;
+    cfg.virtio_devices_v2 = n.virtio_devices_v2;
     Ok(cfg)
 }
 
@@ -5337,20 +5369,91 @@ mod keyframe_file_tests {
         assert!(back_v8.switch.control.vsock_barriers().is_empty());
         decode_keyframe_live_assets(&v8).expect("gc accepts valid v8");
 
-        // v9 preserves VirtIO device state and vsock_barriers, and rejects
-        // out-of-range vsock barrier node indices identically in restore and GC.
-        let mut v9_kf = keyframe(None);
+        // v10 preserves all 9 VirtIO devices (including blk/console/rng) and
+        // legacy v9 files still decode cleanly alongside restore/GC rejection parity.
+        let mut v10_kf = keyframe(None);
         let mut node_kf = rewind_vmm::snapshot::Keyframe::default();
         let virtio = rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
             fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x4fc0_0000, 4 << 20)),
+            blk: Some(rewind_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([3u8; 32]).snapshot()),
             ..Default::default()
         };
         node_kf.set_virtio_state(virtio);
-        v9_kf.nodes[0].keyframe = Some(node_kf);
+        v10_kf.nodes[0].keyframe = Some(node_kf);
         let mut barriers = BTreeMap::new();
         barriers.insert((0usize, 7u64), "ready".to_string());
-        v9_kf.switch.control.set_vsock_barriers(barriers.clone());
-        let v9_bytes = encode_keyframe(&v9_kf).expect("encode v9");
+        v10_kf.switch.control.set_vsock_barriers(barriers.clone());
+        let v10_bytes = encode_keyframe(&v10_kf).expect("encode v10");
+        let back_v10 = decode_keyframe(&v10_bytes).expect("decode v10");
+        let back_virtio = back_v10.nodes[0]
+            .keyframe
+            .as_ref()
+            .expect("node kf")
+            .virtio_state();
+        assert!(back_virtio.blk.is_some());
+        assert!(back_virtio.console.is_some());
+        assert!(back_virtio.rng.is_some());
+        decode_keyframe_live_assets(&v10_bytes).expect("gc accepts valid v10");
+
+        // Legacy v9 file with 6-device ClusterVirtioExtensionV9 decodes cleanly.
+        let mut v9_legacy = CKF_MAGIC.to_vec();
+        v9_legacy.extend_from_slice(&CKF_VERSION_V9.to_le_bytes());
+        v9_legacy.extend_from_slice(&bincode::serialize(&v10_kf).expect("v9 body"));
+        v9_legacy.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v9 carries"),
+        );
+        v9_legacy.extend_from_slice(&bincode::serialize(&None::<String>).expect("v9 switch_cfg"));
+        let v9_ext = ClusterVirtioExtensionV9 {
+            node_virtio: vec![Some(back_virtio.to_v1())],
+            vsock_barriers: barriers.clone(),
+            pending_vsock_responses: vec![Vec::new()],
+        };
+        v9_legacy.extend_from_slice(&bincode::serialize(&v9_ext).expect("v9 ext"));
+        let back_v9 = decode_keyframe(&v9_legacy).expect("decode legacy v9");
+        assert!(
+            back_v9.nodes[0]
+                .keyframe
+                .as_ref()
+                .expect("v9 kf")
+                .virtio_state()
+                .fs
+                .is_some()
+        );
+        assert!(
+            !back_v9.nodes[0]
+                .keyframe
+                .as_ref()
+                .expect("v9 kf")
+                .virtio_state()
+                .has_v2_devices()
+        );
+        decode_keyframe_live_assets(&v9_legacy).expect("gc accepts valid legacy v9");
+
+        // Corrupt v10 VirtIO console rx_queue (> MAX_RX_QUEUE_BYTES) is rejected by both restore and GC.
+        let mut bad_v10 = CKF_MAGIC.to_vec();
+        bad_v10.extend_from_slice(&CKF_VERSION.to_le_bytes());
+        bad_v10.extend_from_slice(&bincode::serialize(&v10_kf).expect("bad v10 body"));
+        bad_v10.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("bad v10 carries"),
+        );
+        bad_v10.extend_from_slice(&bincode::serialize(&None::<String>).expect("bad v10 switch"));
+        let mut bad_ext = extract_virtio_ext(&v10_kf);
+        bad_ext.node_virtio[0]
+            .as_mut()
+            .unwrap()
+            .console
+            .as_mut()
+            .unwrap()
+            .rx_queue = vec![0u8; rewind_vmm::virtio_console::MAX_RX_QUEUE_BYTES + 1];
+        bad_v10.extend_from_slice(&bincode::serialize(&bad_ext).expect("bad ext"));
+        assert!(decode_keyframe(&bad_v10).is_err());
+        assert!(decode_keyframe_live_assets(&bad_v10).is_err());
+
+        // v9_kf/v9_bytes alias kept for existing assertions below.
+        let v9_kf = v10_kf;
+        let v9_bytes = v10_bytes;
         let back_v9 = decode_keyframe(&v9_bytes).expect("decode v9");
         assert_eq!(back_v9.switch.control.vsock_barriers(), &barriers);
         assert_eq!(
@@ -5659,12 +5762,19 @@ mod keyframe_file_tests {
         let mut legacy_nodes = prepared.manifest.nodes.clone();
         legacy_nodes[0].coverage = false;
         legacy_nodes[0].virtio_devices = false;
+        legacy_nodes[0].virtio_devices_v2 = false;
         let mut cov_nodes = prepared.manifest.nodes.clone();
         cov_nodes[0].coverage = true;
         cov_nodes[0].virtio_devices = false;
+        cov_nodes[0].virtio_devices_v2 = false;
+        let mut virtio_v1_nodes = prepared.manifest.nodes.clone();
+        virtio_v1_nodes[0].coverage = true;
+        virtio_v1_nodes[0].virtio_devices = true;
+        virtio_v1_nodes[0].virtio_devices_v2 = false;
         let mut virtio_nodes = prepared.manifest.nodes.clone();
         virtio_nodes[0].coverage = true;
         virtio_nodes[0].virtio_devices = true;
+        virtio_nodes[0].virtio_devices_v2 = true;
 
         let id_legacy = compute_cluster_id(
             &legacy_nodes,
@@ -5675,6 +5785,13 @@ mod keyframe_file_tests {
         );
         let id_cov = compute_cluster_id(
             &cov_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        let id_virtio_v1 = compute_cluster_id(
+            &virtio_v1_nodes,
             &prepared.manifest.network_json,
             prepared.cluster_config.stop_when,
             prepared.manifest.max_virtual_ns,
@@ -5697,7 +5814,11 @@ mod keyframe_file_tests {
             prepared.manifest.slice_ns,
         );
         assert_ne!(id_legacy, id_cov, "coverage-enabled cluster must have distinct ID");
-        assert_ne!(id_cov, id_virtio, "virtio_devices cluster must have distinct ID");
+        assert_ne!(id_cov, id_virtio_v1, "virtio_devices cluster must have distinct ID");
+        assert_ne!(
+            id_virtio_v1, id_virtio,
+            "virtio_devices_v2 cluster must have distinct ID"
+        );
         assert_ne!(id_virtio, id_nested, "nested_kvm cluster must have distinct ID");
         assert_eq!(id_virtio, prepared.id);
         let _ = fs::remove_dir_all(&dir);

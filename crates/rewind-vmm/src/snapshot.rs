@@ -463,6 +463,18 @@ impl Machine {
                     .virtio_input_kbd
                     .as_ref()
                     .map(crate::virtio_input::VirtioInput::snapshot),
+                blk: self
+                    .virtio_blk
+                    .as_ref()
+                    .map(crate::virtio_blk::VirtioBlk::snapshot),
+                console: self
+                    .virtio_console
+                    .as_ref()
+                    .map(crate::virtio_console::VirtioConsole::snapshot),
+                rng: self
+                    .virtio_rng
+                    .as_ref()
+                    .map(crate::virtio_rng::VirtioRng::snapshot),
             },
         };
         Ok((self.cpu_state()?, irqchips, devices))
@@ -774,6 +786,44 @@ impl Machine {
             self.vm
                 .set_irq_line(crate::layout::VIRTIO_INPUT_KBD_IRQ, kbd.irq_pending())
                 .context("restoring virtio-input keyboard IRQ line")?;
+        }
+        if let Some(snap) = d.virtio.blk.as_ref() {
+            let blk = self.virtio_blk.get_or_insert_with(|| {
+                crate::virtio_blk::VirtioBlk::new(
+                    snap.capacity_sectors
+                        .saturating_mul(crate::disk::SECTOR_SIZE as u64),
+                )
+            });
+            blk.restore(snap);
+            self.dev.virtio_blk_enabled = true;
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, blk.irq_pending())
+                .context("restoring virtio-blk IRQ line")?;
+        } else if let Some(blk) = self.virtio_blk.as_mut() {
+            blk.reset();
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, false)
+                .context("restoring virtio-blk IRQ line")?;
+        }
+        if let Some(con) = self.virtio_console.as_mut() {
+            if let Some(snap) = d.virtio.console.as_ref() {
+                con.restore(snap);
+            } else {
+                con.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_CONSOLE_IRQ, con.irq_pending())
+                .context("restoring virtio-console IRQ line")?;
+        }
+        if let Some(rng) = self.virtio_rng.as_mut() {
+            if let Some(snap) = d.virtio.rng.as_ref() {
+                rng.restore(snap);
+            } else {
+                rng.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_RNG_IRQ, rng.irq_pending())
+                .context("restoring virtio-rng IRQ line")?;
         }
         self.work_base = d.branches;
         self.branch_stop = None;

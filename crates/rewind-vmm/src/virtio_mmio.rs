@@ -420,6 +420,43 @@ pub fn write_chain_prefix(
     Ok(off)
 }
 
+/// Validates all writable descriptor GPAs up front and writes a single byte at
+/// `byte_offset` within the concatenated writable portion of `chain`.
+pub fn write_chain_byte_at(
+    chain: &[Desc],
+    byte_offset: usize,
+    value: u8,
+    ram_base: u64,
+    ram: &mut Mapping,
+    dirty: &mut Vec<usize>,
+) -> Result<()> {
+    let cap = writable_capacity(chain, ram_base, ram)?;
+    if byte_offset >= cap {
+        bail!(
+            "virtio writable offset {byte_offset} out of bounds for capacity {cap}"
+        );
+    }
+    let mut cursor = 0usize;
+    for d in chain {
+        if (d.flags & VRING_DESC_F_WRITE) == 0 {
+            continue;
+        }
+        let len = d.len as usize;
+        if byte_offset < cursor + len {
+            let gpa = d
+                .addr
+                .checked_add((byte_offset - cursor) as u64)
+                .ok_or_else(|| anyhow::anyhow!("virtio writable byte GPA overflow"))?;
+            let dst = gpa_slice_mut(ram, ram_base, gpa, 1)?;
+            dst[0] = value;
+            record_dirty(dirty, ram_base, gpa, 1);
+            return Ok(());
+        }
+        cursor += len;
+    }
+    bail!("virtio writable offset {byte_offset} not found in chain")
+}
+
 /// Appends `(head, used_len)` to `used.ring` and advances `used.idx` using the
 /// device-owned `q.next_used` counter (never trusting guest-writable `used.idx`).
 pub fn push_used(
@@ -472,6 +509,34 @@ pub fn restore_queues<const N: usize>(dst: &mut [VringState; N], src: &[VringSta
     }
 }
 
+/// Historical 6-device VirtIO-MMIO snapshot layout serialized in `.kf` v2,
+/// `.ckf` v9, and saved cluster snapshots v9.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VirtioDevicesSnapshotV1 {
+    pub fs: Option<crate::virtio_fs::VirtioFs>,
+    pub vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
+    pub net: Option<crate::virtio_net::VirtioNetSnapshot>,
+    pub gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
+    pub input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
+    pub input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
+}
+
+impl From<VirtioDevicesSnapshotV1> for VirtioDevicesSnapshot {
+    fn from(v1: VirtioDevicesSnapshotV1) -> Self {
+        Self {
+            fs: v1.fs,
+            vsock: v1.vsock,
+            net: v1.net,
+            gpu: v1.gpu,
+            input_ptr: v1.input_ptr,
+            input_kbd: v1.input_kbd,
+            blk: None,
+            console: None,
+            rng: None,
+        }
+    }
+}
+
 /// Platform-neutral snapshot of all optional VirtIO-MMIO devices attached to a
 /// VM. Stored out-of-band in versioned keyframe/snapshot envelopes (`KEYFRAME_VERSION >= 2`,
 /// `CKF_VERSION >= 9`, `SAVED_SNAP_VERSION >= 9`) so pre-VirtIO bincode streams
@@ -484,6 +549,9 @@ pub struct VirtioDevicesSnapshot {
     pub gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
     pub input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
     pub input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
+    pub blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
+    pub console: Option<crate::virtio_console::VirtioConsoleSnapshot>,
+    pub rng: Option<crate::virtio_rng::VirtioRngSnapshot>,
 }
 
 impl VirtioDevicesSnapshot {
@@ -495,6 +563,26 @@ impl VirtioDevicesSnapshot {
             && self.gpu.is_none()
             && self.input_ptr.is_none()
             && self.input_kbd.is_none()
+            && self.blk.is_none()
+            && self.console.is_none()
+            && self.rng.is_none()
+    }
+
+    /// Returns true if any v2 VirtIO devices (`blk`, `console`, `rng`) are present.
+    pub fn has_v2_devices(&self) -> bool {
+        self.blk.is_some() || self.console.is_some() || self.rng.is_some()
+    }
+
+    /// Projects this snapshot down to the 6-device v1 wire layout.
+    pub fn to_v1(&self) -> VirtioDevicesSnapshotV1 {
+        VirtioDevicesSnapshotV1 {
+            fs: self.fs.clone(),
+            vsock: self.vsock.clone(),
+            net: self.net.clone(),
+            gpu: self.gpu.clone(),
+            input_ptr: self.input_ptr.clone(),
+            input_kbd: self.input_kbd.clone(),
+        }
     }
 
     /// Validates structural invariants of all serialized VirtIO device states
@@ -505,6 +593,15 @@ impl VirtioDevicesSnapshot {
         }
         if let Some(vsock) = self.vsock.as_ref() {
             vsock.validate()?;
+        }
+        if let Some(blk) = self.blk.as_ref() {
+            blk.validate()?;
+        }
+        if let Some(console) = self.console.as_ref() {
+            console.validate()?;
+        }
+        if let Some(rng) = self.rng.as_ref() {
+            rng.validate()?;
         }
         Ok(())
     }
