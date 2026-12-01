@@ -145,7 +145,9 @@ fn run() -> Result<()> {
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777")?;
     dev_links()?;
     mount_cov_fs()?;
-    setup_virtio_console()?;
+    // Keep the returned handle alive until `run()` exits so HVC's
+    // TTY_DRIVER_RESET_TERMIOS never resets raw mode between guest opens.
+    let _virtio_console_anchor = setup_virtio_console()?;
     if Path::new(VIRTIO_DISK_DEVICE).exists() && !Path::new(DISK_DEVICE).exists() {
         let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
     }
@@ -2153,23 +2155,26 @@ fn mount_cov_fs() -> Result<()> {
 }
 
 /// When `virtio-console` (`/dev/hvc0`) is present, secures it to mode 0600,
-/// puts its TTY line discipline into raw mode, and bind-mounts it onto
-/// `/dev/rewind-console` so `rewind-init` and guest scripts transparently use
-/// `virtio-console`.
-fn setup_virtio_console() -> Result<()> {
+/// puts its TTY line discipline into raw mode, keeps an `O_NOCTTY | O_CLOEXEC`
+/// anchor descriptor open in PID 1 so Linux HVC's `TTY_DRIVER_RESET_TERMIOS`
+/// does not restore canonical/echo mode when guest processes close
+/// `/dev/rewind-console`, and bind-mounts `/dev/hvc0` onto
+/// `/dev/rewind-console`.
+fn setup_virtio_console() -> Result<Option<File>> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     if !Path::new(VIRTIO_CONSOLE_DEVICE).exists() {
-        return Ok(());
+        return Ok(None);
     }
     chmod(VIRTIO_CONSOLE_DEVICE, 0o600)?;
-    if let Ok(f) = OpenOptions::new()
+    let anchor = OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(VIRTIO_CONSOLE_DEVICE)
-    {
-        set_raw_tty(f.as_raw_fd());
-    }
+        .map_err(|e| format!("opening {VIRTIO_CONSOLE_DEVICE}: {e}"))?;
+    set_raw_tty(anchor.as_raw_fd());
     if !Path::new(CONSOLE_DEVICE).exists() {
         OpenOptions::new()
             .create(true)
@@ -2180,7 +2185,7 @@ fn setup_virtio_console() -> Result<()> {
         chmod(CONSOLE_DEVICE, 0o600)?;
     }
     mount(VIRTIO_CONSOLE_DEVICE, CONSOLE_DEVICE, "", libc::MS_BIND, "")?;
-    Ok(())
+    Ok(Some(anchor))
 }
 
 fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: &str) -> Result<()> {

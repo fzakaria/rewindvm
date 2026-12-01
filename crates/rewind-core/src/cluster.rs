@@ -819,8 +819,8 @@ fn validate_node_ram_chains<'a, T>(
     Ok(())
 }
 
-/// Validates per-boot RAM keyframe chains and page bounds for current
-/// (v4/v7/v8) cluster keyframes against `manifest` (#1422).
+/// Validates per-boot RAM keyframe chains, page bounds, and VirtIO v2 device
+/// topology for current (v4/v7/v8/v9/v10) cluster keyframes against `manifest` (#1422).
 pub(crate) fn validate_cluster_keyframe_ram(
     kfs: &[ClusterKeyframe],
     manifest: &ClusterManifest,
@@ -830,7 +830,53 @@ pub(crate) fn validate_cluster_keyframe_ram(
         manifest,
         |kf| kf.nodes.len(),
         |kf, idx| (kf.nodes[idx].boot_count, kf.nodes[idx].keyframe.as_ref()),
-    )
+    )?;
+    validate_cluster_keyframe_virtio(kfs, manifest)
+}
+
+/// Validates that every live keyframe's VirtIO v2 device set agrees with the
+/// node's boot manifest (`virtio_devices && virtio_devices_v2` and disk
+/// attachment), shared by restore and `rewind gc`.
+pub(crate) fn validate_cluster_keyframe_virtio(
+    kfs: &[ClusterKeyframe],
+    manifest: &ClusterManifest,
+) -> Result<()> {
+    for (kf_idx, kf) in kfs.iter().enumerate() {
+        for (node_idx, (node_kf, node_m)) in kf.nodes.iter().zip(manifest.nodes.iter()).enumerate() {
+            let Some(vkf) = node_kf.keyframe.as_ref() else {
+                continue;
+            };
+            let v = vkf.virtio_state();
+            let v2_expected = node_m.virtio_devices && node_m.virtio_devices_v2;
+            if !v2_expected {
+                if v.has_v2_devices() {
+                    bail!(
+                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) contains v2 VirtIO \
+                         device state while manifest disables virtio_devices_v2",
+                        node_m.name
+                    );
+                }
+                continue;
+            }
+            if v.console.is_none() || v.rng.is_none() {
+                bail!(
+                    "cluster keyframe {kf_idx} node {node_idx} ({:?}) is missing required \
+                     virtio-console/virtio-rng state for a virtio_devices_v2 node",
+                    node_m.name
+                );
+            }
+            if v.blk.is_some() != node_kf.disk.is_some() {
+                bail!(
+                    "cluster keyframe {kf_idx} node {node_idx} ({:?}) virtio-blk presence ({}) \
+                     disagrees with node disk presence ({})",
+                    node_m.name,
+                    v.blk.is_some(),
+                    node_kf.disk.is_some()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates per-boot RAM keyframe chains and page bounds for legacy v3
@@ -930,6 +976,13 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
     for kf in &decoded {
         match kf {
             DecodedKeyframeFile::Current(c) => {
+                validate_cluster_keyframe_virtio(std::slice::from_ref(c), &manifest)
+                    .with_context(|| {
+                        format!(
+                            "validating recorded cluster VirtIO topology under {} (repair or remove the cluster before running gc)",
+                            kf_dir.display()
+                        )
+                    })?;
                 collect_keyframe_live_assets(c, &mut hashes, &mut images)?;
             }
             DecodedKeyframeFile::LegacyV3(c) => {

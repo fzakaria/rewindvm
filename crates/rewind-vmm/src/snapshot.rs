@@ -788,6 +788,9 @@ impl Machine {
                 .context("restoring virtio-input keyboard IRQ line")?;
         }
         if let Some(snap) = d.virtio.blk.as_ref() {
+            if self.virtio_console.is_none() {
+                bail!("cannot restore virtio-blk snapshot onto a machine without VirtIO v2");
+            }
             let blk = self.virtio_blk.get_or_insert_with(|| {
                 crate::virtio_blk::VirtioBlk::new(
                     snap.capacity_sectors
@@ -799,11 +802,14 @@ impl Machine {
             self.vm
                 .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, blk.irq_pending())
                 .context("restoring virtio-blk IRQ line")?;
-        } else if let Some(blk) = self.virtio_blk.as_mut() {
-            blk.reset();
-            self.vm
-                .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, false)
-                .context("restoring virtio-blk IRQ line")?;
+        } else {
+            let had_blk = self.virtio_blk.take().is_some();
+            self.dev.virtio_blk_enabled = false;
+            if had_blk {
+                self.vm
+                    .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, false)
+                    .context("clearing virtio-blk IRQ line")?;
+            }
         }
         if let Some(con) = self.virtio_console.as_mut() {
             if let Some(snap) = d.virtio.console.as_ref() {

@@ -13,19 +13,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
 use crate::virtio_mmio::{
-    INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
+    INT_CONFIG, INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
     REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
     REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_MAGIC, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
     REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
     REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
-    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION,
-    VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION, VIRTIO_VENDOR_ID, VringState,
-    push_used, read_avail_head, read_avail_idx, read_chain_readable, restore_queues, set_high,
-    set_low, walk_chain, write_chain_prefix,
+    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, STATUS_DRIVER_OK,
+    VIRTIO_F_VERSION_1, VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION,
+    VIRTIO_VENDOR_ID, VringState, check_avail_pending, negotiate_status, preflight_push_used_at,
+    push_used, read_avail_head, read_chain_readable, restore_queues, set_high, set_low,
+    validate_sync_vring, walk_chain, writable_capacity, write_chain_prefix,
 };
 
 const VIRTIO_ID_CONSOLE: u32 = 3;
 const QUEUE_NUM_MAX: u32 = 64;
+const OFFERED_FEATURES: u64 = VIRTIO_F_VERSION_1;
 
 /// Maximum buffered host-to-guest input bytes held until guest `receiveq`
 /// descriptors are available.
@@ -64,19 +66,20 @@ pub struct VirtioConsoleSnapshot {
 impl VirtioConsoleSnapshot {
     /// Validates structural invariants shared by restore and `rewind gc`.
     pub fn validate(&self) -> Result<()> {
-        if self.queues.len() > 2 {
+        if self.queues.len() != 2 {
             bail!(
-                "virtio-console snapshot contains {} queues (expected at most 2)",
+                "virtio-console snapshot contains {} queues (expected 2)",
                 self.queues.len()
             );
         }
+        if (self.interrupt_status & !(INT_VRING | INT_CONFIG)) != 0 {
+            bail!(
+                "virtio-console snapshot has invalid interrupt_status {:#x}",
+                self.interrupt_status
+            );
+        }
         for (i, q) in self.queues.iter().enumerate() {
-            if q.ready && !q.is_valid(QUEUE_NUM_MAX) {
-                bail!(
-                    "virtio-console snapshot queue {i} has invalid ready size {}",
-                    q.num
-                );
-            }
+            validate_sync_vring("virtio-console", i, q, QUEUE_NUM_MAX)?;
         }
         if self.rx_queue.len() > MAX_RX_QUEUE_BYTES {
             bail!(
@@ -139,7 +142,9 @@ impl VirtioConsole {
         self.rx_queue.len()
     }
 
-    /// Resets volatile device state.
+    /// Resets volatile transport state while preserving queued host-to-guest
+    /// input bytes so Linux's initial VirtIO driver reset does not drop input
+    /// already accepted by the host before the driver registers.
     pub fn reset(&mut self) {
         self.status = 0;
         self.device_features_sel = 0;
@@ -150,11 +155,13 @@ impl VirtioConsole {
         for q in &mut self.queues {
             q.reset();
         }
-        self.rx_queue.clear();
     }
 
     /// Enqueues host-to-guest input bytes and immediately drains as many as fit
     /// into available `receiveq` descriptors.
+    ///
+    /// Stage-then-commit: if the guest's `receiveq` is active and malformed,
+    /// fails before enqueueing or mutating guest RAM.
     pub fn push_input(
         &mut self,
         data: &[u8],
@@ -169,25 +176,32 @@ impl VirtioConsole {
         if data.is_empty() {
             return Ok(outcome);
         }
-        if self.rx_queue.len() + data.len() > MAX_RX_QUEUE_BYTES {
+        let total_rx = self
+            .rx_queue
+            .len()
+            .checked_add(data.len())
+            .ok_or_else(|| anyhow::anyhow!("virtio-console input buffer length overflow"))?;
+        if total_rx > MAX_RX_QUEUE_BYTES {
             bail!(
                 "virtio-console input buffer full ({} + {} > {MAX_RX_QUEUE_BYTES} bytes)",
                 self.rx_queue.len(),
                 data.len()
             );
         }
+        // Stage all descriptors that will be consumed before modifying rx_queue or RAM.
+        let staged = self.stage_rx(total_rx, ram_base, ram)?;
         self.rx_queue.extend(data.iter().copied());
-        self.drain_rx(ram_base, ram, &mut outcome.dirty_pages)?;
+        self.commit_rx(staged, ram_base, ram, &mut outcome.dirty_pages)?;
         outcome.irq_level = self.irq_pending();
         Ok(outcome)
     }
 
-    /// Reads 1, 2, or 4 bytes from the VirtIO-MMIO register page.
-    pub fn read_mmio(&self, offset: u16, _size: usize) -> u32 {
+    /// Reads 1, 2, 4, or 8 bytes from the VirtIO-MMIO register page.
+    pub fn read_mmio(&self, offset: u16, _size: usize) -> u64 {
         if offset >= REG_CONFIG_BASE {
             return 0;
         }
-        match offset {
+        let val = match offset {
             REG_MAGIC => VIRTIO_MMIO_MAGIC,
             REG_VERSION => VIRTIO_MMIO_VERSION,
             REG_DEVICE_ID => VIRTIO_ID_CONSOLE,
@@ -210,7 +224,8 @@ impl VirtioConsole {
             REG_SHM_LEN_LOW | REG_SHM_LEN_HIGH => u32::MAX,
             REG_CONFIG_GENERATION => 0,
             _ => 0,
-        }
+        };
+        u64::from(val)
     }
 
     /// Handles a write to the VirtIO-MMIO register page.
@@ -263,7 +278,11 @@ impl VirtioConsole {
                 if value == 0 {
                     self.reset();
                 } else {
-                    self.status = value;
+                    let was_driver_ok = (self.status & STATUS_DRIVER_OK) != 0;
+                    self.status = negotiate_status(value, self.driver_features, OFFERED_FEATURES);
+                    if !was_driver_ok && (self.status & STATUS_DRIVER_OK) != 0 {
+                        self.drain_rx(ram_base, ram, &mut outcome.dirty_pages)?;
+                    }
                 }
             }
             REG_QUEUE_DESC_LOW => set_low(&mut self.queues, self.queue_sel, |q| &mut q.desc_addr, value),
@@ -286,33 +305,46 @@ impl VirtioConsole {
         self.queues.get_mut(self.queue_sel as usize)
     }
 
-    fn drain_rx(
+    fn stage_rx(
+        &self,
+        mut remaining: usize,
+        ram_base: u64,
+        ram: &Mapping,
+    ) -> Result<Vec<(u16, Vec<crate::virtio_mmio::Desc>)>> {
+        if remaining == 0
+            || (self.status & STATUS_DRIVER_OK) == 0
+            || !self.queues[0].is_valid(QUEUE_NUM_MAX)
+        {
+            return Ok(Vec::new());
+        }
+        let pending = check_avail_pending(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
+        let mut staged = Vec::new();
+        for i in 0..pending {
+            if remaining == 0 {
+                break;
+            }
+            let avail_idx = self.queues[0].next_avail.wrapping_add(i);
+            let head = read_avail_head(&self.queues[0], QUEUE_NUM_MAX, avail_idx, ram_base, ram)?;
+            let chain = walk_chain(&self.queues[0], QUEUE_NUM_MAX, head, ram_base, ram)?;
+            let cap = writable_capacity(&chain, ram_base, ram)?;
+            preflight_push_used_at(&self.queues[0], QUEUE_NUM_MAX, i, ram_base, ram)?;
+            remaining = remaining.saturating_sub(cap);
+            staged.push((head, chain));
+        }
+        Ok(staged)
+    }
+
+    fn commit_rx(
         &mut self,
+        staged: Vec<(u16, Vec<crate::virtio_mmio::Desc>)>,
         ram_base: u64,
         ram: &mut Mapping,
         dirty_pages: &mut Vec<usize>,
     ) -> Result<()> {
-        if self.rx_queue.is_empty() || !self.queues[0].is_valid(QUEUE_NUM_MAX) {
-            return Ok(());
-        }
-        let max_steps = self.queues[0].num;
-        let mut delivered = false;
-        for _ in 0..max_steps {
+        for (head, chain) in staged {
             if self.rx_queue.is_empty() {
                 break;
             }
-            let avail_idx = read_avail_idx(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
-            if self.queues[0].next_avail == avail_idx {
-                break;
-            }
-            let head = read_avail_head(
-                &self.queues[0],
-                QUEUE_NUM_MAX,
-                self.queues[0].next_avail,
-                ram_base,
-                ram,
-            )?;
-            let chain = walk_chain(&self.queues[0], QUEUE_NUM_MAX, head, ram_base, ram)?;
             let contiguous = self.rx_queue.make_contiguous();
             let wrote = write_chain_prefix(&chain, contiguous, ram_base, ram, dirty_pages)?;
             self.rx_queue.drain(..wrote);
@@ -326,12 +358,19 @@ impl VirtioConsole {
                 ram,
                 dirty_pages,
             )?;
-            delivered = true;
-        }
-        if delivered {
             self.interrupt_status |= INT_VRING;
         }
         Ok(())
+    }
+
+    fn drain_rx(
+        &mut self,
+        ram_base: u64,
+        ram: &mut Mapping,
+        dirty_pages: &mut Vec<usize>,
+    ) -> Result<()> {
+        let staged = self.stage_rx(self.rx_queue.len(), ram_base, ram)?;
+        self.commit_rx(staged, ram_base, ram, dirty_pages)
     }
 
     fn process_tx(
@@ -340,25 +379,23 @@ impl VirtioConsole {
         ram: &mut Mapping,
         outcome: &mut ConsoleWriteOutcome,
     ) -> Result<()> {
-        if !self.queues[1].is_valid(QUEUE_NUM_MAX) {
+        if (self.status & STATUS_DRIVER_OK) == 0 || !self.queues[1].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
         }
-        let max_steps = self.queues[1].num;
-        let mut completed = false;
-        for _ in 0..max_steps {
-            let avail_idx = read_avail_idx(&self.queues[1], QUEUE_NUM_MAX, ram_base, ram)?;
-            if self.queues[1].next_avail == avail_idx {
-                break;
-            }
-            let head = read_avail_head(
-                &self.queues[1],
-                QUEUE_NUM_MAX,
-                self.queues[1].next_avail,
-                ram_base,
-                ram,
-            )?;
+        let pending = check_avail_pending(&self.queues[1], QUEUE_NUM_MAX, ram_base, ram)?;
+        if pending == 0 {
+            return Ok(());
+        }
+        let mut staged = Vec::with_capacity(usize::from(pending));
+        for i in 0..pending {
+            let avail_idx = self.queues[1].next_avail.wrapping_add(i);
+            let head = read_avail_head(&self.queues[1], QUEUE_NUM_MAX, avail_idx, ram_base, ram)?;
             let chain = walk_chain(&self.queues[1], QUEUE_NUM_MAX, head, ram_base, ram)?;
             let bytes = read_chain_readable(&chain, MAX_TX_CHUNK_BYTES, ram_base, ram)?;
+            preflight_push_used_at(&self.queues[1], QUEUE_NUM_MAX, i, ram_base, ram)?;
+            staged.push((head, bytes));
+        }
+        for (head, bytes) in staged {
             if !bytes.is_empty() {
                 outcome.tx_chunks.push(bytes);
             }
@@ -372,9 +409,6 @@ impl VirtioConsole {
                 ram,
                 &mut outcome.dirty_pages,
             )?;
-            completed = true;
-        }
-        if completed {
             self.interrupt_status |= INT_VRING;
         }
         Ok(())
@@ -437,6 +471,12 @@ mod tests {
     fn setup_console() -> (VirtioConsole, Mapping) {
         let mut con = VirtioConsole::new();
         let mut ram = Mapping::anonymous(65536).unwrap();
+        con.write_mmio(REG_DRIVER_FEATURES_SEL, 1, 0, &mut ram)
+            .unwrap();
+        con.write_mmio(REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1_HIGH, 0, &mut ram)
+            .unwrap();
+        con.write_mmio(REG_STATUS, crate::virtio_mmio::STATUS_FEATURES_OK, 0, &mut ram)
+            .unwrap();
         // Queue 0 = RX, Queue 1 = TX
         for (q, base) in [(0u32, 0x1000u32), (1u32, 0x4000u32)] {
             con.write_mmio(REG_QUEUE_SEL, q, 0, &mut ram).unwrap();
@@ -449,6 +489,13 @@ mod tests {
                 .unwrap();
             con.write_mmio(REG_QUEUE_READY, 1, 0, &mut ram).unwrap();
         }
+        con.write_mmio(
+            REG_STATUS,
+            crate::virtio_mmio::STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            0,
+            &mut ram,
+        )
+        .unwrap();
         (con, ram)
     }
 
@@ -480,6 +527,55 @@ mod tests {
         let huge = vec![b'x'; MAX_RX_QUEUE_BYTES + 1];
         assert!(con.push_input(&huge, 0, &mut ram).is_err());
         assert_eq!(con.rx_buffered(), 0);
+
+        // Pre-reset host input survives Linux's initial driver reset and drains on DRIVER_OK.
+        con.push_input(b"early", 0, &mut ram).unwrap();
+        assert_eq!(con.rx_buffered(), 5);
+        con.write_mmio(REG_STATUS, 0, 0, &mut ram).unwrap();
+        assert_eq!(con.rx_buffered(), 5);
+        con.write_mmio(REG_DRIVER_FEATURES_SEL, 1, 0, &mut ram)
+            .unwrap();
+        con.write_mmio(REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1_HIGH, 0, &mut ram)
+            .unwrap();
+        con.write_mmio(REG_QUEUE_SEL, 0, 0, &mut ram).unwrap();
+        con.write_mmio(REG_QUEUE_NUM, 8, 0, &mut ram).unwrap();
+        con.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, 0, &mut ram)
+            .unwrap();
+        con.write_mmio(REG_QUEUE_DRIVER_LOW, 0x2000, 0, &mut ram)
+            .unwrap();
+        con.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, 0, &mut ram)
+            .unwrap();
+        con.write_mmio(REG_QUEUE_READY, 1, 0, &mut ram).unwrap();
+        // Reset avail ring index to 0 and post a descriptor before DRIVER_OK.
+        ram.as_mut_slice()[0x2002..0x2004].copy_from_slice(&0u16.to_le_bytes());
+        ram.as_mut_slice()[0x8200..0x8208].fill(0);
+        write_desc(&mut ram, 0x1000, 0, 0x8200, 8, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 0, 0);
+        // Before DRIVER_OK, kick must NOT consume RX buffers.
+        con.write_mmio(REG_QUEUE_NOTIFY, 0, 0, &mut ram).unwrap();
+        assert_eq!(con.rx_buffered(), 5);
+        // Transitioning to DRIVER_OK drains pre-reset buffered bytes immediately.
+        let out = con
+            .write_mmio(
+                REG_STATUS,
+                crate::virtio_mmio::STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+                0,
+                &mut ram,
+            )
+            .unwrap();
+        assert!(out.irq_level);
+        assert_eq!(con.rx_buffered(), 0);
+        assert_eq!(&ram.as_slice()[0x8200..0x8205], b"early");
+
+        // Malformed used ring on push_input fails atomically without consuming input or mutating RAM.
+        con.write_mmio(REG_QUEUE_DEVICE_LOW, 0xffff_f000, 0, &mut ram)
+            .unwrap();
+        ram.as_mut_slice()[0x8300..0x8308].fill(0);
+        write_desc(&mut ram, 0x1000, 1, 0x8300, 8, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 1, 1);
+        assert!(con.push_input(b"atomic", 0, &mut ram).is_err());
+        assert_eq!(con.rx_buffered(), 0);
+        assert_eq!(&ram.as_slice()[0x8300..0x8306], &[0u8; 6]);
     }
 
     #[test]

@@ -9,19 +9,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
 use crate::virtio_mmio::{
-    INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
+    INT_CONFIG, INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
     REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
     REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_MAGIC, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
     REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
     REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
-    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION,
-    VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION, VIRTIO_VENDOR_ID, VringState,
-    push_used, read_avail_head, read_avail_idx, restore_queues, set_high, set_low, walk_chain,
+    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, STATUS_DRIVER_OK,
+    VIRTIO_F_VERSION_1, VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION,
+    VIRTIO_VENDOR_ID, VringState, check_avail_pending, negotiate_status, preflight_push_used_at,
+    push_used, read_avail_head, restore_queues, set_high, set_low, validate_sync_vring, walk_chain,
     writable_capacity, write_chain_prefix,
 };
 
 const VIRTIO_ID_RNG: u32 = 4;
 const QUEUE_NUM_MAX: u32 = 64;
+const OFFERED_FEATURES: u64 = VIRTIO_F_VERSION_1;
 
 /// Maximum bytes produced for a single guest entropy request.
 const MAX_RNG_REQ_BYTES: usize = 4096;
@@ -50,18 +52,19 @@ pub struct VirtioRngSnapshot {
 impl VirtioRngSnapshot {
     /// Validates structural invariants shared by restore and `rewind gc`.
     pub fn validate(&self) -> Result<()> {
-        if self.queues.len() > 1 {
+        if self.queues.len() != 1 {
             bail!(
-                "virtio-rng snapshot contains {} queues (expected at most 1)",
+                "virtio-rng snapshot contains {} queues (expected 1)",
                 self.queues.len()
             );
         }
-        if let Some(q) = self.queues.first()
-            && q.ready
-            && !q.is_valid(QUEUE_NUM_MAX)
-        {
-            bail!("virtio-rng snapshot has invalid ready queue size {}", q.num);
+        if (self.interrupt_status & !(INT_VRING | INT_CONFIG)) != 0 {
+            bail!(
+                "virtio-rng snapshot has invalid interrupt_status {:#x}",
+                self.interrupt_status
+            );
         }
+        validate_sync_vring("virtio-rng", 0, &self.queues[0], QUEUE_NUM_MAX)?;
         Ok(())
     }
 }
@@ -155,12 +158,12 @@ impl VirtioRng {
         self.queues[0].reset();
     }
 
-    /// Reads 1, 2, or 4 bytes from the VirtIO-MMIO register page.
-    pub fn read_mmio(&self, offset: u16, _size: usize) -> u32 {
+    /// Reads 1, 2, 4, or 8 bytes from the VirtIO-MMIO register page.
+    pub fn read_mmio(&self, offset: u16, _size: usize) -> u64 {
         if offset >= REG_CONFIG_BASE {
             return 0;
         }
-        match offset {
+        let val = match offset {
             REG_MAGIC => VIRTIO_MMIO_MAGIC,
             REG_VERSION => VIRTIO_MMIO_VERSION,
             REG_DEVICE_ID => VIRTIO_ID_RNG,
@@ -183,7 +186,8 @@ impl VirtioRng {
             REG_SHM_LEN_LOW | REG_SHM_LEN_HIGH => u32::MAX,
             REG_CONFIG_GENERATION => 0,
             _ => 0,
-        }
+        };
+        u64::from(val)
     }
 
     /// Handles a write to the VirtIO-MMIO register page.
@@ -235,7 +239,7 @@ impl VirtioRng {
                 if value == 0 {
                     self.reset();
                 } else {
-                    self.status = value;
+                    self.status = negotiate_status(value, self.driver_features, OFFERED_FEATURES);
                 }
             }
             REG_QUEUE_DESC_LOW => set_low(&mut self.queues, self.queue_sel, |q| &mut q.desc_addr, value),
@@ -271,25 +275,25 @@ impl VirtioRng {
         ram: &mut Mapping,
         dirty_pages: &mut Vec<usize>,
     ) -> Result<()> {
-        if !self.queues[0].is_valid(QUEUE_NUM_MAX) {
+        if (self.status & STATUS_DRIVER_OK) == 0 || !self.queues[0].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
         }
-        let max_steps = self.queues[0].num;
-        let mut completed = false;
-        for _ in 0..max_steps {
-            let avail_idx = read_avail_idx(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
-            if self.queues[0].next_avail == avail_idx {
-                break;
-            }
-            let head = read_avail_head(
-                &self.queues[0],
-                QUEUE_NUM_MAX,
-                self.queues[0].next_avail,
-                ram_base,
-                ram,
-            )?;
+        let pending = check_avail_pending(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
+        if pending == 0 {
+            return Ok(());
+        }
+        // Stage phase: validate every descriptor chain and used-ring entry
+        // before advancing the PRNG counter or mutating guest RAM.
+        let mut staged = Vec::with_capacity(usize::from(pending));
+        for i in 0..pending {
+            let avail_idx = self.queues[0].next_avail.wrapping_add(i);
+            let head = read_avail_head(&self.queues[0], QUEUE_NUM_MAX, avail_idx, ram_base, ram)?;
             let chain = walk_chain(&self.queues[0], QUEUE_NUM_MAX, head, ram_base, ram)?;
             let cap = writable_capacity(&chain, ram_base, ram)?.min(MAX_RNG_REQ_BYTES);
+            preflight_push_used_at(&self.queues[0], QUEUE_NUM_MAX, i, ram_base, ram)?;
+            staged.push((head, chain, cap));
+        }
+        for (head, chain, cap) in staged {
             let wrote = if cap > 0 {
                 let mut buf = vec![0u8; cap];
                 self.fill_bytes(&mut buf);
@@ -307,9 +311,6 @@ impl VirtioRng {
                 ram,
                 dirty_pages,
             )?;
-            completed = true;
-        }
-        if completed {
             self.interrupt_status |= INT_VRING;
         }
         Ok(())
@@ -351,6 +352,12 @@ mod tests {
     fn setup_rng(seed: [u8; 32]) -> (VirtioRng, Mapping) {
         let mut rng = VirtioRng::new(seed);
         let mut ram = Mapping::anonymous(65536).unwrap();
+        rng.write_mmio(REG_DRIVER_FEATURES_SEL, 1, 0, &mut ram)
+            .unwrap();
+        rng.write_mmio(REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1_HIGH, 0, &mut ram)
+            .unwrap();
+        rng.write_mmio(REG_STATUS, crate::virtio_mmio::STATUS_FEATURES_OK, 0, &mut ram)
+            .unwrap();
         rng.write_mmio(REG_QUEUE_SEL, 0, 0, &mut ram).unwrap();
         rng.write_mmio(REG_QUEUE_NUM, 8, 0, &mut ram).unwrap();
         rng.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, 0, &mut ram)
@@ -360,6 +367,13 @@ mod tests {
         rng.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, 0, &mut ram)
             .unwrap();
         rng.write_mmio(REG_QUEUE_READY, 1, 0, &mut ram).unwrap();
+        rng.write_mmio(
+            REG_STATUS,
+            crate::virtio_mmio::STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            0,
+            &mut ram,
+        )
+        .unwrap();
         (rng, ram)
     }
 
@@ -411,8 +425,12 @@ mod tests {
         rng2.write_mmio(REG_QUEUE_NOTIFY, 0, 0, &mut ram2).unwrap();
         assert_eq!(ram1.as_slice()[0x6000..0x6020], ram2.as_slice()[0x6000..0x6020]);
 
-        let mut bad = snap;
+        let mut bad = snap.clone();
         bad.queues.push(VringState::default());
         assert!(bad.validate().is_err());
+
+        let mut mismatch = snap;
+        mismatch.queues[0].next_used = mismatch.queues[0].next_avail.wrapping_add(1);
+        assert!(mismatch.validate().is_err());
     }
 }

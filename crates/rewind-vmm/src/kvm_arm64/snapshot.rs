@@ -1118,7 +1118,10 @@ impl Machine {
                 kbd.reset();
             }
         }
-        if let Some(snap) = d.virtio.blk.as_ref() {
+        let had_blk = if let Some(snap) = d.virtio.blk.as_ref() {
+            if self.virtio_console.is_none() {
+                bail!("cannot restore virtio-blk snapshot onto a machine without VirtIO v2");
+            }
             let blk = self.virtio_blk.get_or_insert_with(|| {
                 crate::virtio_blk::VirtioBlk::new(
                     snap.capacity_sectors
@@ -1127,9 +1130,11 @@ impl Machine {
             });
             blk.restore(snap);
             self.dev.virtio_blk_enabled = true;
-        } else if let Some(blk) = self.virtio_blk.as_mut() {
-            blk.reset();
-        }
+            false
+        } else {
+            self.dev.virtio_blk_enabled = false;
+            self.virtio_blk.take().is_some()
+        };
         if let Some(con) = self.virtio_console.as_mut() {
             if let Some(snap) = d.virtio.console.as_ref() {
                 con.restore(snap);
@@ -1185,6 +1190,8 @@ impl Machine {
                 && (!restored_gic || d.virtio.blk.is_none())
             {
                 sync_spi(VIRTIO_BLK_SPI_INTID, blk.irq_pending())?;
+            } else if had_blk && !restored_gic {
+                sync_spi(VIRTIO_BLK_SPI_INTID, false)?;
             }
             if let Some(con) = self.virtio_console.as_ref()
                 && (!restored_gic || d.virtio.console.is_none())

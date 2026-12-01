@@ -1369,6 +1369,8 @@ impl Machine {
 
     pub fn clear_disk(&mut self) {
         self.dev.disk = None;
+        self.virtio_blk = None;
+        self.dev.virtio_blk_enabled = false;
     }
 
     pub fn disk(&self) -> Option<std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>> {
@@ -2103,17 +2105,21 @@ impl Machine {
                                 0,
                                 &mut self.dev.ram,
                             )?;
-                            if outcome.delay_ns > 0 {
-                                self.dev.clock.now =
-                                    self.dev.clock.now.saturating_add(outcome.delay_ns);
-                            }
                             if self.dev.dirty_log_enabled {
                                 self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                             }
                             self.vm
                                 .set_irq_line(VIRTIO_BLK_IRQ, outcome.irq_level)
                                 .context("setting virtio-blk IRQ line")?;
-                            None
+                            if outcome.delay_ns > 0 {
+                                self.dev.clock.now =
+                                    self.dev.clock.now.saturating_add(outcome.delay_ns);
+                                self.dev.step += 1;
+                                self.dev.drain_io(obs)?;
+                                Some(pv::PORT_BLK_REQ)
+                            } else {
+                                None
+                            }
                         } else if (VIRTIO_CONSOLE_MMIO_BASE
                             ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
                             .contains(&addr)

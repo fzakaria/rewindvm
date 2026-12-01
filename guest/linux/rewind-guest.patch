@@ -1777,7 +1777,34 @@ diff -ruN a/drivers/char/random.c b/drivers/char/random.c
  /*
   * Interface for in-kernel drivers of true hardware RNGs. Those devices
   * may produce endless random bits, so this function will sleep for
-@@ -1099,5 +1123,14 @@
+@@ -951,8 +975,25 @@
+ 	 * Throttle writing to once every reseed interval, unless we're not yet
+ 	 * initialized or no entropy is credited.
+ 	 */
+-	if (sleep_after && !kthread_should_stop() && (crng_ready() || !entropy))
++	if (sleep_after && !kthread_should_stop() && (crng_ready() || !entropy)) {
++#ifdef CONFIG_REWIND_GUEST
++		/*
++		 * Rewind VM: once the CRNG is initialized, park the background
++		 * hwrng filler without arming a periodic timer so an idle-for-
++		 * good guest is still detected as stalled. Explicit /dev/hwrng
++		 * reads pull from virtio-rng on demand, and fork reseeds rekey
++		 * the CRNG via rewind_rng_reseed().
++		 */
++		while (!kthread_should_stop()) {
++			set_current_state(TASK_INTERRUPTIBLE);
++			if (!kthread_should_stop())
++				schedule();
++		}
++		__set_current_state(TASK_RUNNING);
++#else
+ 		schedule_timeout_interruptible(crng_reseed_interval());
++#endif
++	}
+ }
+ EXPORT_SYMBOL_GPL(add_hwgenerator_randomness);
+ 
+@@ -1099,5 +1140,14 @@
  void add_interrupt_randomness(int irq)
  {
 +#ifdef CONFIG_REWIND_GUEST

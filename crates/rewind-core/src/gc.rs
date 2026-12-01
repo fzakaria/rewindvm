@@ -1025,16 +1025,37 @@ mod tests {
             rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([9u8; 32]).snapshot()),
             ..Default::default()
         });
-        let mut v2_bytes = crate::keyframes::encode(&kf2).unwrap();
-        // Flip the final byte inside the VirtIO trailer.
-        *v2_bytes.last_mut().unwrap() ^= 0xff;
-        // Ensure it fails decoding (or append trailing garbage).
-        v2_bytes.push(0x42);
-        fs::write(r.join(crate::keyframes::DIR).join("0000000000000512.kf"), &v2_bytes).unwrap();
+        let good_bytes = crate::keyframes::encode(&kf2).unwrap();
+
+        // 1. Standalone 1-byte flip inside the VirtIO trailer (no trailing byte)
+        //    corrupts next_used != next_avail and must fail closed in both decode and GC.
+        let mut flipped = good_bytes.clone();
+        *flipped.last_mut().unwrap() ^= 0xff;
+        assert!(
+            crate::keyframes::decode(&flipped).is_err(),
+            "1-byte VirtIO trailer corruption must fail decode"
+        );
+        let kf_path = r.join(crate::keyframes::DIR).join("0000000000000512.kf");
+        fs::write(&kf_path, &flipped).unwrap();
 
         // GC must refuse to run and must NOT sweep page 1 or page 2.
+        let err = collect(&home, Act::Remove).expect_err(
+            "GC must fail closed on 1-byte corrupt v3 VirtIO trailer without trailing garbage",
+        );
+        assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
+        let store = Store::open(&home.store()).unwrap();
+        assert!(store.contains(&hashes[0]));
+        assert!(store.contains(&hashes[1]));
+        assert!(store.contains(&hashes[2]));
+        drop(store);
+
+        // 2. Trailing garbage alone must also fail closed in both decode and GC.
+        let mut trailing = good_bytes;
+        trailing.push(0x42);
+        assert!(crate::keyframes::decode(&trailing).is_err());
+        fs::write(&kf_path, &trailing).unwrap();
         let err = collect(&home, Act::Remove)
-            .expect_err("GC must fail closed when a standalone keyframe has a corrupt v2 trailer");
+            .expect_err("GC must fail closed when a standalone keyframe has trailing garbage");
         assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
         let store = Store::open(&home.store()).unwrap();
         assert!(store.contains(&hashes[0]));
@@ -1523,6 +1544,11 @@ mod tests {
             )
             .unwrap();
             let mut node_kf = kf;
+            node_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+                console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+                rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+                ..Default::default()
+            });
             if let Some((_, hash)) = node_kf.pages.first_mut() {
                 *hash = hashes[0];
             }

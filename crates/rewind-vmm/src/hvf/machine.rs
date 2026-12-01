@@ -437,6 +437,8 @@ impl Machine {
 
     pub fn clear_disk(&mut self) {
         self.dev.disk = None;
+        self.virtio_blk = None;
+        self.dev.virtio_blk_enabled = false;
     }
 
     pub fn disk(&self) -> Option<Arc<std::sync::Mutex<crate::disk::VirtualDisk>>> {
@@ -1144,6 +1146,7 @@ impl Machine {
                     if is_write {
                         let val = if srt < 31 { self.vcpu.get_reg(srt)? } else { 0 };
                         let now_ns = self.dev.clock.now;
+                        let mut blk_delay_ns = 0u64;
                         let (level, dirty) = match is_hit {
                             0 => {
                                 if let Some(net) = self.virtio_net.as_mut() {
@@ -1207,10 +1210,7 @@ impl Machine {
                                         RAM_BASE,
                                         &mut self.dev.ram,
                                     )?;
-                                    if o.delay_ns > 0 {
-                                        self.dev.clock.now =
-                                            self.dev.clock.now.saturating_add(o.delay_ns);
-                                    }
+                                    blk_delay_ns = o.delay_ns;
                                     (o.irq_level, o.dirty_pages)
                                 } else {
                                     (false, Vec::new())
@@ -1255,27 +1255,31 @@ impl Machine {
                             self.dev.monitor_dirty_pages.extend(dirty);
                         }
                         self.vm.set_gic_spi(spi, level)?;
+                        if blk_delay_ns > 0 {
+                            self.dev.clock.now =
+                                self.dev.clock.now.saturating_add(blk_delay_ns);
+                            self.dev.step += 1;
+                            self.dev.drain_io(obs)?;
+                            return Ok(ExitAction::Counted(pv::PORT_BLK_REQ));
+                        }
                     } else if srt < 31 {
                         let val = match is_hit {
                             0 => self.virtio_net.as_ref().map_or(0, |d| d.read(offset, size)),
                             1 => self.virtio_gpu.as_ref().map_or(0, |d| d.read(offset, size)),
                             2 => self.virtio_input_ptr.as_ref().map_or(0, |d| d.read(offset, size)),
                             3 => self.virtio_input_kbd.as_ref().map_or(0, |d| d.read(offset, size)),
-                            4 => u64::from(
-                                self.virtio_blk
-                                    .as_ref()
-                                    .map_or(0, |d| d.read_mmio(offset, size)),
-                            ),
-                            5 => u64::from(
-                                self.virtio_console
-                                    .as_ref()
-                                    .map_or(0, |d| d.read_mmio(offset, size)),
-                            ),
-                            _ => u64::from(
-                                self.virtio_rng
-                                    .as_ref()
-                                    .map_or(0, |d| d.read_mmio(offset, size)),
-                            ),
+                            4 => self
+                                .virtio_blk
+                                .as_ref()
+                                .map_or(0, |d| d.read_mmio(offset, size)),
+                            5 => self
+                                .virtio_console
+                                .as_ref()
+                                .map_or(0, |d| d.read_mmio(offset, size)),
+                            _ => self
+                                .virtio_rng
+                                .as_ref()
+                                .map_or(0, |d| d.read_mmio(offset, size)),
                         };
                         self.vcpu.set_reg(srt, val)?;
                     }

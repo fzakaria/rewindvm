@@ -47,7 +47,9 @@ if [ "$LINE" != "PING-VIRTIO-CONSOLE" ]; then
 fi
 printf 'PONG-VIRTIO-CONSOLE\n' > /dev/rewind-console
 
-# Write an unflushed block at offset 4096 and wait for host crash + restart.
-printf 'volatile-write' | dd of=/dev/vda bs=4096 seek=1 count=1 conv=sync 2>/dev/null
+# Write an unflushed block directly to /dev/vda (oflag=direct bypasses guest page
+# cache so sectors land in VirtioBlk's volatile write cache without FLUSH) and wait
+# for host crash + restart.
+printf 'volatile-write' | dd of=/dev/vda bs=4096 seek=1 count=1 conv=sync oflag=direct 2>/dev/null
 echo "READY_FOR_CRASH"
 sleep 30

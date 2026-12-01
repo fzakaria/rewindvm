@@ -26,8 +26,48 @@ pub const VIRTIO_MMIO_VERSION: u32 = 2;
 pub const VIRTIO_VENDOR_ID: u32 = 0x5257_4e44; // "RWND"
 
 pub const VIRTIO_F_VERSION_1_HIGH: u32 = 1 << 0;
+pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
 
 pub const INT_VRING: u32 = 1 << 0;
+pub const INT_CONFIG: u32 = 1 << 1;
+
+pub const STATUS_DRIVER_OK: u32 = 1 << 2;
+pub const STATUS_FEATURES_OK: u32 = 1 << 3;
+
+/// Computes the next `REG_STATUS` value for a non-zero status write, enforcing
+/// VirtIO 1.2 feature negotiation (`FEATURES_OK` is cleared if the driver did
+/// not accept `VIRTIO_F_VERSION_1` or requested unoffered feature bits).
+pub fn negotiate_status(value: u32, driver_features: u64, offered_features: u64) -> u32 {
+    if (value & STATUS_FEATURES_OK) != 0
+        && ((driver_features & VIRTIO_F_VERSION_1) == 0
+            || (driver_features & !offered_features) != 0)
+    {
+        value & !STATUS_FEATURES_OK
+    } else {
+        value
+    }
+}
+
+/// Validates a synchronous device's snapshotted vring invariants shared by
+/// restore and `rewind gc`.
+pub fn validate_sync_vring(
+    dev_name: &str,
+    idx: usize,
+    q: &VringState,
+    max_num: u32,
+) -> Result<()> {
+    if q.ready && !q.is_valid(max_num) {
+        bail!("{dev_name} snapshot queue {idx} has invalid ready size {}", q.num);
+    }
+    if q.next_avail != q.next_used {
+        bail!(
+            "{dev_name} snapshot queue {idx} cursor mismatch (next_avail={} != next_used={})",
+            q.next_avail,
+            q.next_used
+        );
+    }
+    Ok(())
+}
 
 pub const VRING_DESC_F_NEXT: u16 = 1 << 0;
 pub const VRING_DESC_F_WRITE: u16 = 1 << 1;
@@ -341,6 +381,24 @@ pub fn read_chain_readable(
     Ok(out)
 }
 
+/// Validates all device-readable descriptor GPAs in `chain` and returns the
+/// total readable capacity in bytes without allocating host memory.
+pub fn readable_capacity(chain: &[Desc], ram_base: u64, ram: &Mapping) -> Result<usize> {
+    let ram_len = ram.as_slice().len();
+    let mut total = 0usize;
+    for d in chain {
+        if (d.flags & VRING_DESC_F_WRITE) == 0 {
+            let len = usize::try_from(d.len)
+                .map_err(|_| anyhow::anyhow!("virtio descriptor length exceeds usize"))?;
+            let _ = validate_gpa_range(ram_len, ram_base, d.addr, len)?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| anyhow::anyhow!("virtio readable chain length overflow"))?;
+        }
+    }
+    Ok(total)
+}
+
 /// Validates all device-writable descriptor GPAs in `chain` and returns the
 /// total writable capacity in bytes without mutating guest RAM.
 pub fn writable_capacity(chain: &[Desc], ram_base: u64, ram: &Mapping) -> Result<usize> {
@@ -455,6 +513,53 @@ pub fn write_chain_byte_at(
         cursor += len;
     }
     bail!("virtio writable offset {byte_offset} not found in chain")
+}
+
+/// Reads `avail.idx` and returns the number of pending entries, rejecting an
+/// overrun (`avail_idx - next_avail > q.num`) that would replay stale entries.
+pub fn check_avail_pending(
+    q: &VringState,
+    max_num: u32,
+    ram_base: u64,
+    ram: &Mapping,
+) -> Result<u16> {
+    let avail_idx = read_avail_idx(q, max_num, ram_base, ram)?;
+    let pending = avail_idx.wrapping_sub(q.next_avail);
+    if u32::from(pending) > q.num {
+        bail!(
+            "virtqueue avail overrun: pending={pending} exceeds queue size {}",
+            q.num
+        );
+    }
+    Ok(pending)
+}
+
+/// Validates that `push_used` at `q.next_used.wrapping_add(offset)` will land
+/// inside guest RAM without mutating any state.
+pub fn preflight_push_used_at(
+    q: &VringState,
+    max_num: u32,
+    offset: u16,
+    ram_base: u64,
+    ram: &Mapping,
+) -> Result<()> {
+    if !q.is_valid(max_num) {
+        bail!("virtqueue is not ready or has invalid size {}", q.num);
+    }
+    let slot = u64::from(q.next_used.wrapping_add(offset)) % u64::from(q.num);
+    let elem_addr = q
+        .device_addr
+        .checked_add(4)
+        .and_then(|a| a.checked_add(slot * 8))
+        .ok_or_else(|| anyhow::anyhow!("virtqueue used.ring GPA overflow"))?;
+    let idx_addr = q
+        .device_addr
+        .checked_add(2)
+        .ok_or_else(|| anyhow::anyhow!("virtqueue used.idx GPA overflow"))?;
+    let ram_len = ram.as_slice().len();
+    let _ = validate_gpa_range(ram_len, ram_base, elem_addr, 8)?;
+    let _ = validate_gpa_range(ram_len, ram_base, idx_addr, 2)?;
+    Ok(())
 }
 
 /// Appends `(head, used_len)` to `used.ring` and advances `used.idx` using the
