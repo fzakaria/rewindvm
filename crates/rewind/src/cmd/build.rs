@@ -14,13 +14,13 @@
 //! covers the compiler.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rewind_core::inspect::{self, Sent};
-use rewind_core::nix::Description;
+use rewind_core::nix::{self, Description};
 use rewind_core::pmu::Vendor;
 use rewind_core::tree::Unpack;
 use rewind_core::{Guest, Home, Run};
@@ -203,11 +203,20 @@ fn machine_flags(description: &Description) -> Result<MachineFlags> {
 /// The store layers `description`'s derivation mounts, from its
 /// `rewindLayers` attribute: image paths separated by white space. The
 /// images must be inputs of the derivation, so that its hash covers them.
+/// The attribute names each image by its store path, and the image's
+/// file is in the directory this machine keeps the store in, which
+/// `nix build --store` moves away from /nix/store.
 fn layers_of(description: &Description) -> Vec<PathBuf> {
-    description
-        .attribute(LAYERS_ATTRIBUTE)
-        .map(|words| words.split_whitespace().map(PathBuf::from).collect())
-        .unwrap_or_default()
+    let Some(words) = description.attribute(LAYERS_ATTRIBUTE) else {
+        return Vec::new();
+    };
+    words
+        .split_whitespace()
+        .map(|word| match Path::new(word).strip_prefix(nix::STORE) {
+            Ok(in_store) => description.real_store.join(in_store),
+            Err(_) => PathBuf::from(word),
+        })
+        .collect()
 }
 
 /// Refuses a build whose runtime differs from the package the Nix wrapper
@@ -340,7 +349,7 @@ pub(crate) fn layer(args: &LayerArgs) -> Result<ExitCode> {
     if paths.is_empty() {
         bail!("a layer needs at least one store path");
     }
-    rewind_core::image::from_store_paths(std::path::Path::new("/nix/store"), &paths, &args.out)?;
+    rewind_core::image::from_store_paths(Path::new(nix::STORE), &paths, &args.out)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -414,6 +423,39 @@ mod tests {
         assert!(message.contains(PINNED), "{message}");
         assert!(message.contains(OTHER), "{message}");
         assert!(message.contains("configure external-builders"), "{message}");
+    }
+
+    #[test]
+    fn a_derivation_names_its_layers_where_the_store_is_kept() {
+        // A derivation's rewindLayers names the layers by their store
+        // paths. With the store kept in another directory, as with
+        // `nix build --store`, each layer is read from there, whether the
+        // layer is a store path or a file inside one. A derivation
+        // without the attribute has no layers.
+        const ELSEWHERE: &str = "/elsewhere/nix/store";
+        let mut description = described("layers", "x86_64-linux", None);
+        assert!(layers_of(&description).is_empty());
+
+        description.build.env.insert(
+            LAYERS_ATTRIBUTE.to_string(),
+            "/nix/store/aaa-base /nix/store/bbb-tools/layer.erofs".to_string(),
+        );
+        assert_eq!(
+            layers_of(&description),
+            [
+                PathBuf::from("/nix/store/aaa-base"),
+                PathBuf::from("/nix/store/bbb-tools/layer.erofs"),
+            ]
+        );
+
+        description.real_store = PathBuf::from(ELSEWHERE);
+        assert_eq!(
+            layers_of(&description),
+            [
+                PathBuf::from("/elsewhere/nix/store/aaa-base"),
+                PathBuf::from("/elsewhere/nix/store/bbb-tools/layer.erofs"),
+            ]
+        );
     }
 
     #[test]

@@ -2714,8 +2714,13 @@ in
   # is refused by that Nix, whose system-features lack it. `onRewind`
   # moves the request into `rewindSandbox`, and the same Nix then builds
   # the derivation with the VM's uid-range sandbox: the builder is root of
-  # a user namespace that maps 65536 ids from 872415232. Boots the VM, so
-  # it needs /dev/kvm.
+  # a user namespace that maps 65536 ids from 872415232. A derivation
+  # whose `rewindLayers` names a store layer that only the check's store
+  # holds builds too: `rewind build` reads the layer from the directory
+  # that store is kept in, and the build's image holds neither the
+  # builder, which the layer has, nor the layer, so the build packs one
+  # store path fewer than the build without the layer. Boots the VM, so it
+  # needs /dev/kvm.
   external-builder =
     let
       inherit (pkgs) lib;
@@ -2774,11 +2779,13 @@ in
         # The day derivation, or with `sandbox` the attributes `onRewind`
         # gives a derivation that asks for uid-range (or, with `features`,
         # the request left as it was) and a builder that writes its ids.
+        # With `layer`, the day derivation mounts that store layer.
         cat > day.nix <<EOF
         {
           runtime ? builtins.storePath ${rewind},
           sandbox ? null,
           features ? [ ],
+          layer ? null,
         }:
         let
           busybox = "\''${builtins.storePath ${busybox}}/bin/busybox";
@@ -2793,7 +2800,8 @@ in
           rewindFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
           rewindRuntime = runtime;
           requiredSystemFeatures = features;
-        } // (if sandbox == null then { } else { rewindSandbox = sandbox; }))
+        } // (if sandbox == null then { } else { rewindSandbox = sandbox; })
+          // (if layer == null then { } else { rewindLayers = builtins.storePath layer; }))
         EOF
         build_day() {
           nix-build day.nix --store $store --no-out-link \
@@ -2808,6 +2816,7 @@ in
         cat log
         grep -q 'the builder ran' log
         test "$(cat $store$built)" = 2026-10-03
+        packed=$(sed -n 's/.*packing \([0-9]*\) store paths.*/\1/p' log)
 
         # A different package changes the recipe and fails before its job.
         if build_day --argstr runtime ${busybox} > mismatch-out 2> mismatch; then
@@ -2832,6 +2841,18 @@ in
         cat $store$sandboxed
         test "$(head -n 1 $store$sandboxed)" = 0
         test "$(tail -n 1 $store$sandboxed | tr -s ' ' | sed 's/^ //')" = "0 872415232 65536"
+
+        # A layer of the builder, in the check's store alone. The build
+        # reads the layer from where that store is kept, and packs neither
+        # the builder nor the layer into its own image: the runtime's
+        # closure, which is an input too, is all the image holds.
+        rewind layer layer.erofs ${busybox}
+        layer=$(nix-store --store $store --add layer.erofs)
+        test ! -e $layer
+        layered=$(build_day --argstr layer $layer 2> log) || { cat log; exit 1; }
+        cat log
+        grep -q "packing $((packed - 1)) store paths" log
+        test "$(cat $store$layered)" = 2026-10-03
         touch $out
       '';
 
