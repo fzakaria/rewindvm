@@ -114,6 +114,11 @@ pub struct BootSpec<'a> {
     pub fb: Option<crate::FramebufferConfig>,
     /// Whether the coverage region is reserved below the framebuffer.
     pub coverage: bool,
+    /// Whether `virtio-net` is attached.
+    pub net: bool,
+    /// Whether standard VirtIO-MMIO devices are enabled (`noapic`, `virtio_mmio`
+    /// cmdline entries, 2 MiB coverage alignment). False preserves legacy replay.
+    pub virtio_devices: bool,
 }
 
 /// A loadable segment of the kernel's ELF: `filesz` bytes of the file at
@@ -249,7 +254,13 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
 
     // The top of low RAM: the simpledrm framebuffer, if the machine has a
     // display, and the coverage region below it, both kept from the kernel.
-    let top = crate::top_of_ram(0, (ram.len() as u64).min(RAM_MAX), spec.fb, spec.coverage)?;
+    let top = crate::top_of_ram(
+        0,
+        (ram.len() as u64).min(RAM_MAX),
+        spec.fb,
+        spec.coverage,
+        spec.virtio_devices,
+    )?;
     let low_usable = top.usable_end;
     if let Some((_, off)) = top.coverage {
         ram.write(off, &crate::coverage::boot_header())?;
@@ -277,10 +288,43 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
 
     // The command line, NUL terminated. A guest with RAM past 4 GiB is
     // told, ahead of the spec's arguments, to reserve no bounce buffer.
-    let cmdline = match ram_parts(ram.len() as u64) {
+    let mut cmdline = match ram_parts(ram.len() as u64) {
         [_, (_, 0)] => spec.cmdline.to_owned(),
         _ => format!("{NO_BOUNCE_BUFFER} {}", spec.cmdline),
     };
+    if spec.virtio_devices {
+        let mut virtio_devs = vec![format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_IRQ
+        )];
+        if spec.coverage {
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_FS_MMIO_BASE, VIRTIO_FS_IRQ
+            ));
+        }
+        if spec.net {
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_NET_MMIO_BASE, VIRTIO_NET_IRQ
+            ));
+        }
+        if spec.fb.is_some() {
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_GPU_MMIO_BASE, VIRTIO_GPU_IRQ
+            ));
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_INPUT_PTR_MMIO_BASE, VIRTIO_INPUT_PTR_IRQ
+            ));
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_IRQ
+            ));
+        }
+        cmdline = format!("noapic {} {cmdline}", virtio_devs.join(" "));
+    }
     if cmdline.len() >= CMDLINE_MAX {
         bail!("kernel command line is longer than {CMDLINE_MAX} bytes");
     }
@@ -441,6 +485,8 @@ mod tests {
             extras_len: 0,
             fb: None,
             coverage: false,
+            net: false,
+            virtio_devices: false,
         }
     }
 
@@ -601,6 +647,7 @@ mod tests {
     fn high_ram_boots_without_a_bounce_buffer() {
         let kernel = kernel();
 
+        // Legacy profile (`virtio_devices: false`): exact historical cmdline.
         let mut high = Mapping::anonymous(ram_span(5 << 30) as usize).unwrap();
         load(&mut high, &spec(&kernel, &[])).unwrap();
         assert_eq!(cmdline_of(&high), "swiotlb=noforce console=ttyS0");
@@ -608,5 +655,19 @@ mod tests {
         let mut low = Mapping::anonymous(RAM).unwrap();
         load(&mut low, &spec(&kernel, &[])).unwrap();
         assert_eq!(cmdline_of(&low), "console=ttyS0");
+
+        // VirtIO profile (`virtio_devices: true`): prepends `noapic` and virtio_mmio entries.
+        let mut vspec = spec(&kernel, &[]);
+        vspec.virtio_devices = true;
+        load(&mut high, &vspec).unwrap();
+        assert_eq!(
+            cmdline_of(&high),
+            "noapic virtio_mmio.device=4K@0xd0001000:6 swiotlb=noforce console=ttyS0"
+        );
+        load(&mut low, &vspec).unwrap();
+        assert_eq!(
+            cmdline_of(&low),
+            "noapic virtio_mmio.device=4K@0xd0001000:6 console=ttyS0"
+        );
     }
 }

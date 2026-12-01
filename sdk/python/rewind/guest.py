@@ -27,7 +27,9 @@ the node's coverage region (:mod:`rewind.cov`), with no exit, for hot paths::
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import socket
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
@@ -84,8 +86,27 @@ async def _http_request(
     prefix = parsed.path.rstrip("/")
     target = f"{prefix}{path}"
 
+    async def _open_control() -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if parsed.scheme == "vsock" and not hasattr(socket, "AF_VSOCK"):
+            raise OSError(errno.EAFNOSUPPORT, "AF_VSOCK is not supported on this platform")
+        if hasattr(socket, "AF_VSOCK") and (
+            base_url == DEFAULT_CONTROL_URL or parsed.scheme == "vsock"
+        ):
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+                sock.setblocking(False)
+                await asyncio.get_running_loop().sock_connect(sock, (2, port))
+                return await asyncio.open_connection(sock=sock)
+            except BaseException as exc:
+                if sock is not None:
+                    sock.close()
+                if not isinstance(exc, OSError) or parsed.scheme == "vsock":
+                    raise
+        return await asyncio.open_connection(host, port)
+
     async def _exchange() -> Tuple[int, Dict[str, str], bytes]:
-        reader, writer = await asyncio.open_connection(host, port)
+        reader, writer = await _open_control()
         try:
             headers = [
                 f"{method} {target} HTTP/1.1",

@@ -133,6 +133,23 @@ pub struct ControlPlaneState {
     legacy_buggify_calls: BTreeMap<String, u64>,
     #[serde(default)]
     legacy_probes: BTreeMap<String, u64>,
+    /// Out-of-band vsock barrier waiters, skipped from the v3..v8 bincode
+    /// payload so legacy `.ckf` and saved cluster snapshots decode cleanly.
+    #[serde(skip)]
+    pub(crate) vsock_barriers: BTreeMap<(usize, u64), String>,
+}
+
+impl ControlPlaneState {
+    /// Active `virtio-vsock` barrier waiters `(node_idx, conn_id) -> barrier_name`.
+    pub fn vsock_barriers(&self) -> &BTreeMap<(usize, u64), String> {
+        &self.vsock_barriers
+    }
+
+    /// Replaces the out-of-band `virtio-vsock` barrier waiters after decoding a
+    /// versioned cluster envelope.
+    pub fn set_vsock_barriers(&mut self, barriers: BTreeMap<(usize, u64), String>) {
+        self.vsock_barriers = barriers;
+    }
 }
 
 /// Output produced by handling one guest frame or one host barrier release.
@@ -141,6 +158,8 @@ pub(crate) struct ControlOutput {
     /// Outbound frames `(deliver_base_ns, dst_node, raw_ethernet_frame)` to
     /// enqueue onto `NetSwitch::in_flight`.
     pub frames: Vec<(u64, usize, Vec<u8>)>,
+    /// Outbound `virtio-vsock` HTTP responses `(node_idx, conn_id, http_response)`.
+    pub vsock_responses: Vec<(usize, u64, Vec<u8>)>,
     /// Newly emitted guest signals / barrier arrivals.
     pub signals: Vec<ControlSignal>,
     /// Number of waiting barrier connections released (for `release_barrier`).
@@ -244,6 +263,47 @@ impl ControlPlane {
     /// starts with a clean slate.
     pub(crate) fn drop_node(&mut self, node: usize) {
         self.state.conns.retain(|k, _| k.node != node);
+        self.state.vsock_barriers.retain(|&(n, _), _| n != node);
+    }
+
+    /// Removes pending vsock barrier waiters whose connections were reset by
+    /// the guest (or cleared by a device reset).
+    pub(crate) fn prune_vsock_conns(&mut self, node: usize, closed_conns: &[u64]) {
+        for &conn_id in closed_conns {
+            self.state.vsock_barriers.remove(&(node, conn_id));
+        }
+    }
+
+    /// Dispatches one complete HTTP/1.1 request received over `virtio-vsock`.
+    pub(crate) fn on_vsock_http(
+        &mut self,
+        now_ns: u64,
+        src_node: usize,
+        conn_id: u64,
+        req_bytes: &[u8],
+    ) -> ControlOutput {
+        let mut out = ControlOutput::default();
+        let ctrl_ip = self.ip.unwrap_or([10, 0, 0, 254]);
+        let req = match try_parse_http_request(req_bytes) {
+            ParseHttp::Complete(req) => req,
+            _ => {
+                out.vsock_responses.push((
+                    src_node,
+                    conn_id,
+                    format_http_response(400, "application/json", br#"{"error":"bad request"}"#),
+                ));
+                return out;
+            }
+        };
+        match self.dispatch_http_common(now_ns, src_node, ctrl_ip, conn_id, &req, &mut out) {
+            HttpAction::Respond(resp) => {
+                out.vsock_responses.push((src_node, conn_id, resp));
+            }
+            HttpAction::WaitBarrier { name } => {
+                self.state.vsock_barriers.insert((src_node, conn_id), name);
+            }
+        }
+        out
     }
 
     /// Handles an inbound Ethernet frame from `src_node` at `now_ns`.
@@ -321,6 +381,9 @@ impl ControlPlane {
                 _ => None,
             })
             .collect();
+        for (&(node, _), name) in &self.state.vsock_barriers {
+            out.push((node, name.clone()));
+        }
         out.sort();
         out
     }
@@ -338,6 +401,21 @@ impl ControlPlane {
         body: &[u8],
     ) -> ControlOutput {
         let mut out = ControlOutput::default();
+        let vsock_keys: Vec<(usize, u64)> = self
+            .state
+            .vsock_barriers
+            .iter()
+            .filter_map(|(&k, n)| {
+                (n == name && target_node.is_none_or(|t| t == k.0)).then_some(k)
+            })
+            .collect();
+        for (node, conn_id) in vsock_keys {
+            self.state.vsock_barriers.remove(&(node, conn_id));
+            let resp = format_http_response(status, content_type, body);
+            out.vsock_responses.push((node, conn_id, resp));
+            out.released += 1;
+        }
+
         let Some(ctrl_ip) = self.ip else {
             return out;
         };
@@ -693,34 +771,25 @@ impl ControlPlane {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal HTTP route dispatcher on virtual control plane"
-    )]
-    fn dispatch_http(
+    fn dispatch_http_common(
         &mut self,
         now_ns: u64,
         src_node: usize,
         ctrl_ip: [u8; 4],
-        key: ControlConnKey,
-        conn: &mut ControlConn,
-        req: HttpRequest,
+        conn_id: u64,
+        req: &HttpRequest,
         out: &mut ControlOutput,
-    ) {
+    ) -> HttpAction {
         let path_only = req.path.split('?').next().unwrap_or(&req.path);
         let payload_str = String::from_utf8_lossy(&req.body).into_owned();
 
         if path_only == "/meta" || path_only == "/meta/" {
             let body = self.format_meta_json(src_node, ctrl_ip);
-            conn.tx_buf = format_http_response(200, "application/json", body.as_bytes());
-            conn.tx_offset = 0;
-            conn.state = ControlConnState::Sending { fin_sent: false };
-            let mut frames = Vec::new();
-            flush_tx_segments(ctrl_ip, key, conn, &mut self.state.next_ip_id, &mut frames);
-            for f in frames {
-                out.frames.push((now_ns, src_node, f));
-            }
-            return;
+            return HttpAction::Respond(format_http_response(
+                200,
+                "application/json",
+                body.as_bytes(),
+            ));
         }
 
         if let Some(raw_name) = path_only.strip_prefix("/signal/") {
@@ -741,15 +810,11 @@ impl ControlPlane {
                     r#"{{"ok":true,"seq":{seq},"name":"{}","ns":{now_ns}}}"#,
                     json_escape(&name)
                 );
-                conn.tx_buf = format_http_response(200, "application/json", body.as_bytes());
-                conn.tx_offset = 0;
-                conn.state = ControlConnState::Sending { fin_sent: false };
-                let mut frames = Vec::new();
-                flush_tx_segments(ctrl_ip, key, conn, &mut self.state.next_ip_id, &mut frames);
-                for f in frames {
-                    out.frames.push((now_ns, src_node, f));
-                }
-                return;
+                return HttpAction::Respond(format_http_response(
+                    200,
+                    "application/json",
+                    body.as_bytes(),
+                ));
             }
         }
 
@@ -758,16 +823,90 @@ impl ControlPlane {
             if !name.is_empty() {
                 self.state.next_signal_seq += 1;
                 let seq = self.state.next_signal_seq;
-                conn.state = ControlConnState::WaitingBarrier { name: name.clone() };
                 out.signals.push(ControlSignal {
                     seq,
                     ns: now_ns,
                     node: src_node,
-                    name,
+                    name: name.clone(),
                     payload: payload_str,
                     barrier: true,
-                    conn_id: Some(conn.conn_id),
+                    conn_id: Some(conn_id),
                 });
+                return HttpAction::WaitBarrier { name };
+            }
+        }
+
+        if let Some(raw_name) = path_only.strip_prefix("/buggify/") {
+            let name = percent_decode(raw_name.trim_end_matches('/'));
+            if !name.is_empty() {
+                let fire_ppm = parse_query_probability_ppm(&req.path)
+                    .unwrap_or(self.buggify_fire_ppm);
+                let (activated, fire) = self.eval_buggify(&name, fire_ppm);
+                let body = format!(
+                    r#"{{"fire":{fire},"activated":{activated},"enabled":{},"name":"{}"}}"#,
+                    self.state.buggify_enabled,
+                    json_escape(&name),
+                );
+                return HttpAction::Respond(format_http_response(
+                    200,
+                    "application/json",
+                    body.as_bytes(),
+                ));
+            }
+        }
+
+        if let Some(raw_name) = path_only.strip_prefix("/probe/") {
+            let name = percent_decode(raw_name.trim_end_matches('/'));
+            if !name.is_empty() {
+                let entry = self.state.legacy_probes.entry(name.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                let count = *entry;
+                let body = format!(
+                    r#"{{"ok":true,"name":"{}","count":{count}}}"#,
+                    json_escape(&name)
+                );
+                return HttpAction::Respond(format_http_response(
+                    200,
+                    "application/json",
+                    body.as_bytes(),
+                ));
+            }
+        }
+
+        HttpAction::Respond(format_http_response(
+            404,
+            "application/json",
+            br#"{"error":"not found"}"#,
+        ))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal HTTP route dispatcher on virtual control plane"
+    )]
+    fn dispatch_http(
+        &mut self,
+        now_ns: u64,
+        src_node: usize,
+        ctrl_ip: [u8; 4],
+        key: ControlConnKey,
+        conn: &mut ControlConn,
+        req: HttpRequest,
+        out: &mut ControlOutput,
+    ) {
+        match self.dispatch_http_common(now_ns, src_node, ctrl_ip, conn.conn_id, &req, out) {
+            HttpAction::Respond(resp) => {
+                conn.tx_buf = resp;
+                conn.tx_offset = 0;
+                conn.state = ControlConnState::Sending { fin_sent: false };
+                let mut frames = Vec::new();
+                flush_tx_segments(ctrl_ip, key, conn, &mut self.state.next_ip_id, &mut frames);
+                for f in frames {
+                    out.frames.push((now_ns, src_node, f));
+                }
+            }
+            HttpAction::WaitBarrier { name } => {
+                conn.state = ControlConnState::WaitingBarrier { name };
                 // Acknowledge the HTTP request bytes without sending a response yet,
                 // so the guest blocks cleanly until `FaultKind::ControlRelease` arrives.
                 self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
@@ -786,62 +925,7 @@ impl ControlPlane {
                     self.state.next_ip_id,
                 );
                 out.frames.push((now_ns, src_node, ack_f));
-                return;
             }
-        }
-
-        if let Some(raw_name) = path_only.strip_prefix("/buggify/") {
-            let name = percent_decode(raw_name.trim_end_matches('/'));
-            if !name.is_empty() {
-                let fire_ppm = parse_query_probability_ppm(&req.path)
-                    .unwrap_or(self.buggify_fire_ppm);
-                let (activated, fire) = self.eval_buggify(&name, fire_ppm);
-                let body = format!(
-                    r#"{{"fire":{fire},"activated":{activated},"enabled":{},"name":"{}"}}"#,
-                    self.state.buggify_enabled,
-                    json_escape(&name),
-                );
-                conn.tx_buf = format_http_response(200, "application/json", body.as_bytes());
-                conn.tx_offset = 0;
-                conn.state = ControlConnState::Sending { fin_sent: false };
-                let mut frames = Vec::new();
-                flush_tx_segments(ctrl_ip, key, conn, &mut self.state.next_ip_id, &mut frames);
-                for f in frames {
-                    out.frames.push((now_ns, src_node, f));
-                }
-                return;
-            }
-        }
-
-        if let Some(raw_name) = path_only.strip_prefix("/probe/") {
-            let name = percent_decode(raw_name.trim_end_matches('/'));
-            if !name.is_empty() {
-                let entry = self.state.legacy_probes.entry(name.clone()).or_insert(0);
-                *entry = entry.saturating_add(1);
-                let count = *entry;
-                let body = format!(
-                    r#"{{"ok":true,"name":"{}","count":{count}}}"#,
-                    json_escape(&name)
-                );
-                conn.tx_buf = format_http_response(200, "application/json", body.as_bytes());
-                conn.tx_offset = 0;
-                conn.state = ControlConnState::Sending { fin_sent: false };
-                let mut frames = Vec::new();
-                flush_tx_segments(ctrl_ip, key, conn, &mut self.state.next_ip_id, &mut frames);
-                for f in frames {
-                    out.frames.push((now_ns, src_node, f));
-                }
-                return;
-            }
-        }
-
-        conn.tx_buf = format_http_response(404, "application/json", br#"{"error":"not found"}"#);
-        conn.tx_offset = 0;
-        conn.state = ControlConnState::Sending { fin_sent: false };
-        let mut frames = Vec::new();
-        flush_tx_segments(ctrl_ip, key, conn, &mut self.state.next_ip_id, &mut frames);
-        for f in frames {
-            out.frames.push((now_ns, src_node, f));
         }
     }
 
@@ -952,6 +1036,11 @@ fn buggify_hash(seed: u64, name: &str, call: u64) -> u64 {
     h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
+}
+
+enum HttpAction {
+    Respond(Vec<u8>),
+    WaitBarrier { name: String },
 }
 
 struct HttpRequest {

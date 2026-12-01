@@ -519,13 +519,16 @@ pub(crate) const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION_V3: u32 = 3;
 pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
 const SAVED_SNAP_VERSION_V7: u32 = 7;
+const SAVED_SNAP_VERSION_V8: u32 = 8;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
 /// followed by per-keyframe optional JSON-encoded `NetSwitchConfig` so active
-/// branch network settings survive snapshot export/reopen. Unshipped dev
-/// versions 5 and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 8;
+/// branch network settings survive snapshot export/reopen. 9: v8 followed by
+/// per-keyframe [`crate::cluster::ClusterVirtioExtension`] carrying VirtIO
+/// device state and pending vsock barrier waiters. Unshipped dev versions 5
+/// and 6 are rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 9;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -575,6 +578,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         })
         .collect::<std::result::Result<_, _>>()?;
     out.extend_from_slice(&bincode::serialize(&switch_configs_json)?);
+    let virtio_exts: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::extract_virtio_ext)
+        .collect();
+    out.extend_from_slice(&bincode::serialize(&virtio_exts)?);
     Ok(out)
 }
 
@@ -752,6 +761,68 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
     );
     let raw = match version {
         SAVED_SNAP_VERSION => {
+            let mut rest = &bytes[hdr..];
+            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+                bincode::deserialize_from(&mut rest)?;
+            let switch_configs_json: Vec<Option<String>> =
+                bincode::deserialize_from(&mut rest)?;
+            let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
+                crate::cluster::bincode_deserialize_exact(rest)?;
+            if carries.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries coverage for {} keyframes, has {}",
+                    carries.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if switch_configs_json.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries switch_config for {} keyframes, has {}",
+                    switch_configs_json.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if virtio_exts.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries VirtIO extensions for {} keyframes, has {}",
+                    virtio_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
+            for (((kf, c), sc_json), vext) in snap
+                .keyframes
+                .iter_mut()
+                .zip(carries)
+                .zip(switch_configs_json)
+                .zip(virtio_exts)
+            {
+                crate::cluster::restore_carries(kf, c)?;
+                kf.switch_config = sc_json
+                    .map(|json| {
+                        serde_json::from_str(&json)
+                            .context("decoding switch_config from saved cluster snapshot")
+                    })
+                    .transpose()?;
+                crate::cluster::restore_virtio_ext(kf, vext)?;
+            }
+            RawSavedSnapshot {
+                manifest_json: snap.manifest_json,
+                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
+                node_encoders: snap.node_encoders,
+                node_kf_parents: snap.node_kf_parents,
+                node_kf_boots: snap.node_kf_boots,
+                next_kf_ns: snap.next_kf_ns,
+                recorded_faults_json: snap.recorded_faults_json,
+                node_records: snap.node_records,
+                net_events_json: snap.net_events_json,
+                statuses: snap.statuses,
+                buffers: snap.buffers,
+                signals: snap.signals,
+                consumed_signals: snap.consumed_signals,
+            }
+        }
+        SAVED_SNAP_VERSION_V8 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
@@ -3038,6 +3109,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
             disk_mount: None,
             nested_kvm: false,
             coverage: true,
+            virtio_devices: true,
             spec: Spec {
                 kernel: PathBuf::from("/tmp/fake-kernel"),
                 initrd: PathBuf::from("/tmp/fake-initrd"),
@@ -3137,6 +3209,7 @@ mod saved_snapshot_tests {
             reset_io_next: false,
             disk: None,
             pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
             coverage_carry: carry,
         }
     }
@@ -3272,6 +3345,18 @@ mod saved_snapshot_tests {
         let decoded_v4 = decode_saved_snapshot(&v4, &mut store).expect("decode v4");
         assert_eq!(decoded_v4.keyframes[0].nodes[0].coverage_carry, None);
         decode_saved_snapshot_live_assets(&v4).expect("gc accepts v4");
+
+        // Valid v8 (pre-VirtIO extension) decodes in both restore and GC.
+        let mut v8 = SAVED_SNAP_MAGIC.to_vec();
+        v8.extend_from_slice(&SAVED_SNAP_VERSION_V8.to_le_bytes());
+        v8.extend_from_slice(&bincode::serialize(&snap).expect("serialize v8"));
+        let v8_carries: Vec<Vec<Option<Box<Coverage>>>> = vec![vec![None, None]];
+        let v8_sc: Vec<Option<String>> = vec![None];
+        v8.extend_from_slice(&bincode::serialize(&v8_carries).expect("carries"));
+        v8.extend_from_slice(&bincode::serialize(&v8_sc).expect("sc"));
+        let decoded_v8 = decode_saved_snapshot(&v8, &mut store).expect("decode v8");
+        assert!(decoded_v8.keyframes[0].switch.control.vsock_barriers().is_empty());
+        decode_saved_snapshot_live_assets(&v8).expect("gc accepts v8");
 
         // Unshipped v5 and v6 fail closed in both restore and GC.
         for bad_ver in [5u32, 6u32] {
@@ -3584,6 +3669,7 @@ mod saved_snapshot_tests {
                 reset_io_next: false,
                 disk: None,
                 pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
             }
         };
@@ -3791,6 +3877,7 @@ mod saved_snapshot_tests {
             reset_io_next: false,
             disk: None,
             pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
             coverage_carry: None,
         }]);
         let switch_cfg = NetSwitchConfig {

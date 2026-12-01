@@ -142,6 +142,7 @@ impl SpecExt for Spec {
             disk_dir: None,
             nested_kvm: false,
             coverage: false,
+            virtio_devices: false,
         })
     }
 }

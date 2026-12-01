@@ -22,6 +22,28 @@ pub const REWIND_MMIO_BASE: u64 = 0x0900_0000;
 /// Length of the Rewind paravirtual MMIO register page.
 pub const REWIND_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 
+/// Guest physical address of the VirtIO-MMIO `virtio-fs` device for coverage DAX.
+pub const VIRTIO_FS_MMIO_BASE: u64 = 0x0901_0000;
+
+/// Length of the VirtIO-MMIO `virtio-fs` register page.
+pub const VIRTIO_FS_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+
+/// Guest physical address of the VirtIO-MMIO `virtio-vsock` device.
+pub const VIRTIO_VSOCK_MMIO_BASE: u64 = 0x0902_0000;
+
+/// Length of the VirtIO-MMIO `virtio-vsock` register page.
+pub const VIRTIO_VSOCK_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+
+/// Guest physical addresses and sizes of VirtIO-MMIO net, GPU, and input devices.
+pub const VIRTIO_NET_MMIO_BASE: u64 = 0x0903_0000;
+pub const VIRTIO_NET_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_GPU_MMIO_BASE: u64 = 0x0904_0000;
+pub const VIRTIO_GPU_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_INPUT_PTR_MMIO_BASE: u64 = 0x0905_0000;
+pub const VIRTIO_INPUT_PTR_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_INPUT_KBD_MMIO_BASE: u64 = 0x0906_0000;
+pub const VIRTIO_INPUT_KBD_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+
 /// Guest physical address of the ARM GICv3 distributor (`GICD`) when nested
 /// virtualization / GICv3 is enabled (64 KiB aligned).
 pub const GIC_DIST_BASE: u64 = 0x0800_0000;
@@ -41,6 +63,27 @@ pub const REWIND_GIC_SPI: u32 = 1;
 
 /// Full GIC INTID for Rewind's paravirtual event interrupt (`32 + REWIND_GIC_SPI`).
 pub const REWIND_GIC_SPI_INTID: u32 = 32 + REWIND_GIC_SPI;
+
+/// SPI number (0-based, relative to INTID 32) used by VirtIO-MMIO `virtio-fs`.
+pub const VIRTIO_FS_SPI: u32 = 2;
+
+/// Full GIC INTID for VirtIO-MMIO `virtio-fs` (`32 + VIRTIO_FS_SPI`).
+pub const VIRTIO_FS_SPI_INTID: u32 = 32 + VIRTIO_FS_SPI;
+
+/// GIC SPI number used by VirtIO-MMIO `virtio-vsock` (INTID 35 = SPI 3).
+pub const VIRTIO_VSOCK_SPI: u32 = 3;
+
+/// Full GIC INTID for VirtIO-MMIO `virtio-vsock` (`32 + VIRTIO_VSOCK_SPI`).
+pub const VIRTIO_VSOCK_SPI_INTID: u32 = 32 + VIRTIO_VSOCK_SPI;
+
+pub const VIRTIO_NET_SPI: u32 = 4;
+pub const VIRTIO_NET_SPI_INTID: u32 = 32 + VIRTIO_NET_SPI;
+pub const VIRTIO_GPU_SPI: u32 = 5;
+pub const VIRTIO_GPU_SPI_INTID: u32 = 32 + VIRTIO_GPU_SPI;
+pub const VIRTIO_INPUT_PTR_SPI: u32 = 6;
+pub const VIRTIO_INPUT_PTR_SPI_INTID: u32 = 32 + VIRTIO_INPUT_PTR_SPI;
+pub const VIRTIO_INPUT_KBD_SPI: u32 = 7;
+pub const VIRTIO_INPUT_KBD_SPI_INTID: u32 = 32 + VIRTIO_INPUT_KBD_SPI;
 
 /// 8-byte aligned paravirtual MMIO register offsets inside `REWIND_MMIO_BASE`.
 pub const MMIO_EMIT: u16 = 0x00;

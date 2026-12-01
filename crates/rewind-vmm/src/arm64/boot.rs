@@ -33,9 +33,17 @@ pub struct BootSpec<'a> {
     pub fb: Option<crate::FramebufferConfig>,
     /// Whether the coverage region is reserved below the framebuffer.
     pub coverage: bool,
+    /// Whether `virtio-net` is attached.
+    pub net: bool,
+    /// Whether standard VirtIO-MMIO devices are enabled (2 MiB coverage alignment,
+    /// VirtIO FDT nodes, omitting `simple-framebuffer` in favor of `virtio-gpu`).
+    pub virtio_devices: bool,
     /// Optional GICv3 region layout `(dist_base, dist_size, redist_base, redist_size)`
-    /// for nested virtualization (EL2 + GICv3).
+    /// for nested virtualization (EL2 + GICv3) or VirtIO SPI delivery.
     pub gic: Option<(u64, u64, u64, u64)>,
+    /// Whether nested EL2 virtualization is enabled (exposes `/timer`
+    /// `arm,armv8-timer` in the DTB).
+    pub nested_kvm: bool,
 }
 
 /// Entry addresses produced by [`load`].
@@ -94,7 +102,7 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
     let ram_len = ram.len() as u64;
     // The top of RAM: the framebuffer, if the machine has a display, and
     // the coverage region below it, both left out of the `/memory` node.
-    let top = crate::top_of_ram(RAM_BASE, ram_len, spec.fb, spec.coverage)?;
+    let top = crate::top_of_ram(RAM_BASE, ram_len, spec.fb, spec.coverage, spec.virtio_devices)?;
     let usable_ram_len = top.usable_end;
     let framebuffer = top
         .fb
@@ -140,6 +148,11 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         extras,
         framebuffer,
         gic: spec.gic,
+        arch_timer: spec.nested_kvm,
+        virtio_fs: spec.virtio_devices && spec.coverage && spec.gic.is_some(),
+        virtio_vsock: spec.virtio_devices && spec.gic.is_some(),
+        virtio_net: spec.virtio_devices && spec.net,
+        virtio_fb: spec.virtio_devices && spec.fb.is_some(),
     });
 
     // Place the DTB directly below the initrd, aligned to FDT_ALIGN.

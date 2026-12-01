@@ -400,7 +400,10 @@ impl Machine {
     /// is kept as the guest wrote it.
     pub fn checkpoint(&mut self) -> Result<CheckpointId> {
         self.complete_pending_exit()?;
-        self.dirty_pages()?;
+        // Retain drained dirty pages in `monitor_dirty_pages` so taking an
+        // in-memory checkpoint never hides dirty RAM from a later delta keyframe.
+        let drained = self.dirty_pages()?;
+        self.dev.monitor_dirty_pages.extend(drained);
         let mut written = std::mem::take(&mut self.checkpoints.since);
         written.extend(self.shared_page());
 

@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::hvf::layout::PAGE_SIZE;
+use crate::hvf::layout::{HOST_PAGE_SIZE, PAGE_SIZE};
 use crate::hvf::state::{
     SAVED_EL2_SYS_REGS, SAVED_GIC_ICC_REGS, SAVED_GIC_ICH_REGS, SAVED_GIC_ICV_REGS, SAVED_SYS_REGS,
 };
@@ -59,6 +59,17 @@ impl Keyframe {
             pages,
         }
     }
+
+    /// Out-of-band VirtIO-MMIO device state serialized in versioned envelopes.
+    pub fn virtio_state(&self) -> &crate::virtio_mmio::VirtioDevicesSnapshot {
+        &self.devices.virtio
+    }
+
+    /// Replaces the out-of-band VirtIO-MMIO device state after decoding a
+    /// versioned envelope.
+    pub fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
+        self.devices.virtio = virtio;
+    }
 }
 
 /// Complete architectural ARM64 vCPU state captured from HVF.
@@ -91,6 +102,10 @@ pub(crate) struct DeviceState {
     pub(crate) epoch: u64,
     pub(crate) step: u64,
     pub(crate) branches: u64,
+    /// Out-of-band VirtIO-MMIO device state, skipped from the v1 bincode body
+    /// so historical keyframes remain byte-for-byte decodable.
+    #[serde(skip)]
+    pub(crate) virtio: crate::virtio_mmio::VirtioDevicesSnapshot,
 }
 
 #[cfg(not(test))]
@@ -229,6 +244,16 @@ pub struct PreparedKeyframe {
     pub(crate) devices: DeviceState,
     pub(crate) indices: Vec<usize>,
     pub(crate) data: Vec<u8>,
+}
+
+impl PreparedKeyframe {
+    pub(crate) fn virtio_state(&self) -> &crate::virtio_mmio::VirtioDevicesSnapshot {
+        &self.devices.virtio
+    }
+
+    pub(crate) fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
+        self.devices.virtio = virtio;
+    }
 }
 
 /// Commits a [`PreparedKeyframe`] into `pages`, returning the finalized
@@ -390,8 +415,31 @@ impl Machine {
             epoch: self.dev.epoch,
             step: self.dev.step,
             branches: self.branches(),
+            virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
+                fs: self.virtio_fs.clone(),
+                vsock: self
+                    .virtio_vsock
+                    .as_ref()
+                    .map(crate::virtio_vsock::VirtioVsock::snapshot),
+                net: self
+                    .virtio_net
+                    .as_ref()
+                    .map(crate::virtio_net::VirtioNet::snapshot),
+                gpu: self
+                    .virtio_gpu
+                    .as_ref()
+                    .map(crate::virtio_gpu::VirtioGpu::snapshot),
+                input_ptr: self
+                    .virtio_input_ptr
+                    .as_ref()
+                    .map(crate::virtio_input::VirtioInput::snapshot),
+                input_kbd: self
+                    .virtio_input_kbd
+                    .as_ref()
+                    .map(crate::virtio_input::VirtioInput::snapshot),
+            },
         };
-        let irqchips = if self.vm.el2_enabled() {
+        let irqchips = if self.vm.gic_enabled() {
             vec![self.vm.capture_gic_state()?]
         } else {
             Vec::new()
@@ -425,11 +473,6 @@ impl Machine {
                     sys_regs.push((id, val));
                 }
             }
-            for &(id, _) in SAVED_GIC_ICC_REGS {
-                if let Ok(val) = self.vcpu.get_icc_reg(id) {
-                    gic_icc_regs.push((id, val));
-                }
-            }
             for &(id, _) in SAVED_GIC_ICH_REGS {
                 if let Ok(val) = self.vcpu.get_ich_reg(id) {
                     gic_ich_regs.push((id, val));
@@ -438,6 +481,13 @@ impl Machine {
             for &(id, _) in SAVED_GIC_ICV_REGS {
                 if let Ok(val) = self.vcpu.get_icv_reg(id) {
                     gic_icv_regs.push((id, val));
+                }
+            }
+        }
+        if self.vm.gic_enabled() {
+            for &(id, _) in SAVED_GIC_ICC_REGS {
+                if let Ok(val) = self.vcpu.get_icc_reg(id) {
+                    gic_icc_regs.push((id, val));
                 }
             }
         }
@@ -466,7 +516,7 @@ impl Machine {
         let restored = validate_keyframe_chain(&refs, ram_pages)?;
         let mut m = Self::create(config, dirty_log)?;
         debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
-        crate::hvf::cpu::configure_feature_id_regs(&m.vcpu, config.nested_kvm)?;
+        crate::hvf::cpu::configure_feature_id_regs(&m.vcpu, config.nested_kvm, m.vm.gic_enabled())?;
 
         for (page, _) in &restored {
             m.dev.ram.mark_page(*page as usize);
@@ -504,7 +554,7 @@ impl Machine {
         &self,
         cpu: &CpuState,
         _irqchips: &[Vec<u8>],
-        _devices: &DeviceState,
+        devices: &DeviceState,
     ) -> Result<()> {
         if cpu.regs.len() != 35 {
             bail!(
@@ -517,6 +567,19 @@ impl Machine {
                 "ARM64 keyframe holds {} SIMD registers; expected 32",
                 cpu.simd.len()
             );
+        }
+        // Validate VirtIO snapshot payloads before mutating any live state.
+        devices.virtio.validate()?;
+        if let Some(saved) = devices.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(
+                    cov.addr,
+                    u64::from(cov.size),
+                    HOST_PAGE_SIZE as u64,
+                )?;
+            } else {
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
+            }
         }
         Ok(())
     }
@@ -539,7 +602,20 @@ impl Machine {
                 cpu.simd.len()
             );
         }
-        if self.vm.el2_enabled()
+        // Validate VirtIO snapshot payloads before mutating any live state.
+        devices.virtio.validate()?;
+        if let Some(saved) = devices.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(
+                    cov.addr,
+                    u64::from(cov.size),
+                    HOST_PAGE_SIZE as u64,
+                )?;
+            } else {
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
+            }
+        }
+        if self.vm.gic_enabled()
             && let Some(blob) = irqchips.first()
             && !blob.is_empty()
         {
@@ -556,10 +632,12 @@ impl Machine {
                 .set_sys_reg(id, val)
                 .with_context(|| format!("restoring {}", crate::hvf::state::sys_reg_name(id)))?;
         }
-        if self.vm.el2_enabled() {
+        if self.vm.gic_enabled() {
             for &(id, val) in &cpu.gic_icc_regs {
                 let _ = self.vcpu.set_icc_reg(id, val);
             }
+        }
+        if self.vm.el2_enabled() {
             for &(id, val) in &cpu.gic_ich_regs {
                 let _ = self.vcpu.set_ich_reg(id, val);
             }
@@ -603,6 +681,120 @@ impl Machine {
         self.dev.net_rx_pending = false;
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
+        let prev_dax = self
+            .virtio_fs
+            .as_ref()
+            .map(|vfs| vfs.dax_mappings().clone())
+            .unwrap_or_default();
+        // Validate any restored VirtioFs state and apply stage-2 DAX mappings
+        // BEFORE mutating live device state (stage-then-commit).
+        if let Some(saved) = d.virtio.fs.as_ref() {
+            if let Some(cov) = self.dev.cov_region {
+                saved.validate_against_region(
+                    cov.addr,
+                    u64::from(cov.size),
+                    HOST_PAGE_SIZE as u64,
+                )?;
+            } else {
+                bail!("snapshot contains virtio-fs state but live VM has no coverage region");
+            }
+        }
+        let next_dax = if self.virtio_fs.is_some() {
+            d.virtio
+                .fs
+                .as_ref()
+                .map(|vfs| vfs.dax_mappings().clone())
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        if prev_dax != next_dax
+            && let Some(cov) = self.dev.cov_region
+        {
+            crate::hvf::machine::apply_hvf_dax_mappings(
+                &self.vm,
+                &mut self.dirty,
+                cov,
+                self.dev.ram.host_addr(),
+                self.dev.ram.len(),
+                &prev_dax,
+                &next_dax,
+            )?;
+        }
+        if let Some(vfs) = self.virtio_fs.as_mut() {
+            if let Some(saved) = d.virtio.fs.as_ref() {
+                *vfs = saved.clone();
+            } else {
+                vfs.reset();
+            }
+        }
+        if let Some(vsock) = self.virtio_vsock.as_mut() {
+            if let Some(snap) = d.virtio.vsock.as_ref() {
+                vsock.restore(snap);
+            } else {
+                vsock.reset();
+            }
+        }
+        if let Some(vnet) = self.virtio_net.as_mut() {
+            if let Some(snap) = d.virtio.net.as_ref() {
+                vnet.restore(snap);
+            } else {
+                vnet.reset();
+            }
+        }
+        if let Some(gpu) = self.virtio_gpu.as_mut() {
+            if let Some(snap) = d.virtio.gpu.as_ref() {
+                gpu.restore(snap);
+            } else {
+                gpu.reset();
+            }
+        }
+        if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+            if let Some(snap) = d.virtio.input_ptr.as_ref() {
+                ptr.restore(snap);
+            } else {
+                ptr.reset();
+            }
+        }
+        if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+            if let Some(snap) = d.virtio.input_kbd.as_ref() {
+                kbd.restore(snap);
+            } else {
+                kbd.reset();
+            }
+        }
+        if self.vm.gic_enabled() {
+            if let Some(vfs) = self.virtio_fs.as_ref() {
+                self.vm
+                    .set_gic_spi(crate::hvf::layout::VIRTIO_FS_SPI_INTID, vfs.irq_pending())?;
+            }
+            if let Some(vsock) = self.virtio_vsock.as_ref() {
+                self.vm.set_gic_spi(
+                    crate::hvf::layout::VIRTIO_VSOCK_SPI_INTID,
+                    vsock.irq_pending(),
+                )?;
+            }
+            if let Some(vnet) = self.virtio_net.as_ref() {
+                self.vm
+                    .set_gic_spi(crate::hvf::layout::VIRTIO_NET_SPI_INTID, vnet.irq_pending())?;
+            }
+            if let Some(gpu) = self.virtio_gpu.as_ref() {
+                self.vm
+                    .set_gic_spi(crate::hvf::layout::VIRTIO_GPU_SPI_INTID, gpu.irq_pending())?;
+            }
+            if let Some(ptr) = self.virtio_input_ptr.as_ref() {
+                self.vm.set_gic_spi(
+                    crate::hvf::layout::VIRTIO_INPUT_PTR_SPI_INTID,
+                    ptr.irq_pending(),
+                )?;
+            }
+            if let Some(kbd) = self.virtio_input_kbd.as_ref() {
+                self.vm.set_gic_spi(
+                    crate::hvf::layout::VIRTIO_INPUT_KBD_SPI_INTID,
+                    kbd.irq_pending(),
+                )?;
+            }
+        }
         self.dev.monitor_dirty_pages.clear();
         self.dev.record_buffer.clear();
         self.dev.event_buffer.clear();

@@ -76,15 +76,31 @@ impl Pages for ReadPages<'_> {
 
 /// What a keyframe file starts with: this magic, then the version of its
 /// format as a little-endian u32. The keyframe follows, in bincode.
+///
+/// Format 1: pre-VirtIO keyframe bincode (head + pages).
+/// Format 2: format 1 followed by bincode-encoded [`VirtioDevicesSnapshot`].
 pub const KEYFRAME_MAGIC: &[u8; 8] = b"rwkeyfr\0";
-pub const KEYFRAME_VERSION: u32 = 1;
+pub const KEYFRAME_VERSION_V1: u32 = 1;
+pub const KEYFRAME_VERSION: u32 = 2;
 const HEADER_LEN: usize = KEYFRAME_MAGIC.len() + 4;
 
 /// A keyframe as its file holds it.
+///
+/// Keyframes without VirtIO device state are written in format 1 so standalone
+/// recordings remain compatible with older collectors and base binaries;
+/// keyframes carrying VirtIO device state use format 2.
 pub fn encode(kf: &Keyframe) -> Result<Vec<u8>> {
+    let virtio = kf.virtio_state();
     let mut bytes = KEYFRAME_MAGIC.to_vec();
-    bytes.extend(KEYFRAME_VERSION.to_le_bytes());
-    bytes.extend(bincode::serialize(kf)?);
+    if virtio.is_empty() {
+        bytes.extend(KEYFRAME_VERSION_V1.to_le_bytes());
+        bytes.extend(bincode::serialize(kf)?);
+    } else {
+        virtio.validate()?;
+        bytes.extend(KEYFRAME_VERSION.to_le_bytes());
+        bytes.extend(bincode::serialize(kf)?);
+        bytes.extend(bincode::serialize(virtio)?);
+    }
     Ok(bytes)
 }
 
@@ -99,7 +115,7 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     }
     let version = &bytes[KEYFRAME_MAGIC.len()..HEADER_LEN];
     let version = u32::from_le_bytes(version.try_into().expect("four bytes"));
-    if version != KEYFRAME_VERSION {
+    if version != KEYFRAME_VERSION && version != KEYFRAME_VERSION_V1 {
         bail!(
             "a keyframe of format {version}; this build of rewind reads format {KEYFRAME_VERSION}"
         );
@@ -111,33 +127,49 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     let body = &bytes[HEADER_LEN..];
     let mut rest = body;
     let head: KeyframeHead = bincode::deserialize_from(&mut rest)?;
-    let pages = decode_pages(rest)?;
-    Ok(Keyframe::from_head(head, pages))
+    let (pages, trailing) = decode_pages_prefix(rest)?;
+    let mut kf = Keyframe::from_head(head, pages);
+    if version == KEYFRAME_VERSION_V1 {
+        if !trailing.is_empty() {
+            bail!(
+                "a keyframe of {} pages holds {} unexpected trailing byte(s)",
+                kf.pages.len(),
+                trailing.len()
+            );
+        }
+    } else {
+        let virtio: rewind_vmm::virtio_mmio::VirtioDevicesSnapshot =
+            crate::cluster::bincode_deserialize_exact(trailing)?;
+        virtio.validate()?;
+        kf.set_virtio_state(virtio);
+    }
+    Ok(kf)
 }
 
 /// The bytes bincode writes for one page: its number, then its hash.
 const PAGE_ENTRY_LEN: usize = 4 + 32;
 
-/// The pages bincode wrote for a `Vec<(u32, [u8; 32])>`, from `bytes`
-/// that hold exactly them: a little-endian u64 count, then each page's
-/// number, little-endian, and hash.
-fn decode_pages(bytes: &[u8]) -> Result<Vec<(u32, [u8; 32])>> {
+type PageHashes = Vec<(u32, [u8; 32])>;
+
+/// Decodes a `Vec<(u32, [u8; 32])>` prefix written by bincode and returns the
+/// parsed pages alongside any trailing bytes (for versioned extensions).
+fn decode_pages_prefix(bytes: &[u8]) -> Result<(PageHashes, &[u8])> {
     let Some((count, entries)) = bytes.split_first_chunk::<8>() else {
         bail!("a keyframe cut short before its pages");
     };
     let count = usize::try_from(u64::from_le_bytes(*count))?;
-    if entries.len()
-        != count
-            .checked_mul(PAGE_ENTRY_LEN)
-            .context("too many pages")?
-    {
+    let needed = count
+        .checked_mul(PAGE_ENTRY_LEN)
+        .context("too many pages")?;
+    if entries.len() < needed {
         bail!(
             "a keyframe of {count} pages holds {} bytes of them",
             entries.len()
         );
     }
-    let (entries, _) = entries.as_chunks::<PAGE_ENTRY_LEN>();
-    Ok(entries
+    let (page_bytes, trailing) = entries.split_at(needed);
+    let (chunks, _) = page_bytes.as_chunks::<PAGE_ENTRY_LEN>();
+    let pages = chunks
         .iter()
         .map(|entry| {
             let (page, hash) = entry.split_at(4);
@@ -146,7 +178,8 @@ fn decode_pages(bytes: &[u8]) -> Result<Vec<(u32, [u8; 32])>> {
                 hash.try_into().expect("32 bytes"),
             )
         })
-        .collect())
+        .collect();
+    Ok((pages, trailing))
 }
 
 /// The subdirectory of a run's keyframe directory holding the keyframes
@@ -1072,7 +1105,22 @@ mod format_tests {
     fn a_keyframe_names_its_format_first() {
         let mut kf = Keyframe::default();
         kf.step = 4;
-        let bytes = encode(&kf).unwrap();
+        // Keyframes without VirtIO state stay on v1 for backward compatibility.
+        let v1_bytes = encode(&kf).unwrap();
+        assert_eq!(&v1_bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
+        assert_eq!(
+            v1_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
+            KEYFRAME_VERSION_V1.to_le_bytes()
+        );
+        assert_eq!(decode(&v1_bytes).unwrap().step, 4);
+
+        // Keyframes with VirtIO state use v2.
+        let mut v2_kf = kf.clone();
+        v2_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+            ..Default::default()
+        });
+        let bytes = encode(&v2_kf).unwrap();
         assert_eq!(&bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
         assert_eq!(
             bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
@@ -1092,6 +1140,45 @@ mod format_tests {
         let before = bincode::serialize(&kf).unwrap();
         let err = format!("{:#}", decode(&before).unwrap_err());
         assert!(err.contains("before"), "{err}");
+    }
+
+    #[test]
+    fn keyframe_v1_decodes_and_v2_preserves_virtio_and_rejects_trailing_bytes() {
+        let mut kf = Keyframe::default();
+        kf.step = 9;
+        kf.pages = vec![(0, [0xaa; 32]), (5, [0xbb; 32])];
+
+        // Legacy v1 stream: magic + 1u32 + base Keyframe bincode (no VirtIO suffix).
+        let mut v1 = KEYFRAME_MAGIC.to_vec();
+        v1.extend_from_slice(&KEYFRAME_VERSION_V1.to_le_bytes());
+        v1.extend_from_slice(&bincode::serialize(&kf).unwrap());
+        let decoded_v1 = decode(&v1).expect("v1 keyframe must still decode");
+        assert_eq!(decoded_v1.step, 9);
+        assert_eq!(decoded_v1.pages, kf.pages);
+        assert!(decoded_v1.virtio_state().fs.is_none());
+
+        // v1 with trailing garbage fails closed.
+        let mut v1_trailing = v1.clone();
+        v1_trailing.push(0x42);
+        assert!(decode(&v1_trailing).is_err());
+
+        // v2 round-trips non-empty VirtIO state and rejects truncation/trailing bytes.
+        let mut v2_kf = kf.clone();
+        let virtio = rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x4fc0_0000, 4 << 20)),
+            ..Default::default()
+        };
+        v2_kf.set_virtio_state(virtio);
+        let v2_bytes = encode(&v2_kf).unwrap();
+        let decoded_v2 = decode(&v2_bytes).expect("v2 keyframe must decode");
+        assert_eq!(
+            decoded_v2.virtio_state().fs.as_ref().map(|f| f.cov_addr()),
+            Some(0x4fc0_0000)
+        );
+        let mut v2_trailing = v2_bytes.clone();
+        v2_trailing.push(0x99);
+        assert!(decode(&v2_trailing).is_err());
+        assert!(decode(&v2_bytes[..v2_bytes.len() - 1]).is_err());
     }
 
     /// A keyframe's pages read back as bincode wrote them, from a keyframe

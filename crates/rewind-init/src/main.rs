@@ -140,6 +140,7 @@ fn run() -> Result<()> {
     mkdir("/dev/shm")?;
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777")?;
     dev_links()?;
+    mount_cov_fs()?;
 
     let job: Job = serde_json::from_slice(
         &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
@@ -2070,6 +2071,34 @@ fn write_hosts(root: &Path, hosts: &[(String, String)]) -> Result<()> {
     if !nsswitch.exists() {
         fs::write(&nsswitch, "hosts: files dns\n")
             .map_err(|e| format!("writing {}: {e}", nsswitch.display()))?;
+    }
+    Ok(())
+}
+
+fn mount_cov_fs() -> Result<()> {
+    let mnt = "/dev/.rewind-fs";
+    mkdir(mnt)?;
+    if let Err(e) = mount("rewind", mnt, "virtiofs", 0, "dax") {
+        let _ = fs::remove_dir(mnt);
+        if fs::read_to_string("/proc/filesystems")
+            .is_ok_and(|s| s.contains("virtiofs"))
+        {
+            eprintln!("rewind-init: mount virtiofs dax: {e}");
+        }
+        return Ok(());
+    }
+    let src = format!("{mnt}/cov");
+    if Path::new(&src).exists() {
+        let dst = "/dev/rewind-cov";
+        if !Path::new(dst).exists() {
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(dst)
+                .map_err(|e| format!("creating {dst}: {e}"))?;
+            chmod(dst, 0o666)?;
+        }
+        mount(&src, dst, "", libc::MS_BIND, "")?;
     }
     Ok(())
 }

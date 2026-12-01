@@ -34,7 +34,7 @@ const MPIDR_VCPU0: u64 = 0x8000_0000;
 /// `nested_kvm` is enabled) with DAIF masked, MMU off, and hides PMU / RNDR
 /// ID register bits where HVF allows writing them.
 pub fn setup_boot_vcpu(vcpu: &HvfVcpu, kernel_entry: u64, dtb_gpa: u64) -> Result<()> {
-    setup_boot_vcpu_with_options(vcpu, kernel_entry, dtb_gpa, false)
+    setup_boot_vcpu_with_options(vcpu, kernel_entry, dtb_gpa, false, false)
 }
 
 pub fn setup_boot_vcpu_with_options(
@@ -42,6 +42,7 @@ pub fn setup_boot_vcpu_with_options(
     kernel_entry: u64,
     dtb_gpa: u64,
     nested_kvm: bool,
+    gic_enabled: bool,
 ) -> Result<()> {
     for reg in sys::HV_REG_X0..=sys::HV_REG_X30 {
         vcpu.set_reg(reg, 0)?;
@@ -85,14 +86,18 @@ pub fn setup_boot_vcpu_with_options(
         let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTHP_CVAL_EL2, 0);
     }
 
-    configure_feature_id_regs(vcpu, nested_kvm)?;
+    configure_feature_id_regs(vcpu, nested_kvm, gic_enabled || nested_kvm)?;
     Ok(())
 }
 
 /// Configures deterministic ARM64 ID registers on a freshly created vCPU (used by
 /// both cold boot and cold keyframe restore).
-pub fn configure_feature_id_regs(vcpu: &HvfVcpu, nested_kvm: bool) -> Result<()> {
-    if nested_kvm {
+pub fn configure_feature_id_regs(
+    vcpu: &HvfVcpu,
+    nested_kvm: bool,
+    gic_enabled: bool,
+) -> Result<()> {
+    if gic_enabled || nested_kvm {
         vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, MPIDR_VCPU0)?;
         // Advertise GICv3 system register CPU interface (`ID_AA64PFR0_EL1.GIC` = 1, bits 27:24).
         if let Ok(pfr0) = vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64PFR0_EL1) {
@@ -101,6 +106,8 @@ pub fn configure_feature_id_regs(vcpu: &HvfVcpu, nested_kvm: bool) -> Result<()>
                 (pfr0 & !(0xf << 24)) | (1 << 24),
             );
         }
+    }
+    if nested_kvm {
         // Apple HVF does not implement SME with EL2 nested virt; clear `ID_AA64PFR1_EL1.SME` (bits 27:24).
         if let Ok(pfr1) = vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64PFR1_EL1) {
             let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_ID_AA64PFR1_EL1, pfr1 & !(0xf << 24));
