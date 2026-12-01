@@ -143,8 +143,8 @@ impl SpecExt for Spec {
             disk_attached: false,
             nested_kvm: false,
             coverage: false,
-            virtio_devices: false,
-            virtio_devices_v2: false,
+            virtio_devices: self.virtio_devices,
+            virtio_devices_v2: self.virtio_devices,
         })
     }
 }
@@ -3021,6 +3021,7 @@ pub(crate) mod tests {
             clock: rewind_vmm::ClockSource::Exits,
             preemption: rewind_vmm::Preemption::AtExits,
             extras: rewind_vmm::Extras::Reserved,
+            virtio_devices: false,
             cmdline: BASE_CMDLINE.into(),
             job: Job {
                 argv: vec!["true".into()],
@@ -3068,6 +3069,26 @@ pub(crate) mod tests {
         // from rewind.cpus= on its command line, after the spec's own.
         let spec = Spec { cores: 4, ..spec() };
         assert_eq!(spec.boot_cmdline(), format!("{BASE_CMDLINE} rewind.cpus=4"));
+    }
+
+    #[test]
+    fn virtio_devices_spec_preserves_legacy_json_and_distinguishes_runs() {
+        let legacy = spec();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !legacy_json.contains("virtio_devices"),
+            "legacy spec must omit virtio_devices: {legacy_json}"
+        );
+
+        let virtio = Spec {
+            virtio_devices: true,
+            ..spec()
+        };
+        let virtio_json = serde_json::to_string(&virtio).unwrap();
+        assert!(virtio_json.contains(r#""virtio_devices":true"#));
+        assert_ne!(legacy.id(), virtio.id());
+        assert_eq!(legacy.same_through(&virtio), None);
+        assert!(virtio.fork(100, 3).virtio_devices);
     }
 
     #[test]

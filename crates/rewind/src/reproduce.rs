@@ -250,6 +250,7 @@ pub(crate) mod tests {
             clock: rewind_vmm::ClockSource::Exits,
             preemption: rewind_vmm::Preemption::AtExits,
             extras: rewind_vmm::Extras::Reserved,
+            virtio_devices: false,
             cmdline: BASE_CMDLINE.into(),
             job,
         }

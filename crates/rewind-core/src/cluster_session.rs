@@ -3141,6 +3141,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
                 clock: ClockSource::default(),
                 preemption: Preemption::default(),
                 extras: Extras::default(),
+                virtio_devices: false,
                 cmdline: "console=ttyS0".to_string(),
                 job: Job {
                     program: None,

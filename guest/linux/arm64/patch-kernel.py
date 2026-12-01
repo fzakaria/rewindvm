@@ -99,6 +99,12 @@ def main() -> None:
             hyp_h.write_text(hyp_text + "\n#include <asm/rewind.h>\n")
         else:
             hyp_h.write_text(hyp_text[:idx] + "#include <asm/rewind.h>\n\n" + hyp_text[idx:])
+    (src / "arch/arm64/kernel/rewind_common.h").write_text(
+        (repo / "guest/linux/rewind_common.h").read_text()
+    )
+    (src / "arch/arm64/kernel/rewind_common.c").write_text(
+        (repo / "guest/linux/rewind_common.c").read_text()
+    )
     (src / "arch/arm64/kernel/rewind.c").write_text(
         (repo / "guest/linux/arm64/rewind.c").read_text()
     )
@@ -134,7 +140,7 @@ source "arch/arm64/kvm/Kconfig"''',
         src,
         "arch/arm64/kernel/Makefile",
         "obj-$(CONFIG_COMPAT)",
-        "obj-$(CONFIG_REWIND_GUEST)\t\t+= rewind.o\n\nobj-$(CONFIG_COMPAT)",
+        "obj-$(CONFIG_REWIND_GUEST)\t\t+= rewind.o rewind_common.o\n\nobj-$(CONFIG_COMPAT)",
         "CONFIG_REWIND_GUEST",
     )
 

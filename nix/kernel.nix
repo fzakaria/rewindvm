@@ -33,9 +33,6 @@ let
     # rewind.dirents=N: directories listed in the order of a SipHash of
     # each name keyed by N, as an ext4 made with another hash seed would
     ../guest/linux/rewind-dirents.patch
-    # Read and write records, appended to a buffer the monitor drains at
-    # steps it takes anyway
-    ../guest/linux/rewind-io.patch
     # x87 and SSE marked in use in the init state and in every save, so
     # every kind of core saves the same bytes
     ../guest/linux/rewind-xstate.patch
@@ -49,9 +46,6 @@ let
     # for tracefs readers in a boot step that took more than half of a
     # short run's guest time
     ../guest/linux/rewind-trace.patch
-    # The file events' path lock taken only by the system calls that
-    # report a file event, not by every one that returns
-    ../guest/linux/rewind-path-lock.patch
     # For rewind time: why the thread that left the CPU left it, and a
     # wake record for every wakeup, in the buffer the monitor drains
     ../guest/linux/rewind-time.patch
@@ -89,8 +83,12 @@ kernelPkgs.stdenv.mkDerivation {
 
   # The kernel's own Makefiles hardcode /bin/pwd and friends.
   postPatch = ''
-    ${lib.optionalString isAarch64 ''
+    ${if isAarch64 then ''
       python3 ${guestLinuxSrc}/guest/linux/arm64/patch-kernel.py ${guestLinuxSrc} .
+    '' else ''
+      cp ${guestLinuxSrc}/guest/linux/rewind_common.h arch/x86/kernel/cpu/rewind_common.h
+      cp ${guestLinuxSrc}/guest/linux/rewind_common.c arch/x86/kernel/cpu/rewind_common.c
+      cp ${guestLinuxSrc}/guest/linux/x86/rewind.c arch/x86/kernel/cpu/rewind.c
     ''}
     patchShebangs scripts
   '';
@@ -188,6 +186,8 @@ kernelPkgs.stdenv.mkDerivation {
         rm -rf "$overlay"
         for file in \
           arch/arm64/kernel/rewind.c \
+          arch/arm64/kernel/rewind_common.c \
+          arch/arm64/kernel/rewind_common.h \
           arch/arm64/include/asm/rewind.h \
           arch/arm64/include/asm/hypervisor.h \
           arch/arm64/include/asm/fixmap.h \
@@ -208,6 +208,12 @@ kernelPkgs.stdenv.mkDerivation {
       ''
         overlay=$debug/src/overlay/$sourceRoot
         rm -rf "$overlay"
+        for file in \
+          arch/x86/kernel/cpu/rewind.c \
+          arch/x86/kernel/cpu/rewind_common.c \
+          arch/x86/kernel/cpu/rewind_common.h; do
+          install -D -m 444 "$file" "$overlay/$file"
+        done
         sed -n 's|^+++ b/||p' ${
           lib.concatMapStringsSep " " (patch: "${patch}") x86Patches
         } | cut -f1 | sort -u |

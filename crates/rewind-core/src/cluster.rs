@@ -1929,6 +1929,7 @@ pub fn prepare_cluster(
             clock: opts.clock,
             preemption: Preemption::AtExits,
             extras,
+            virtio_devices: false,
             cmdline: BASE_CMDLINE.to_string(),
             job,
         };

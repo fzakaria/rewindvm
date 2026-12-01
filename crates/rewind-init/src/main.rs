@@ -1854,6 +1854,7 @@ fn wait_for_any<'a>(paths: &[&'a str]) -> Result<&'a str> {
 /// so Linux's line discipline never echoes or translates control bytes.
 fn open_console(write: bool) -> std::io::Result<File> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let path = if Path::new(CONSOLE_DEVICE).exists() {
         CONSOLE_DEVICE
@@ -1862,7 +1863,11 @@ fn open_console(write: bool) -> std::io::Result<File> {
     } else {
         CONSOLE_DEVICE
     };
-    let file = OpenOptions::new().read(true).write(write).open(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)?;
     set_raw_tty(file.as_raw_fd());
     Ok(file)
 }
@@ -2125,7 +2130,19 @@ fn write_hosts(root: &Path, hosts: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
+fn has_virtiofs_device() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/bus/virtio/drivers/virtiofs") else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("virtio"))
+}
+
 fn mount_cov_fs() -> Result<()> {
+    if !has_virtiofs_device() {
+        return Ok(());
+    }
     let mnt = "/dev/.rewind-fs";
     mkdir(mnt)?;
     if let Err(e) = mount("rewind", mnt, "virtiofs", 0, "dax") {
