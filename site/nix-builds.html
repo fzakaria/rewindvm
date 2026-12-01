@@ -188,9 +188,10 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           layers are not machine settings, so they are not in <code>rewindFlags</code>.
           <code>rewind build</code> mounts each layer below the build's own image, and the build's
           image then holds only the paths that no layer holds. The first layer is the uppermost.
-          <code>rewind nix --layer IMAGE</code> does the same for a <code>rewind nix</code> run. The
-          builder sees every path of its layers in <code>/nix/store</code>, also the paths its
-          derivation does not name.
+          <code>rewind nix --layer IMAGE</code> does the same for a <code>rewind nix</code> run, and
+          <code>rewind check --layer IMAGE</code> for each run of its search. The builder sees every
+          path of its layers in <code>/nix/store</code>, also the paths its derivation does not
+          name.
         </p>
         <p>
           A layer is part of the run: the run's identity includes the hash of each layer, and

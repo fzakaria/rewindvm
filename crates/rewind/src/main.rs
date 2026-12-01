@@ -636,6 +636,20 @@ mod tests {
     }
 
     #[test]
+    fn check_takes_store_layers_only_for_an_installable() {
+        // A layer holds store paths for a derivation's builder, as with
+        // `rewind nix --layer`. A command in a root filesystem has no
+        // store to layer, and a run recorded already has its layers.
+        let parses = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
+        assert!(parses("rewind check nixpkgs#hello --layer a.erofs"));
+        assert!(parses(
+            "rewind check nixpkgs#hello --layer a.erofs --layer b.erofs"
+        ));
+        assert!(!parses("rewind check --layer a.erofs --root r -- true"));
+        assert!(!parses("rewind check --run abc --layer a.erofs"));
+    }
+
+    #[test]
     fn commands_that_replay_to_a_step_say_how_far_they_got() {
         // --progress goes before or after the command, as REWIND_PROGRESS
         // would set it, and is auto without either. The commands that
