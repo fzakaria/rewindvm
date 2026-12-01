@@ -59,6 +59,7 @@
         <ol>
           <li><a href="#machine-settings">Machine settings</a></li>
           <li><a href="#runtime-identity">Runtime identity</a></li>
+          <li><a href="#store-layers">Store layers</a></li>
           <li><a href="#containers">Containers</a></li>
           <li><a href="#the-builder-wrapper">The builder wrapper</a></li>
           <li><a href="#the-external-builder">The external builder</a></li>
@@ -166,6 +167,35 @@
           that package, so <code>REWIND_KERNEL</code> and <code>REWIND_INITRD</code> overrides
           cannot change a pinned build. Those overrides still work for interactive commands such as
           <code>rewind run</code>.
+        </p>
+      </section>
+
+      <section class="step">
+        <h2 id="store-layers"><a class="anchor" href="#store-layers">Store layers</a></h2>
+        <p>
+          Each build packs its input closure into an image. Builds that share most of a closure,
+          such as checks of one project, can share it as a store layer.
+          <code>storeLayer name rootPaths</code> packs the closure of <code>rootPaths</code> into an
+          image with <code>rewind layer</code>, which packs it as <code>rewind</code> packs a run's
+          own image:
+        </p>
+        <pre class="console source"><code><span class="keyword">let</span>
+  <span class="property">base</span> = rewindLib.storeLayer <span class="string">"base"</span> [ pkgs.python3 pkgs.coreutils ];
+<span class="keyword">in</span>
+rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">1790985600</span>; <span class="property">layers</span> = [ base ]; } drv</code></pre>
+        <p>
+          Both functions put the layers in <code>rewindLayers</code>, separated by spaces. The
+          layers are not machine settings, so they are not in <code>rewindFlags</code>.
+          <code>rewind build</code> mounts each layer below the build's own image, and the build's
+          image then holds only the paths that no layer holds. The first layer is the uppermost.
+          <code>rewind nix --layer IMAGE</code> does the same for a <code>rewind nix</code> run. The
+          builder sees every path of its layers in <code>/nix/store</code>, also the paths its
+          derivation does not name.
+        </p>
+        <p>
+          A layer is part of the run: the run's identity includes the hash of each layer, and
+          <code>rewind export</code> packs the layers with the run's image. A derivation with no
+          layers has no <code>rewindLayers</code> attribute.
         </p>
       </section>
 
