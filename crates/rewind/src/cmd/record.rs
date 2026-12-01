@@ -146,6 +146,12 @@ pub(crate) struct CheckArgs {
     pub(crate) installable: Option<String>,
     #[command(flatten)]
     pub(crate) image: ImageArgs,
+    /// A store layer for the installable, as `rewind nix --layer` takes
+    /// one: every run of the search mounts it below the run's own image.
+    ///
+    /// Repeatable; the first layer given is the uppermost.
+    #[arg(long = "layer", value_name = "IMAGE", requires = "installable")]
+    pub(crate) layers: Vec<PathBuf>,
     /// Check a run recorded already instead of recording a job: each
     /// schedule is a fork of the run at --schedule-from, as `rewind
     /// fork` makes one, and the run stands for the unperturbed schedule.
@@ -257,8 +263,9 @@ pub(crate) struct CheckArgs {
 
 /// The options of `rewind check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 18] = [
+const RUN_FIXES: [&str; 19] = [
     "installable",
+    "layers",
     "root",
     "env",
     "cwd",
@@ -464,6 +471,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
     let CheckArgs {
         installable,
         image,
+        layers,
         run,
         schedules,
         seeds,
@@ -569,7 +577,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
             let workload = match installable {
                 Some(installable) => Workload::Nix {
                     installable,
-                    layers: Vec::new(),
+                    layers: resolved_layers(&layers)?,
                 },
                 None => Workload::Image(image),
             };
