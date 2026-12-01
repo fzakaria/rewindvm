@@ -39,16 +39,21 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
         ));
     }
 
-    // What runs: a derivation, or a command in a root filesystem with its
-    // working directory and environment. A command's environment starts
-    // with the default PATH unless --env replaced it.
+    // What runs: a derivation with the store layers the build mounted, or
+    // a command in a root filesystem with its working directory and
+    // environment. A command's environment starts with the default PATH
+    // unless --env replaced it.
     let program = match &m.source {
         Source::Nix { drv, .. } => {
-            let program = vec!["nix".to_string(), drv.clone()];
+            let mut program = vec!["nix".to_string(), drv.clone()];
+            for layer in &spec.layers {
+                flag(&mut program, "layer", layer.path.display().to_string());
+            }
             Some(program)
         }
-        // A described build's machine is in its description, the
-        // derivation's rewindFlags, and `rewind build` takes no other.
+        // A described build's machine and store layers are in its
+        // description, the derivation's rewindFlags and rewindLayers, and
+        // `rewind build` takes no other.
         Source::Build { description, .. } => {
             return Ok(vec!["build".to_string(), description.clone()]);
         }
@@ -226,6 +231,7 @@ pub(crate) mod tests {
     use rewind_core::Spec;
     use rewind_core::run::{RunOutcome, ScheduleSegment};
     use rewind_init::{Job, Root};
+    use rewind_trace::manifest::Layer;
     use rewind_trace::schedule::StallMax;
 
     pub(crate) fn spec(job: Job) -> Spec {
@@ -374,6 +380,36 @@ pub(crate) mod tests {
         let mut want = vec!["nix".to_string(), drv.to_string()];
         want.extend(words(
             "--epoch 1791072000 --cpu v3 --clock exits --name mylib-0.3.0",
+        ));
+        assert_eq!(command(&m).unwrap(), want);
+    }
+
+    #[test]
+    fn a_nix_build_names_its_store_layers_in_their_order() {
+        // A Nix build that mounted two store layers: the command names
+        // each layer after the derivation, the uppermost first, since the
+        // same build without them packs other paths and is another run.
+        let drv = "/nix/store/0000000000000000000000000000000a-mylib-0.3.0.drv";
+        let mut spec = spec(job(&["bash"], &[], "/build"));
+        spec.layers = ["/layers/upper.erofs", "/layers/lower.erofs"]
+            .into_iter()
+            .map(|path| Layer {
+                path: path.into(),
+                hash: "cd".into(),
+            })
+            .collect();
+        let m = manifest(
+            "mylib-0.3.0",
+            Source::Nix {
+                drv: drv.into(),
+                outputs: vec![],
+            },
+            spec,
+        );
+        let mut want = vec!["nix".to_string(), drv.to_string()];
+        want.extend(words(
+            "--layer /layers/upper.erofs --layer /layers/lower.erofs \
+             --epoch 1791072000 --cpu v3 --clock exits --name mylib-0.3.0",
         ));
         assert_eq!(command(&m).unwrap(), want);
     }
