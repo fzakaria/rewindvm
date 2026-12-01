@@ -187,15 +187,23 @@ on the CPU there:
 $ rewind where {{failing|short}} {{deciding}}
 ```
 
-<!-- assert: grep -q 'worker (src/pool.c:75)' {{out:decides}} && grep -q 'if (!p->stopping) {' {{out:decides}} -->
+<!-- assert: grep -q 'worker (src/pool.c:66)' {{out:decides}} && grep -q 'printf("worker picked job' {{out:decides}} -->
+<!-- capture held_tid: thread (\d+), at step -->
+<!-- capture held_job: (?m)^  job = (\d+)$ -->
+<!-- assert: test {{held_tid}} != {{crash_tid}} -->
 
 A worker checks `p->stopping` without the lock, prints its job, and then
 counts it through `p->queue`, which `pool_shutdown` frees. At step
-{{deciding}} the worker has made its check and is printing; {{deciding_words}}
-there holds it before the count. The test's main thread runs meanwhile, sees
-half the jobs done, and shuts the pool down, setting the queue to NULL, and
-the worker faults on it {{gap}} steps later. Without that step's
-perturbation, the worker counts first and the test passes.
+{{deciding}} worker {{held_tid}} has taken job {{held_job}} from the queue and
+is printing it on line 66, holding stdout's lock. Only the failing run gets
+{{deciding_words}} there, which gives the CPU to worker {{crash_tid}}, done
+with job {{crash_job}}. That worker finds `p->stopping` still 0 on line 74 and
+waits on line 75 for stdout's lock. The test's main thread runs meanwhile,
+sees half the jobs done, and shuts the pool down, setting the queue to NULL.
+Worker {{crash_tid}} then prints its job and faults on the queue {{gap}} steps
+after the deciding step. Without that step's perturbation, the main thread
+sets `p->stopping` before worker {{crash_tid}} checks it, and the worker
+leaves without counting its job.
 
 `check --where` looks up both threads itself: the one on the CPU at the
 deciding step, and the one at the failing run's first differing event. Each
@@ -205,30 +213,27 @@ lookup forks the run and starts gdb, so it is opt-in:
 $ rewind check --where --epoch {{epoch}} {{flake}} 2>/dev/null | sed -n '/^where the threads were/,/first event that differs$/p'
 ```
 
-<!-- capture held_tid: \d+/(\d+) +worker \(src/pool.c:75\), on the CPU at the deciding step -->
-<!-- capture diff_step: (\d+) +\d+/\d+ +worker \(src/pool.c:77\), at the first event that differs -->
-<!-- capture diff_tid: \d+/(\d+) +worker \(src/pool.c:77\), at the first event that differs -->
-<!-- assert: test {{held_tid}} = {{crash_tid}} && test {{diff_tid}} = {{crash_tid}} && test {{diff_step}} = {{crash_step}} -->
-<!-- assert: test {{blame_step}} -gt {{deciding}} && test {{blame_step}} -lt {{crash_step}} -->
-<!-- assert: ! rewind events {{failing}} --from $(( {{deciding}} + 1 )) --to $(( {{crash_step}} - 1 )) | grep -qE " {{pid}}/[0-9]+ " -->
-<!-- set next_pick: rewind events {{passing}} --from {{deciding}} | grep -m1 -E '{{pid}}/{{crash_tid}} +write\(1, "worker picked job' | awk '{print $1}' -->
-<!-- set next_job: rewind events {{passing}} --from {{next_pick}} --to {{next_pick}} | grep -oE 'worker picked job [0-9]+' | grep -oE '[0-9]+$' -->
-<!-- assert: test -n "{{next_job}}" && test {{next_pick}} -lt {{crash_step}} -->
+<!-- capture cpu_tid: \d+/(\d+) +worker \(src/pool.c:66\), on the CPU at the deciding step -->
+<!-- capture diff_step: (\d+) +\d+/\d+ +worker \(src/pool.c:75\), at the first event that differs -->
+<!-- capture diff_tid: \d+/(\d+) +worker \(src/pool.c:75\), at the first event that differs -->
+<!-- assert: test {{cpu_tid}} = {{held_tid}} && test {{diff_tid}} = {{crash_tid}} -->
+<!-- assert: test {{blame_step}} -gt {{deciding}} && test {{blame_step}} -lt {{diff_step}} && test {{diff_step}} -lt {{crash_step}} -->
+<!-- assert: rewind events {{failing}} --from {{diff_step}} --to {{diff_step}} | grep -qE '{{pid}}/{{crash_tid}} +write\(1, "job {{crash_job}} done' -->
+<!-- assert: rewind events {{passing}} --from {{diff_step}} --to {{diff_step}} | grep -qE '{{pid}}/{{crash_tid}} +thread exit' -->
 
-Both lines name thread {{crash_tid}}. At the deciding step it is on line 75,
-printing, and the first event that differs is its own fault on line 77, at
-step {{crash_step}}. In between, the failing run's processes make no event:
-the main thread sets the queue to NULL at step {{blame_step}}, as blame
-showed, and waits in `pthread_join`. In the passing run thread {{crash_tid}}
-keeps the CPU past the deciding step, counts job {{crash_job}} and picks job
-{{next_job}} at step {{next_pick}}.
+The first line is worker {{held_tid}} on line 66, where the CPU was taken from
+it. The second is worker {{crash_tid}} on line 75 at step {{diff_step}}, after
+the main thread set the queue to NULL at step {{blame_step}}, as blame showed.
+There the failing run's worker writes its report of job {{crash_job}}, and the
+passing run's same worker, which saw `p->stopping` set, leaves the pool. The
+fault on line 77 follows at step {{crash_step}}.
 
 In the app, the deciding step is a dashed blue mark on the timeline, before
 the solid one where the runs' events first differ. Zoomed in around the crash:
 
 <!-- screenshot site/img/app-decides: {{home}}/runs/{{failing}} --compare {{home}}/runs/{{passing}} --step {{crash_step}} ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus ;; key plus -->
 
-![The app zoomed in around the crash: a dashed blue mark at step {{deciding}} on the timeline, a solid one at step {{diff_step}}, the crash, where the events first differ, and the divergence card saying the two runs are identical until step {{deciding}}, where only this run gets {{deciding_words}}](../site/img/app-decides.png)
+![The app zoomed in around the crash: a dashed blue mark at step {{deciding}} on the timeline, a solid one at step {{diff_step}}, where the events first differ, the crash after it, and the divergence card saying the two runs are identical until step {{deciding}}, where only this run gets {{deciding_words}}](../site/img/app-decides.png)
 
 ## See which thread held the CPU
 
@@ -503,7 +508,7 @@ timeline and in the divergence card:
 
 <!-- screenshot site/img/app-compare: {{home}}/runs/{{failing}} --compare {{home}}/runs/{{passing}} ;; key d ;; wait 2 -->
 
-![The app at the step where the failing run leaves the passing one, with the divergence card naming both threads' writes](../site/img/app-compare.png)
+![The app at the step where the failing run leaves the passing one, with the divergence card naming the failing run's report of a job and the passing run's thread exit](../site/img/app-compare.png)
 
 The card's Compare side by side link opens the Compare tab: the last events
 both runs shared, then each run's next events side by side, with what differs
@@ -512,7 +517,7 @@ comes back:
 
 <!-- screenshot site/img/app-compare-tab: {{home}}/runs/{{failing}} --compare {{home}}/runs/{{passing}} ;; key d ;; click 1153 242 ;; wait 2 -->
 
-![The app's Compare tab: the writes both runs made before they part, then the other worker's report of its job in the failing run beside the passing run's pick of the next one, and the failing run's SIGSEGV a few events below, each run's text in full with what differs in amber](../site/img/app-compare-tab.png)
+![The app's Compare tab: the writes both runs made before they part, then a worker's report of its job in the failing run beside the same worker's exit in the passing run, and the failing run's SIGSEGV a few events below, each run's text in full with what differs in amber](../site/img/app-compare-tab.png)
 
 ## Script it
 

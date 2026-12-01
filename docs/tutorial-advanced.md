@@ -9,34 +9,34 @@ and in the desktop app. They use the Nix tutorial's runs and install.
 ```console
 $ rewind check --epoch 1790985600 github:fzakaria/rewindvm#mylib | grep -E 'ends differently|limited to|decides it|passing:|failing:|same run until|open both'
 rewind: packing 62 store paths for mylib-0.3.0
-schedule 8 ends differently from schedule 0; finding the step that decides it
-schedule 8 limited to steps 4677..4706 still ends differently
-step 4705 decides it: a request to switch threads there makes the run fail
-passing: run 104fa1e36e7f41a5, schedule 8 over steps 4677..4705
-failing: run fc9482dea85f64ec, schedule 8 over steps 4677..4706
-the two are the same run until step 4705
-open both in the desktop app: rewind open fc9482dea85f64ec 4711 --compare 104fa1e36e7f41a5
+schedule 4 ends differently from schedule 0; finding the step that decides it
+schedule 4 limited to steps 4400..4774 still ends differently
+step 4773 decides it: a request to switch threads there makes the run fail
+passing: run 481445eee794e477, schedule 4 over steps 4400..4773
+failing: run e1c5127e046044df, schedule 4 over steps 4400..4774
+the two are the same run until step 4773
+open both in the desktop app: rewind open e1c5127e046044df 4782 --compare 481445eee794e477
 ```
 
-The failing run crashes at step 4711.
+The failing run crashes at step 4785.
 
 ## Find the line a thread was on
 
 `rewind where` names the line of the program's own code a thread was on at a
 step, skipping the C library and, in Rust, the standard library and
-dependencies. By default it picks the thread of the step's event; at 4711
+dependencies. By default it picks the thread of the step's event; at 4785
 that is the worker that segfaulted:
 
 ```console
-$ rewind where fc9482de 4711
-rewind: process 166 at step 4711; loading symbols for 4 of its files
+$ rewind where e1c5127e 4785
+rewind: process 166 at step 4785; loading symbols for 4 of its files
 rewind: fetched 3 source files from the VM
 rewind: walking thread 172's stack in gdb
 rewind: downloading debug info for libc.so.6; first time only
 rewind: downloading debug info for libpthread.so.0; first time only
 rewind: downloading debug info for ld-linux-x86-64.so.2; first time only
 rewind: downloading source files of libc.so.6; each one only once
-process 166 (test_pool_shutdown), thread 172, at step 4711
+process 166 (test_pool_shutdown), thread 172, at step 4785
 #0 worker (src/pool.c:77)
       75  			printf("job %d done: %ld\n", job, result & 0xffff);
       76  			fflush(stdout);
@@ -47,26 +47,26 @@ arguments:
   arg = 0x5641c70ff010
 locals:
   q = <optimized out>
-  job = 16
-  result = 4092430570737637218
+  job = 15
+  result = -3258209832405195201
   p = 0x5641c70ff010
 called from #1 start_thread (pthread_create.c:454)
 called from #2 __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S:78)
 ```
 
 Under the source come the frame's arguments and locals, as gdb's `info args`
-and `info locals` print them: the worker had just reported job 16.
+and `info locals` print them: the worker had just reported job 15.
 
-`--tid` picks another thread, on the CPU or not. At step 4711, where
+`--tid` picks another thread, on the CPU or not. At step 4785, where
 the worker faults, the main thread is waiting to join the workers:
 
 ```console
-$ rewind where fc9482de 4711 --tid 166
-rewind: process 166 at step 4711; loading symbols for 4 of its files
+$ rewind where e1c5127e 4785 --tid 166
+rewind: process 166 at step 4785; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
 rewind: walking thread 166's stack in gdb
 rewind: downloading source files of libc.so.6; each one only once
-process 166 (test_pool_shutdown), thread 166, at step 4711
+process 166 (test_pool_shutdown), thread 166, at step 4785
 #7 pool_shutdown (src/pool.c:128)
      126
      127  	for (int i = 0; i < POOL_WORKERS; i++)
@@ -86,7 +86,7 @@ and which one was chosen. For every frame of every thread, ask gdb for all
 the stacks of the process:
 
 ```console
-$ rewind gdb fc9482de 4711 --pid 166 -- -batch -ex 'thread apply all bt' 2>/dev/null | grep -E '^Thread|src/|tests/'
+$ rewind gdb e1c5127e 4785 --pid 166 -- -batch -ex 'thread apply all bt' 2>/dev/null | grep -E '^Thread|src/|tests/'
 #0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
 Thread 4 (Thread 1.172 (test_pool_shutd, on the CPU)):
 #0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
@@ -105,10 +105,10 @@ frame. `--tid` and `--frame` start it elsewhere, with frames numbered as
 `pool_shutdown` has already set the queue to NULL:
 
 ```console
-$ rewind gdb fc9482de 4711 --tid 166 --frame 7 -- -batch -ex 'p p->queue'
-rewind: process 166 at step 4711; loading symbols for 4 of its files
+$ rewind gdb e1c5127e 4785 --tid 166 --frame 7 -- -batch -ex 'p p->queue'
+rewind: process 166 at step 4785; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4711 of fc9482dea85f64ec
+rewind: gdb at step 4785 of e1c5127e046044df
 arch_local_irq_restore (flags=6) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 2 (Thread 1.166)]
@@ -129,7 +129,7 @@ with the frame's variables and the thread's frames below it; click a frame to
 see its line and variables instead. The panel follows the playhead, and each
 new step takes a few seconds since it forks the run.
 
-![The app's source panel at step 4711 of the failing run: worker at src/pool.c:77 with p->queue->completed++ marked and the values that can be blamed underlined, the worker's arguments and locals, and the frames worker, start_thread and clone3 below](../site/img/app-source.png)
+![The app's source panel at step 4785 of the failing run: worker at src/pool.c:77 with p->queue->completed++ marked and the values that can be blamed underlined, the worker's arguments and locals, and the frames worker, start_thread and clone3 below](../site/img/app-source.png)
 
 ## Find who wrote a value
 
@@ -140,25 +140,25 @@ stretch of the run before the step, with that address in the CPU's debug
 registers. If the stretch holds no write, it tries the stretch before that:
 
 ```console
-$ rewind blame fc9482de --at 4711 'p->queue'
-rewind: process 166 at step 4711; loading symbols for 4 of its files
+$ rewind blame e1c5127e --at 4785 'p->queue'
+rewind: process 166 at step 4785; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
 rewind: walking thread 172's stack in gdb
 p->queue = 0x0   8 bytes at 0x5641c70ff068, thread 172, pool.c:77
 
-last written at step 4706 by thread 166 (test_pool_shutd)
+last written at step 4780 by thread 166 (test_pool_shutd)
   pool.c:125  pool_shutdown  p->queue = NULL;
   was 0x5641c70ff090
 
-other threads just after the write, in step 4706:
+other threads just after the write, in step 4780:
   thread 171  pool.c:45  run_job  __syscall_cancel_arch
-  thread 172  pool.c:75  worker  __syscall_cancel_arch
+  thread 172  pool.c:75  worker  futex_wait
 
 searched back to step 4070, 1 keyframe window, 1 write, 0.6s
 ```
 
 The main thread set `p->queue` to NULL on line 125, in `pool_shutdown`. It did
-so at step 4706, 5 steps before the crash. blame also
+so at step 4780, 5 steps before the crash. blame also
 prints the value before the write.
 
 The last part shows where the other threads were just after the write. Thread
@@ -166,16 +166,16 @@ The last part shows where the other threads were just after the write. Thread
 had already passed the check of `p->stopping` on line 74.
 
 A step runs from one exit of the VM to the next, so a step can cover many
-lines of the program. At the start of step 4706, the main thread had
+lines of the program. At the start of step 4780, the main thread had
 not yet called `pool_shutdown`. `rewind where --after-write` looks just after
 the write itself, with the address and size blame printed:
 
 ```console
-$ rewind where fc9482de 4706 --tid 166 --after-write 0x5641c70ff068 --size 8
-rewind: process 166 at step 4706; loading symbols for 4 of its files
+$ rewind where e1c5127e 4780 --tid 166 --after-write 0x5641c70ff068 --size 8
+rewind: process 166 at step 4780; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
 rewind: walking thread 166's stack in gdb
-process 166 (test_pool_shutdown), thread 166, at step 4706, just after its write of the 8 bytes at 0x5641c70ff068
+process 166 (test_pool_shutdown), thread 166, at step 4780, just after its write of the 8 bytes at 0x5641c70ff068
 #0 pool_shutdown (src/pool.c:125)
      123  	/* The bug: the queue goes before the workers are joined. */
      124  	free(p->queue);
@@ -203,27 +203,27 @@ with `--since`. Here it searches the last 40 steps. The output below keeps only
 lines 74 and 77 of the worker and lines 119 and 125 of `pool_shutdown`:
 
 ```console
-$ rewind blame fc9482de --at 4711 'p->stopping' 'p->queue' --reads --since 4671
+$ rewind blame e1c5127e --at 4785 'p->stopping' 'p->queue' --reads --since 4745
 ...
   step  thread           access  value               where
 ...
-  4680  171 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
-  4681  171 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p->queue->completed++;  p->queue
+  4750  172 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
+  4751  172 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p->queue->completed++;  p->queue
 ...
-  4691  172 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
-  4692  172 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p->queue->completed++;  p->queue
+  4758  171 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
+  4759  171 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p->queue->completed++;  p->queue
 ...
-  4696  171 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
-  4697  171 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p->queue->completed++;  p->queue
+  4771  171 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
+  4772  171 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p->queue->completed++;  p->queue
 ...
-  4704  172 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
+  4774  172 test_pool_shutd read    0                   pool.c:74  worker  if (!p->stopping) {  p->stopping
 ...
-  4706  166 test_pool_shutd write   1                   pool.c:119  pool_shutdown  p->stopping = 1;  p->stopping
+  4780  166 test_pool_shutd write   1                   pool.c:119  pool_shutdown  p->stopping = 1;  p->stopping
 ...
-  4706  166 test_pool_shutd write   0x0                 pool.c:125  pool_shutdown  p->queue = NULL;  p->queue
-  4708  172 test_pool_shutd read    0x0                 pool.c:77  worker  p->queue->completed++;  p->queue
+  4780  166 test_pool_shutd write   0x0                 pool.c:125  pool_shutdown  p->queue = NULL;  p->queue
+  4782  172 test_pool_shutd read    0x0                 pool.c:77  worker  p->queue->completed++;  p->queue
 ...
-searched back to step 4671, 2 keyframe windows, 2 writes, 17 reads, 0.6s
+searched back to step 4745, 2 keyframe windows, 2 writes, 17 reads, 0.6s
 ```
 
 Read in order, the rows show the race:
@@ -249,34 +249,35 @@ with one lane per thread, or blame the write before this one. The popover moves
 by its top line. At the step where the run failed, the panel
 starts searching for the failing line's values before you click.
 
-![The app's source panel at step 4711 with the answer for p->queue: it became 0x0 at step 4706, written by the main thread in pool_shutdown at pool.c:125, p->queue = NULL, with the value before it, buttons to go to the write, show the reads and blame the earlier value, and where the other threads were](../site/img/app-blame.png)
+![The app's source panel at step 4785 with the answer for p->queue: it became 0x0 at step 4780, written by the main thread in pool_shutdown at pool.c:125, p->queue = NULL, with the value before it, buttons to go to the write, show the reads and blame the earlier value, and where the other threads were](../site/img/app-blame.png)
 
 ## Find the step that decides it
 
-`check` names step 4705 as the one that decides it. Its passing run is the
+`check` names step 4773 as the one that decides it. Its passing run is the
 same schedule without that step, so the two runs are the same machine until
-4705, where only the failing run gets a request to switch threads, and everything
+4773, where only the failing run gets a request to switch threads, and everything
 they do differently follows from it. `rewind where` names the thread that was
 on the CPU there:
 
 ```console
-$ rewind where fc9482de 4705
-rewind: process 166 at step 4705; loading symbols for 4 of its files
+$ rewind where e1c5127e 4773
+rewind: process 166 at step 4773; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
-rewind: walking thread 172's stack in gdb
-process 166 (test_pool_shutdown), thread 172, at step 4705
-#14 worker (src/pool.c:75)
-      73  		long result = run_job(job);
-      74  		if (!p->stopping) {
->     75  			printf("job %d done: %ld\n", job, result & 0xffff);
-      76  			fflush(stdout);
-      77  			p->queue->completed++;
+rewind: walking thread 171's stack in gdb
+rewind: downloading source files of libc.so.6; each one only once
+process 166 (test_pool_shutdown), thread 171, at step 4773
+#14 worker (src/pool.c:66)
+      64  		q->head = (q->head + 1) % POOL_QUEUE_CAPACITY;
+      65  		q->count--;
+>     66  		printf("worker picked job %d\n", job);
+      67  		fflush(stdout);
+      68  		pthread_mutex_unlock(&p->lock);
 arguments:
   arg = 0x5641c70ff010
 locals:
   q = <optimized out>
-  job = 16
-  result = 4092430570737637218
+  job = 17
+  result = <optimized out>
   p = 0x5641c70ff010
 called from #15 start_thread (pthread_create.c:454)
 called from #16 __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S:78)
@@ -284,11 +285,16 @@ called from #16 __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S:78)
 
 A worker checks `p->stopping` without the lock, prints its job, and then
 counts it through `p->queue`, which `pool_shutdown` frees. At step
-4705 the worker has made its check and is printing; a request to switch threads
-there holds it before the count. The test's main thread runs meanwhile, sees
-half the jobs done, and shuts the pool down, setting the queue to NULL, and
-the worker faults on it 6 steps later. Without that step's
-perturbation, the worker counts first and the test passes.
+4773 worker 171 has taken job 17 from the queue and
+is printing it on line 66, holding stdout's lock. Only the failing run gets
+a request to switch threads there, which gives the CPU to worker 172, done
+with job 15. That worker finds `p->stopping` still 0 on line 74 and
+waits on line 75 for stdout's lock. The test's main thread runs meanwhile,
+sees half the jobs done, and shuts the pool down, setting the queue to NULL.
+Worker 172 then prints its job and faults on the queue 12 steps
+after the deciding step. Without that step's perturbation, the main thread
+sets `p->stopping` before worker 172 checks it, and the worker
+leaves without counting its job.
 
 `check --where` looks up both threads itself: the one on the CPU at the
 deciding step, and the one at the failing run's first differing event. Each
@@ -297,22 +303,21 @@ lookup forks the run and starts gdb, so it is opt-in:
 ```console
 $ rewind check --where --epoch 1790985600 github:fzakaria/rewindvm#mylib 2>/dev/null | sed -n '/^where the threads were/,/first event that differs$/p'
 where the threads were:
-        4705   166/172   worker (src/pool.c:75), on the CPU at the deciding step
-        4711   166/172   worker (src/pool.c:77), at the first event that differs
+        4773   166/171   worker (src/pool.c:66), on the CPU at the deciding step
+        4782   166/172   worker (src/pool.c:75), at the first event that differs
 ```
 
-Both lines name thread 172. At the deciding step it is on line 75,
-printing, and the first event that differs is its own fault on line 77, at
-step 4711. In between, the failing run's processes make no event:
-the main thread sets the queue to NULL at step 4706, as blame
-showed, and waits in `pthread_join`. In the passing run thread 172
-keeps the CPU past the deciding step, counts job 16 and picks job
-18 at step 4706.
+The first line is worker 171 on line 66, where the CPU was taken from
+it. The second is worker 172 on line 75 at step 4782, after
+the main thread set the queue to NULL at step 4780, as blame showed.
+There the failing run's worker writes its report of job 15, and the
+passing run's same worker, which saw `p->stopping` set, leaves the pool. The
+fault on line 77 follows at step 4785.
 
 In the app, the deciding step is a dashed blue mark on the timeline, before
 the solid one where the runs' events first differ. Zoomed in around the crash:
 
-![The app zoomed in around the crash: a dashed blue mark at step 4705 on the timeline, a solid one at step 4711, the crash, where the events first differ, and the divergence card saying the two runs are identical until step 4705, where only this run gets a request to switch threads](../site/img/app-decides.png)
+![The app zoomed in around the crash: a dashed blue mark at step 4773 on the timeline, a solid one at step 4782, where the events first differ, the crash after it, and the divergence card saying the two runs are identical until step 4773, where only this run gets a request to switch threads](../site/img/app-decides.png)
 
 ## See which thread held the CPU
 
@@ -322,24 +327,28 @@ the CPU over a window of steps, a line per stretch. Around the deciding step,
 in both runs:
 
 ```console
-$ rewind threads fc9482de --from 4696 --to 4711
-      4696       4703       166/171  test_pool_shutd
-      4704       4705       166/172  test_pool_shutd
-      4706       4706       166/166  test_pool_shutd
-      4707       4707       166/171  test_pool_shutd
-      4708       4711       166/172  test_pool_shutd
+$ rewind threads e1c5127e --from 4764 --to 4785
+      4764       4769          idle  swapper/0
+      4770       4770       166/166  test_pool_shutd
+      4771       4773       166/171  test_pool_shutd
+      4774       4774       166/172  test_pool_shutd
+      4775       4779       166/171  test_pool_shutd
+      4780       4780       166/166  test_pool_shutd
+      4781       4785       166/172  test_pool_shutd
 ```
 
 ```console
-$ rewind threads 104fa1e3 --from 4696 --to 4711
-      4696       4703       166/171  test_pool_shutd
-      4704       4707       166/172  test_pool_shutd
-      4708       4708       166/171  test_pool_shutd
-      4709       4709       166/166  test_pool_shutd
-      4710       4711          idle  swapper/0
+$ rewind threads 481445ee --from 4764 --to 4785
+      4764       4769          idle  swapper/0
+      4770       4770       166/166  test_pool_shutd
+      4771       4777       166/171  test_pool_shutd
+      4778       4779       166/166  test_pool_shutd
+      4780       4782       166/172  test_pool_shutd
+      4783       4783     kernel 11  ksoftirqd/0
+      4784       4785          idle  swapper/0
 ```
 
-The lines match up to step 4705. From there the threads take the CPU in
+The lines match up to step 4773. From there the threads take the CPU in
 another order, and in the failing run thread 172 holds it at the crash.
 Every switch is a step, so no stretch is too short to appear.
 
@@ -359,10 +368,10 @@ A watchpoint finds who freed the queue the crash reads. Break in a worker so
 `p` is in scope, watch `p->queue`, and continue:
 
 ```console
-$ rewind gdb fc9482de 4663 -- -batch -ex 'break src/pool.c:74' -ex continue -ex 'watch -l p->queue' -ex 'delete 1' -ex continue -ex 'bt 2' -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 1'
-rewind: step 4663 ran in process 166; loading symbols for 4 of its files
+$ rewind gdb e1c5127e 4735 -- -batch -ex 'break src/pool.c:74' -ex continue -ex 'watch -l p->queue' -ex 'delete 1' -ex continue -ex 'bt 2' -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 1'
+rewind: step 4735 ran in process 166; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4663 of fc9482dea85f64ec
+rewind: gdb at step 4735 of e1c5127e046044df
 arch_local_irq_restore (flags=518) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 3 (Thread 1.171)]
@@ -409,10 +418,10 @@ fork backwards. From the crash itself, watch the pointer the worker read and
 run back to the last write to it:
 
 ```console
-$ rewind gdb fc9482de 4711 -- -batch -ex 'watch -l p->queue' -ex reverse-continue -ex 'bt 2'
-rewind: step 4711 ran in process 166; loading symbols for 4 of its files
+$ rewind gdb e1c5127e 4785 -- -batch -ex 'watch -l p->queue' -ex reverse-continue -ex 'bt 2'
+rewind: step 4785 ran in process 166; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4711 of fc9482dea85f64ec
+rewind: gdb at step 4785 of e1c5127e046044df
 arch_local_irq_restore (flags=6) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 4 (Thread 1.172)]
@@ -445,31 +454,31 @@ the way. A fork whose memory or registers gdb changed cannot go back.
 SIGSEGV, and use its own gdb scripts:
 
 ```console
-$ rewind gdb fc9482de 4705 -- -batch -ex 'break force_sig_fault' -ex continue -ex 'bt 4' -ex 'pipe lx-ps | tail -4' -ex 'pipe lx-dmesg | tail -2'
-rewind: step 4705 ran in process 166; loading symbols for 4 of its files
+$ rewind gdb e1c5127e 4782 -- -batch -ex 'break force_sig_fault' -ex continue -ex 'bt 4' -ex 'pipe lx-ps | tail -4' -ex 'pipe lx-dmesg | tail -2'
+rewind: step 4782 ran in process 166; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4705 of fc9482dea85f64ec
+rewind: gdb at step 4782 of e1c5127e046044df
 arch_local_irq_restore (flags=518) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 4 (Thread 1.172)]
 #0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
 56		ret
 Downloading 133.41 K source file /build/linux-7.2.8/kernel/signal.c...
-Breakpoint 1 at 0xffffffff812c4b70: file kernel/signal.c, line 1757.
+Breakpoint 1 at 0xffffffff812c4c30: file kernel/signal.c, line 1757.
 [Switching to Thread 1.4194305]
 
 Thread 1 hit Breakpoint 1, force_sig_fault (sig=11, code=1, addr=0x108) at kernel/signal.c:1757
 1757	{
 #0  force_sig_fault (sig=11, code=1, addr=0x108) at kernel/signal.c:1757
-#1  0xffffffff81eea4d0 in handle_page_fault (regs=0xffffc900001e3f58, error_code=6, address=264) at arch/x86/mm/fault.c:1483
+#1  0xffffffff81eea890 in handle_page_fault (regs=0xffffc900001e3f58, error_code=6, address=264) at arch/x86/mm/fault.c:1483
 #2  exc_page_fault (regs=0xffffc900001e3f58, error_code=6) at arch/x86/mm/fault.c:1536
 #3  0xffffffff810012a6 in asm_exc_page_fault () at ./arch/x86/include/asm/idtentry.h:595
 0xffff888003811f80  162  bash
-0xffff888003c14ec0  166  test_pool_shutd
+0xffff888003bfcec0  166  test_pool_shutd
 0xffff888003810fc0  171  test_pool_shutd
-0xffff888003c16e40  172  test_pool_shutd
-[    0.198019] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)
-[    0.198024] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 <83> 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00
+0xffff888003bfee40  172  test_pool_shutd
+[    0.199297] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)
+[    0.199302] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 <83> 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00
 [Inferior 1 (process 1) detached]
 ```
 
@@ -485,10 +494,10 @@ messages beside the program's with kernel console on:
 prints the command line that loads the same symbols:
 
 ```console
-$ rewind gdb fc9482de 4711 --listen 127.0.0.1:1234
-rewind: step 4711 ran in process 166; loading symbols for 4 of its files
+$ rewind gdb e1c5127e 4785 --listen 127.0.0.1:1234
+rewind: step 4785 ran in process 166; loading symbols for 4 of its files
 rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4711 of fc9482dea85f64ec; connect with: gdb -q -iex 'add-auto-load-safe-path /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25' -iex 'set debuginfod enabled on' -iex 'set debuginfod urls http://127.0.0. ...
+rewind: gdb at step 4785 of e1c5127e046044df; connect with: gdb -q -iex 'add-auto-load-safe-path /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25' -iex 'set debuginfod enabled on' -iex 'set debuginfod urls http://127.0.0. ...
 ```
 
 ## Bring tools into the VM
@@ -497,9 +506,9 @@ rewind: gdb at step 4711 of fc9482dea85f64ec; connect with: gdb -q -iex 'add-aut
 run. Here binutils disassembles the faulting instruction:
 
 ```console
-$ printf 'objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit\n' | rewind shell fc9482de 4711 --pid 166 --with nixpkgs#binutils
+$ printf 'objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit\n' | rewind shell e1c5127e 4785 --pid 166 --with nixpkgs#binutils
 rewind: packing 21 store paths for --with
-rewind: a shell at step 4711 of fc9482dea85f64ec; exit it to leave
+rewind: a shell at step 4785 of e1c5127e046044df; exit it to leave
 [rewind] /build/mylib # objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit
     142c:	mov    (%rax),%edi
     142e:	call   10c0 <fflush@plt>
@@ -510,7 +519,7 @@ rewind: a shell at step 4711 of fc9482dea85f64ec; exit it to leave
 In the app, Open shell starts a shell at the playhead in the terminal pane,
 in the crashing process's working directory:
 
-![The app's shell pane at step 4711 of the failing run, in /build/mylib, after pwd and ls tests](../site/img/app-shell.png)
+![The app's shell pane at step 4785 of the failing run, in /build/mylib, after pwd and ls tests](../site/img/app-shell.png)
 
 ## Give programs more CPUs
 
@@ -521,13 +530,13 @@ interleave on the one vCPU:
 ```console
 $ rewind nix --cores 4 --epoch 1790985600 github:fzakaria/rewindvm#mylib
 ...
-rewind: run d08ca83e53608e25 exited:0 after 6037 steps, 0.215s virtual, 1.204s wall (poweroff)
-/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches your store, rewindvm.cachix.org
+rewind: run 5e862af037a329f0 exited:0 after 6031 steps, 0.215s virtual, 0.485s wall (poweroff)
+/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches rewindvm.cachix.org
 ```
 
 ```console
-$ printf 'nproc; echo $NIX_BUILD_CORES; exit\n' | rewind shell d08ca83e 2689 --pid 110
-rewind: a shell at step 2689 of d08ca83e53608e25; exit it to leave
+$ printf 'nproc; echo $NIX_BUILD_CORES; exit\n' | rewind shell 5e862af0 2677 --pid 110
+rewind: a shell at step 2677 of 5e862af037a329f0; exit it to leave
 [rewind] /build/mylib # nproc; echo $NIX_BUILD_CORES; exit
 4
 4
@@ -545,7 +554,7 @@ critical path: the longest chain of work in which each part waited for the
 one before, which is the least the run can take on any number of CPUs.
 
 ```console
-$ rewind time d08ca83e
+$ rewind time 5e862af0
 mylib-0.3.0
     212 ms  elapsed on the VM's one CPU
     205 ms  critical path: the least it can take on any number of CPUs
@@ -590,25 +599,25 @@ source panel and gdb a click away.
 `rewind fork` asks which schedules fail from a given step:
 
 ```console
-$ rewind fork fc9482de 4411 --schedule 1 --quiet
-rewind: run be8a7095cad191ba exited:0 after 6611 steps, 0.222s virtual, 0.391s wall (poweroff)
-rewind: the fork first differs from its parent at step 4435
-rewind: open it beside its parent in the desktop app: rewind open be8a7095cad191ba 4435 --compare fc9482dea85f64ec
+$ rewind fork e1c5127e 4485 --schedule 1 --quiet
+rewind: run 26f080cb01489dc2 exited:0 after 6725 steps, 0.225s virtual, 0.159s wall (poweroff)
+rewind: the fork first differs from its parent at step 4498
+rewind: open it beside its parent in the desktop app: rewind open 26f080cb01489dc2 4498 --compare e1c5127e046044df
 
-$ rewind fork fc9482de 4411 --schedule 2 --quiet
-rewind: run a337e712ef67f2f8 exited:0 after 6534 steps, 0.220s virtual, 0.235s wall (poweroff)
-rewind: the fork first differs from its parent at step 4436
-rewind: open it beside its parent in the desktop app: rewind open a337e712ef67f2f8 4436 --compare fc9482dea85f64ec
+$ rewind fork e1c5127e 4485 --schedule 2 --quiet
+rewind: run 895a1ae8ddc9a010 exited:0 after 6510 steps, 0.220s virtual, 0.119s wall (poweroff)
+rewind: the fork first differs from its parent at step 4498
+rewind: open it beside its parent in the desktop app: rewind open 895a1ae8ddc9a010 4498 --compare e1c5127e046044df
 
-$ rewind fork fc9482de 4411 --schedule 3 --quiet
-rewind: run ff0935ec337e2e1d exited:0 after 6696 steps, 0.225s virtual, 0.249s wall (poweroff)
-rewind: the fork first differs from its parent at step 4436
-rewind: open it beside its parent in the desktop app: rewind open ff0935ec337e2e1d 4436 --compare fc9482dea85f64ec
+$ rewind fork e1c5127e 4485 --schedule 3 --quiet
+rewind: run 9ff44e695181e3a5 exited:2 after 5131 steps, 0.203s virtual, 0.070s wall (poweroff)
+rewind: the fork first differs from its parent at step 4498
+rewind: open it beside its parent in the desktop app: rewind open 9ff44e695181e3a5 4498 --compare e1c5127e046044df
 
-$ rewind fork fc9482de 4411 --schedule 4 --quiet
-rewind: run 9c04c180836a933a exited:2 after 4828 steps, 0.200s virtual, 0.102s wall (poweroff)
-rewind: the fork first differs from its parent at step 4436
-rewind: open it beside its parent in the desktop app: rewind open 9c04c180836a933a 4436 --compare fc9482dea85f64ec
+$ rewind fork e1c5127e 4485 --schedule 4 --quiet
+rewind: run 749b144540502174 exited:2 after 4828 steps, 0.200s virtual, 0.067s wall (poweroff)
+rewind: the fork first differs from its parent at step 4784
+rewind: open it beside its parent in the desktop app: rewind open 749b144540502174 4784 --compare e1c5127e046044df
 ```
 
 The app's Runs tab, or the runs pill in its header, shows every run of the
@@ -628,12 +637,13 @@ and `@2`, `@3` and on for the ones before it, by name, or by directory.
 
 ```console
 $ rewind ls -n 3
-9c04c180836a933a  exited:2          4828 steps  mylib-0.3.0 (fork of fc9482dea85f64ec at 4411, schedule 4)
-ff0935ec337e2e1d  exited:0          6696 steps  mylib-0.3.0 (fork of fc9482dea85f64ec at 4411, schedule 3)
-a337e712ef67f2f8  exited:0          6534 steps  mylib-0.3.0 (fork of fc9482dea85f64ec at 4411, schedule 2)
+749b144540502174  exited:2          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
+9ff44e695181e3a5  exited:2          5131 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 3)
+895a1ae8ddc9a010  exited:0          6510 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 2)
 
-$ rewind ls --forks-of fc9482de --status failed
-9c04c180836a933a  exited:2          4828 steps  mylib-0.3.0 (fork of fc9482dea85f64ec at 4411, schedule 4)
+$ rewind ls --forks-of e1c5127e --status failed
+749b144540502174  exited:2          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
+9ff44e695181e3a5  exited:2          5131 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 3)
 ```
 
 `--name` and `--since` (`30m`, `2h`, `7d` or a date) filter too.
@@ -642,7 +652,7 @@ $ rewind ls --forks-of fc9482de --status failed
 `check` and `fork` print the command that opens what they made:
 
 ```console
-$ rewind open fc9482de 4711 --compare 104fa1e3
+$ rewind open e1c5127e 4785 --compare 481445ee
 ```
 
 ## Rebuild a run exactly
@@ -656,18 +666,18 @@ schedule 4 fork:
 
 ```console
 $ rewind show @
-9c04c180836a933a  exited:2          4828 steps  mylib-0.3.0 (fork of fc9482dea85f64ec at 4411, schedule 4)
+749b144540502174  exited:2          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
 ...
-rewind nix /nix/store/...-mylib-0.3.0.drv --epoch 1790985600 --schedule 8 --schedule-from 4677 --schedule-until 4706 --cpu v3 --clock branches --name mylib-0.3.0  # fc9482dea85f64ec
-rewind fork fc9482dea85f64ec 4411 --schedule 4  # 9c04c180836a933a
+rewind nix /nix/store/...-mylib-0.3.0.drv --epoch 1790985600 --schedule 4 --schedule-from 4400 --schedule-until 4774 --cpu v3 --clock branches --name mylib-0.3.0  # e1c5127e046044df
+rewind fork e1c5127e046044df 4485 --schedule 4  # 749b144540502174
 ```
 
 The failing run's command makes it again, with the same id:
 
 ```console
-$ rewind show fc9482de | tail -1 | sh
+$ rewind show e1c5127e | tail -1 | sh
 ...
-rewind: run fc9482dea85f64ec exited:2 after 4756 steps, 0.198s virtual, 0.434s wall (poweroff)
+rewind: run e1c5127e046044df exited:2 after 4830 steps, 0.200s virtual, 0.439s wall (poweroff)
 ```
 
 ## Compare any two runs
@@ -676,32 +686,32 @@ rewind: run fc9482dea85f64ec exited:2 after 4756 steps, 0.198s virtual, 0.434s w
 the failing program's:
 
 ```console
-$ rewind diff 104fa1e3 fc9482de
-first difference at event 1665: step 4706 on the left, step 4709 on the right
-  both        4697   166/171   write(1, "job 15 done: 42559\n")
-  both        4698   166/171   write(1, "worker picked job 17\n")
-  both        4705   166/172   write(1, "job 16 done: 5986\n")
-  left        4706   166/172   write(1, "worker picked job 18\n")
-  left        4719   166/171   thread exit(test_pool_shutd) exited:0
-  left        4724   166/172   thread exit(test_pool_shutd) exited:0
-  left        4727   166/166   write(1, "round 2: ok\n")
-  right       4709     0/0     console "[    0.198019] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)"
-  right       4710     0/0     console "[    0.198024] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 <83> 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00"
-  right       4711   166/172   SIGSEGV code=1 addr=0x108
-  right       4718   166/172   thread exit(test_pool_shutd) killed:SIGSEGV
+$ rewind diff 481445ee e1c5127e
+first difference at event 1670: step 4782 on the left, step 4782 on the right
+  both        4760   166/171   write(1, "worker picked job 16\n")
+  both        4772   166/171   write(1, "job 16 done: 5986\n")
+  both        4773   166/171   write(1, "worker picked job 17\n")
+  left        4782   166/172   thread exit(test_pool_shutd) exited:0
+  left        4793   166/171   thread exit(test_pool_shutd) exited:0
+  left        4796   166/166   write(1, "round 2: ok\n")
+  left        4799   166/166   clone(CLONE_THREAD) = 173
+  right       4782   166/172   write(1, "job 15 done: 42559\n")
+  right       4783     0/0     console "[    0.199297] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)"
+  right       4784     0/0     console "[    0.199302] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 <83> 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00"
+  right       4785   166/172   SIGSEGV code=1 addr=0x108
 ```
 
 In the app, any run compared with another shows where they part, on the
 timeline and in the divergence card:
 
-![The app at the step where the failing run leaves the passing one, with the divergence card naming both threads' writes](../site/img/app-compare.png)
+![The app at the step where the failing run leaves the passing one, with the divergence card naming the failing run's report of a job and the passing run's thread exit](../site/img/app-compare.png)
 
 The card's Compare side by side link opens the Compare tab: the last events
 both runs shared, then each run's next events side by side, with what differs
 in amber. The x key swaps to the other run at the matching step, and x again
 comes back:
 
-![The app's Compare tab: the writes both runs made before they part, then the other worker's report of its job in the failing run beside the passing run's pick of the next one, and the failing run's SIGSEGV a few events below, each run's text in full with what differs in amber](../site/img/app-compare-tab.png)
+![The app's Compare tab: the writes both runs made before they part, then a worker's report of its job in the failing run beside the same worker's exit in the passing run, and the failing run's SIGSEGV a few events below, each run's text in full with what differs in amber](../site/img/app-compare-tab.png)
 
 ## Script it
 
@@ -709,10 +719,10 @@ comes back:
 it, so a shell loop can ask which schedules fail from a step:
 
 ```console
-$ for s in 5 6 7 8; do rewind fork fc9482de 4411 --schedule $s --quiet 2>/dev/null; echo "schedule $s: exit $?"; done
+$ for s in 5 6 7 8; do rewind fork e1c5127e 4485 --schedule $s --quiet 2>/dev/null; echo "schedule $s: exit $?"; done
 schedule 5: exit 0
 schedule 6: exit 0
-schedule 7: exit 2
+schedule 7: exit 0
 schedule 8: exit 2
 ```
 
@@ -734,13 +744,13 @@ print JSON for a program to read in place of their text: one object, or from
 `schedules`, with the properties the run violated under `violations`.
 
 ```console
-$ rewind ls --forks-of fc9482de --status failed --json | jq -r .id
-71514a0526c526a5
-cfd4501672f76b33
-9c04c180836a933a
+$ rewind ls --forks-of e1c5127e --status failed --json | jq -r .id
+e4d76be6eb7e1a39
+749b144540502174
+9ff44e695181e3a5
 
-$ rewind diff 104fa1e3 fc9482de --json | jq -c '.divergence | {left_step, right_step}'
-{"left_step":4706,"right_step":4709}
+$ rewind diff 481445ee e1c5127e --json | jq -c '.divergence | {left_step, right_step}'
+{"left_step":4782,"right_step":4782}
 ```
 
 ## Give a run to an agent
@@ -754,20 +764,20 @@ failure from it without the app, and every export carries the same text as
 `summary.txt`.
 
 ```console
-$ rewind summary fc9482de --compare 104fa1e3
-run fc9482dea85f64ec: mylib-0.3.0
+$ rewind summary e1c5127e --compare 481445ee
+run e1c5127e046044df: mylib-0.3.0
 verdict: failed
   exited with status 2
-ended: exited:2 at step 4756 (poweroff)
-failing step: 4711, in process 166 (test_pool_shutdown), thread 172: SIGSEGV delivered, fault address 0x108
-output (the last 20 of 141 lines):
+ended: exited:2 at step 4830 (poweroff)
+failing step: 4785, in process 166 (test_pool_shutdown), thread 172: SIGSEGV delivered, fault address 0x108
+output (the last 20 of 147 lines):
 ...
-compared with run 104fa1e36e7f41a5: mylib-0.3.0
+compared with run 481445eee794e477: mylib-0.3.0
   verdict: passed
-  ended: exited:0 at step 6029 (poweroff)
-the runs part at step 4711 here and step 4706 there, in the events of ./tests/test_pool_shutdown
-  here:  process 166 (test_pool_shutdown), thread 172: SIGSEGV code=1 addr=0x108
-  there: process 166 (test_pool_shutdown), thread 172: write(1, "worker picked job 18\n")
+  ended: exited:0 at step 6105 (poweroff)
+the runs part at step 4782 here and step 4782 there, in the events of ./tests/test_pool_shutdown
+  here:  process 166 (test_pool_shutdown), thread 172: write(1, "job 15 done: 42559\n")
+  there: process 166 (test_pool_shutdown), thread 172: thread exit(test_pool_shutd) exited:0
 ```
 
 ## Judge runs by properties
@@ -804,7 +814,7 @@ $ rewind check --epoch 1790985600 --property script=./adds-up.sh github:fzakaria
 rewind: packing 62 store paths for bank-0.1.0
 schedule 1 violates adds-up, sdk; finding the step that decides it
 step 3360 decides it: a request to switch threads there makes the run violate adds-up, sdk
-failing run violates adds-up: balance 360, expected 400
+failing run violates adds-up: balance 370, expected 400
 ```
 
 `--properties` reads properties from a file, one a line, so a repository
@@ -829,24 +839,24 @@ fork at `--schedule-from`, with the run itself as schedule 0. `--no-narrow`
 stops at the count. From the deciding step of the passing run:
 
 ```console
-$ rewind check --run 104fa1e3 --schedule-from 4705 --schedules 16 --all --no-narrow
-schedule   0: exited:0             6029 steps  a9d703ba8977  run 104fa1e36e7f41a5
-schedule   1: exited:0             6574 steps  a9d703ba8977  run d0353b987d7e0801
-schedule   2: exited:2             4766 steps    run 4a2439e9e0bdd612
-schedule   3: exited:0             6638 steps  a9d703ba8977  run 25c2b6e82410bce3
-schedule   4: exited:0             6516 steps  a9d703ba8977  run 2977e0524ec02f47
-schedule   5: exited:2             4777 steps    run 337cd32727435e7e
-schedule   6: exited:0             6565 steps  a9d703ba8977  run 7d9a8156ffa270f6
-schedule   7: exited:0             6508 steps  a9d703ba8977  run 08afb658140b7247
-schedule   8: exited:2             4764 steps    run 2d72202701ce4004
-schedule   9: exited:0             6401 steps  a9d703ba8977  run 27398a9918fc6444
-schedule  10: exited:0             6454 steps  a9d703ba8977  run 408328e667697330
-schedule  11: exited:0             6496 steps  a9d703ba8977  run 1a8d4527a7d60597
-schedule  12: exited:0             6525 steps  a9d703ba8977  run 9ad6865cec18cd36
-schedule  13: exited:0             6458 steps  a9d703ba8977  run 2b6202115d7243f5
-schedule  14: exited:0             6507 steps  a9d703ba8977  run bdb82168ab081fea
-schedule  15: exited:2             4765 steps    run 1eac639deae1687a
-schedule  16: exited:2             4754 steps    run 4f347c3cc2a063f2
+$ rewind check --run 481445ee --schedule-from 4773 --schedules 16 --all --no-narrow
+schedule   0: exited:0             6105 steps  a9d703ba8977  run 481445eee794e477
+schedule   1: exited:0             6581 steps  a9d703ba8977  run b00706603241e065
+schedule   2: exited:0             6539 steps  a9d703ba8977  run d001b4140a659188
+schedule   3: exited:2             4837 steps    run 28dce8a38a8fbc4f
+schedule   4: exited:2             4828 steps    run 19d33e1ca3bc4f95
+schedule   5: exited:2             4835 steps    run 1f67bd82ff73ebb8
+schedule   6: exited:0             6684 steps  a9d703ba8977  run 0752d79e88397de6
+schedule   7: exited:0             6581 steps  a9d703ba8977  run a533537f258e0ef2
+schedule   8: exited:0             6543 steps  a9d703ba8977  run a6eef62734b943c6
+schedule   9: exited:0             6513 steps  a9d703ba8977  run c6176c92f218bc5a
+schedule  10: exited:2             4834 steps    run d0037a43100160bb
+schedule  11: exited:0             6517 steps  a9d703ba8977  run b34464f21c3f3e9a
+schedule  12: exited:0             6602 steps  a9d703ba8977  run c9c3c7c6613b5df4
+schedule  13: exited:0             6590 steps  a9d703ba8977  run cebe8b3f9877f332
+schedule  14: exited:0             6565 steps  a9d703ba8977  run a325cf867b076bb9
+schedule  15: exited:2             4849 steps    run 80577d92261b5355
+schedule  16: exited:0             6609 steps  a9d703ba8977  run b614dcc27acae84e
 5 of 16 other schedules ended differently
 ```
 
@@ -858,7 +868,7 @@ which runs the schedules from the playhead and fills a cell per schedule:
 grey for ended as this run did, blue for differently. Pick a cell to compare
 with or open its run:
 
-![The app after Check from here at step 4705 of the passing run: a card counting how the 16 schedules ended, a cell per schedule, the first picked with its run and Compare and Open](../site/img/app-check.png)
+![The app after Check from here at step 4773 of the passing run: a card counting how the 16 schedules ended, a cell per schedule, the first picked with its run and Compare and Open](../site/img/app-check.png)
 
 ## Hold a task off the CPU for longer
 
@@ -888,15 +898,15 @@ $ rewind check --root ready --stall-max 50ms -- /bin/ready | grep -E 'ends diffe
 schedule 5 ends differently from schedule 0; finding the step that decides it
 schedule 5 limited to steps 721..788 still ends differently
 step 787 decides it: a 40.96 ms pause of the running thread there makes the run fail
-passing: run 2caf66f75b1a5315, schedule 5 over steps 721..787, stalls up to 50 ms
-failing: run 4f60704624872cb7, schedule 5 over steps 721..788, stalls up to 50 ms
+passing: run b6cffe5b67909646, schedule 5 over steps 721..787, stalls up to 50 ms
+failing: run 42d97ea966a0c998, schedule 5 over steps 721..788, stalls up to 50 ms
 ```
 
 The same steps stall, one step in 128, but each stall picks one of the
 doublings of 10 µs up to the maximum, 14 of them for 50 ms, so fewer stalls
 are short. How often a race turns up then depends on how long it needs a
-thread held: 32 schedules of mylib crash 5 times by default and
-6 times with `--stall-max 100ms`, in 3.6 s and 3.4 s. A stall is virtual time, so the guest's clock
+thread held: 32 schedules of mylib crash 6 times by default and
+7 times with `--stall-max 100ms`, in 3.3 s and 3.3 s. A stall is virtual time, so the guest's clock
 moves further, and a program's own timeouts see the extra time. The maximum is
 part of each run's spec, so `rewind show`, a replay and a fork of the run keep
 the maximum, and a run made without the flag keeps its id. A fork's own
@@ -918,9 +928,9 @@ $ rewind nix -q --epoch 1790985600 --name hash-order github:fzakaria/rewindvm#ha
 
 ```console
 $ rewind check --run hash-order --seeds 8 --schedules 0 | grep -E 'decides it|passing:|failing:'
-seed 3 decides it: under schedule 0, seed 0 passes and seed 3 fails
-passing: run bdafc954b5d2175a, seed 0, schedule 0
-failing: run 030b78b0bacf10ba, seed 3 from step 714, schedule 0
+seed 4 decides it: under schedule 0, seed 0 passes and seed 4 fails
+passing: run fee2bba5c5468b75, seed 0, schedule 0
+failing: run eaf30d4af8b1fa79, seed 4 from step 714, schedule 0
 ```
 
 ## List directories in another order
@@ -956,19 +966,19 @@ zoom the timeline. The ? key lists them all:
 ## Hand a failure to someone else
 
 ```console
-$ rewind export fc9482de --replayable -o crash.rwd
-rewind: wrote crash.rwd (231.3 MB)
+$ rewind export e1c5127e --replayable -o crash.rwd
+rewind: wrote crash.rwd (231.4 MB)
 
 $ REWIND_HOME=elsewhere rewind import crash.rwd
-fc9482dea85f64ec  exited:2          4756 steps  mylib-0.3.0
+e1c5127e046044df  exited:2          4830 steps  mylib-0.3.0
 
-$ REWIND_HOME=elsewhere rewind replay fc9482de
-identical to the recording: 1687 events, 1076 context switches and 1476 read and write records over 4756 steps, and the whole machine at its 2 keyframes
+$ REWIND_HOME=elsewhere rewind replay e1c5127e
+identical to the recording: 1693 events, 1107 context switches and 1476 read and write records over 4830 steps, and the whole machine at its 2 keyframes
 ```
 
 A replayable export carries the keyframes, the image and the VM's kernel, and
 replays on any machine with the same CPU vendor. Without `--replayable` it is
-the events alone, 35.3 KB: enough to read and to scrub in the app, whose
+the events alone, 35.8 KB: enough to read and to scrub in the app, whose
 Export button writes the replayable kind. Both kinds carry the run's
 bookmarks, and `summary.txt`, the run in plain text as `rewind summary`
 prints it: the verdict, the failing step and the last lines of output. With
@@ -997,7 +1007,7 @@ probe branches: 3000000 branches, as built
 probe locked: 2000000 branches, as built
 probe not-branches: 1000000 branches, as built
 probe exits: 8192 branches, as built
-self-test: 58072638 and 58072638 branches, exact at every step
+self-test: 58072673 and 58072673 branches, exact at every step
 runs will use counter time
 ```
 
@@ -1022,7 +1032,7 @@ $ nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc -static
 
 ```console
 $ rewind run --root spin --timeout 5 --name spin -- /bin/spin
-rewind: run 1c2dbf3184ea0600 timed-out after 724 steps, 0.004s virtual, 5.010s wall (timed out computing without exits for 4.9s, in user space in main+15 (spin.c:2), process 34 (spin))
+rewind: run 2748133ffa9cc691 timed-out after 724 steps, 0.004s virtual, 5.016s wall (timed out computing without exits for 4.9s, in user space in main+15 (spin.c:2), process 34 (spin))
 ```
 
 A run that timed out while still making exits was slow rather than stuck, and
@@ -1035,7 +1045,7 @@ included. `--status timed-out` lists the runs that timed out:
 
 ```console
 $ rewind ls --status timed-out
-1c2dbf3184ea0600  timed-out          724 steps  spin
+2748133ffa9cc691  timed-out          724 steps  spin
 ```
 
 ## Keep the run directory tidy
@@ -1044,12 +1054,12 @@ Runs live under `~/.local/share/rewind`, or `REWIND_HOME`:
 
 ```console
 $ REWIND_HOME=elsewhere rewind ls
-a337e712ef67f2f8  exited:0          6534 steps  mylib-0.3.0 (fork of fc9482dea85f64ec at 4411, schedule 2)
-be8a7095cad191ba  exited:0          6611 steps  mylib-0.3.0 (fork of fc9482dea85f64ec at 4411, schedule 1)
-fc9482dea85f64ec  exited:2          4756 steps  mylib-0.3.0
+895a1ae8ddc9a010  exited:0          6510 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 2)
+26f080cb01489dc2  exited:0          6725 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 1)
+e1c5127e046044df  exited:2          4830 steps  mylib-0.3.0
 
-$ REWIND_HOME=elsewhere rewind remove a337e712
-removed a337e712ef67f2f8
+$ REWIND_HOME=elsewhere rewind remove 895a1ae8
+removed 895a1ae8ddc9a010
 rewind: `rewind gc` removes the pages no run uses any more
 ```
 

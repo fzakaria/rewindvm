@@ -69,7 +69,7 @@ $ rewind run --root mylib.tar --cwd /src -- make check
 ...
 round 3: ok
 test_pool_shutdown: ok
-rewind: run b7dd42f3ce19e5b3 exited:0 after 1797 steps, 0.019s virtual, 0.168s wall (poweroff)
+rewind: run c22dd764f03fb646 exited:0 after 1797 steps, 0.019s virtual, 0.183s wall (poweroff)
 ```
 
 It passes, in the same 1797 steps every time. Nothing the command
@@ -84,30 +84,30 @@ which a run ends differently:
 
 ```console
 $ rewind check --root mylib.tar --cwd /src -- make check
-schedule   0: exited:0             1797 steps    run b7dd42f3ce19e5b3
-schedule   1: exited:2             1254 steps    run 888599b5bd3c7652
-schedule   2: exited:0             2000 steps    run a5d5368e3669dded
-schedule   3: exited:0             2074 steps    run c18529ac25d25332
-schedule   4: exited:2             1989 steps    run fdba580df35c4e39
-schedule   5: exited:0             2228 steps    run 62492e62a2f611f1
-schedule   6: exited:2             1610 steps    run bee8685a052119c2
-schedule   7: exited:2             1250 steps    run 1ed88be3f185e164
-schedule   8: exited:2             2029 steps    run 4207bb1a07380a2f
-schedule   9: exited:0             2011 steps    run 10a4d016968a3252
-schedule  10: exited:0             2026 steps    run a9c2932415a02101
-schedule  11: exited:0             2031 steps    run 4a2bfe8163ad50db
-schedule  12: exited:0             2057 steps    run 1c570c982b88372d
-schedule  13: exited:0             2063 steps    run 45a45f6731e4d295
-schedule  14: exited:0             2195 steps    run b39e9c84b052c804
-schedule  15: exited:0             2055 steps    run 7e98d71a4eafc006
-schedule  16: exited:0             2009 steps    run 2519f7ed2fc73767
+schedule   0: exited:0             1797 steps    run c22dd764f03fb646
+schedule   1: exited:2             1254 steps    run c526e17f1f315403
+schedule   2: exited:0             2000 steps    run 86de598f66ed1b82
+schedule   3: exited:0             2074 steps    run 50b57689a40e2013
+schedule   4: exited:2             1989 steps    run 81200b1b08c6db45
+schedule   5: exited:0             2228 steps    run 9aa7dfbc9b792742
+schedule   6: exited:2             1610 steps    run 0191fdbda4fe4f4a
+schedule   7: exited:2             1250 steps    run ef95179584472bbe
+schedule   8: exited:2             2029 steps    run 9ce918bd0774505e
+schedule   9: exited:0             2011 steps    run 03c49e816a496a31
+schedule  10: exited:0             1985 steps    run 676262fb7b14f91c
+schedule  11: exited:0             2031 steps    run 2b350a58708af249
+schedule  12: exited:0             2057 steps    run 6aabb3cccac0cb06
+schedule  13: exited:0             2063 steps    run 7d084a211d3fff84
+schedule  14: exited:0             2195 steps    run db27ee5024b8e7cf
+schedule  15: exited:0             2055 steps    run decb0b4734f7a9c3
+schedule  16: exited:0             2009 steps    run 0daf17576df637c6
 
 schedule 1 ends differently from schedule 0; finding the step that decides it
 schedule 1 limited to steps 720..1204 still ends differently
 step 1203 decides it: a request to switch threads there makes the run fail
 
-passing: run 88373494958d3903, schedule 1 over steps 720..1203
-failing: run 53af147c26c6c92a, schedule 1 over steps 720..1204
+passing: run a851403ef6eae996, schedule 1 over steps 720..1203
+failing: run 64962b2c3bf00d83, schedule 1 over steps 720..1204
 the two are the same run until step 1203
 
 where ./tests/test_pool_shutdown first behaves differently:
@@ -123,7 +123,7 @@ where ./tests/test_pool_shutdown first behaves differently:
   passing        1211    39/40    write(1, "worker picked job 19\n")
   passing        1223    39/41    thread exit(test_pool_shutd) exited:0
 
-open both in the desktop app: rewind open 53af147c26c6c92a 1207 --compare 88373494958d3903
+open both in the desktop app: rewind open 64962b2c3bf00d83 1207 --compare a851403ef6eae996
 ```
 
 `check` narrows schedule 1's failure to one step, 1203. The
@@ -134,23 +134,23 @@ schedule:
 
 ```console
 $ rewind check --all --root mylib.tar --cwd /src -- make check | grep 'ended differently'
-12 of 64 other schedules ended differently
+11 of 64 other schedules ended differently
 ```
 
 ## Look at the failure
 
 ```console
-$ rewind log 53af147c --steps | tail -4
+$ rewind log 64962b2c --steps | tail -4
       1207    39  job 17 done: 43360
       1208    39  worker picked job 18
       1237    35  Segmentation fault
       1241    34  make: *** [Makefile:18: check] Error 1
 
-$ rewind events 53af147c --from 1203 --to 1219
+$ rewind events 64962b2c --from 1203 --to 1219
       1203    39/41    write(1, "job 16 done: 5986\n")
       1207    39/40    write(1, "job 17 done: 43360\n")
       1208    39/40    write(1, "worker picked job 18\n")
-      1215     0/0     console "[    0.013720] test_pool_shutd[41]: segfault at 108 ip 0000557559f84412 sp 00007f52e0d85ea0 error 6 in test_pool_shutdown[1412,557559f84000+1000] likely on CPU 0 (core 0, socket 0)"
+      1215     0/0     console "[    0.013720] test_pool_shutd[41]: segfault at 108 ip 0000560a319fc412 sp 00007f7a412c3ea0 error 6 in test_pool_shutdown[1412,560a319fc000+1000] likely on CPU 0 (core 0, socket 0)"
       1216     0/0     console "[    0.013725] Code: 5f c3 0f b7 d3 44 89 f6 48 8d 3d 48 0c 00 00 b8 00 00 00 00 e8 6f fc ff ff 48 8b 3d 90 2c 00 00 e8 c3 fc ff ff 49 8b 44 24 58 <83> 80 08 01 00 00 01 e9 c6 fe ff ff 55 53 48 83 ec 08 be 78 00 00"
       1217    39/41    SIGSEGV code=1 addr=0x108
 ```
@@ -160,7 +160,7 @@ The kernel's report marks the faulting instruction, `<83> 80 08 01 00 00 01`:
 null. The processes alive at the crash:
 
 ```console
-$ rewind ps 53af147c 1217
+$ rewind ps 64962b2c 1217
      1 /init
     34   make check
     35     /bin/sh -c for t in tests/test_pool_basic tests/test_pool_shutdown; do echo "running $t"; ./$t || exit 1; done
@@ -175,7 +175,7 @@ $ rewind ps 53af147c 1217
 run at a step. At the SIGSEGV, step 1217:
 
 ```console
-$ rewind cat 53af147c 1217 src/pool.c --pid 39 | sed -n '/^void pool_shutdown/,/^}/p'
+$ rewind cat 64962b2c 1217 src/pool.c --pid 39 | sed -n '/^void pool_shutdown/,/^}/p'
 void pool_shutdown(struct pool *p)
 {
 	pthread_mutex_lock(&p->lock);
@@ -194,8 +194,8 @@ void pool_shutdown(struct pool *p)
 	free(p);
 }
 
-$ printf 'pwd; ls; exit\n' | rewind shell 53af147c 1217 --pid 39
-rewind: a shell at step 1217 of 53af147c26c6c92a; exit it to leave
+$ printf 'pwd; ls; exit\n' | rewind shell 64962b2c 1217 --pid 39
+rewind: a shell at step 1217 of 64962b2c3bf00d83; exit it to leave
 [rewind] /src # pwd; ls; exit
 /src
 Containerfile  Makefile  libmylib.a  src  tests
@@ -207,25 +207,25 @@ debuginfod server, which has its symbols. From step 1203, thread
 41's last write, continue to the line that faulted:
 
 ```console
-$ DEBUGINFOD_URLS=https://debuginfod.debian.net rewind gdb 53af147c 1203 -- -batch -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 3' -ex 'p p->queue' -ex list
+$ DEBUGINFOD_URLS=https://debuginfod.debian.net rewind gdb 64962b2c 1203 -- -batch -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 3' -ex 'p p->queue' -ex list
 rewind: step 1203 ran in process 39; loading symbols for 3 of its files
 rewind: fetched 12 source files from the VM
-rewind: gdb at step 1203 of 53af147c26c6c92a
-Downloading 3.97 M separate debug info for /home/fmzakari/.cache/rewind-record/home/gdb/65326-0/newroot/usr/lib/x86_64-linux-gnu/libc.so.6...
-Downloading 539.96 K separate debug info for /home/fmzakari/.cache/rewind-record/home/gdb/65326-0/newroot/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2...
+rewind: gdb at step 1203 of 64962b2c3bf00d83
+Downloading 3.97 M separate debug info for /home/fmzakari/.cache/rewind-record/home/gdb/1815731-0/newroot/usr/lib/x86_64-linux-gnu/libc.so.6...
+Downloading 539.96 K separate debug info for /home/fmzakari/.cache/rewind-record/home/gdb/1815731-0/newroot/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2...
 arch_local_irq_restore (flags=514) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 4 (Thread 1.41)]
 Download failed: Invalid argument.  Continuing without source file ./io/../sysdeps/unix/sysv/linux/write.c.
-#0  __GI___libc_write (nbytes=18, buf=0x7f52dc000b70, fd=1) at ../sysdeps/unix/sysv/linux/write.c:26
+#0  __GI___libc_write (nbytes=18, buf=0x7f7a3c000b70, fd=1) at ../sysdeps/unix/sysv/linux/write.c:26
 ⚠️ warning: 26	../sysdeps/unix/sysv/linux/write.c: No such file or directory
-Breakpoint 1 at 0x557559f8440d: file src/pool.c, line 77.
+Breakpoint 1 at 0x560a319fc40d: file src/pool.c, line 77.
 
-Thread 4 hit Breakpoint 1, worker (arg=0x55757661d2a0) at src/pool.c:77
+Thread 4 hit Breakpoint 1, worker (arg=0x560a4f0882a0) at src/pool.c:77
 77				p->queue->completed++;
-#0  worker (arg=0x55757661d2a0) at src/pool.c:77
-#1  0x00007f52e16141f5 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
-#2  0x00007f52e16948ec in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
+#0  worker (arg=0x560a4f0882a0) at src/pool.c:77
+#1  0x00007f7a41b521f5 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
+#2  0x00007f7a41bd28ec in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
 $1 = (struct queue *) 0x0
 72			 * the bug. */
 73			long result = run_job(job);
@@ -249,10 +249,10 @@ listed by [elfutils](https://sourceware.org/elfutils/Debuginfod.html).
 ## Replay it
 
 ```console
-$ rewind replay 53af147c
+$ rewind replay 64962b2c
 identical to the recording: 274 events, 572 context switches and 13 read and write records over 1252 steps, and the whole machine at its 4 keyframes
 
-$ rewind replay 53af147c --from 720
+$ rewind replay 64962b2c --from 720
 identical to the recording from the keyframe at step 256 to the end, and the whole machine at its 3 keyframes (0.11s)
 ```
 
@@ -262,25 +262,25 @@ machine with the same CPU vendor that has the features of the run's CPU model.
 ## Fork it
 
 ```console
-$ rewind fork b7dd42f3 720 --schedule 1 --quiet
-rewind: run 0c6f0080eeed85ce exited:2 after 1254 steps, 0.014s virtual, 0.057s wall (poweroff)
+$ rewind fork c22dd764 720 --schedule 1 --quiet
+rewind: run 1f4fe9a5f992ef5c exited:2 after 1254 steps, 0.014s virtual, 0.055s wall (poweroff)
 rewind: the fork first differs from its parent at step 724
-rewind: open it beside its parent in the desktop app: rewind open 0c6f0080eeed85ce 724 --compare b7dd42f3ce19e5b3
+rewind: open it beside its parent in the desktop app: rewind open 1f4fe9a5f992ef5c 724 --compare c22dd764f03fb646
 
-$ rewind fork b7dd42f3 720 --schedule 2 --quiet
-rewind: run e5db038d530873cd exited:0 after 2117 steps, 0.023s virtual, 0.063s wall (poweroff)
+$ rewind fork c22dd764 720 --schedule 2 --quiet
+rewind: run c3dd378dea48051d exited:0 after 2117 steps, 0.023s virtual, 0.065s wall (poweroff)
 rewind: the fork first differs from its parent at step 724
-rewind: open it beside its parent in the desktop app: rewind open e5db038d530873cd 724 --compare b7dd42f3ce19e5b3
+rewind: open it beside its parent in the desktop app: rewind open c3dd378dea48051d 724 --compare c22dd764f03fb646
 
-$ rewind fork b7dd42f3 720 --schedule 3 --quiet
-rewind: run 8889f2e2ee064977 exited:0 after 2074 steps, 0.022s virtual, 0.061s wall (poweroff)
+$ rewind fork c22dd764 720 --schedule 3 --quiet
+rewind: run b018321539805f14 exited:0 after 2074 steps, 0.022s virtual, 0.063s wall (poweroff)
 rewind: the fork first differs from its parent at step 747
-rewind: open it beside its parent in the desktop app: rewind open 8889f2e2ee064977 747 --compare b7dd42f3ce19e5b3
+rewind: open it beside its parent in the desktop app: rewind open b018321539805f14 747 --compare c22dd764f03fb646
 
-$ rewind fork b7dd42f3 720 --schedule 4 --quiet
-rewind: run 6540ea6b921a5442 exited:2 after 1989 steps, 0.020s virtual, 0.067s wall (poweroff)
+$ rewind fork c22dd764 720 --schedule 4 --quiet
+rewind: run f0327e525225fcbd exited:2 after 1989 steps, 0.020s virtual, 0.062s wall (poweroff)
 rewind: the fork first differs from its parent at step 724
-rewind: open it beside its parent in the desktop app: rewind open 6540ea6b921a5442 724 --compare b7dd42f3ce19e5b3
+rewind: open it beside its parent in the desktop app: rewind open f0327e525225fcbd 724 --compare c22dd764f03fb646
 ```
 
 From step 720 of the schedule 0 run, some schedules crash and
@@ -293,7 +293,7 @@ the output, processes, files and event there, jump to the failure or to where
 the run left the passing one, and fork from the playhead.
 
 ```console
-$ rewind-app ~/.local/share/rewind/runs/53af147c26c6c92a --compare ~/.local/share/rewind/runs/88373494958d3903
+$ rewind-app ~/.local/share/rewind/runs/64962b2c3bf00d83 --compare ~/.local/share/rewind/runs/a851403ef6eae996
 ```
 
 Press f to jump to the failure at step 1217, then s to open the
@@ -343,7 +343,7 @@ Rebuild the image, export it, and check again:
 
 ```console
 $ docker build -q -t mylib -f Containerfile . && docker export $(docker create mylib) -o mylib.tar
-sha256:3975dfd66c98a13b21cd519af07c05ff87c906fe0a3da6302d550b710b052ddd
+sha256:0f76d8c1cb2858f3f201d70c733b4f090024ebb89bd8d8ca176c62507bf3d468
 
 $ rewind check --all --root mylib.tar --cwd /src -- make check
 ...
@@ -351,7 +351,7 @@ $ rewind check --all --root mylib.tar --cwd /src -- make check
 same result under all 65 schedules
 ```
 
-Before the fix, 12 of the same 64 schedules crashed.
+Before the fix, 11 of the same 64 schedules crashed.
 
 ## Limits
 

@@ -67,11 +67,11 @@ deterministic virtual machine:
 $ rewind nix --epoch 1790985600 github:fzakaria/rewindvm#mylib
 rewind: packing 62 store paths for mylib-0.3.0
 ...
-rewind: run 1def0466c25329db exited:0 after 6033 steps, 0.215s virtual, 0.590s wall (poweroff)
+rewind: run c689bdc8858b767b exited:0 after 6030 steps, 0.215s virtual, 0.571s wall (poweroff)
 /nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches your store, rewindvm.cachix.org
 ```
 
-It passes, in the same 6033 steps every time. A step is a point
+It passes, in the same 6030 steps every time. A step is a point
 where the VM stops and hands control to Rewind, such as a system call that
 reports a file or a process; steps number a run's events and are where you
 look inside it. `--epoch` fixes the
@@ -86,66 +86,69 @@ in which a build ends differently:
 
 ```console
 $ rewind check --epoch 1790985600 github:fzakaria/rewindvm#mylib
-schedule   0: exited:0             6033 steps  a9d703ba8977  run 1def0466c25329db
-schedule   1: exited:0             7553 steps  a9d703ba8977  run 9c61b2813a5d1d04
-schedule   2: exited:0             7631 steps  a9d703ba8977  run 80f587384712ede1
-schedule   3: exited:0             7930 steps  a9d703ba8977  run 535b263883d44cdc
-schedule   4: exited:0             7796 steps  a9d703ba8977  run 0fe751a0ad8faa4a
-schedule   5: exited:0             7526 steps  a9d703ba8977  run cd97e6b04fbe661d
-schedule   6: exited:0             7722 steps  a9d703ba8977  run 649c27e6e157d523
-schedule   7: exited:0             7638 steps  a9d703ba8977  run 5bb01db9707331d6
-schedule   8: exited:2             5380 steps    run dad9c78aa3b4f125
-schedule   9: exited:0             7600 steps  a9d703ba8977  run 63f13026d7c5f0d2
-schedule  10: exited:0             7560 steps  a9d703ba8977  run 9f7cf837b51b4f89
-schedule  11: exited:0             7606 steps  a9d703ba8977  run 44672225edb3b544
-schedule  12: exited:0             7793 steps  a9d703ba8977  run a893878a56128216
-schedule  13: exited:0             7697 steps  a9d703ba8977  run 1f01f2579fa9a44f
-schedule  14: exited:2             6038 steps    run 7d1df4bbe0daeab4
-schedule  15: exited:2             6305 steps    run 250df968bf5c922e
-schedule  16: exited:0             7594 steps  a9d703ba8977  run 0c5af5fdd5453756
+schedule   0: exited:0             6030 steps  a9d703ba8977  run c689bdc8858b767b
+schedule   1: exited:0             7553 steps  a9d703ba8977  run 3dadf49833af7c81
+schedule   2: exited:0             7548 steps  a9d703ba8977  run dae663c21ee2cadb
+schedule   3: exited:0             7930 steps  a9d703ba8977  run 347977b625412d19
+schedule   4: exited:2             6445 steps    run 28b37de5e05e504f
+schedule   5: exited:0             7526 steps  a9d703ba8977  run c08a3d84b6b4922a
+schedule   6: exited:0             7722 steps  a9d703ba8977  run 96065041d06455af
+schedule   7: exited:0             7638 steps  a9d703ba8977  run 58d00dcc377af29a
+schedule   8: exited:0             7682 steps  a9d703ba8977  run c5ff7eb83bab10ec
+schedule   9: exited:0             7624 steps  a9d703ba8977  run d1fd5de91faba410
+schedule  10: exited:0             7607 steps  a9d703ba8977  run dc1327aac9e382c4
+schedule  11: exited:0             7656 steps  a9d703ba8977  run 8b2606561034df3e
+schedule  12: exited:0             7712 steps  a9d703ba8977  run 23c7b4423adeb912
+schedule  13: exited:0             7697 steps  a9d703ba8977  run 29d6b3ddda749d60
+schedule  14: exited:0             7706 steps  a9d703ba8977  run a96303266d484938
+schedule  15: exited:2             6305 steps    run b8477ed2fbc1aa05
+schedule  16: exited:0             7494 steps  a9d703ba8977  run ae78483956146cad
 
-schedule 8 ends differently from schedule 0; finding the step that decides it
-schedule 8 limited to steps 4677..4706 still ends differently
-step 4705 decides it: a request to switch threads there makes the run fail
+schedule 4 ends differently from schedule 0; finding the step that decides it
+schedule 4 limited to steps 4400..4774 still ends differently
+step 4773 decides it: a request to switch threads there makes the run fail
 
-passing: run 104fa1e36e7f41a5, schedule 8 over steps 4677..4705
-failing: run fc9482dea85f64ec, schedule 8 over steps 4677..4706
-the two are the same run until step 4705
+passing: run 481445eee794e477, schedule 4 over steps 4400..4773
+failing: run e1c5127e046044df, schedule 4 over steps 4400..4774
+the two are the same run until step 4773
 
 where ./tests/test_pool_shutdown first behaves differently:
-  both           4697   166/171   write(1, "job 15 done: 42559\n")
-  both           4698   166/171   write(1, "worker picked job 17\n")
-  both           4705   166/172   write(1, "job 16 done: 5986\n")
-  failing        4711   166/172   SIGSEGV code=1 addr=0x108
-  failing        4718   166/172   thread exit(test_pool_shutd) killed:SIGSEGV
-  failing        4722   166/166   thread exit(test_pool_shutd) killed:SIGSEGV
-  failing        4725   166/171   exit_group(test_pool_shutd) killed:SIGSEGV
-  passing        4706   166/172   write(1, "worker picked job 18\n")
-  passing        4719   166/171   thread exit(test_pool_shutd) exited:0
-  passing        4724   166/172   thread exit(test_pool_shutd) exited:0
-  passing        4727   166/166   write(1, "round 2: ok\n")
+  both           4760   166/171   write(1, "worker picked job 16\n")
+  both           4772   166/171   write(1, "job 16 done: 5986\n")
+  both           4773   166/171   write(1, "worker picked job 17\n")
+  failing        4782   166/172   write(1, "job 15 done: 42559\n")
+  failing        4785   166/172   SIGSEGV code=1 addr=0x108
+  failing        4792   166/172   thread exit(test_pool_shutd) killed:SIGSEGV
+  failing        4796   166/166   thread exit(test_pool_shutd) killed:SIGSEGV
+  passing        4782   166/172   thread exit(test_pool_shutd) exited:0
+  passing        4793   166/171   thread exit(test_pool_shutd) exited:0
+  passing        4796   166/166   write(1, "round 2: ok\n")
+  passing        4799   166/166   clone(CLONE_THREAD) = 173
 
-open both in the desktop app: rewind open fc9482dea85f64ec 4711 --compare 104fa1e36e7f41a5
+open both in the desktop app: rewind open e1c5127e046044df 4782 --compare 481445eee794e477
 ```
 
-Schedules 8, 14 and 15 fail. `check` narrows schedule 8's failure to one step, 4705. The passing run perturbs the same steps less that one, so the two
-runs are the same until 4705, and only the failing one gets
+Schedules 4 and 15 fail. `check` narrows schedule 4's failure to one step, 4773. The passing run perturbs the same steps less that one, so the two
+runs are the same until 4773, and only the failing one gets
 a request to switch threads there. The search took 9 seconds.
 
 The last block shows where the test's own events then differ. At the
-deciding step thread 172 has reported job 16 and has
-yet to count it, which a worker does outside the lock. In the failing run it
-is held there: the test sees half the jobs done and shuts the pool down,
-and the thread's next event is its SIGSEGV at step 4711, when it
-counts its job through the queue the shutdown freed. In the passing run
-thread 172 counts job 16 and picks job 18
-at step 4706.
+deciding step thread 171 prints the job it picked, 17. In
+the failing run the CPU then goes to thread 172, which has run
+job 15 and checks whether the pool is stopping, outside the lock.
+It is not yet, so the thread goes on to report and count the job. Meanwhile
+the test sees half the jobs done and shuts the pool down. The thread reports
+job 15 at step 4782, and its next event is its SIGSEGV
+at step 4785, when it counts the job through the queue the shutdown
+freed. In the passing run the test shuts the pool down first, and thread
+172 sees it stopping and exits at step 4782 without
+counting its job.
 
 `--all` tries every schedule, which measures how flaky a build is:
 
 ```console
 $ rewind check --all --epoch 1790985600 github:fzakaria/rewindvm#mylib | grep 'ended differently'
-13 of 64 other schedules ended differently
+17 of 64 other schedules ended differently
 ```
 
 ## Look at the failure
@@ -153,17 +156,17 @@ $ rewind check --all --epoch 1790985600 github:fzakaria/rewindvm#mylib | grep 'e
 The failing run keeps every event with its step:
 
 ```console
-$ rewind log fc9482de --steps | tail -4
-      4698   166  worker picked job 17
-      4705   166  job 16 done: 5986
-      4729   162  /nix/store/...-bash-5.3p15/bin/bash: line 1:   166 Segmentation fault         ./$t
-      4733   161  make: *** [Makefile:18: check] Error 1
+$ rewind log e1c5127e --steps | tail -4
+      4773   166  worker picked job 17
+      4782   166  job 15 done: 42559
+      4803   162  /nix/store/...-bash-5.3p15/bin/bash: line 1:   166 Segmentation fault         ./$t
+      4807   161  make: *** [Makefile:18: check] Error 1
 
-$ rewind events fc9482de --from 4705 --to 4713
-      4705   166/172   write(1, "job 16 done: 5986\n")
-      4709     0/0     console "[    0.198019] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)"
-      4710     0/0     console "[    0.198024] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 <83> 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00"
-      4711   166/172   SIGSEGV code=1 addr=0x108
+$ rewind events e1c5127e --from 4782 --to 4787
+      4782   166/172   write(1, "job 15 done: 42559\n")
+      4783     0/0     console "[    0.199297] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)"
+      4784     0/0     console "[    0.199302] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 <83> 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00"
+      4785   166/172   SIGSEGV code=1 addr=0x108
 ```
 
 The kernel's report marks the faulting instruction, `<83> 80 08 01 00 00 01`:
@@ -171,7 +174,7 @@ The kernel's report marks the faulting instruction, `<83> 80 08 01 00 00 01`:
 null. The processes alive at the crash:
 
 ```console
-$ rewind ps fc9482de 4711
+$ rewind ps e1c5127e 4785
      1 /init
     34   bash -e /nix/store/...-source-stdenv.sh /nix/store/...-default-builder.sh
    161     make SHELL=/nix/store/...-bash-5.3p15/bin/bash PREFIX=$(out) VERBOSE=y check
@@ -184,10 +187,10 @@ $ rewind ps fc9482de 4711
 ## Look inside the VM
 
 `rewind cat`, `rewind shell` and `rewind gdb` work on a throwaway fork of the
-run at a step. At the SIGSEGV, step 4711:
+run at a step. At the SIGSEGV, step 4785:
 
 ```console
-$ rewind cat fc9482de 4711 src/pool.c --pid 166 | sed -n '/^void pool_shutdown/,/^}/p'
+$ rewind cat e1c5127e 4785 src/pool.c --pid 166 | sed -n '/^void pool_shutdown/,/^}/p'
 void pool_shutdown(struct pool *p)
 {
 	pthread_mutex_lock(&p->lock);
@@ -206,22 +209,22 @@ void pool_shutdown(struct pool *p)
 	free(p);
 }
 
-$ printf 'pwd; ls; exit\n' | rewind shell fc9482de 4711 --pid 166
-rewind: a shell at step 4711 of fc9482dea85f64ec; exit it to leave
+$ printf 'pwd; ls; exit\n' | rewind shell e1c5127e 4785 --pid 166
+rewind: a shell at step 4785 of e1c5127e046044df; exit it to leave
 [rewind] /build/mylib # pwd; ls; exit
 /build/mylib
 Containerfile  Makefile  libmylib.a  src  tests
 ```
 
 `rewind gdb` loads the symbols of the VM's kernel and of the process running
-at the step. From step 4705, thread 172's last write,
+at the step. From step 4782, thread 172's last write,
 continue to the line that faulted:
 
 ```console
-$ rewind gdb fc9482de 4705 -- -batch -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 3' -ex 'p p->queue' -ex list
-rewind: step 4705 ran in process 166; loading symbols for 4 of its files
+$ rewind gdb e1c5127e 4782 -- -batch -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 3' -ex 'p p->queue' -ex list
+rewind: step 4782 ran in process 166; loading symbols for 4 of its files
 rewind: fetched 3 source files from the VM
-rewind: gdb at step 4705 of fc9482dea85f64ec
+rewind: gdb at step 4782 of e1c5127e046044df
 Downloading 10.70 K separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/libpthread.so.0...
 Downloading 4.35 M separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/libc.so.6...
 Downloading 658.16 K separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2...
@@ -260,11 +263,11 @@ type into.
 ## Replay it
 
 ```console
-$ rewind replay fc9482de
-identical to the recording: 1687 events, 1076 context switches and 1476 read and write records over 4756 steps, and the whole machine at its 4 keyframes
+$ rewind replay e1c5127e
+identical to the recording: 1693 events, 1107 context switches and 1476 read and write records over 4830 steps, and the whole machine at its 4 keyframes
 
-$ rewind replay fc9482de --from 4677
-identical to the recording from the keyframe at step 256 to the end, and the whole machine at its 3 keyframes (0.44s)
+$ rewind replay e1c5127e --from 4400
+identical to the recording from the keyframe at step 256 to the end, and the whole machine at its 3 keyframes (0.42s)
 ```
 
 `--from` starts at the nearest keyframe before the step. A keyframe is a copy
@@ -277,29 +280,29 @@ machine with the same CPU vendor that has the features of the run's CPU model.
 A fork is its parent up to a step, then another schedule:
 
 ```console
-$ rewind fork 1def0466 4677 --schedule 5 --quiet
-rewind: run 2e7d377b4a47f849 exited:0 after 6466 steps, 0.219s virtual, 0.117s wall (poweroff)
-rewind: the fork first differs from its parent at step 4701
-rewind: open it beside its parent in the desktop app: rewind open 2e7d377b4a47f849 4701 --compare 1def0466c25329db
+$ rewind fork c689bdc8 4400 --schedule 1 --quiet
+rewind: run e44902aed99f4f70 exited:0 after 6571 steps, 0.223s virtual, 0.108s wall (poweroff)
+rewind: the fork first differs from its parent at step 4415
+rewind: open it beside its parent in the desktop app: rewind open e44902aed99f4f70 4415 --compare c689bdc8858b767b
 
-$ rewind fork 1def0466 4677 --schedule 6 --quiet
-rewind: run 9e8c5fec19795cf6 exited:0 after 6602 steps, 0.224s virtual, 0.099s wall (poweroff)
-rewind: the fork first differs from its parent at step 4691
-rewind: open it beside its parent in the desktop app: rewind open 9e8c5fec19795cf6 4691 --compare 1def0466c25329db
+$ rewind fork c689bdc8 4400 --schedule 2 --quiet
+rewind: run 9d1434e06d85dc71 exited:0 after 6536 steps, 0.220s virtual, 0.120s wall (poweroff)
+rewind: the fork first differs from its parent at step 4414
+rewind: open it beside its parent in the desktop app: rewind open 9d1434e06d85dc71 4414 --compare c689bdc8858b767b
 
-$ rewind fork 1def0466 4677 --schedule 7 --quiet
-rewind: run f29a1e0299037ac6 exited:0 after 6546 steps, 0.222s virtual, 0.101s wall (poweroff)
-rewind: the fork first differs from its parent at step 4680
-rewind: open it beside its parent in the desktop app: rewind open f29a1e0299037ac6 4680 --compare 1def0466c25329db
+$ rewind fork c689bdc8 4400 --schedule 3 --quiet
+rewind: run 20c54acf854ee0c8 exited:0 after 6605 steps, 0.226s virtual, 0.108s wall (poweroff)
+rewind: the fork first differs from its parent at step 4415
+rewind: open it beside its parent in the desktop app: rewind open 20c54acf854ee0c8 4415 --compare c689bdc8858b767b
 
-$ rewind fork 1def0466 4677 --schedule 8 --quiet
-rewind: run 3057b87f4e5aac95 exited:2 after 4764 steps, 0.198s virtual, 0.049s wall (poweroff)
-rewind: the fork first differs from its parent at step 4692
-rewind: open it beside its parent in the desktop app: rewind open 3057b87f4e5aac95 4692 --compare 1def0466c25329db
+$ rewind fork c689bdc8 4400 --schedule 4 --quiet
+rewind: run 5121b2666bd72b11 exited:2 after 4828 steps, 0.200s virtual, 0.057s wall (poweroff)
+rewind: the fork first differs from its parent at step 4414
+rewind: open it beside its parent in the desktop app: rewind open 5121b2666bd72b11 4414 --compare c689bdc8858b767b
 ```
 
-From step 4677 of the schedule 0 build, schedule 8 crashes and schedules 5, 6 and 7 pass. Of schedules
-1 to 32 from that step, 4 crash. `check --run` asks many
+From step 4400 of the schedule 0 build, schedule 4 crashes and schedules 1, 2 and 3 pass. Of schedules
+1 to 32 from that step, 7 crash. `check --run` asks many
 schedules at once; the
 [advanced tutorial](tutorial-advanced.md#count-the-schedules-that-fail-from-a-step)
 shows it.
@@ -309,14 +312,14 @@ shows it.
 The desktop app shows a run on a timeline: drag the playhead to any step for
 the output, processes, files and event there, jump to the failure or to where
 the run left the passing one, and fork from the playhead. Opened on `check`'s
-two runs, a dashed blue mark on the timeline is step 4705, where only
+two runs, a dashed blue mark on the timeline is step 4773, where only
 the failing run gets a request to switch threads.
 
 ```console
-$ rewind-app ~/.local/share/rewind/runs/fc9482dea85f64ec --compare ~/.local/share/rewind/runs/104fa1e36e7f41a5
+$ rewind-app ~/.local/share/rewind/runs/e1c5127e046044df --compare ~/.local/share/rewind/runs/481445eee794e477
 ```
 
-Press f to jump to the failure at step 4711, then s to open the
+Press f to jump to the failure at step 4785, then s to open the
 source panel. After a few seconds it shows `worker` at `src/pool.c:77`, with
 `p->queue->completed++;` marked: the line that read the queue after
 `pool_shutdown` had set it to NULL. The t key shows which thread held the CPU
@@ -373,7 +376,7 @@ $ rewind check --all --epoch 1790985600 .#mylib
 same result under all 65 schedules
 ```
 
-Before the fix, 13 of the same 64 schedules crashed.
+Before the fix, 17 of the same 64 schedules crashed.
 
 ## Limits
 

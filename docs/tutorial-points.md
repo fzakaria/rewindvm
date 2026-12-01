@@ -22,7 +22,7 @@ run by the `sdk` property. Under 64 schedules, every run holds:
 ```console
 $ rewind check --epoch 1790985600 github:fzakaria/rewindvm#counter
 ...
-schedule  64: exited:0             5802 steps  e3f96e451c97  run 4732bb5fa08c09e8  holds
+schedule  64: exited:0             5781 steps  e3f96e451c97  run 3fc0080272f39ba4  holds
 every property held under all 65 schedules
 ```
 
@@ -68,10 +68,10 @@ that decides it:
 $ rewind check --epoch 1790985600 .#counter | grep -E 'decides it|passing:|failing:|failing run violates sdk'
 rewind: packing 62 store paths for counter-0.1.0
 schedule 1 violates same-outcome, sdk; finding the step that decides it
-step 3345 decides it: a request to switch threads there makes the run violate same-outcome, sdk
-passing: run 410295418cbaf73e, schedule 0
-failing: run f4274e60fe2ef22b, schedule 1 over steps 3345..3346
-failing run violates sdk: step 3375: always "hits-add-up" failed: 10 hits, expected 20
+step 3387 decides it: a request to switch threads there makes the run violate same-outcome, sdk
+passing: run 1441ffb61ee20daa, schedule 1 over steps 3230..3387
+failing: run bf3dbf53bc8c4001, schedule 1 over steps 3230..3388
+failing run violates sdk: step 3410: always "hits-add-up" failed: 10 hits, expected 20
 ```
 
 The run violates `same-outcome` too, since the job's build fails where
@@ -80,32 +80,32 @@ the stretch the deciding step falls in, in the failing run and in the
 passing one it was forked from:
 
 ```console
-$ rewind threads f4274e60 --from 3338 --to 3360
-      3338       3346       139/140  counter
-      3347       3359       139/141  counter
-      3360       3360     kernel 11  ksoftirqd/0
+$ rewind threads bf3dbf53 --from 3377 --to 3402
+      3377       3388       139/140  counter
+      3389       3401       139/141  counter
+      3402       3402     kernel 11  ksoftirqd/0
 ```
 
 ```console
-$ rewind threads 41029541 --from 3338 --to 3360
-      3338       3351       139/140  counter
-      3352       3360       139/141  counter
+$ rewind threads 1441ffb6 --from 3377 --to 3402
+      3377       3390       139/140  counter
+      3391       3402       139/141  counter
 ```
 
-In the passing run thread 139/140 takes the CPU at step 3338
+In the passing run thread 139/140 takes the CPU at step 3377
 and keeps it until it has counted its hits and exits. In the failing run the
-switch at step 3345 gives it one step, to its first point: it has
+switch at step 3387 gives it one step, to its first point: it has
 read the count and not stored it. Thread 139/141 then takes the CPU
-at step 3347 and counts every one of its hits, and when thread
+at step 3389 and counts every one of its hits, and when thread
 139/140 gets the CPU back it stores the count it read, over all of
 them. Open the failing run beside the passing one, at the point, with the
 thread lanes shown and zoomed in on the window around it:
 
 ```console
-$ rewind open f4274e60 3345 --compare 41029541
+$ rewind open bf3dbf53 3387 --compare 1441ffb6
 ```
 
-![The app at step 3345 of the failing counter run, compared with the passing one, with the Threads panel open: a lane per thread, the playhead at the deciding step, thread 139/140 on the CPU until one step past it and the other counter thread from step 3347](../site/img/app-point.png)
+![The app at step 3387 of the failing counter run, compared with the passing one, with the Threads panel open: a lane per thread, the playhead at the deciding step, thread 139/140 on the CPU until one step past it and the other counter thread from step 3389](../site/img/app-point.png)
 
 The Threads panel has a lane per thread, with the stretches each held the
 CPU: the failing run's above, the passing run's in blue under them. In the
