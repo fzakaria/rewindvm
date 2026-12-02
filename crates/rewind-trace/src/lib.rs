@@ -56,7 +56,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use event::{
-    CLOCK_LEN, DecodeError, EVENT_HEADER_LEN, Event, EventKind, HEADER_LEN, RECORD_MAX,
+    CLOCK_LEN, DecodeError, EVENT_HEADER_LEN, Event, EventKind, HEADER_LEN, InitMarks, RECORD_MAX,
     TRACE_RECORD_MAX, signal_name, stamp_into, stamped,
 };
 pub use lines::Line;
@@ -340,15 +340,22 @@ impl Trace {
     /// The step the job started on, from init's start mark: before it the
     /// VM is still booting.
     pub fn job_start(&self) -> Option<u64> {
+        self.init_marks()
+            .find(|(_, mark)| *mark == Mark::Start)
+            .map(|(e, _)| e.step)
+    }
+
+    /// Init's marks, with their events, in step order.
+    pub fn init_marks(&self) -> impl Iterator<Item = (&Event, Mark)> {
+        let mut marks = InitMarks::default();
         self.events
             .iter()
-            .find(|e| e.init_mark() == Some(Mark::Start))
-            .map(|e| e.step)
+            .filter_map(move |e| Some((e, marks.mark(e)?)))
     }
 
     /// The job's exit, from init's exit mark.
     pub fn job_exit(&self) -> Option<JobExit> {
-        self.events.iter().find_map(|e| match e.init_mark()? {
+        self.init_marks().find_map(|(e, mark)| match mark {
             Mark::Exit { status } => Some(JobExit {
                 step: e.step,
                 status,
@@ -360,9 +367,8 @@ impl Trace {
     /// What the job built, as init reported after it succeeded: each
     /// output's path and tree hash.
     pub fn outputs(&self) -> Vec<(String, String)> {
-        self.events
-            .iter()
-            .filter_map(|e| match e.init_mark()? {
+        self.init_marks()
+            .filter_map(|(_, mark)| match mark {
                 Mark::Output { path, hash } => Some((path, hash)),
                 _ => None,
             })
@@ -1607,8 +1613,52 @@ mod tests {
             trace.outputs(),
             vec![("/nix/store/x-out".to_string(), "sha256:ff".to_string())]
         );
-        assert_eq!(trace.events[1].init_mark(), None);
-        assert_eq!(trace.events[0].init_mark(), Some(Mark::Start));
+        let steps: Vec<u64> = trace.init_marks().map(|(e, _)| e.step).collect();
+        assert_eq!(steps, vec![5, 9, 10]);
+    }
+
+    #[test]
+    fn a_booting_init_names_the_helper_that_writes_its_marks() {
+        // PID 1 names its helper (pid 34) and becomes the booted system.
+        // The helper's marks count from then on. The job (pid 7) cannot
+        // name itself, and PID 1 cannot name a second helper.
+        let mark = |step, pid, text: &str| {
+            ev(
+                step,
+                pid,
+                pid,
+                EventKind::Mark {
+                    text: text.to_string(),
+                },
+            )
+        };
+        let trace = Trace {
+            events: vec![
+                mark(4, 34, "rewind-exit 1"),
+                mark(5, 1, "rewind-start"),
+                mark(6, 1, "rewind-helper 34"),
+                mark(7, 7, "rewind-helper 7"),
+                mark(8, 1, "rewind-helper 7"),
+                mark(9, 7, "rewind-exit 0"),
+                mark(10, 34, "rewind-output /nix/store/x-out sha256:ff"),
+                mark(11, 34, "rewind-exit 512"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(trace.job_start(), Some(5));
+        assert_eq!(
+            trace.job_exit(),
+            Some(JobExit {
+                step: 11,
+                status: 512
+            })
+        );
+        assert_eq!(
+            trace.outputs(),
+            vec![("/nix/store/x-out".to_string(), "sha256:ff".to_string())]
+        );
+        let steps: Vec<u64> = trace.init_marks().map(|(e, _)| e.step).collect();
+        assert_eq!(steps, vec![5, 6, 10, 11]);
     }
 
     fn sample() -> Trace {

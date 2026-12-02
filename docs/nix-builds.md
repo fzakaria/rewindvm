@@ -110,6 +110,15 @@ must have and name the sandbox in the `rewindSandbox` attribute, since
 the VM gives the sandbox whatever the host's Nix can do. The host needs
 neither auto-allocate-uids nor `uid-range` in its `system-features`.
 
+A derivation can name a program in the `rewindBoot` attribute, for
+example the `init` of a NixOS system. The path must be absolute. Init
+then executes that program as PID 1 of the VM, and the builder runs as
+root next to it, so that the builder can control the services of that
+system. Before init executes the program, it forks a helper that waits
+for the builder, writes its exit status, and powers off the VM. Init
+names the helper in a mark, so the host accepts the marks of the helper
+as those of init.
+
 ## The builder wrapper
 
 `inRewind machine drv` replaces `drv`'s builder with a script that starts

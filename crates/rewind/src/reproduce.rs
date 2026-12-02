@@ -265,6 +265,7 @@ pub(crate) mod tests {
     pub(crate) fn job(argv: &[&str], env: &[(&str, &str)], cwd: &str) -> Job {
         Job {
             program: None,
+            boot: None,
             argv: argv.iter().map(|a| a.to_string()).collect(),
             env: env
                 .iter()

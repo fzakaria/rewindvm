@@ -232,6 +232,14 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           Nix can do. The host needs neither auto-allocate-uids nor <code>uid-range</code> in its
           <code>system-features</code>.
         </p>
+        <p>
+          A derivation can name a program in the <code>rewindBoot</code> attribute, for example the
+          <code>init</code> of a NixOS system. The path must be absolute. Init then executes that
+          program as PID 1 of the VM, and the builder runs as root next to it, so that the builder
+          can control the services of that system. Before init executes the program, it forks a
+          helper that waits for the builder, writes its exit status, and powers off the VM. Init
+          names the helper in a mark, so the host accepts the marks of the helper as those of init.
+        </p>
       </section>
 
       <section class="step">

@@ -490,6 +490,8 @@ struct Recorder<'a> {
     echo: Echo,
     progress: ProgressLine,
     status: Option<i32>,
+    /// Finds init's marks among the events.
+    init_marks: rewind_trace::InitMarks,
     error: Option<anyhow::Error>,
     /// Whether the machine pauses once init reports the job's exit.
     pause_at_exit: bool,
@@ -628,7 +630,7 @@ impl Observer for Recorder<'_> {
                     _ => std::io::stdout().write_all(bytes),
                 };
             }
-            EventKind::Mark { .. } => match event.init_mark() {
+            EventKind::Mark { .. } => match self.init_marks.mark(&event) {
                 Some(rewind_init::Mark::Exit { status }) => self.status = Some(status),
                 Some(rewind_init::Mark::Start) => {
                     if let Some(handing) = &mut self.handing {
@@ -1222,6 +1224,7 @@ impl Run {
         // keyframes once it has finished.
         let (new_trace, trace_file) = NewTrace::create(&dir)?;
         let mut recorder = Recorder {
+            init_marks: Default::default(),
             trace: TraceWriter::new(trace_file),
             echo,
             progress: ProgressLine::new(start),
@@ -1448,6 +1451,7 @@ impl Run {
         let original = self.trace()?;
         let (tmp, file) = ReplayTrace::create(&self.dir)?;
         let mut recorder = Recorder {
+            init_marks: Default::default(),
             trace: TraceWriter::new(file),
             echo: Echo::Quiet,
             progress: ProgressLine::new(Instant::now()),
@@ -1857,6 +1861,7 @@ impl Run {
         };
         let (tmp, file) = ReplayTrace::create(&self.dir)?;
         let mut recorder = Recorder {
+            init_marks: Default::default(),
             trace: TraceWriter::new(file),
             echo: Echo::Quiet,
             progress: ProgressLine::new(Instant::now()),
@@ -3085,6 +3090,7 @@ pub(crate) mod tests {
                 output: rewind_init::Output::Plain,
                 sandbox: rewind_init::Sandbox::Shared,
                 layers: 0,
+                boot: None,
             },
         }
     }

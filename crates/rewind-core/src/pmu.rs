@@ -532,6 +532,7 @@ fn selftest_spec(guest: &Guest) -> Spec {
             output: rewind_init::Output::Plain,
             sandbox: rewind_init::Sandbox::Shared,
             layers: 0,
+            boot: None,
         },
     }
 }

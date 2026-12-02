@@ -41,6 +41,10 @@ pub enum Mark {
     InspectEnd(InspectStatus),
     /// Around each run of a counter self-test probe's loop.
     Probe(Probe),
+    /// Init boots a system: the process with this pid runs the job and
+    /// writes init's marks after this one, because the system takes PID 1.
+    /// Only PID 1 can name it, and only once.
+    Helper { pid: u32 },
 }
 
 /// How each mark starts. A mark with more to say has it after a space.
@@ -50,6 +54,7 @@ const OUTPUT_MARK: &str = "rewind-output";
 const INSPECT_BEGIN_MARK: &str = "rewind-inspect-begin";
 const INSPECT_END_MARK: &str = "rewind-inspect-end";
 const PROBE_MARK: &str = "rewind-probe";
+const HELPER_MARK: &str = "rewind-helper";
 
 impl Mark {
     /// The mark a write to /dev/rewind holds, if it is one of these.
@@ -75,6 +80,9 @@ impl Mark {
                 code.parse().ok()?,
             ))),
             (PROBE_MARK, Some(name)) => Some(Mark::Probe(Probe::from_name(name)?)),
+            (HELPER_MARK, Some(pid)) => Some(Mark::Helper {
+                pid: pid.parse().ok()?,
+            }),
             _ => None,
         }
     }
@@ -89,6 +97,7 @@ impl std::fmt::Display for Mark {
             Mark::InspectBegin => write!(f, "{INSPECT_BEGIN_MARK}"),
             Mark::InspectEnd(status) => write!(f, "{INSPECT_END_MARK} {}", status.code()),
             Mark::Probe(probe) => write!(f, "{PROBE_MARK} {}", probe.name()),
+            Mark::Helper { pid } => write!(f, "{HELPER_MARK} {pid}"),
         }
     }
 }
@@ -403,6 +412,13 @@ pub struct Job {
     /// job without layers keeps the run id it had.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub layers: u32,
+    /// A program that init executes as PID 1 next to the job, for example
+    /// the `init` of a NixOS system. A helper process runs the job in its
+    /// place and powers off the VM when the job stops, so the system runs
+    /// for as long as the job does. The job's root must be init's root.
+    /// Left out when unset, so a job that boots nothing keeps its run id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
 }
 
 /// The namespaces a job runs in.
@@ -997,6 +1013,7 @@ mod tests {
             },
             Mark::InspectBegin,
             Mark::InspectEnd(InspectStatus::NotFound),
+            Mark::Helper { pid: 34 },
         ]
         .into_iter()
         .chain(Probe::ALL.map(Mark::Probe));
@@ -1014,6 +1031,8 @@ mod tests {
             "rewind-started",
             "rewind-probe",
             "rewind-probe loads",
+            "rewind-helper",
+            "rewind-helper -1",
             "build",
             "",
         ] {
@@ -1196,6 +1215,7 @@ mod tests {
             output: Output::Plain,
             sandbox,
             layers: 0,
+            boot: None,
         }
     }
 

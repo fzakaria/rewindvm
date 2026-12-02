@@ -53,6 +53,12 @@ const REQUIRED_FEATURES_ATTRIBUTE: &str = "requiredSystemFeatures";
 /// the sandbox, whatever the host's Nix can.
 pub const SANDBOX_ATTRIBUTE: &str = "rewindSandbox";
 
+/// The attribute in which a derivation names a program that boots as PID 1
+/// of the VM next to its builder, for example the `init` of a NixOS
+/// system. The builder then runs as root, as the services of that system
+/// do.
+pub const BOOT_ATTRIBUTE: &str = "rewindBoot";
+
 /// The files a structured-attributes build reads its attributes from, in
 /// the build directory, and the variables that name them.
 const ATTRS_SH: &str = StructuredAttrsFiles::SHELL_FILE_NAME;
@@ -501,6 +507,9 @@ pub struct Build {
     pub outputs: Vec<(String, PathBuf)>,
     /// The namespaces the builder runs in.
     pub sandbox: Sandbox,
+    /// The program that boots as PID 1 next to the builder, from
+    /// [`BOOT_ATTRIBUTE`].
+    pub boot: Option<String>,
 }
 
 /// The build of `drv` as nix-daemon would describe it, with the
@@ -531,6 +540,7 @@ pub fn describe(
 
     let structured = drv.parsed.structured_attrs();
     let sandbox = sandbox(&env, |name| structured?.get(name))?;
+    let boot = boot(&env, |name| structured?.get(name))?;
 
     for var in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
         env.insert(var.into(), BUILD_DIR.into());
@@ -568,6 +578,7 @@ pub fn describe(
         inputs,
         outputs: drv.outputs.clone(),
         sandbox,
+        boot,
     })
 }
 
@@ -582,9 +593,11 @@ impl Build {
             .map_or(self.builder.clone(), |n| n.to_string_lossy().into_owned());
         let mut argv = vec![name];
         argv.extend(self.args.iter().cloned());
-        let (uid, gid) = match self.sandbox {
-            Sandbox::Shared => (BUILDER_UID, BUILDER_GID),
-            Sandbox::UidRange => (ROOT_UID, ROOT_GID),
+        // A builder next to a booted system runs as root, so that it can
+        // control the services of that system.
+        let (uid, gid) = match (self.sandbox, &self.boot) {
+            (_, Some(_)) | (Sandbox::UidRange, None) => (ROOT_UID, ROOT_GID),
+            (Sandbox::Shared, None) => (BUILDER_UID, BUILDER_GID),
         };
 
         Job {
@@ -606,6 +619,7 @@ impl Build {
                 .collect(),
             sandbox: self.sandbox,
             layers: 0,
+            boot: self.boot.clone(),
         }
     }
 }
@@ -617,6 +631,25 @@ impl Build {
     /// derivation names.
     pub fn set_cores(&mut self, cores: u32) {
         self.env.insert(BUILD_CORES_VAR.into(), cores.to_string());
+    }
+}
+
+/// The program that boots as PID 1 next to the builder, from the
+/// derivation's attributes as [`sandbox`] finds them. The program must be
+/// an absolute path, since init executes it before any `PATH` exists.
+fn boot<'a>(
+    env: &BTreeMap<String, String>,
+    attr: impl Fn(&str) -> Option<&'a Value>,
+) -> Result<Option<String>> {
+    let named = match env.get(BOOT_ATTRIBUTE) {
+        Some(value) => Some(value.as_str()),
+        None => attr(BOOT_ATTRIBUTE).and_then(Value::as_str),
+    };
+    match named {
+        Some(path) if !path.starts_with('/') => {
+            bail!("{BOOT_ATTRIBUTE} is {path:?}, and it must be an absolute path")
+        }
+        named => Ok(named.map(str::to_string)),
     }
 }
 
@@ -762,6 +795,7 @@ impl Description {
         };
 
         let sandbox = sandbox(&env, |name| attrs.as_ref()?.get(name))?;
+        let boot = boot(&env, |name| attrs.as_ref()?.get(name))?;
 
         let mut description = Description {
             build: Build {
@@ -773,6 +807,7 @@ impl Description {
                 inputs,
                 outputs,
                 sandbox,
+                boot,
             },
             system: text("system")?.to_string(),
             real_store: PathBuf::from(text("realStoreDir")?),
@@ -1147,6 +1182,44 @@ mod tests {
         .unwrap();
         let err = format!("{:#}", job(&drv, &no_graphs(), 1).unwrap_err());
         assert!(err.contains("\"nested-vm\""), "{err}");
+    }
+
+    #[test]
+    fn a_boot_program_runs_the_job_as_root() {
+        // A derivation names the program that boots as PID 1 in rewindBoot,
+        // in the environment or in the structured attributes. The builder
+        // then runs as root, next to the booted system. A path that is not
+        // absolute is refused, because init executes it by its path.
+        let init = "/nix/store/00000000000000000000000000000000-system/init";
+        let drv = parse(Path::new(FIXTURE_DRV), &fixture(&[(BOOT_ATTRIBUTE, init)])).unwrap();
+        let built = job(&drv, &no_graphs(), 1).unwrap();
+        assert_eq!(built.boot.as_deref(), Some(init));
+        assert_eq!((built.uid, built.gid), (ROOT_UID, ROOT_GID));
+        assert_eq!(built.sandbox, Sandbox::Shared);
+
+        let drv = sample_structured(json!({ "rewindBoot": init }));
+        assert_eq!(
+            job(&drv, &no_graphs(), 1).unwrap().boot.as_deref(),
+            Some(init)
+        );
+
+        let drv = parse(
+            Path::new(FIXTURE_DRV),
+            &fixture(&[(BOOT_ATTRIBUTE, "init")]),
+        )
+        .unwrap();
+        let err = format!("{:#}", job(&drv, &no_graphs(), 1).unwrap_err());
+        assert!(err.contains("\"init\""), "{err}");
+    }
+
+    #[test]
+    fn a_job_without_boot_keeps_its_serialized_form() {
+        // The run id is a hash of the serialized job, so a job that boots
+        // nothing must not name the field.
+        let built = job(&sample(), &no_graphs(), 1).unwrap();
+        assert_eq!(built.boot, None);
+        let text = serde_json::to_string(&built).unwrap();
+        assert!(!text.contains("\"boot\""), "{text}");
     }
 
     #[test]

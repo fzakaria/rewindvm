@@ -182,8 +182,16 @@ fn run() -> Result<()> {
         prepare_uid_range(&job)?;
     }
 
+    if let Some(program) = &job.boot {
+        return boot(program, &job, root);
+    }
     mark(&Mark::Start);
-    let status = spawn_and_reap(&job, root)?;
+    finish(&job, root)
+}
+
+/// Runs the job to its end, then reports its outputs and its status.
+fn finish(job: &Job, root: &str) -> Result<()> {
+    let status = spawn_and_reap(job, root)?;
     if status == 0 {
         for output in &job.outputs {
             match nar_hash(&within(root, output)) {
@@ -199,6 +207,94 @@ fn run() -> Result<()> {
     // SAFETY: sync has no preconditions.
     unsafe { libc::sync() };
     Ok(())
+}
+
+/// Executes `program` as PID 1 and runs the job in a helper process next to
+/// it. The helper reaps the orphans of the job, as init does without a
+/// booted program, and powers off the VM when the job stops. Thus the
+/// booted program does not decide when the run ends, and the marks of the
+/// run are the same as without it. Returns only when `program` cannot
+/// start.
+fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
+    // The booted program sees init's root, so the job must see it too.
+    if root != "/" {
+        return Err(format!(
+            "booting {program} needs the job's root at /, and it is at {root}"
+        ));
+    }
+    let program_c = CString::new(program).map_err(|e| e.to_string())?;
+    // Look before the fork: a program that cannot start after it would
+    // give two Exit marks, one from each process.
+    // SAFETY: a valid string.
+    if unsafe { libc::access(program_c.as_ptr(), libc::X_OK) } != 0 {
+        return Err(format!(
+            "booting {program}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // An init such as systemd mounts a tmpfs on /run if it is not a mount
+    // point. That tmpfs would hide what the program writes in /run before
+    // it starts the init, for example the activation of NixOS.
+    mkdir("/run")?;
+    mount(
+        "tmpfs",
+        "/run",
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        "mode=0755",
+    )?;
+
+    // The helper waits for the Helper mark: the host accepts init's marks
+    // from the helper only after that mark. The exec closes the write end,
+    // and the helper then reads the end of the pipe.
+    let mut fds = [0; 2];
+    // SAFETY: a valid array of two file descriptors.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe: {}", std::io::Error::last_os_error()));
+    }
+    let [read_end, write_end] = fds;
+
+    mark(&Mark::Start);
+    // SAFETY: init has no other thread, so the child may allocate.
+    match unsafe { libc::fork() } {
+        -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
+        0 => {
+            // SAFETY: file descriptors of this process. The read waits for
+            // the end of the pipe; its result is of no interest.
+            unsafe {
+                libc::close(write_end);
+                let mut byte = 0u8;
+                libc::read(read_end, (&raw mut byte).cast(), 1);
+                libc::close(read_end);
+            }
+            // The orphans of the job come to the helper, not to PID 1.
+            // SAFETY: prctl with integer arguments only.
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+            if let Err(e) = finish(job, root) {
+                eprintln!("rewind-init: {e}");
+                mark(&Mark::Exit { status: 127 << 8 });
+            }
+            power_off();
+        }
+        helper => {
+            // SAFETY: a file descriptor of this process.
+            unsafe { libc::close(read_end) };
+            mark(&Mark::Helper { pid: helper as u32 });
+            let argv = [program_c.as_ptr(), std::ptr::null()];
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+            // SAFETY: null-terminated arrays of valid strings.
+            unsafe { libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            let error = std::io::Error::last_os_error();
+            // The caller writes the Exit mark, so the helper must not.
+            // SAFETY: signalling and reaping a child of this process.
+            unsafe {
+                libc::kill(helper, libc::SIGKILL);
+                libc::waitpid(helper, std::ptr::null_mut(), 0);
+            }
+            Err(format!("executing {program}: {error}"))
+        }
+    }
 }
 
 /// The persistent memory device of store layer `i`, counted from 1: the
@@ -1993,6 +2089,7 @@ mod tests {
             output: Output::Terminal,
             sandbox: Sandbox::Shared,
             layers: 0,
+            boot: None,
         };
         assert_eq!(
             resolve(&job, "/").unwrap(),
