@@ -119,6 +119,15 @@ for the builder, writes its exit status, and powers off the VM. Init
 names the helper in a mark, so the host accepts the marks of the helper
 as those of init.
 
+After that mark, the host does not accept marks from PID 1, because the
+program that runs as PID 1 comes from the derivation. But a derivation
+with `rewindBoot` has fewer guarantees: the builder is root of the VM, so
+it can write marks as the helper, for example with ptrace. The host then
+reports what the job writes: its exit status, the hashes of its outputs
+and the answers of `rewind files` and `rewind cat`. Root of the VM can
+also open Rewind's devices. Without `rewindBoot`, the builder is not root of the
+VM and these guarantees stay.
+
 ## The builder wrapper
 
 `inRewind machine drv` replaces `drv`'s builder with a script that starts

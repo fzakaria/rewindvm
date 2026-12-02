@@ -251,8 +251,9 @@ impl EventKind {
 
 /// Finds init's marks in a run's events, in step order. Init writes them
 /// as PID 1, or, when it boots a system, from the helper that PID 1 names
-/// with [`rewind_init::Mark::Helper`]. The job can write the same words,
-/// and they stay plain marks.
+/// with [`rewind_init::Mark::Helper`]. After that mark, PID 1 is the booted
+/// system, so its marks are no longer init's. The job can write the same
+/// words, and they stay plain marks.
 #[derive(Clone, Debug, Default)]
 pub struct InitMarks {
     helper: Option<u32>,
@@ -265,15 +266,14 @@ impl InitMarks {
         let EventKind::Mark { text } = &event.kind else {
             return None;
         };
-        let from_init = event.pid == rewind_init::INIT_PID;
+        let from_init = event.pid == rewind_init::INIT_PID && self.helper.is_none();
         if !from_init && Some(event.pid) != self.helper {
             return None;
         }
         let mark = rewind_init::Mark::parse(text)?;
         if let rewind_init::Mark::Helper { pid } = mark {
-            // Only PID 1 names the helper, and only once: after the boot,
-            // PID 1 is the booted system.
-            if !from_init || self.helper.is_some() {
+            // Only PID 1 names the helper, and only once.
+            if !from_init {
                 return None;
             }
             self.helper = Some(pid);

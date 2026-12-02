@@ -17,7 +17,10 @@ pub const IMAGE_ROOT: &str = "/newroot";
 
 /// Init's process id. Any process can write to /dev/rewind, so only marks
 /// from this pid are init's: a job that writes `rewind-exit 0` there
-/// reports nothing.
+/// reports nothing. When the job boots a system, this pid runs a program
+/// that the job selects, so the host accepts init's marks only from the
+/// helper after the boot. The builder is then root of the VM, so it can
+/// still write marks as the helper, for example with ptrace.
 pub const INIT_PID: u32 = 1;
 
 /// A mark init writes to /dev/rewind, one write each: around the job, and

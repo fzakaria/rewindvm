@@ -1620,8 +1620,9 @@ mod tests {
     #[test]
     fn a_booting_init_names_the_helper_that_writes_its_marks() {
         // PID 1 names its helper (pid 34) and becomes the booted system.
-        // The helper's marks count from then on. The job (pid 7) cannot
-        // name itself, and PID 1 cannot name a second helper.
+        // The helper's marks count from then on, and PID 1's no longer do.
+        // The job (pid 7) cannot name itself, and PID 1 cannot name a
+        // second helper.
         let mark = |step, pid, text: &str| {
             ev(
                 step,
@@ -1640,8 +1641,10 @@ mod tests {
                 mark(7, 7, "rewind-helper 7"),
                 mark(8, 1, "rewind-helper 7"),
                 mark(9, 7, "rewind-exit 0"),
-                mark(10, 34, "rewind-output /nix/store/x-out sha256:ff"),
-                mark(11, 34, "rewind-exit 512"),
+                mark(10, 1, "rewind-output /nix/store/x-out sha256:00"),
+                mark(11, 34, "rewind-output /nix/store/x-out sha256:ff"),
+                mark(12, 1, "rewind-exit 0"),
+                mark(13, 34, "rewind-exit 512"),
             ],
             ..Default::default()
         };
@@ -1649,7 +1652,7 @@ mod tests {
         assert_eq!(
             trace.job_exit(),
             Some(JobExit {
-                step: 11,
+                step: 13,
                 status: 512
             })
         );
@@ -1658,7 +1661,7 @@ mod tests {
             vec![("/nix/store/x-out".to_string(), "sha256:ff".to_string())]
         );
         let steps: Vec<u64> = trace.init_marks().map(|(e, _)| e.step).collect();
-        assert_eq!(steps, vec![5, 6, 10, 11]);
+        assert_eq!(steps, vec![5, 6, 11, 13]);
     }
 
     fn sample() -> Trace {
