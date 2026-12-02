@@ -1,0 +1,391 @@
+diff -ruN a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+--- a/arch/arm64/Kconfig	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/Kconfig	2026-12-01 23:57:02.742497769 +0000
+@@ -2539,6 +2539,14 @@
+ 
+ source "drivers/acpi/Kconfig"
+ 
++config REWIND_GUEST
++	bool "Rewind VM guest support"
++	depends on ARM64
++	select TRACEPOINTS
++	select EVENT_TRACING
++	help
++	  Rewind VM deterministic ARM64 guest platform.
++
+ source "arch/arm64/kvm/Kconfig"
+ 
+ source "kernel/livepatch/Kconfig"
+diff -ruN a/arch/arm64/include/asm/archrandom.h b/arch/arm64/include/asm/archrandom.h
+--- a/arch/arm64/include/asm/archrandom.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/include/asm/archrandom.h	2026-12-01 23:57:02.744262269 +0000
+@@ -68,6 +68,10 @@
+ 
+ static inline size_t __must_check arch_get_random_longs(unsigned long *v, size_t max_longs)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	/* arch_get_random_longs_rewind */
++	return 0;
++#endif
+ 	/*
+ 	 * Only support the generic interface after we have detected
+ 	 * the system wide capability, avoiding complexity with the
+@@ -81,6 +85,10 @@
+ 
+ static inline size_t __must_check arch_get_random_seed_longs(unsigned long *v, size_t max_longs)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	/* arch_get_random_seed_longs_rewind */
++	return 0;
++#endif
+ 	if (!max_longs)
+ 		return 0;
+ 
+@@ -124,6 +132,10 @@
+ 
+ static inline bool __init __early_cpu_has_rndr(void)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	/* __early_cpu_has_rndr_rewind */
++	return false;
++#endif
+ 	/* Open code as we run prior to the first call to cpufeature. */
+ 	unsigned long ftr = read_sysreg_s(SYS_ID_AA64ISAR0_EL1);
+ 	return (ftr >> ID_AA64ISAR0_EL1_RNDR_SHIFT) & 0xf;
+diff -ruN a/arch/arm64/include/asm/fixmap.h b/arch/arm64/include/asm/fixmap.h
+--- a/arch/arm64/include/asm/fixmap.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/include/asm/fixmap.h	2026-12-01 23:57:02.742764436 +0000
+@@ -46,6 +46,7 @@
+ 	FIX_FDT = FIX_FDT_END + DIV_ROUND_UP(MAX_FDT_SIZE, PAGE_SIZE) + 1,
+ 
+ 	FIX_EARLYCON_MEM_BASE,
++	FIX_REWIND_IO,
+ 	FIX_TEXT_POKE0,
+ 
+ #ifdef CONFIG_KVM
+diff -ruN a/arch/arm64/include/asm/hypervisor.h b/arch/arm64/include/asm/hypervisor.h
+--- a/arch/arm64/include/asm/hypervisor.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/include/asm/hypervisor.h	2026-12-01 23:57:02.738156977 +0000
+@@ -19,4 +19,6 @@
+ 	pkvm_init_hyp_services();
+ };
+ 
++#include <asm/rewind.h>
++
+ #endif
+diff -ruN a/arch/arm64/include/asm/irq_work.h b/arch/arm64/include/asm/irq_work.h
+--- a/arch/arm64/include/asm/irq_work.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/include/asm/irq_work.h	2026-12-01 23:57:02.749532311 +0000
+@@ -4,6 +4,11 @@
+ 
+ static inline bool arch_irq_work_has_interrupt(void)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	extern bool rewind_running;
++	if (rewind_running)
++		return false;
++#endif
+ 	return true;
+ }
+ 
+diff -ruN a/arch/arm64/include/asm/timex.h b/arch/arm64/include/asm/timex.h
+--- a/arch/arm64/include/asm/timex.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/include/asm/timex.h	2026-12-01 23:57:02.743614644 +0000
+@@ -11,7 +11,13 @@
+  * Use the current timer as a cycle counter since this is what we use for
+  * the delay loop.
+  */
++#ifdef CONFIG_REWIND_GUEST
++unsigned long rewind_get_entropy(void);
++#define get_cycles()		rewind_get_entropy()
++#define random_get_entropy()	rewind_get_entropy()
++#else
+ #define get_cycles()	arch_timer_read_counter()
++#endif
+ 
+ #include <asm-generic/timex.h>
+ 
+diff -ruN a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+--- a/arch/arm64/kernel/Makefile	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/Makefile	2026-12-01 23:57:02.743371477 +0000
+@@ -36,6 +36,8 @@
+ 			   syscall.o proton-pack.o idle.o patching.o pi/	\
+ 			   rsi.o jump_label.o
+ 
++obj-$(CONFIG_REWIND_GUEST)		+= rewind.o rewind_common.o
++
+ obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
+ 					   sys_compat.o
+ obj-$(CONFIG_COMPAT)			+= sigreturn32.o
+diff -ruN a/arch/arm64/kernel/cpuinfo.c b/arch/arm64/kernel/cpuinfo.c
+--- a/arch/arm64/kernel/cpuinfo.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/cpuinfo.c	2026-12-01 23:57:02.749300811 +0000
+@@ -7,6 +7,7 @@
+ #include <asm/arch_timer.h>
+ #include <asm/cache.h>
+ #include <asm/cpu.h>
++#include <asm/hypervisor.h>
+ #include <asm/cputype.h>
+ #include <asm/cpufeature.h>
+ #include <asm/fpsimd.h>
+@@ -286,6 +287,10 @@
+ 
+ static void *c_start(struct seq_file *m, loff_t *pos)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_user_cpus() > 1)
++		return *pos < rewind_user_cpus() ? &per_cpu(cpu_data, 0) : NULL;
++#endif
+ 	*pos = cpumask_next(*pos - 1, cpu_online_mask);
+ 	return *pos < nr_cpu_ids ? &per_cpu(cpu_data, *pos) : NULL;
+ }
+diff -ruN a/arch/arm64/kernel/idle.c b/arch/arm64/kernel/idle.c
+--- a/arch/arm64/kernel/idle.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/idle.c	2026-12-01 23:57:02.746700228 +0000
+@@ -10,6 +10,7 @@
+ #include <asm/cpuidle.h>
+ #include <asm/cpufeature.h>
+ #include <asm/sysreg.h>
++#include <asm/hypervisor.h>
+ 
+ /*
+  *	cpu_do_idle()
+@@ -37,6 +38,12 @@
+  */
+ void __cpuidle arch_cpu_idle(void)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		rewind_idle();
++		return;
++	}
++#endif
+ 	/*
+ 	 * This should do all the clock switching and wait for interrupt
+ 	 * tricks
+diff -ruN a/arch/arm64/kernel/irq.c b/arch/arm64/kernel/irq.c
+--- a/arch/arm64/kernel/irq.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/irq.c	2026-12-01 23:57:02.745781478 +0000
+@@ -23,6 +23,7 @@
+ #include <linux/vmalloc.h>
+ #include <asm/daifflags.h>
+ #include <asm/exception.h>
++#include <asm/hypervisor.h>
+ #include <asm/numa.h>
+ #include <asm/softirq_stack.h>
+ #include <asm/stacktrace.h>
+@@ -122,6 +123,9 @@
+ 	if (init_irq_stacks() || init_irq_scs())
+ 		panic("Failed to allocate IRQ stack resources\n");
+ 
++#ifdef CONFIG_REWIND_GUEST
++	rewind_irq_init();
++#endif
+ 	irqchip_init();
+ 
+ 	if (system_uses_irq_prio_masking()) {
+diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+--- a/arch/arm64/kernel/process.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/process.c	2026-12-01 23:57:02.748641394 +0000
+@@ -59,6 +59,7 @@
+ #include <asm/stacktrace.h>
+ #include <asm/switch_to.h>
+ #include <asm/system_misc.h>
++#include <asm/hypervisor.h>
+ 
+ #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
+ #include <linux/stackprotector.h>
+@@ -102,6 +103,10 @@
+ {
+ 	local_irq_disable();
+ 	smp_send_stop();
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		rewind_halt();
++#endif
+ 	while (1);
+ }
+ 
+@@ -115,6 +120,10 @@
+ {
+ 	local_irq_disable();
+ 	smp_send_stop();
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		rewind_power_off();
++#endif
+ 	do_kernel_power_off();
+ }
+ 
+@@ -129,6 +138,10 @@
+  */
+ void machine_restart(char *cmd)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		rewind_restart();
++#endif
+ 	/* Disable interrupts first */
+ 	local_irq_disable();
+ 	smp_send_stop();
+diff -ruN a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+--- a/arch/arm64/kernel/setup.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/setup.c	2026-12-01 23:57:02.745307769 +0000
+@@ -53,6 +53,7 @@
+ #include <asm/traps.h>
+ #include <asm/efi.h>
+ #include <asm/xen/hypervisor.h>
++#include <asm/hypervisor.h>
+ #include <asm/mmu_context.h>
+ 
+ static int num_standard_resources;
+@@ -341,6 +342,10 @@
+ 	if (acpi_disabled)
+ 		unflatten_device_tree();
+ 
++#ifdef CONFIG_REWIND_GUEST
++	rewind_init_platform();
++#endif
++
+ 	bootmem_init();
+ 
+ 	kasan_init();
+diff -ruN a/arch/arm64/kernel/smp.c b/arch/arm64/kernel/smp.c
+--- a/arch/arm64/kernel/smp.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/smp.c	2026-12-01 23:57:02.749848728 +0000
+@@ -862,6 +862,11 @@
+ #ifdef CONFIG_IRQ_WORK
+ void arch_irq_work_raise(void)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	extern bool rewind_running;
++	if (rewind_running)
++		return;
++#endif
+ 	smp_cross_call(cpumask_of(smp_processor_id()), IPI_IRQ_WORK);
+ }
+ #endif
+diff -ruN a/arch/arm64/kernel/time.c b/arch/arm64/kernel/time.c
+--- a/arch/arm64/kernel/time.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/time.c	2026-12-01 23:57:02.746245228 +0000
+@@ -31,6 +31,7 @@
+ 
+ #include <asm/thread_info.h>
+ #include <asm/paravirt.h>
++#include <asm/hypervisor.h>
+ 
+ static bool profile_pc_cb(void *arg, unsigned long pc)
+ {
+@@ -56,6 +57,16 @@
+ {
+ 	u32 arch_timer_rate;
+ 
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		if (rewind_has_gic) {
++			of_clk_init(NULL);
++			timer_probe();
++		}
++		rewind_timer_init();
++		return;
++	}
++#endif
+ 	of_clk_init(NULL);
+ 	timer_probe();
+ 
+diff -ruN a/arch/arm64/kernel/traps.c b/arch/arm64/kernel/traps.c
+--- a/arch/arm64/kernel/traps.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/traps.c	2026-12-01 23:57:02.747574311 +0000
+@@ -47,6 +47,7 @@
+ #include <asm/stack_pointer.h>
+ #include <asm/stacktrace.h>
+ #include <asm/system_misc.h>
++#include <asm/hypervisor.h>
+ #include <asm/sysreg.h>
+ 
+ static bool __kprobes __check_eq(unsigned long pstate)
+@@ -624,6 +625,11 @@
+ 	} else {
+ 		int rt = ESR_ELx_SYS64_ISS_RT(esr);
+ 
++#ifdef CONFIG_REWIND_GUEST
++		if (rewind_running)
++			pt_regs_write_reg(regs, rt, rewind_clock_now());
++		else
++#endif
+ 		pt_regs_write_reg(regs, rt, arch_timer_read_counter());
+ 		arm64_skip_faulting_instruction(regs, AARCH64_INSN_SIZE);
+ 	}
+@@ -636,6 +642,11 @@
+ 	} else {
+ 		int rt = ESR_ELx_SYS64_ISS_RT(esr);
+ 
++#ifdef CONFIG_REWIND_GUEST
++		if (rewind_running)
++			pt_regs_write_reg(regs, rt, NSEC_PER_SEC);
++		else
++#endif
+ 		pt_regs_write_reg(regs, rt, arch_timer_get_rate());
+ 		arm64_skip_faulting_instruction(regs, AARCH64_INSN_SIZE);
+ 	}
+diff -ruN a/arch/arm64/lib/delay.c b/arch/arm64/lib/delay.c
+--- a/arch/arm64/lib/delay.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/lib/delay.c	2026-12-01 23:57:02.755327061 +0000
+@@ -14,6 +14,7 @@
+ #include <linux/timex.h>
+ 
+ #include <clocksource/arm_arch_timer.h>
++#include <asm/hypervisor.h>
+ 
+ #define USECS_TO_CYCLES(time_usecs)			\
+ 	xloops_to_cycles((time_usecs) * 0x10C7UL)
+@@ -40,6 +41,13 @@
+ 
+ void __delay(unsigned long cycles)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		while (cycles--)
++			barrier();
++		return;
++	}
++#endif
+ 	cycles_t start = __delay_cycles();
+ 
+ 	if (alternative_has_cap_unlikely(ARM64_HAS_WFXT)) {
+diff -ruN a/drivers/clocksource/arm_arch_timer.c b/drivers/clocksource/arm_arch_timer.c
+--- a/drivers/clocksource/arm_arch_timer.c	2026-09-25 14:37:14.000000000 +0000
++++ b/drivers/clocksource/arm_arch_timer.c	2026-12-01 23:57:02.754185311 +0000
+@@ -30,6 +30,7 @@
+ #include <linux/ptp_kvm.h>
+ 
+ #include <asm/arch_timer.h>
++#include <asm/hypervisor.h>
+ #include <asm/virt.h>
+ 
+ #include <clocksource/arm_arch_timer.h>
+@@ -831,6 +832,11 @@
+ 
+ 	__arch_timer_setup(clk);
+ 
++#ifdef CONFIG_REWIND_GUEST
++	/* arch_timer_starting_cpu_rewind_skip */
++	if (rewind_running)
++		return 0;
++#endif
+ 	flags = check_ppi_trigger(arch_timer_ppi[arch_timer_uses_ppi]);
+ 	enable_percpu_irq(arch_timer_ppi[arch_timer_uses_ppi], flags);
+ 
+@@ -932,6 +938,12 @@
+ 		}
+ 	}
+ 
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		rd = rewind_kvm_counter_read;
++		scr = rewind_kvm_counter_read;
++	}
++#endif
+ 	arch_timer_read_counter = rd;
+ 	clocksource_counter.vdso_clock_mode = vdso_default;
+ 

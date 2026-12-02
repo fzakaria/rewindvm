@@ -170,6 +170,34 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     Ok(kf)
 }
 
+/// Validates that a standalone run keyframe's VirtIO device state matches
+/// `virtio_devices` from its run manifest. Shared by standalone restore paths
+/// and `rewind gc` so restore and GC never disagree on validity.
+pub fn validate_standalone_virtio(virtio_devices: bool, kf: &Keyframe) -> Result<()> {
+    let virtio = kf.virtio_state();
+    virtio.validate()?;
+    if virtio.fs.is_some()
+        || virtio.net.is_some()
+        || virtio.gpu.is_some()
+        || virtio.input_ptr.is_some()
+        || virtio.input_kbd.is_some()
+        || virtio.blk.is_some()
+    {
+        bail!("standalone keyframe carries unexpected non-standalone VirtIO device state");
+    }
+    if virtio_devices {
+        if virtio.vsock.is_none() || virtio.console.is_none() || virtio.rng.is_none() {
+            bail!(
+                "standalone keyframe is missing required virtio-vsock/console/rng state \
+                 for a virtio_devices run"
+            );
+        }
+    } else if !virtio.is_empty() {
+        bail!("standalone keyframe carries VirtIO state while manifest disables virtio_devices");
+    }
+    Ok(())
+}
+
 /// The bytes bincode writes for one page: its number, then its hash.
 const PAGE_ENTRY_LEN: usize = 4 + 32;
 

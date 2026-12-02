@@ -710,6 +710,29 @@ impl VirtioDevicesSnapshot {
         }
         Ok(())
     }
+
+    /// Deterministic named byte fields for whole-machine keyframe comparison
+    /// (`Keyframe::state_differences` across x86_64 KVM, ARM64 KVM, and HVF).
+    pub fn state_fields(&self) -> Vec<(String, Vec<u8>)> {
+        let mut fields = Vec::new();
+        fn push<T: Serialize>(out: &mut Vec<(String, Vec<u8>)>, name: &str, v: &Option<T>) {
+            if let Some(item) = v
+                && let Ok(bytes) = bincode::serialize(item)
+            {
+                out.push((name.to_string(), bytes));
+            }
+        }
+        push(&mut fields, "virtio-fs", &self.fs);
+        push(&mut fields, "virtio-vsock", &self.vsock);
+        push(&mut fields, "virtio-net", &self.net);
+        push(&mut fields, "virtio-gpu", &self.gpu);
+        push(&mut fields, "virtio-input-ptr", &self.input_ptr);
+        push(&mut fields, "virtio-input-kbd", &self.input_kbd);
+        push(&mut fields, "virtio-blk", &self.blk);
+        push(&mut fields, "virtio-console", &self.console);
+        push(&mut fields, "virtio-rng", &self.rng);
+        fields
+    }
 }
 
 #[cfg(test)]
@@ -773,5 +796,34 @@ mod tests {
         assert_eq!(chain.len(), 2);
         assert!(read_chain_readable(&chain, 16, 0, &ram).is_err());
         assert_eq!(read_chain_readable(&chain, 32, 0, &ram).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn keyframe_state_differences_detects_virtio_changes() {
+        #[cfg(target_arch = "x86_64")]
+        let blank = || crate::snapshot::tests::with_cpu(&kvm_bindings::kvm_regs::default(), &[]);
+        #[cfg(not(target_arch = "x86_64"))]
+        let blank = crate::snapshot::Keyframe::default;
+
+        let mut a = blank();
+        let mut b = blank();
+        a.set_virtio_state(VirtioDevicesSnapshot {
+            vsock: Some(crate::virtio_vsock::VirtioVsock::default().snapshot()),
+            console: Some(crate::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(crate::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        b.set_virtio_state(VirtioDevicesSnapshot {
+            vsock: Some(crate::virtio_vsock::VirtioVsock::default().snapshot()),
+            console: Some(crate::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(crate::virtio_rng::VirtioRng::new([2u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        assert!(a.state_differences(&a).unwrap().is_empty());
+        let diffs = a.state_differences(&b).unwrap();
+        assert!(
+            diffs.iter().any(|d| d.name == "virtio-rng"),
+            "expected virtio-rng diff, got {diffs:?}"
+        );
     }
 }

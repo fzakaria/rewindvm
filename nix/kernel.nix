@@ -28,17 +28,12 @@ let
   # moves the guest to a new major version without the patch being ported.
   upstream = kernelPkgs.linux_7_2;
 
-  x86Patches = [
+  # Arch-independent kernel patches shared by both x86_64 and ARM64.
+  sharedPatches = [
     ../guest/linux/rewind-guest.patch
     # rewind.dirents=N: directories listed in the order of a SipHash of
     # each name keyed by N, as an ext4 made with another hash seed would
     ../guest/linux/rewind-dirents.patch
-    # x87 and SSE marked in use in the init state and in every save, so
-    # every kind of core saves the same bytes
-    ../guest/linux/rewind-xstate.patch
-    # A TLB flush where a write fault makes a page writable, so every kind
-    # of core takes the same page faults
-    ../guest/linux/rewind-tlb.patch
     # A record, and so an exit, at every context switch, and the
     # scheduler's hrtick off, which read the clock at every switch
     ../guest/linux/rewind-switch.patch
@@ -55,8 +50,27 @@ let
     ../guest/linux/rewind-cpus.patch
   ];
 
-  # Only the guest/linux/ subtree is needed to patch the ARM64 kernel, keeping
-  # the derivation hash independent of Rust edits.
+  x86Patches = [
+    ../guest/linux/rewind-x86.patch
+    # x87 and SSE marked in use in the init state and in every save, so
+    # every kind of core saves the same bytes
+    ../guest/linux/rewind-xstate.patch
+    # A TLB flush where a write fault makes a page writable, so every kind
+    # of core takes the same page faults
+    ../guest/linux/rewind-tlb.patch
+  ];
+
+  arm64Patches = [
+    ../guest/linux/rewind-arm64.patch
+    # Deterministic L1 ARM64 KVM (stage-2 exec binary rewriter, timer routing,
+    # and synthetic ICH_LR0_EL2 delivery for no-vGIC L2 guests)
+    ../guest/linux/rewind-arm64-nested-kvm.patch
+  ];
+
+  appliedPatches = sharedPatches ++ (if isAarch64 then arm64Patches else x86Patches);
+
+  # Only the guest/linux/ subtree is needed to copy Rewind's standalone C
+  # sources, keeping the derivation hash independent of Rust edits.
   guestLinuxSrc = lib.fileset.toSource {
     root = ../.;
     fileset = ../guest/linux;
@@ -66,7 +80,7 @@ kernelPkgs.stdenv.mkDerivation {
   pname = "rewind-guest-kernel";
   separateDebugInfo = true;
   inherit (upstream) version src;
-  patches = lib.optionals (!isAarch64) x86Patches;
+  patches = appliedPatches;
 
   depsBuildBuild = [ kernelPkgs.buildPackages.stdenv.cc ];
   nativeBuildInputs = [
@@ -84,7 +98,10 @@ kernelPkgs.stdenv.mkDerivation {
   # The kernel's own Makefiles hardcode /bin/pwd and friends.
   postPatch = ''
     ${if isAarch64 then ''
-      python3 ${guestLinuxSrc}/guest/linux/arm64/patch-kernel.py ${guestLinuxSrc} .
+      cp ${guestLinuxSrc}/guest/linux/arm64/hypervisor.h arch/arm64/include/asm/rewind.h
+      cp ${guestLinuxSrc}/guest/linux/rewind_common.h arch/arm64/kernel/rewind_common.h
+      cp ${guestLinuxSrc}/guest/linux/rewind_common.c arch/arm64/kernel/rewind_common.c
+      cp ${guestLinuxSrc}/guest/linux/arm64/rewind.c arch/arm64/kernel/rewind.c
     '' else ''
       cp ${guestLinuxSrc}/guest/linux/rewind_common.h arch/x86/kernel/cpu/rewind_common.h
       cp ${guestLinuxSrc}/guest/linux/rewind_common.c arch/x86/kernel/cpu/rewind_common.c
@@ -179,48 +196,32 @@ kernelPkgs.stdenv.mkDerivation {
 
   # The hook's source overlay holds the files that differ from the
   # tarball, for gdb to show as built.
-  postFixup =
-    if isAarch64 then
-      ''
-        overlay=$debug/src/overlay/$sourceRoot
-        rm -rf "$overlay"
-        for file in \
-          arch/arm64/kernel/rewind.c \
-          arch/arm64/kernel/rewind_common.c \
-          arch/arm64/kernel/rewind_common.h \
-          arch/arm64/include/asm/rewind.h \
-          arch/arm64/include/asm/hypervisor.h \
-          arch/arm64/include/asm/fixmap.h \
-          arch/arm64/include/asm/timex.h \
-          arch/arm64/include/asm/irq_work.h \
-          arch/arm64/kernel/setup.c \
-          arch/arm64/kernel/irq.c \
-          arch/arm64/kernel/time.c \
-          arch/arm64/kernel/idle.c \
-          arch/arm64/kernel/traps.c \
-          arch/arm64/kernel/process.c \
-          arch/arm64/kernel/cpuinfo.c \
-          arch/arm64/kernel/smp.c; do
-          install -D -m 444 "$file" "$overlay/$file"
-        done
-      ''
-    else
-      ''
-        overlay=$debug/src/overlay/$sourceRoot
-        rm -rf "$overlay"
-        for file in \
-          arch/x86/kernel/cpu/rewind.c \
-          arch/x86/kernel/cpu/rewind_common.c \
-          arch/x86/kernel/cpu/rewind_common.h; do
-          install -D -m 444 "$file" "$overlay/$file"
-        done
-        sed -n 's|^+++ b/||p' ${
-          lib.concatMapStringsSep " " (patch: "${patch}") x86Patches
-        } | cut -f1 | sort -u |
-          while read -r file; do
-            install -D -m 444 "$file" "$overlay/$file"
-          done
-      '';
+  postFixup = ''
+    overlay=$debug/src/overlay/$sourceRoot
+    rm -rf "$overlay"
+    ${if isAarch64 then ''
+      for file in \
+        arch/arm64/include/asm/rewind.h \
+        arch/arm64/kernel/rewind.c \
+        arch/arm64/kernel/rewind_common.c \
+        arch/arm64/kernel/rewind_common.h; do
+        install -D -m 444 "$file" "$overlay/$file"
+      done
+    '' else ''
+      for file in \
+        arch/x86/kernel/cpu/rewind.c \
+        arch/x86/kernel/cpu/rewind_common.c \
+        arch/x86/kernel/cpu/rewind_common.h; do
+        install -D -m 444 "$file" "$overlay/$file"
+      done
+    ''}
+    sed -n 's|^+++ b/||p' ${
+      lib.concatMapStringsSep " " (patch: "${patch}") appliedPatches
+    } | cut -f1 | sort -u |
+      while read -r file; do
+        install -D -m 444 "$file" "$overlay/$file"
+      done
+  '';
 
   passthru = {
     bootImage = if isAarch64 then "Image" else "vmlinux";

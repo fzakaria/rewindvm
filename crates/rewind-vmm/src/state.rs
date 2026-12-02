@@ -244,6 +244,7 @@ impl Keyframe {
         for (name, value) in devices {
             fields.push((name.to_string(), value.to_le_bytes().to_vec()));
         }
+        fields.extend(v.virtio.state_fields());
         Ok(fields)
     }
 }

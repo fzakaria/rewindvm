@@ -1,16 +1,5 @@
 diff --git a/arch/x86/include/asm/hypervisor.h b/arch/x86/include/asm/hypervisor.h
 index bea536f58..1b1c9e3b1 100644
---- a/arch/x86/include/asm/hypervisor.h
-+++ b/arch/x86/include/asm/hypervisor.h
-@@ -83,7 +83,7 @@ void rewind_remember_cpus(struct task_struct *p, const struct cpumask *mask);
- void rewind_report_cpus(const struct task_struct *p, struct cpumask *mask);
- const struct cpumask *rewind_fold_cpus(const struct cpumask *mask);
- void rewind_yield(void);
--void rewind_switch(struct task_struct *next);
-+void rewind_switch(struct task_struct *next, struct task_struct *prev);
- #endif
- extern enum x86_hypervisor_type x86_hyper_type;
- extern void init_hypervisor_platform(void);
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 index 5b8691dd9..c2333f2ff 100644
 --- a/kernel/sched/core.c

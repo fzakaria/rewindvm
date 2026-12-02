@@ -507,6 +507,7 @@ impl Machine {
                 input: None,
                 typed: std::collections::VecDeque::new(),
                 input_sent: false,
+                virtio_console_pending: false,
                 timer_armed_at: None,
                 io: None,
                 switches: None,
@@ -898,6 +899,7 @@ impl Machine {
                     .set_irq_line(spi, true)
                     .context("setting ARM64 virtio-console SPI")?;
             }
+            self.dev.virtio_console_pending = con.irq_pending();
             self.dev.idle = false;
             return Ok(());
         }
@@ -1324,6 +1326,7 @@ impl Machine {
                         self.vm
                             .set_irq_line(spi, outcome.irq_level)
                             .context("setting ARM64 virtio-console SPI")?;
+                        self.dev.virtio_console_pending = con.irq_pending();
                         None
                     } else if (VIRTIO_RNG_MMIO_BASE..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
                         .contains(&addr)
@@ -1749,6 +1752,7 @@ impl Machine {
                     .set_irq_line(spi, true)
                     .context("setting ARM64 virtio-console SPI")?;
             }
+            self.dev.virtio_console_pending = con.irq_pending();
             return Ok(false);
         }
         if self.dev.input_sent {

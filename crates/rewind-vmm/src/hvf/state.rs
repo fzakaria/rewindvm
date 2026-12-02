@@ -254,6 +254,7 @@ impl Keyframe {
         ] {
             fields.push((name.to_string(), val.to_le_bytes().to_vec()));
         }
+        fields.extend(d.virtio.state_fields());
         fields
     }
 }

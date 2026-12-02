@@ -38,6 +38,9 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
             "a machine without the slot `shell --with` uses".into(),
         ));
     }
+    if !spec.virtio_devices {
+        return Err(Unset("a machine without VirtIO devices".into()));
+    }
 
     // What runs: a derivation, or a command in a root filesystem with its
     // working directory and environment. A command's environment starts
@@ -250,7 +253,7 @@ pub(crate) mod tests {
             clock: rewind_vmm::ClockSource::Exits,
             preemption: rewind_vmm::Preemption::AtExits,
             extras: rewind_vmm::Extras::Reserved,
-            virtio_devices: false,
+            virtio_devices: true,
             cmdline: BASE_CMDLINE.into(),
             job,
         }
@@ -501,11 +504,16 @@ pub(crate) mod tests {
 
     #[test]
     fn an_input_no_flag_sets_is_named() {
-        // The quantum has no command-line option.
+        // The quantum and legacy non-VirtIO mode have no command-line options.
         let mut s = spec(job(&["sh"], &[], "/"));
         s.quantum = DEFAULT_QUANTUM + 1;
         let m = manifest("sh", Source::Image { root: "/r".into() }, s);
         assert!(command(&m).unwrap_err().0.contains("quantum"));
+
+        let mut legacy = spec(job(&["sh"], &[], "/"));
+        legacy.virtio_devices = false;
+        let m = manifest("sh", Source::Image { root: "/r".into() }, legacy);
+        assert!(command(&m).unwrap_err().0.contains("VirtIO"));
     }
 
     #[test]

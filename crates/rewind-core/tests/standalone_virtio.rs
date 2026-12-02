@@ -1,0 +1,313 @@
+//! End-to-end standalone VirtIO integration test (`virtio-console`, `virtio-rng`,
+//! `virtio-vsock`, whole-machine replay, and `inspect::{cat, list, files, shell}`).
+//!
+//! Runs on Linux x86_64 and ARM64 KVM when `/dev/kvm`, `REWIND_KERNEL`, and
+//! `REWIND_INITRD` are available.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rewind_core::Guest;
+use rewind_core::home::Home;
+use rewind_core::inspect::{self, Inspection, Session};
+use rewind_core::run::{
+    BASE_CMDLINE, CompareMachine, DEFAULT_CORES, DEFAULT_QUANTUM, Echo, Execution, Keyframes,
+    RestoreStore, Run, Start, TimeLimit,
+};
+use rewind_init::{Job, JobFile, Output, Root, Sandbox};
+use rewind_trace::manifest::{Source, Spec};
+use rewind_trace::schedule::StallMax;
+use rewind_vmm::{ClockSource, CpuModel, Extras, Input, Preemption};
+
+const GUEST_SCRIPT: &str = include_str!("guest/standalone_virtio_e2e.sh");
+
+struct TempHome {
+    dir: PathBuf,
+    home: Home,
+}
+
+impl TempHome {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-standalone-virtio-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = Home::at(dir.clone()).expect("create temp home");
+        Self { dir, home }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn kvm_and_guest() -> Option<(Guest, CpuModel)> {
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+    {
+        eprintln!("skipped: /dev/kvm unavailable");
+        return None;
+    }
+    let kernel = std::env::var_os("REWIND_KERNEL").map(PathBuf::from)?;
+    let initrd = std::env::var_os("REWIND_INITRD").map(PathBuf::from)?;
+    if !kernel.exists() || !initrd.exists() {
+        eprintln!("skipped: REWIND_KERNEL or REWIND_INITRD missing");
+        return None;
+    }
+    let cpu = if cfg!(target_arch = "aarch64") {
+        CpuModel::Host
+    } else {
+        CpuModel::V3
+    };
+    Some((
+        Guest {
+            kernel,
+            initrd,
+            kernel_debug: None,
+        },
+        cpu,
+    ))
+}
+
+fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
+    Spec {
+        kernel: guest.kernel.clone(),
+        initrd: guest.initrd.clone(),
+        kernel_debug: None,
+        image: None,
+        image_hash: None,
+        mem_mib: 256,
+        cores: DEFAULT_CORES,
+        seed,
+        epoch: 1_700_000_000,
+        quantum: DEFAULT_QUANTUM,
+        schedule: 0,
+        schedule_from: 0,
+        schedule_until: u64::MAX,
+        stall_max: StallMax::default(),
+        inherited_schedules: Vec::new(),
+        reseeds: Vec::new(),
+        cpu,
+        clock: ClockSource::Exits,
+        preemption: Preemption::AtExits,
+        extras: Extras::Absent,
+        virtio_devices: true,
+        cmdline: BASE_CMDLINE.to_string(),
+        job: Job {
+            program: None,
+            argv: vec!["/bin/sh".into(), "/tmp/standalone_virtio_e2e.sh".into()],
+            env: vec![(
+                "PATH".into(),
+                "/rewind/tools/bin:/bin:/usr/bin".into(),
+            )],
+            cwd: "/".into(),
+            uid: 0,
+            gid: 0,
+            hostname: "localhost".into(),
+            root: Root::Initramfs,
+            files: vec![JobFile {
+                path: "/tmp/standalone_virtio_e2e.sh".into(),
+                contents: GUEST_SCRIPT.to_string(),
+            }],
+            outputs: Vec::new(),
+            output: Output::Plain,
+            sandbox: Sandbox::Shared,
+            net: None,
+            disk_mount: None,
+        },
+    }
+}
+
+struct ScriptedInput(Option<Vec<u8>>);
+
+impl Input for ScriptedInput {
+    fn wait(&mut self, _timeout: Option<Duration>) -> Vec<u8> {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+fn extract_rng_hex(run: &Run) -> String {
+    let trace = run.trace().expect("read trace");
+    let mut out = Vec::new();
+    for ev in &trace.events {
+        if let rewind_trace::EventKind::Output { fd: 1, bytes } = &ev.kind {
+            out.extend_from_slice(bytes);
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("STANDALONE_VIRTIO_OK"),
+        "standalone run missing completion marker:\n{text}"
+    );
+    let hex = text
+        .lines()
+        .find_map(|l| l.strip_prefix("STANDALONE_RNG_HEX="))
+        .expect("missing STANDALONE_RNG_HEX")
+        .trim()
+        .to_string();
+    assert_eq!(hex.len(), 64, "unexpected rng hex: {hex:?}");
+    hex
+}
+
+#[test]
+fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
+    let Some((guest, cpu)) = kvm_and_guest() else {
+        return;
+    };
+
+    let run_once = |tag: &str, seed: u64| -> (TempHome, Run, String) {
+        let tmp = TempHome::new(tag);
+        let spec = standalone_spec(&guest, cpu, seed);
+        let run = Run::execute(
+            &tmp.home,
+            tag.to_string(),
+            Source::Image {
+                root: "initramfs".into(),
+            },
+            spec,
+            Start::Boot,
+            Execution {
+                echo: Echo::Quiet,
+                keyframes: Keyframes::Take,
+                limit: TimeLimit::Wall(Duration::from_secs(60)),
+                store: RestoreStore::Own,
+                handoff: None,
+                created: None,
+            },
+        )
+        .expect("execute standalone virtio run");
+        assert!(run.manifest.spec.virtio_devices);
+        let rng_hex = extract_rng_hex(&run);
+        (tmp, run, rng_hex)
+    };
+
+    let (tmp_a, run_a, rng_a) = run_once("seed42-a", 42);
+    let (_tmp_b, _run_b, rng_b) = run_once("seed42-b", 42);
+    let (_tmp_c, _run_c, rng_c) = run_once("seed99", 99);
+
+    assert_eq!(rng_a, rng_b, "standalone virtio-rng must be deterministic");
+    assert_ne!(rng_a, rng_c, "standalone virtio-rng must vary with seed");
+
+    // Every recorded keyframe must carry valid standalone VirtIO state and pass
+    // whole-machine replay (covering virtio-vsock, virtio-console, virtio-rng,
+    // and ARM64 GICv3 state_differences).
+    let layers = run_a.keyframes().expect("open keyframes");
+    let kf_steps = layers.steps();
+    assert!(!kf_steps.is_empty(), "expected at least one keyframe");
+    for step in &kf_steps {
+        let kf = layers.load(*step).expect("load keyframe");
+        rewind_core::keyframes::validate_standalone_virtio(true, &kf)
+            .expect("validate standalone keyframe virtio state");
+    }
+
+    let replayed = run_a
+        .replay_machine(&tmp_a.home, None, CompareMachine::Every)
+        .expect("whole-machine standalone replay");
+    assert!(
+        replayed.divergence.is_none(),
+        "standalone replay diverged: {:?}",
+        replayed.divergence
+    );
+    assert!(
+        replayed.machine.first.is_none(),
+        "standalone replay state differences: {:?}",
+        replayed.machine.first
+    );
+    assert!(
+        !replayed.machine.compared.is_empty(),
+        "expected whole-machine comparison at >=1 keyframe"
+    );
+
+    let end_step = run_a
+        .manifest
+        .outcome
+        .as_ref()
+        .expect("run outcome")
+        .step;
+
+    // 1. inspect::cat
+    assert_eq!(
+        inspect::cat(&tmp_a.home, &run_a, end_step, None, "/tmp/probe.txt").expect("inspect cat"),
+        Inspection::Contents(b"hello-standalone-virtio\n".to_vec())
+    );
+
+    // 2. inspect::list
+    match inspect::list(&tmp_a.home, &run_a, end_step, None, "/tmp").expect("inspect list") {
+        Inspection::Contents(bytes) => {
+            let listing = String::from_utf8_lossy(&bytes);
+            assert!(listing.contains("probe.txt"), "missing probe.txt:\n{listing}");
+            assert!(listing.contains("second.txt"), "missing second.txt:\n{listing}");
+        }
+        other => panic!("unexpected list inspection: {other:?}"),
+    }
+
+    // 3. inspect::files (feeds path list over /dev/rewind-console -> virtio-console RX)
+    match inspect::files(
+        &tmp_a.home,
+        &run_a,
+        end_step,
+        None,
+        &["/tmp/probe.txt".to_string(), "/tmp/second.txt".to_string()],
+    )
+    .expect("inspect files")
+    {
+        Inspection::Contents(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.contains("hello-standalone-virtio"),
+                "missing probe.txt payload:\n{text}"
+            );
+            assert!(
+                text.contains("second-file-payload"),
+                "missing second.txt payload:\n{text}"
+            );
+        }
+        other => panic!("unexpected files inspection: {other:?}"),
+    }
+
+    // 4. inspect::shell (bidirectional interactive virtio-console RX/TX)
+    let shell_out = Arc::new(Mutex::new(Vec::new()));
+    let sink = shell_out.clone();
+    inspect::shell(
+        &tmp_a.home,
+        &run_a,
+        end_step,
+        Session {
+            pid: None,
+            size: (80, 24),
+            extras: None,
+        },
+        Box::new(ScriptedInput(Some(
+            b"cat /tmp/probe.txt\necho SHELL-STANDALONE-OK\nexit\n".to_vec(),
+        ))),
+        Box::new(move |bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes);
+        }),
+    )
+    .expect("inspect shell over virtio-console");
+    let shell_text = String::from_utf8_lossy(&shell_out.lock().unwrap()).into_owned();
+    assert!(
+        shell_text.contains("hello-standalone-virtio"),
+        "missing probe output from shell:\n{shell_text}"
+    );
+    assert!(
+        shell_text.contains("SHELL-STANDALONE-OK"),
+        "missing shell marker:\n{shell_text}"
+    );
+
+    // 5. rewind gc dry-run accepts the standalone VirtIO keyframes cleanly.
+    let garbage = rewind_core::gc::collect(&tmp_a.home, rewind_core::gc::Act::DryRun)
+        .expect("gc dry-run on standalone virtio home");
+    assert_eq!(garbage.unreadable_keyframes, 0);
+}

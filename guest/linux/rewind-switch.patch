@@ -1,13 +1,3 @@
---- a/arch/x86/include/asm/hypervisor.h	2026-11-07 17:22:17.748719195 -0800
-+++ b/arch/x86/include/asm/hypervisor.h	2026-11-07 17:36:44.240790298 -0800
-@@ -83,6 +83,7 @@
- void rewind_report_cpus(const struct task_struct *p, struct cpumask *mask);
- const struct cpumask *rewind_fold_cpus(const struct cpumask *mask);
- void rewind_yield(void);
-+void rewind_switch(struct task_struct *next);
- #endif
- extern enum x86_hypervisor_type x86_hyper_type;
- extern void init_hypervisor_platform(void);
 --- a/kernel/sched/features.h	2026-09-25 07:37:14.000000000 -0700
 +++ b/kernel/sched/features.h	2026-11-07 17:36:44.240884054 -0800
 @@ -65,7 +65,14 @@

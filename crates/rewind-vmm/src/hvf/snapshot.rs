@@ -779,6 +779,9 @@ impl Machine {
             if self.virtio_console.is_none() {
                 bail!("cannot restore virtio-blk snapshot onto a machine without VirtIO v2");
             }
+            if self.virtio_blk.is_none() && self.dev.disk.is_none() && !self.config.disk_attached {
+                bail!("cannot restore virtio-blk snapshot onto a diskless VM");
+            }
             let blk = self.virtio_blk.get_or_insert_with(|| {
                 crate::virtio_blk::VirtioBlk::new(
                     snap.capacity_sectors
@@ -798,6 +801,9 @@ impl Machine {
             } else {
                 con.reset();
             }
+            self.dev.virtio_console_pending = con.irq_pending();
+        } else {
+            self.dev.virtio_console_pending = false;
         }
         if let Some(rng) = self.virtio_rng.as_mut() {
             if let Some(snap) = d.virtio.rng.as_ref() {

@@ -1113,6 +1113,9 @@ impl Run {
                     RestoreStore::Shared(shared) => shared,
                     RestoreStore::Own => own.insert(Store::open(&home.store())?),
                 };
+                for kf in &s.chain {
+                    crate::keyframes::validate_standalone_virtio(manifest.spec.virtio_devices, kf)?;
+                }
                 let machine = Machine::restore(
                     &config,
                     &s.chain,
@@ -1583,6 +1586,9 @@ impl Run {
     ) -> Result<()> {
         let layers = self.keyframes()?;
         let chain = layers.chain_loaded(step, loaded)?;
+        for kf in &chain {
+            crate::keyframes::validate_standalone_virtio(self.manifest.spec.virtio_devices, kf)?;
+        }
         machine.restore_in_place(&chain, &crate::keyframes::ReadPages(store), self.records()?)
     }
 
@@ -1640,6 +1646,12 @@ impl Run {
             Some(kf) => {
                 let store = Store::open(&home.store())?;
                 let chain = keyframes.chain(kf)?;
+                for kf in &chain {
+                    crate::keyframes::validate_standalone_virtio(
+                        self.manifest.spec.virtio_devices,
+                        kf,
+                    )?;
+                }
                 let machine = Machine::restore(
                     &config,
                     &chain,

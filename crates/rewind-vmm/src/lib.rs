@@ -782,6 +782,11 @@ pub(crate) struct Devices {
     /// Input placed in the shared page whose interrupt the VM's APIC has
     /// not yet taken.
     pub input_sent: bool,
+    /// True while `virtio-console` has an unacknowledged interrupt (e.g.
+    /// RX bytes pushed into the virtqueue whose IRQ/SPI has not yet been
+    /// handled by the guest). Prevents `PORT_IDLE` from blocking on more
+    /// input or stalling the VM before the guest drains the pending RX IRQ.
+    pub virtio_console_pending: bool,
     /// The step of the exit that last armed the timer, since this machine
     /// was booted or restored: a schedule's late timer at a step changes
     /// the run only if that step armed one.
@@ -1122,6 +1127,7 @@ impl Machine {
                 input: None,
                 typed: std::collections::VecDeque::new(),
                 input_sent: false,
+                virtio_console_pending: false,
                 timer_armed_at: None,
                 io: None,
                 switches: None,
@@ -1614,6 +1620,7 @@ impl Machine {
                     .set_irq_line(VIRTIO_CONSOLE_IRQ, true)
                     .context("setting virtio-console IRQ line")?;
             }
+            self.dev.virtio_console_pending = con.irq_pending();
             self.dev.idle = false;
             return Ok(());
         }
@@ -2149,6 +2156,7 @@ impl Machine {
                             self.vm
                                 .set_irq_line(VIRTIO_CONSOLE_IRQ, outcome.irq_level)
                                 .context("setting virtio-console IRQ line")?;
+                            self.dev.virtio_console_pending = con.irq_pending();
                             None
                         } else if (VIRTIO_RNG_MMIO_BASE
                             ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
@@ -2438,6 +2446,7 @@ impl Machine {
                     .set_irq_line(VIRTIO_CONSOLE_IRQ, true)
                     .context("setting virtio-console IRQ line")?;
             }
+            self.dev.virtio_console_pending = con.irq_pending();
             return Ok(false);
         }
         if self.dev.input_sent {
@@ -2835,7 +2844,7 @@ impl Devices {
                 // for input until the next timer is due, and only jump to
                 // the timer when none came.
                 if let Some(input) = &mut self.input {
-                    if !self.typed.is_empty() || self.input_sent {
+                    if !self.typed.is_empty() || self.input_sent || self.virtio_console_pending {
                         return Ok(());
                     }
                     let timeout = self.clock.deadline.map(|deadline| {
@@ -2850,7 +2859,7 @@ impl Devices {
                 // A pending request wakes the VM like a timer would.
                 // With neither, the guest is idle for good unless an
                 // interrupt is sent before it runs again (stall_if_idle).
-                if !self.clock.idle() && !self.inspect {
+                if !self.clock.idle() && !self.inspect && !self.virtio_console_pending {
                     self.idle = true;
                 }
             }
@@ -3273,6 +3282,7 @@ mod tests {
             input: None,
             typed: std::collections::VecDeque::new(),
             input_sent: false,
+            virtio_console_pending: false,
             timer_armed_at: None,
             io: Some(rewind_trace::io_records::Encoder::new()),
             switches: None,
@@ -3583,6 +3593,23 @@ mod tests {
             .io_out(pv::PORT_IDLE, &0u32.to_le_bytes(), &mut Kept::default())
             .unwrap();
         assert!(!timed.idle);
+
+        // An unacknowledged virtio-console interrupt prevents PORT_IDLE from
+        // blocking in Input::wait() or stalling the VM before the guest handles it.
+        struct PanicInput;
+        impl Input for PanicInput {
+            fn wait(&mut self, _timeout: Option<std::time::Duration>) -> Vec<u8> {
+                panic!("PORT_IDLE must not wait for more input while virtio-console IRQ is pending")
+            }
+        }
+        let mut con_irq = devices(0);
+        con_irq.input = Some(Box::new(PanicInput));
+        con_irq.virtio_console_pending = true;
+        con_irq
+            .io_out(pv::PORT_IDLE, &0u32.to_le_bytes(), &mut Kept::default())
+            .unwrap();
+        assert!(!con_irq.idle);
+        assert_eq!(con_irq.stall_if_idle(&mut Kept::default()).unwrap(), None);
     }
 
     #[test]

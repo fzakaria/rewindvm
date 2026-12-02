@@ -244,6 +244,7 @@ impl Machine {
                 input: None,
                 typed: std::collections::VecDeque::new(),
                 input_sent: false,
+                virtio_console_pending: false,
                 timer_armed_at: None,
                 io: None,
                 switches: None,
@@ -588,6 +589,7 @@ impl Machine {
             if outcome.irq_level {
                 self.vm.set_gic_spi(VIRTIO_CONSOLE_SPI_INTID, true)?;
             }
+            self.dev.virtio_console_pending = con.irq_pending();
             self.dev.idle = false;
             return Ok(());
         }
@@ -1232,6 +1234,7 @@ impl Machine {
                                             obs,
                                         );
                                     }
+                                    self.dev.virtio_console_pending = con.irq_pending();
                                     (o.irq_level, o.dirty_pages)
                                 } else {
                                     (false, Vec::new())
@@ -1561,6 +1564,7 @@ impl Machine {
             if outcome.irq_level {
                 self.vm.set_gic_spi(VIRTIO_CONSOLE_SPI_INTID, true)?;
             }
+            self.dev.virtio_console_pending = con.irq_pending();
             return Ok(false);
         }
         if self.dev.input_sent {
