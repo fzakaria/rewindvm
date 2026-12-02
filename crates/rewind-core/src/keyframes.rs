@@ -1018,10 +1018,13 @@ impl Taking {
             return Ok(());
         }
         store.sync()?;
+        let durable = rewind_store::durable();
         for Pending { tmp, path } in self.pending.drain(..) {
-            fs::File::open(&tmp)
-                .and_then(|f| f.sync_all())
-                .with_context(|| format!("flushing {}", tmp.display()))?;
+            if durable {
+                fs::File::open(&tmp)
+                    .and_then(|f| f.sync_all())
+                    .with_context(|| format!("flushing {}", tmp.display()))?;
+            }
             fs::rename(&tmp, &path)
                 .with_context(|| format!("renaming {} into place", tmp.display()))?;
         }
