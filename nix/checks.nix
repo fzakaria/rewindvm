@@ -6306,8 +6306,9 @@ in
 
   # checks.module: the NixOS module installs both packages, adds Rewind's
   # binary cache, sets the AMD workaround at boot with its marker in the
-  # Nix sandbox, and adds the `rewind-amd` system feature beside NixOS's
-  # own, which it must not replace. Only evaluates, so it needs no KVM.
+  # Nix sandbox, runs the self-test at boot after the workaround, and adds
+  # the `rewind-amd` system feature beside NixOS's own, which it must not
+  # replace. Only evaluates, so it needs no KVM.
   module =
     let
       config = moduleSystem.config;
@@ -6319,11 +6320,13 @@ in
     assert builtins.elem "https://rewindvm.cachix.org" config.nix.settings.extra-substituters;
     assert config.nix.settings.extra-system-features == [ "rewind-amd" ];
     assert config.nix.settings.extra-sandbox-paths == [ "/run/rewind?" ];
+    assert config.systemd.services.rewind-pmu-selftest.after == [ "rewind-pmu.service" ];
     assert builtins.elem "kvm" config.nix.settings.system-features;
     # The nix.conf the system would install, which NixOS checks with Nix
     # itself when it builds the file.
     pkgs.writeText "rewind-module" ''
       ${config.systemd.services.rewind-pmu.serviceConfig.ExecStart}
+      ${config.systemd.services.rewind-pmu-selftest.serviceConfig.ExecStart}
       ${config.environment.etc."nix/nix.conf".source}
     '';
 }

@@ -32,6 +32,13 @@ and makes its marker available in Nix's sandbox. On another distribution,
 run `sudo rewind pmu enable` and add `extra-sandbox-paths = /run/rewind?`
 to `nix.conf`. [Time inside the VM](pmu.md) explains the clock models.
 
+Each build has a new home, so each build runs the self-test of the
+counter, which takes about one second. With `programs.rewind.systemFeature`
+set, the NixOS module runs `rewind pmu selftest` one time at boot. That
+command keeps the verdict in `/run/rewind/pmu-selftest`, which builds read
+in place of their own self-test. On another distribution, run
+`sudo rewind pmu selftest` after each boot, after `rewind pmu enable`.
+
 The machine settings are stored in `rewindFlags`, with defaults written
 out. `rewind build` refuses a missing epoch, an automatic clock, a host
 CPU model, or an unspecified CPU vendor. The vendor comes from `--vendor`
