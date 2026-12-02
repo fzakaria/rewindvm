@@ -96,7 +96,9 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     let version = u32::from_le_bytes(version.try_into().expect("four bytes"));
     if version != KEYFRAME_VERSION {
         bail!(
-            "a keyframe of format {version}; this build of rewind reads format {KEYFRAME_VERSION}"
+            "a keyframe of format {version}; this build of rewind reads format \
+             {KEYFRAME_VERSION}, so record the run again with the commands `rewind show` \
+             prints for it"
         );
     }
 
@@ -1065,6 +1067,10 @@ mod format_tests {
 
     #[test]
     fn a_keyframe_names_its_format_first() {
+        // A keyframe encodes its magic and version ahead of the body and
+        // decodes back; one with another version is refused naming that
+        // version and how to record the run again, and one without a
+        // header is refused as older than formats.
         let mut kf = Keyframe::default();
         kf.step = 4;
         let bytes = encode(&kf).unwrap();
@@ -1083,6 +1089,7 @@ mod format_tests {
             err.contains(&format!("format {}", KEYFRAME_VERSION + 1)),
             "{err}"
         );
+        assert!(err.contains("rewind show"), "{err}");
 
         let before = bincode::serialize(&kf).unwrap();
         let err = format!("{:#}", decode(&before).unwrap_err());
