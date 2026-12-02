@@ -36,6 +36,7 @@ pub(crate) fn pmu(home: &Home, args: PmuArgs) -> Result<ExitCode> {
     let vendor = rewind_core::pmu::Vendor::detect()?;
     match action {
         PmuAction::Enable => pmu_enable(),
+        PmuAction::Selftest => pmu_selftest(),
         PmuAction::Status => {
             println!("cpu: {vendor}");
             let needs = vendor.needs_workaround();
@@ -181,6 +182,32 @@ pub(crate) fn pmu_enable() -> Result<ExitCode> {
     }
     let n = rewind_core::pmu::enable_workaround()?;
     println!("set the branch counter workaround on {n} CPUs, until reboot");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `rewind pmu selftest`: runs the self-test and keeps its verdict for
+/// every user of the host this boot, so that runs with a home of their own,
+/// as Nix builds have, need not run it again.
+pub(crate) fn pmu_selftest() -> Result<ExitCode> {
+    let vendor = rewind_core::pmu::Vendor::detect()?;
+    let needs = vendor.needs_workaround();
+    let known = needs && rewind_core::pmu::workaround_known();
+    if needs && !known {
+        // Runs use exit time without a self-test here.
+        println!("{vendor}: the workaround is not set; no self-test");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let t = rewind_core::pmu::selftest(&Guest::from_env()?)?;
+    if !t.covers_every_kind() {
+        println!("self-test: did not run on every kind of core; not kept");
+        return Ok(ExitCode::SUCCESS);
+    }
+    rewind_core::pmu::remember_for_host(known, t.exact)?;
+    let verdict = if t.exact { "exact" } else { "NOT exact" };
+    println!(
+        "self-test: {verdict}; kept in {} until reboot",
+        rewind_core::pmu::HOST_SELFTEST
+    );
     Ok(ExitCode::SUCCESS)
 }
 

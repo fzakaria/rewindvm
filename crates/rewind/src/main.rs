@@ -109,6 +109,11 @@ enum PmuAction {
     ///
     /// Run it as root: sudo rewind pmu enable.
     Enable,
+    /// Run the self-test of the counter and keep its verdict for every user
+    /// of the host, until reboot.
+    ///
+    /// Run it as root, after `rewind pmu enable`: sudo rewind pmu selftest.
+    Selftest,
 }
 
 /// What `rewind generate` writes, for packagers.
@@ -512,11 +517,14 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     // Setting the AMD workaround needs no runs, and the NixOS module's boot
     // service runs it with no HOME to find them under.
-    if let Command::Pmu(cmd::setup::PmuArgs {
-        action: PmuAction::Enable,
-    }) = cli.command
-    {
-        return cmd::setup::pmu_enable();
+    // Likewise the self-test that the module's boot service keeps for the
+    // host.
+    if let Command::Pmu(cmd::setup::PmuArgs { action }) = &cli.command {
+        match action {
+            PmuAction::Enable => return cmd::setup::pmu_enable(),
+            PmuAction::Selftest => return cmd::setup::pmu_selftest(),
+            PmuAction::Status => {}
+        }
     }
 
     // Completions and man pages need no runs, and a package's build has no

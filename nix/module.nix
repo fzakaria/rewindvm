@@ -117,7 +117,6 @@ in
     # finds it; the `?` lets builds run before the oneshot has made it.
     (lib.mkIf (cfg.enable && cfg.amdBranchCounterWorkaround) {
       boot.kernelModules = [ "msr" ];
-      nix.settings.extra-sandbox-paths = [ "/run/rewind?" ];
       systemd.services.rewind-pmu = {
         description = "Make the AMD branch counter exact for Rewind VM";
         wantedBy = [ "multi-user.target" ];
@@ -127,6 +126,30 @@ in
           Type = "oneshot";
           RemainAfterExit = true;
           ExecStart = "${lib.getExe cfg.package} pmu enable";
+        };
+      };
+    })
+
+    # The directory of the marker and of the verdict of the self-test, for
+    # Nix builds (see above and below).
+    (lib.mkIf (cfg.enable && (cfg.amdBranchCounterWorkaround || cfg.systemFeature != null)) {
+      nix.settings.extra-sandbox-paths = [ "/run/rewind?" ];
+    })
+
+    # A machine that builds with Rewind runs the self-test of the counter
+    # one time at boot, after the workaround, and keeps the verdict in
+    # /run/rewind (HOST_SELFTEST in crates/rewind-core/src/pmu.rs). Each
+    # Nix build has a new home, so without it, each build runs the
+    # self-test again. A build that finds no verdict runs the self-test.
+    (lib.mkIf (cfg.enable && cfg.systemFeature != null) {
+      systemd.services.rewind-pmu-selftest = {
+        description = "Test the branch counter for Rewind VM";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "rewind-pmu.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${lib.getExe cfg.package} pmu selftest";
         };
       };
     })

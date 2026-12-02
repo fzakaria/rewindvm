@@ -220,12 +220,22 @@ pub fn counter_usable_this_boot(
         return Ok(false);
     }
 
-    let cache = home.root().join(SELFTEST_CACHE);
-    if let Some(verdict) = fs::read_to_string(&cache)
-        .ok()
-        .and_then(|text| text.strip_prefix(&cache_key(known)).map(str::to_string))
-    {
-        return Ok(counter_usable(needs, known, verdict.trim() == EXACT));
+    // The home's verdict, else the one `rewind pmu selftest` kept for the
+    // host this boot. A build's home is new each time, so a build sees
+    // only the host's.
+    let key = cache_key(known);
+    let cached = [
+        home.root().join(SELFTEST_CACHE),
+        PathBuf::from(HOST_SELFTEST),
+    ]
+    .iter()
+    .find_map(|path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.strip_prefix(&key).map(|v| v.trim() == EXACT))
+    });
+    if let Some(exact) = cached {
+        return Ok(counter_usable(needs, known, exact));
     }
     let (exact, cacheable) = match selftest(guest) {
         Ok(t) => (t.exact, t.covers_every_kind()),
@@ -250,13 +260,35 @@ fn cache_key(workaround_known: bool) -> String {
     format!("{}{workaround} ", boot_id())
 }
 
+/// Where `rewind pmu selftest` keeps its verdict for every user of the
+/// host. /run is cleared at boot and anyone can read it; the NixOS module
+/// puts /run/rewind in the Nix sandbox.
+pub const HOST_SELFTEST: &str = "/run/rewind/pmu-selftest";
+
+/// A self-test verdict for this boot, as the cache files hold it.
+fn verdict_line(workaround_known: bool, exact: bool) -> String {
+    let verdict = if exact { EXACT } else { INEXACT };
+    format!("{}{verdict}\n", cache_key(workaround_known))
+}
+
 /// Caches a self-test verdict for this boot.
 pub fn remember(home: &crate::Home, workaround_known: bool, exact: bool) -> Result<()> {
-    let verdict = if exact { EXACT } else { INEXACT };
     fs::write(
         home.root().join(SELFTEST_CACHE),
-        format!("{}{verdict}\n", cache_key(workaround_known)),
+        verdict_line(workaround_known, exact),
     )?;
+    Ok(())
+}
+
+/// Keeps a self-test verdict for this boot for every user of the host,
+/// in [`HOST_SELFTEST`]. Needs root.
+pub fn remember_for_host(workaround_known: bool, exact: bool) -> Result<()> {
+    let path = PathBuf::from(HOST_SELFTEST);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    fs::write(&path, verdict_line(workaround_known, exact))
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
