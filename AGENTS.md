@@ -39,6 +39,19 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 
 ## Verification Before Review or Merge
 
-- **Both platforms**: Run `cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings` and the affected unit tests on both macOS and Linux (via Hotbed when working on macOS).
-- **Prose check**: Run `python3 tools/check-prose.py` on all modified files (enforced on docs, scripts, and Rust comments).
+- **Lint and prose (every change)**:
+  - Run `cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings` on macOS and Linux (`amd64` and `arm64` via `hotbed run --arch <arch>`).
+  - When `crates/rewind-init` changes, also check its standalone workspace: `(cd crates/rewind-init && cargo clippy --locked --all-targets -- -D warnings)`.
+  - Run `python3 tools/check-prose.py` on all modified and added files (enforced on docs, scripts, and Rust comments).
+- **Linux KVM verification (x86_64 and ARM64, via `hotbed run --arch amd64` and `--arch arm64`)**:
+  - Build guest images when kernel patches, guest C code, or `rewind-init` change: `nix build .#kernel -o /work/kernel && nix build .#initrd -o /work/initrd`.
+  - Export `REWIND_INITRD=/work/initrd/initrd` and `REWIND_KERNEL=/work/kernel/vmlinux` on x86_64 or `/work/kernel/Image` on ARM64 (the kernel output filename differs by architecture).
+  - Run affected unit tests plus the KVM integration suites:
+    - `cargo test --locked -p rewind-core --test formats -- --nocapture` (x86_64 recorded format parity)
+    - `cargo test --locked -p rewind-core --test standalone_virtio -- --nocapture` (standalone VirtIO v2, replay, `cat`/`files`/`shell`)
+    - `cargo test --locked -p rewind-core --test cluster_parallel -- --nocapture` (cluster VirtIO v2, snapshots, fault injection, replay)
+  - Stage reusable Hotbed artifacts under `/work/` (persists across `hotbed run` calls; `/tmp` does not). Commands detach after 2 minutes; follow up with `hotbed output <id> --wait --timeout 900`.
+- **macOS Apple Silicon HVF and nested L2 verification (local only; not in CI)**:
+  - Codesign any local `rewind` binary before booting HVF VMs: `codesign --entitlements crates/rewind/entitlements.plist --force -s - target/debug/rewind`.
+  - Run `./tools/test-hvf-virtio.sh` to verify L1 HVF VirtIO v2 (blk/console/rng/net/fs, crash/restart, v10 snapshot reopen, replay), L1 standalone (`virtio-console`/`rng`, `cat`/`files`/`shell`), and L1 `nested_kvm=True` + L2 standalone (vGICv3) + L2 2-node cluster + L0 snapshot/restore + `replay(machine="every")`. When `target/hvf-test-artifacts/` is missing artifacts, the script builds `Image`, `initrd`, static musl `rewind-linux-aarch64`, and `busybox.erofs` via `hotbed run --arch arm64` automatically (override paths with `REWIND_KERNEL`, `REWIND_INITRD`, `REWIND_LINUX_BIN`, `REWIND_TEST_EROFS`).
 - **Adversarial and boundary tests**: Cover every new stateful path with fault-injection and boundary-crossing tests alongside happy-path tests: post-error usability (verify the live handle still works after a rejected release, crash, or restore), cross-boundary invariants (reboots, clock steps/drift, fork points, `os.fork()`), and restore-vs-`gc` rejection parity on truncated, 1-byte corrupted, trailing-garbage, and count-mismatched inputs.
