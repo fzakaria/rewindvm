@@ -75,7 +75,10 @@ search. The builder sees every path of its layers in
 `/nix/store`, also the paths its derivation does not name.
 
 A layer is part of the run: the run's identity includes the hash of each
-layer, and `rewind export` packs the layers with the run's image.
+layer, and `rewind export` packs the layers with the run's image. A run
+names its layers by path, so every command that boots or restores the run
+hashes each layer first and refuses one that changed since the run was
+recorded.
 A derivation with no layers has no `rewindLayers` attribute.
 
 ## Containers

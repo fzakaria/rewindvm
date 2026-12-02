@@ -772,8 +772,10 @@ A run can also mount store layers, which are images of store paths that
 many runs share. Each layer is a region of persistent memory of its own
 after the input image, `/dev/pmem1` and on, and a lower layer of the store's
 overlay under the image. A layer is an input like the image: the run's id
-holds each layer's hash, and an export carries the layers. The device of the
-extras slot follows the layers.
+holds each layer's hash, and an export carries the layers. The image lives
+in the home under its hash, and a layer stays where its user put it, so a
+machine built for a run hashes each layer again and refuses one that
+changed. The device of the extras slot follows the layers.
 
 The job travels as a second cpio archive appended to the initramfs, which the
 kernel unpacks over the first. It holds `/rewind/job.json`: argv, environment,

@@ -127,6 +127,21 @@ impl SpecExt for Spec {
                 self.layers.len()
             );
         }
+
+        // Each store layer is the one the run was recorded with. A layer is
+        // the user's file, outside the home, and the run names it by path:
+        // a file rebuilt in place since would give the guest other bytes,
+        // which a replay or a restored keyframe would read without a word.
+        for layer in &self.layers {
+            if crate::image::hash_file(&layer.path)? != layer.hash {
+                bail!(
+                    "store layer {} changed since the run was recorded; put back the layer \
+                     the run used, or record the run again",
+                    layer.path.display()
+                );
+            }
+        }
+
         let mut initrd =
             fs::read(&self.initrd).with_context(|| format!("reading {}", self.initrd.display()))?;
         initrd.extend_from_slice(&job_archive(&self.job)?);
@@ -2581,6 +2596,40 @@ pub(crate) mod tests {
         spawning.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(refused, 0);
+    }
+
+    #[test]
+    fn a_config_refuses_a_layer_changed_since_the_run_was_recorded() {
+        // A run names its store layers by path, and a layer is the user's
+        // file, outside the home. A machine built for the run reads the
+        // layer the run was recorded with, or none: the spec's layer is
+        // hashed as a recording does, its config builds, and once the
+        // file is written over in place the config is refused, naming the
+        // layer.
+        let dir = std::env::temp_dir().join(format!("rewind-layer-check-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let initrd = dir.join("initrd");
+        fs::write(&initrd, b"initramfs").unwrap();
+        let layer = dir.join("base.erofs");
+        fs::write(&layer, b"the layer the run was recorded with").unwrap();
+
+        let mut spec = spec();
+        spec.initrd = initrd;
+        spec.job.layers = 1;
+        spec.layers = vec![rewind_trace::manifest::Layer {
+            path: layer.clone(),
+            hash: crate::image::hash_file(&layer).unwrap(),
+        }];
+        spec.config().unwrap();
+
+        fs::write(&layer, b"another layer, rebuilt in place").unwrap();
+        let refused = format!("{:#}", spec.config().unwrap_err());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.contains(&layer.display().to_string()), "{refused}");
+        assert!(
+            refused.contains("changed since the run was recorded"),
+            "{refused}"
+        );
     }
 
     #[test]

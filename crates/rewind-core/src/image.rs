@@ -233,11 +233,13 @@ fn scratch_beside(out: &Path, kind: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The BLAKE3 hash of a file, in hex.
+/// The BLAKE3 hash of a file, in hex, hashed on every core: a machine
+/// built for a run hashes each of its store layers, which can be
+/// gigabytes, before every replay, fork and restore.
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher
-        .update_mmap(path)
+        .update_mmap_rayon(path)
         .with_context(|| format!("hashing {}", path.display()))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
