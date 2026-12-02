@@ -5334,42 +5334,6 @@ impl Cluster {
         if cp.releasing {
             return false;
         }
-        self.nodes.iter().zip(&cp.nodes).all(|(node, ncp)| {
-            let Some(cp_id) = ncp.machine_cp else {
-                return true;
-            };
-            match &node.backend {
-                NodeBackend::Local(opt) => {
-                    if node.vm_gen == ncp.vm_gen
-                        && let Some(m) = opt.as_deref()
-                    {
-                        m.can_release_checkpoint(cp_id).is_ok()
-                    } else if let Some(parked) = node.parked_machines.get(&ncp.vm_gen) {
-                        parked.can_release_parked_checkpoint(cp_id).is_ok()
-                    } else {
-                        true
-                    }
-                }
-                NodeBackend::Worker(_) => true,
-            }
-        })
-    }
-
-    /// Frees checkpoint `id`'s entire payload on every node, for good. Only a
-    /// checkpoint no rewind can need any more can go: not the one the
-    /// cluster last rewound to or took, and none a checkpoint still kept
-    /// was taken over (see [`Machine::release_checkpoint`]).
-    ///
-    /// Two-phase transactional: Phase 1 validates releasability across every
-    /// remaining node with zero state mutation; Phase 2 marks the handle
-    /// `releasing = true` (blocking any rewind to it) and clears each node
-    /// target as its release succeeds, removing `id` only once every node is
-    /// cleared so a mid-commit worker error stays retryable without losing the
-    /// handle.
-    pub fn release_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
-        let Some(cp) = self.checkpoints.get(&id) else {
-            bail!("unknown, invalidated, or released cluster checkpoint {id:?}");
-        };
         let targets: Vec<(Option<CheckpointId>, u64, Option<u64>, bool)> = cp
             .nodes
             .iter()
@@ -5382,8 +5346,16 @@ impl Cluster {
                 )
             })
             .collect();
+        self.preflight_release_checkpoint(&targets).is_ok()
+    }
 
-        // Phase 1: read-only validation across all remaining nodes with zero mutation.
+    /// Read-only Phase 1 validation shared by [`Cluster::can_release_checkpoint`]
+    /// and [`Cluster::release_checkpoint`]: checks every remaining local or
+    /// worker node with zero state mutation.
+    fn preflight_release_checkpoint(
+        &self,
+        targets: &[(Option<CheckpointId>, u64, Option<u64>, bool)],
+    ) -> Result<()> {
         let mut preflight_err: Option<anyhow::Error> = None;
         #[cfg(target_os = "macos")]
         let mut preflight_pending: Vec<(usize, Option<u64>)> = Vec::new();
@@ -5391,7 +5363,7 @@ impl Cluster {
         let mut preflight_pending: Vec<usize> = Vec::new();
 
         for (idx, (node, &(machine_cp, vm_gen, _, _))) in
-            self.nodes.iter().zip(&targets).enumerate()
+            self.nodes.iter().zip(targets).enumerate()
         {
             let Some(cp_id) = machine_cp else {
                 continue;
@@ -5526,6 +5498,39 @@ impl Cluster {
         if let Some(err) = preflight_err {
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Frees checkpoint `id`'s entire payload on every node, for good. Only a
+    /// checkpoint no rewind can need any more can go: not the one the
+    /// cluster last rewound to or took, and none a checkpoint still kept
+    /// was taken over (see [`Machine::release_checkpoint`]).
+    ///
+    /// Two-phase transactional: Phase 1 validates releasability across every
+    /// remaining node with zero state mutation; Phase 2 marks the handle
+    /// `releasing = true` (blocking any rewind to it) and clears each node
+    /// target as its release succeeds, removing `id` only once every node is
+    /// cleared so a mid-commit worker error stays retryable without losing the
+    /// handle.
+    pub fn release_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
+        let Some(cp) = self.checkpoints.get(&id) else {
+            bail!("unknown, invalidated, or released cluster checkpoint {id:?}");
+        };
+        let targets: Vec<(Option<CheckpointId>, u64, Option<u64>, bool)> = cp
+            .nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.machine_cp,
+                    n.vm_gen,
+                    n.worker_disk_cp,
+                    n.local_disk_cp.is_some(),
+                )
+            })
+            .collect();
+
+        // Phase 1: read-only validation across all remaining nodes with zero mutation.
+        self.preflight_release_checkpoint(&targets)?;
 
         // Phase 2: mark the handle `releasing = true` (so no rewind can ever
         // target a half-released checkpoint) while keeping `id` in
@@ -10412,5 +10417,79 @@ mod tests {
         )
         .expect("fresh restore");
         assert_eq!(reopened.switch_config(), &expected_cfg);
+    }
+
+    #[test]
+    fn can_release_checkpoint_queries_worker_backends() {
+        let next_cp = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let next_cp_c = next_cp.clone();
+        #[cfg(target_os = "macos")]
+        let worker = NodeWorker::mock_for_test("bucket", move |req| match req {
+            proc_worker::WireReq::Checkpoint => {
+                let id = next_cp_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(WorkerResp::Checkpointed(Ok((
+                    Some(CheckpointId::from_raw_for_test(id)),
+                    None,
+                ))))
+            }
+            proc_worker::WireReq::CanReleaseCheckpoint { id, .. } => {
+                // Only CheckpointId(2) is a releasable leaf; CheckpointId(1) is an ancestor.
+                if id == CheckpointId::from_raw_for_test(2) {
+                    Some(WorkerResp::Released(Ok(true)))
+                } else {
+                    Some(WorkerResp::Released(Err(anyhow!(
+                        "checkpoint {id:?} is released already, the anchor, or under one kept"
+                    ))))
+                }
+            }
+            proc_worker::WireReq::ReleaseCheckpoint { id, .. } => {
+                assert_eq!(id, Some(CheckpointId::from_raw_for_test(2)));
+                Some(WorkerResp::Released(Ok(false)))
+            }
+            _ => Some(WorkerResp::Unit),
+        });
+        #[cfg(not(target_os = "macos"))]
+        let worker = NodeWorker::mock_for_test("bucket", move |req| match req {
+            WorkerReq::Checkpoint => {
+                let id = next_cp_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(WorkerResp::Checkpointed(Ok((
+                    Some(CheckpointId::from_raw_for_test(id)),
+                    None,
+                ))))
+            }
+            WorkerReq::CanReleaseCheckpoint { id, .. } => {
+                if id == CheckpointId::from_raw_for_test(2) {
+                    Some(WorkerResp::Released(Ok(true)))
+                } else {
+                    Some(WorkerResp::Released(Err(anyhow!(
+                        "checkpoint {id:?} is released already, the anchor, or under one kept"
+                    ))))
+                }
+            }
+            WorkerReq::ReleaseCheckpoint { id, .. } => {
+                assert_eq!(id, Some(CheckpointId::from_raw_for_test(2)));
+                Some(WorkerResp::Released(Ok(false)))
+            }
+            _ => Some(WorkerResp::Unit),
+        });
+
+        let mut cluster = dummy_local_cluster(None);
+        cluster.nodes[0].backend = NodeBackend::Worker(worker);
+
+        let cp1 = cluster.checkpoint().expect("take cp1");
+        let cp2 = cluster.checkpoint().expect("take cp2");
+
+        // Regression check: worker backends must NOT unconditionally return true
+        // for ancestor/anchor checkpoints.
+        assert!(
+            !cluster.can_release_checkpoint(cp1),
+            "can_release_checkpoint must return false when worker rejects ancestor cp1"
+        );
+        assert!(
+            cluster.can_release_checkpoint(cp2),
+            "can_release_checkpoint must return true when worker accepts leaf cp2"
+        );
+        cluster.release_checkpoint(cp2).expect("release leaf cp2");
+        assert!(!cluster.can_release_checkpoint(cp2));
     }
 }
