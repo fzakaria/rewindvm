@@ -158,12 +158,20 @@ async def test_l1_hvf_virtio_v2(rewind_bin: str) -> None:
                 files={"/tmp/hvf_l1_ext4_autoformat.sh": ext4_script},
             )
             await c_ext4.start()
+            await wait_for_log(n_ext4, "READY_FOR_DISK_EIO", c_ext4)
+            await n_ext4.set_disk_faults(seed=177, io_error_ppm=1_000_000)
+            await n_ext4.send_input(b"GO_EIO\n")
+            await wait_for_log(n_ext4, "DISK_EIO_OBSERVED", c_ext4)
+            await n_ext4.set_disk_faults(seed=177, io_error_ppm=0)
+            await n_ext4.send_input(b"GO_CLEAR\n")
             await wait_for_log(n_ext4, "READY_FOR_EXT4_CRASH", c_ext4)
             await n_ext4.crash()
             await n_ext4.restart()
             await n_ext4.wait_exit(timeout_ms=15_000)
             ext4_out = "\n".join(await n_ext4.logs())
             assert "POST_CRASH_EXT4=ext4-ok" in ext4_out, ext4_out
+            ext4_stats = await n_ext4.disk_stats()
+            assert ext4_stats["io_errors_injected"] >= 1, ext4_stats
             await c_ext4.finish(verdict="passed")
             ext4_replay = await c_ext4.replay(machine="every")
             assert ext4_replay["identical"] is True, ext4_replay

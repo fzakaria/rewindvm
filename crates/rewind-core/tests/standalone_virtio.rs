@@ -362,12 +362,10 @@ fn determinism_counter_traps_sysgenid_and_getrandom() {
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            eprintln!("skipped: cc -static failed for determinism_probe.c: {stderr}");
-            return;
+            panic!("cc -static failed for determinism_probe.c: {stderr}");
         }
         Err(e) => {
-            eprintln!("skipped: cc unavailable for determinism_probe.c: {e}");
-            return;
+            panic!("cc unavailable for determinism_probe.c: {e}");
         }
     };
 
@@ -440,6 +438,103 @@ fn determinism_counter_traps_sysgenid_and_getrandom() {
         .expect("whole-machine replay of determinism_probe");
     assert!(
         replayed.divergence.is_none() && replayed.machine.first.is_none(),
-        "determinism_probe replay diverged: {replayed:?}"
+        "determinism_probe replay diverged: divergence={:?} machine={:?}",
+        replayed.divergence,
+        replayed.machine
+    );
+    assert!(
+        !replayed.machine.compared.is_empty(),
+        "expected whole-machine replay to compare at least one keyframe"
+    );
+
+    // Fork run_a mid-flight (between PRE_FORK_GEN=0 and POST_FORK_GEN=) with a
+    // new seed and verify /dev/sysgenid transitions 0 -> 1 in the live mapping
+    // AND wakes the watcher (poll POLLIN, 4-byte read == 1, follow-up read
+    // returns EAGAIN rather than EOF), while post-fork getrandom() diverges
+    // and whole-machine replay of the fork stays bit-for-bit identical.
+    let trace_a = run_a.trace().expect("read run_a trace");
+    let fork_step = trace_a
+        .events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            rewind_trace::EventKind::Output { fd: 1, bytes }
+                if String::from_utf8_lossy(bytes).contains("PRE_FORK_GEN=0") =>
+            {
+                Some(ev.step + 5)
+            }
+            _ => None,
+        })
+        .expect("PRE_FORK_GEN=0 event step in run_a");
+    let fork_spec = run_a
+        .manifest
+        .spec
+        .fork(fork_step, 0)
+        .reseeded(fork_step, 0xbeef_cafe);
+    let fork_run = Run::execute(
+        &tmp_a.home,
+        "det-fork-reseed".to_string(),
+        Source::Image {
+            root: "initramfs".into(),
+        },
+        fork_spec,
+        Start::Fork {
+            parent: run_a.manifest.id.clone(),
+            step: fork_step,
+        },
+        Execution {
+            echo: Echo::Quiet,
+            keyframes: Keyframes::Take,
+            limit: TimeLimit::Wall(Duration::from_secs(60)),
+            store: RestoreStore::Own,
+            handoff: None,
+            created: None,
+        },
+    )
+    .expect("execute reseeded fork of determinism_probe");
+    let fork_trace = fork_run.trace().expect("read fork trace");
+    let mut fork_bytes = Vec::new();
+    for ev in &fork_trace.events {
+        if let rewind_trace::EventKind::Output { fd: 1 | 2, bytes } = &ev.kind {
+            fork_bytes.extend_from_slice(bytes);
+        }
+    }
+    let fork_out = String::from_utf8_lossy(&fork_bytes);
+    assert!(
+        fork_out.contains("DETERMINISM_PROBE_OK"),
+        "reseeded fork probe failed:\n{fork_out}"
+    );
+    assert!(
+        fork_out.contains("POST_FORK_GEN=1"),
+        "expected mapped /dev/sysgenid to transition 0 -> 1 on reseed:\n{fork_out}"
+    );
+    // pr=1, revents=POLLIN(1), rd_n=4, post_rd=1, rd_errno=0, again_n=-1, again_errno=EAGAIN(11)
+    assert!(
+        fork_out.contains("POST_FORK_WATCH=1,1,4,1,0,-1,11"),
+        "expected /dev/sysgenid watcher to signal POLLIN, read gen 1, then return EAGAIN:\n{fork_out}"
+    );
+    let post_rnd_a = out_a
+        .lines()
+        .find_map(|l| l.strip_prefix("POST_GETRANDOM="))
+        .expect("POST_GETRANDOM in parent");
+    let post_rnd_fork = fork_out
+        .lines()
+        .find_map(|l| l.strip_prefix("POST_GETRANDOM="))
+        .expect("POST_GETRANDOM in fork");
+    assert_ne!(
+        post_rnd_a, post_rnd_fork,
+        "post-fork getrandom() must diverge after reseed"
+    );
+    let fork_replayed = fork_run
+        .replay_machine(&tmp_a.home, None, CompareMachine::Every)
+        .expect("whole-machine replay of reseeded fork");
+    assert!(
+        fork_replayed.divergence.is_none() && fork_replayed.machine.first.is_none(),
+        "reseeded fork replay diverged: divergence={:?} machine={:?}",
+        fork_replayed.divergence,
+        fork_replayed.machine
+    );
+    assert!(
+        !fork_replayed.machine.compared.is_empty(),
+        "expected reseeded fork replay to compare at least one keyframe"
     );
 }

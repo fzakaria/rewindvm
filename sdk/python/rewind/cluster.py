@@ -2010,10 +2010,13 @@ class Cluster:
         try:
             if self._started and not self._finished:
                 if exc is not None:
-                    await self.finish(
-                        verdict="failed",
-                        reason=f"{exc_type.__name__}: {exc}",
-                    )
+                    try:
+                        await self.finish(
+                            verdict="failed",
+                            reason=f"{exc_type.__name__}: {exc}",
+                        )
+                    except Exception:
+                        pass
                 else:
                     await self.finish()
         finally:

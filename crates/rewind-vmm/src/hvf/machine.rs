@@ -2524,8 +2524,27 @@ mod tests {
         let initrd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/hvf-test-artifacts/initrd");
         if kernel.exists() && initrd.exists() {
-            struct NullObs;
-            impl Observer for NullObs {}
+            struct InitExecObs {
+                saw_init_exec: bool,
+                saw_user_mark: bool,
+            }
+            impl Observer for InitExecObs {
+                fn record(&mut self, step: u64, record: &[u8]) {
+                    if let Ok(ev) = rewind_trace::Event::decode(step, record) {
+                        match ev.kind {
+                            rewind_trace::EventKind::Exec { filename, .. }
+                                if filename == "/init" =>
+                            {
+                                self.saw_init_exec = true;
+                            }
+                            rewind_trace::EventKind::Mark { .. } => {
+                                self.saw_user_mark = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             let mut kcfg = test_config();
             kcfg.mem_bytes = 256 << 20;
             kcfg.virtio_devices = true;
@@ -2533,11 +2552,14 @@ mod tests {
             kcfg.initrd = std::fs::read(&initrd).unwrap();
             kcfg.cmdline = "nolapic_timer lpj=1000000 panic=-1 rdinit=/init loglevel=3 mitigations=off rewind.cpus=1".into();
             let mut m = Machine::boot(&kcfg, DirtyLog::Off).unwrap();
-            let mut obs = NullObs;
-            let outcome = m.run(Some(500), &mut obs).unwrap();
+            let mut obs = InitExecObs {
+                saw_init_exec: false,
+                saw_user_mark: false,
+            };
+            let outcome = m.run(Some(2000), &mut obs).unwrap();
             assert!(
-                m.dev.step >= 390,
-                "expected Linux guest to boot through execve(/init), stopped early at step {} ({outcome:?})",
+                obs.saw_init_exec || obs.saw_user_mark,
+                "expected Linux guest to emit an /init exec or userspace mark before checking CNTKCTL_EL1 (step={}, outcome={outcome:?})",
                 m.dev.step
             );
             let cntkctl = m.vcpu.get_sys_reg(sys::HV_SYS_REG_CNTKCTL_EL1).unwrap();

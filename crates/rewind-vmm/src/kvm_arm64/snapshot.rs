@@ -583,7 +583,13 @@ fn restore_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
 
     // 2. Restore redistributor registers and SGI/PPI state.
     for &(off, val) in &snap.redist_u64 {
-        gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;
+        // Writing 0 to an untouched GICR_PROPBASER causes Linux KVM to
+        // canonicalize InnerCache (bits 9:7) from 0 to RaWaWb (0x180),
+        // diverging from a fresh-boot replay. Skip redundant writes when the
+        // live register already matches `val`.
+        if gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off)? != val {
+            gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;
+        }
     }
     for &(off, val) in &snap.redist_u32 {
         gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;

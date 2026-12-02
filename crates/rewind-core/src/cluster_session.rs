@@ -1959,10 +1959,11 @@ impl ClusterSession {
 
     /// Configures deterministic disk fault injection (I/O latency/jitter,
     /// deterministic `EIO` errors, partial-flush drops on crash, and mid-sector
-    /// torn writes on crash) on `node`'s paravirtual disk (`/dev/rwd0`).
+    /// torn writes on crash) on `node`'s virtual disk, recorded in the cluster
+    /// fault timeline for bit-for-bit replay.
     pub fn set_disk_faults(&mut self, node: &str, faults: DiskFaultConfig) -> Result<()> {
         let idx = self.node_index(node)?;
-        self.cluster.set_disk_faults(idx, faults)
+        self.apply_interactive_fault(FaultKind::SetDiskFaults { node: idx, faults })
     }
 
     /// Delays (clogs) all packets on `from -> to` (and optionally `to -> from`)
@@ -2783,17 +2784,25 @@ impl ClusterSession {
                 _ => false,
             };
 
+        struct StageDirGuard(Option<PathBuf>);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut stage_guard = StageDirGuard(None);
         let trace_hash = if skip_disk {
             None
         } else {
-            if dir.exists() {
-                fs::remove_dir_all(&dir)?;
-            }
-            fs::create_dir_all(&dir)?;
+            let stage_dir = alloc_cluster_stage_dir(&self.home, id.as_str())?;
+            stage_guard.0 = Some(stage_dir.clone());
 
-            // Write per-node trace.bin files and binary network.bin.
+            // Write per-node trace.bin files and binary network.bin into the
+            // isolated staging directory before publishing atomically.
             for (idx, name) in self.node_names.iter().enumerate() {
-                let ndir = dir.join(CLUSTER_NODES_DIR).join(name);
+                let ndir = stage_dir.join(CLUSTER_NODES_DIR).join(name);
                 fs::create_dir_all(&ndir)?;
                 let mut writer = TraceWriter::new(File::create(
                     ndir.join(rewind_trace::manifest::TRACE),
@@ -2804,7 +2813,8 @@ impl ClusterSession {
                 writer.finish()?;
             }
             {
-                let mut net_log = NetLogWriter::new(File::create(dir.join(CLUSTER_NETWORK_LOG))?);
+                let mut net_log =
+                    NetLogWriter::new(File::create(stage_dir.join(CLUSTER_NETWORK_LOG))?);
                 for ev in &self.recorder.net_events {
                     net_log.record(ev)?;
                 }
@@ -2829,16 +2839,16 @@ impl ClusterSession {
                         .iter()
                         .take_while(|f| f.at_step.is_some_and(|s| s < ckf.cluster_step))
                         .count();
-                    save_cluster_keyframe(&dir, ckf)?;
+                    save_cluster_keyframe(&stage_dir, ckf)?;
                 }
             }
 
             // Compute combined trace hash and write per-node manifests.
             let mut hasher = blake3::Hasher::new();
-            hasher.update(&fs::read(dir.join(CLUSTER_NETWORK_LOG))?);
+            hasher.update(&fs::read(stage_dir.join(CLUSTER_NETWORK_LOG))?);
 
             for (idx, nm) in self.prepared.manifest.nodes.iter().enumerate() {
-                let ndir = dir.join(CLUSTER_NODES_DIR).join(&nm.name);
+                let ndir = stage_dir.join(CLUSTER_NODES_DIR).join(&nm.name);
                 let trace_bytes = fs::read(ndir.join(rewind_trace::manifest::TRACE))?;
                 hasher.update(&trace_bytes);
                 let node_trace_hash = blake3::hash(&trace_bytes).to_hex().to_string();
@@ -2907,11 +2917,21 @@ impl ClusterSession {
         manifest.probes = self.cluster.probes()?;
         manifest.buggify_sites = self.cluster.buggify_sites()?;
 
-        if !skip_disk {
-            crate::image::write_atomic(
-                &dir.join(CLUSTER_MANIFEST),
+        if !skip_disk
+            && let Some(stage_dir) = stage_guard.0.take()
+        {
+            let write_res = crate::image::write_atomic(
+                &stage_dir.join(CLUSTER_MANIFEST),
                 &serde_json::to_vec_pretty(&manifest)?,
-            )?;
+            );
+            if let Err(e) = write_res {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
+            if let Err(e) = publish_staged_cluster_dir(&self.home, id.as_str(), &stage_dir, &dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
         }
 
         // If launched by `rewind cluster check -- <script>`, report the
@@ -3085,6 +3105,62 @@ fn decode_exit_code(raw: i32) -> i32 {
         rewind_trace::ending::ExitStatus::Code(c) => c as i32,
         rewind_trace::ending::ExitStatus::Signal { signo, .. } => 128 + signo as i32,
     }
+}
+
+fn alloc_cluster_stage_dir(home: &Home, id: &str) -> Result<PathBuf> {
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let staging_root = home.root().join("tmp").join("clusters-staging");
+    fs::create_dir_all(&staging_root)?;
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stage = staging_root.join(format!("{id}.{}.{seq}", std::process::id()));
+    fs::create_dir_all(&stage)?;
+    Ok(stage)
+}
+
+/// Atomically publishes a fully written staging cluster directory into
+/// `final_dir`. Safe when multiple concurrent `ClusterSession::finish` calls
+/// race to publish the exact same content-addressed cluster ID (e.g. fan-out
+/// branches that fail before diverging).
+fn publish_staged_cluster_dir(
+    home: &Home,
+    id: &str,
+    stage_dir: &Path,
+    final_dir: &Path,
+) -> Result<()> {
+    static PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static REPLACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _guard = PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fs::create_dir_all(home.clusters())?;
+    let staging_root = home.root().join("tmp").join("clusters-staging");
+    let mut last_err = None;
+    for _ in 0..8 {
+        match fs::rename(stage_dir, final_dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                let seq = REPLACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let replaced =
+                    staging_root.join(format!("{id}.{}.{seq}.old", std::process::id()));
+                if fs::rename(final_dir, &replaced).is_ok() {
+                    let res = fs::rename(stage_dir, final_dir);
+                    let _ = fs::remove_dir_all(&replaced);
+                    match res {
+                        Ok(()) => return Ok(()),
+                        Err(e2) => last_err = Some(e2),
+                    }
+                }
+            }
+        }
+    }
+    if final_dir.join(CLUSTER_MANIFEST).exists() {
+        let _ = fs::remove_dir_all(stage_dir);
+        return Ok(());
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("failed to publish cluster directory {}", final_dir.display())))
 }
 
 #[cfg(test)]
@@ -4006,6 +4082,45 @@ mod saved_snapshot_tests {
         assert!(decode_saved_snapshot(&bad_bytes, &mut store).is_err());
         assert!(decode_saved_snapshot_live_assets(&bad_bytes).is_err());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn publish_staged_cluster_dir_handles_concurrent_same_id_race() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-race-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "aaaaaaaaaaaaaaaa";
+        let final_dir = home.clusters().join(id);
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..8usize {
+                let h = home.clone();
+                let f = final_dir.clone();
+                handles.push(s.spawn(move || {
+                    for round in 0..4usize {
+                        let stage = alloc_cluster_stage_dir(&h, id).expect("alloc stage");
+                        fs::create_dir_all(stage.join("nodes/n0")).expect("mkdir nodes");
+                        fs::write(stage.join("nodes/n0/trace.bin"), format!("t-{i}-{round}"))
+                            .expect("write trace");
+                        fs::write(stage.join(CLUSTER_MANIFEST), format!("{{\"id\":\"{id}\"}}"))
+                            .expect("write manifest");
+                        publish_staged_cluster_dir(&h, id, &stage, &f)
+                            .expect("concurrent publish must succeed");
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("publisher thread panicked");
+            }
+        });
+
+        assert!(final_dir.join(CLUSTER_MANIFEST).exists());
+        assert!(final_dir.join("nodes/n0/trace.bin").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

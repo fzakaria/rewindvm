@@ -394,8 +394,10 @@ void __init rewind_init_platform(void)
 void __init rewind_arch_events_init(void)
 {
 	/*
-	 * Trap user-space CNTVCT_EL0/CNTPCT_EL0/CNTFRQ_EL0 reads into EL1 so
-	 * arch/arm64/kernel/traps.c emulates them with Rewind's virtual clock.
+	 * Trap user-space counter reads into EL1: arch/arm64/kernel/traps.c
+	 * emulates CNTVCT_EL0, CNTVCTSS_EL0, and CNTFRQ_EL0 with Rewind's
+	 * virtual clock, while CNTPCT_EL0/CNTPCTSS_EL0 deliver SIGILL
+	 * (standard Linux ABI when EL0PCTEN is clear).
 	 */
 	write_sysreg(0, cntkctl_el1);
 	isb();

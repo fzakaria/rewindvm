@@ -1728,3 +1728,256 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
         "virtio-rng fired background IRQs during 320s idle sleep: {idle_exit:?}"
     );
 }
+
+#[test]
+fn interactive_set_disk_faults_records_and_replays_deterministically() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    const GUEST_SCRIPT: &str = include_str!("guest/disk_faults_replay.sh");
+    let wait_for_output = |session: &mut ClusterSession, needle: &str| -> String {
+        for _ in 0..150 {
+            let (lines, _) = session
+                .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+                .expect("read n0 logs");
+            let joined = lines.join("\n");
+            if joined.contains(needle) {
+                return joined;
+            }
+            session
+                .advance(Some(100_000_000), None, None)
+                .expect("advance 100ms");
+        }
+        let (lines, _) = session
+            .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+            .expect("read n0 logs");
+        panic!(
+            "timed out waiting for {needle:?}; output:\n{}",
+            lines.join("\n")
+        );
+    };
+
+    let tmp = TempHome::new("disk-faults-replay");
+    let mut n0 = node_spec("n0", "10.0.0.1", "driver", "true", 0, 0);
+    n0.command = vec!["/bin/sh".into(), "/tmp/disk_faults_replay.sh".into()];
+    n0.mem_mib = Some(192);
+    n0.disk_mib = Some(16);
+    n0.disk_mount = Some(String::new());
+    n0.files = vec![rewind_trace::cluster::NodeFileSpec {
+        path: "/tmp/disk_faults_replay.sh".into(),
+        contents: GUEST_SCRIPT.into(),
+    }];
+    let n1 = node_spec("n1", "10.0.0.2", "service", "sleep 60", 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "disk-faults-replay".into(),
+        mem_mib: Some(192),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(30_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0, n1],
+    };
+    let opts = ClusterRunOptions {
+        seed: 100,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = ClusterSession::start(
+        tmp.home.clone(),
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start disk_faults_replay session");
+
+    let _ = wait_for_output(&mut session, "READY_FOR_EIO");
+
+    // Rejected set_disk_faults on a diskless node must fail closed without
+    // polluting recorded_faults or breaking the live session.
+    assert!(
+        session
+            .set_disk_faults(
+                "n1",
+                rewind_vmm::disk::DiskFaultConfig {
+                    seed: 177,
+                    io_error_ppm: 1_000_000,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "expected set_disk_faults on diskless node n1 to fail"
+    );
+
+    session
+        .set_disk_faults(
+            "n0",
+            rewind_vmm::disk::DiskFaultConfig {
+                seed: 177,
+                io_error_ppm: 1_000_000,
+                ..Default::default()
+            },
+        )
+        .expect("enable io_error_ppm on n0");
+    session
+        .send_input("n0", b"GO_EIO\n".to_vec())
+        .expect("release EIO phase");
+    let _ = wait_for_output(&mut session, "EIO_OBSERVED");
+
+    session
+        .set_disk_faults(
+            "n0",
+            rewind_vmm::disk::DiskFaultConfig {
+                seed: 177,
+                io_error_ppm: 0,
+                ..Default::default()
+            },
+        )
+        .expect("clear io_error_ppm on n0");
+    session
+        .send_input("n0", b"GO_CLEAR\n".to_vec())
+        .expect("release clear phase");
+
+    let exited = session
+        .wait_exit(Some("n0"), Some(15_000_000_000), None)
+        .expect("wait n0 exit");
+    assert!(
+        exited.exited && exited.exit_code == Some(0),
+        "disk_faults_replay failed: {exited:?}"
+    );
+    let (lines, _) = session
+        .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+        .expect("read n0 logs");
+    let out = lines.join("\n");
+    assert!(
+        out.contains("DISK_FAULTS_REPLAY_OK"),
+        "expected DISK_FAULTS_REPLAY_OK:\n{out}"
+    );
+    let stats = session
+        .disk_stats("n0")
+        .expect("query disk_stats")
+        .expect("n0 disk_stats");
+    assert!(
+        stats.io_errors_injected >= 1,
+        "expected at least one injected EIO in disk_stats: {stats:?}"
+    );
+
+    let run = session
+        .finish(Some(true), None)
+        .expect("finish disk_faults_replay session");
+    let replayed = run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay disk_faults_replay");
+    assert!(
+        replayed.identical,
+        "set_disk_faults replay diverged: {replayed:?}"
+    );
+    assert!(
+        replayed.keyframes_compared >= 1,
+        "expected replay to compare at least one keyframe: {replayed:?}"
+    );
+}
+
+#[test]
+fn interactive_finish_with_inflight_packet_past_horizon_replays_identically() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("inflight-horizon-replay");
+    let n0 = node_spec(
+        "n0",
+        "10.0.0.1",
+        "driver",
+        "ping -c 1 -W 5 10.0.0.2 >/dev/null 2>&1 || true; sleep 10",
+        0,
+        0,
+    );
+    let n1 = node_spec("n1", "10.0.0.2", "service", "sleep 10", 0, 0);
+    let spec = ClusterSpecFile {
+        name: "inflight-horizon-replay".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(30_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(500),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0, n1],
+    };
+    let opts = ClusterRunOptions {
+        seed: 502,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = ClusterSession::start(
+        tmp.home.clone(),
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start inflight-horizon session");
+
+    // Advance until at least one packet is transmitted (with 500ms latency),
+    // then stop mid-flight while all nodes are idle before the 500ms delivery.
+    let mut saw_tx = false;
+    for _ in 0..40 {
+        session
+            .advance(Some(50_000_000), None, None)
+            .expect("advance 50ms");
+        let (evs, _) = session.net_events(0);
+        if evs.iter().any(|e| matches!(e, NetEvent::Tx { .. })) {
+            saw_tx = true;
+            break;
+        }
+    }
+    assert!(saw_tx, "expected at least one transmitted packet before horizon stop");
+
+    let run = session
+        .finish(Some(true), None)
+        .expect("finish inflight-horizon session");
+    let replayed = run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay inflight-horizon session");
+    assert!(
+        replayed.identical,
+        "replay must clamp idle-skip to max_virtual_ns at stop_at_step without delivering past-horizon frames: {replayed:?}"
+    );
+    assert!(
+        replayed.keyframes_compared >= 1,
+        "expected replay to compare at least one keyframe: {replayed:?}"
+    );
+}

@@ -266,30 +266,6 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
  
  	if (test_ti_thread_flag(ti, TIF_TSC_SIGSEGV) ||
  	    has_erratum_handler(read_cntvct_el0) ||
-@@ -651,6 +671,23 @@
- static int do_set_tsc_mode(unsigned int val)
- {
- 	bool tsc_sigsegv;
-+
-+#ifdef CONFIG_REWIND_GUEST
-+	/*
-+	 * A Rewind guest traps CNTVCT_EL0/CNTVCTSS_EL0/CNTFRQ_EL0 in every
-+	 * task so user space reads the deterministic virtual clock instead of
-+	 * the host counter. Accept PR_TSC_ENABLE and PR_TSC_SIGSEGV without
-+	 * enabling direct EL0 counter access.
-+	 */
-+	if (rewind_running) {
-+		if (val != PR_TSC_SIGSEGV && val != PR_TSC_ENABLE)
-+			return -EINVAL;
-+		preempt_disable();
-+		update_cntkctl_el1(current);
-+		preempt_enable();
-+		return 0;
-+	}
-+#endif
- 
- 	if (val == PR_TSC_SIGSEGV)
- 		tsc_sigsegv = true;
 diff -ruN a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
 --- a/arch/arm64/kernel/setup.c	2026-09-25 14:37:14.000000000 +0000
 +++ b/arch/arm64/kernel/setup.c	2026-12-01 23:57:02.745307769 +0000

@@ -1454,12 +1454,14 @@ fn worker_loop(
                 WorkerResp::Unit
             }
             WorkerReq::SetDiskFaults(faults) => {
-                if let Some(d) = &disk
-                    && let Ok(mut g) = d.lock()
-                {
-                    g.set_faults(faults);
-                }
-                WorkerResp::Unit
+                let res = match &disk {
+                    Some(d) => d
+                        .lock()
+                        .map_err(|_| anyhow!("virtual disk lock poisoned"))
+                        .map(|mut g| g.set_faults(faults)),
+                    None => Err(anyhow!("node does not have a virtual disk attached")),
+                };
+                WorkerResp::ResultUnit(res)
             }
             WorkerReq::Checkpoint => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
@@ -2870,12 +2872,14 @@ mod proc_worker {
                     WireResp::Unit
                 }
                 WireReq::SetDiskFaults(faults) => {
-                    if let Some(d) = &disk
-                        && let Ok(mut g) = d.lock()
-                    {
-                        g.set_faults(faults);
-                    }
-                    WireResp::Unit
+                    let res = match &disk {
+                        Some(d) => d
+                            .lock()
+                            .map_err(|_| "virtual disk lock poisoned".to_string())
+                            .map(|mut g| g.set_faults(faults)),
+                        None => Err("node does not have a virtual disk attached".to_string()),
+                    };
+                    WireResp::ResultUnit(res)
                 }
                 WireReq::Checkpoint => {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
@@ -7773,7 +7777,9 @@ impl Cluster {
             NodeBackend::Worker(w) => {
                 w.send(WorkerReq::SetDiskFaults(faults))?;
                 match w.recv()? {
-                    WorkerResp::Unit => Ok(()),
+                    WorkerResp::ResultUnit(r) => r.with_context(|| {
+                        format!("set_disk_faults on node {}", live.cfg.name)
+                    }),
                     _ => bail!(
                         "unexpected response to SetDiskFaults from node {}",
                         live.cfg.name
@@ -8362,12 +8368,20 @@ impl Cluster {
                     return Ok(self.outcome(stop));
                 };
 
-                if self.config.stop_at_step.is_none()
-                    && let Some(cap) = self.config.max_virtual_ns
+                if let Some(cap) = self.config.max_virtual_ns
                     && wake_ns > cap
+                    && self
+                        .config
+                        .stop_at_step
+                        .is_none_or(|s| self.cluster_step >= s)
                 {
                     self.cluster_ns = self.cluster_ns.max(cap);
-                    return Ok(self.outcome(ClusterStop::MaxVirtualTime));
+                    let stop = if self.config.stop_at_step.is_some() {
+                        ClusterStop::Completed
+                    } else {
+                        ClusterStop::MaxVirtualTime
+                    };
+                    return Ok(self.outcome(stop));
                 }
                 if let Some(target) = until_ns
                     && wake_ns > target
@@ -9125,6 +9139,9 @@ impl Cluster {
                     self.nodes[idx].local_base_ns = cur_local;
                     self.nodes[idx].clock_drift_ppm = drift_ppm;
                 }
+            }
+            FaultAction::SetDiskFaults(idx, faults) => {
+                self.set_disk_faults(idx, faults)?;
             }
             FaultAction::SendInput(idx, data) => {
                 if idx < self.nodes.len() {

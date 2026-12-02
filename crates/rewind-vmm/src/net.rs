@@ -133,6 +133,11 @@ pub enum FaultKind {
     SetNemesis { enabled: bool },
     /// Turns BUGGIFY on or off in every node's coverage region.
     SetBuggify { enabled: bool },
+    /// Configures deterministic disk fault injection on `node`'s virtual disk.
+    SetDiskFaults {
+        node: usize,
+        faults: crate::disk::DiskFaultConfig,
+    },
     /// Injects deterministic console input bytes into `node`'s
     /// `/dev/rewind-console` device.
     SendInput { node: usize, data: Vec<u8> },
@@ -279,6 +284,7 @@ pub enum FaultAction {
     Resume(usize),
     StepClock(usize, u64),
     SetClockDrift(usize, i32),
+    SetDiskFaults(usize, crate::disk::DiskFaultConfig),
     SendInput(usize, Vec<u8>),
     HidEvents(usize, Vec<HidEvent>),
     /// BUGGIFY was turned on or off: every node's coverage region takes
@@ -1967,6 +1973,11 @@ impl NetSwitch {
                         enabled: *enabled,
                     });
                     actions.push(FaultAction::Buggify);
+                }
+            }
+            FaultKind::SetDiskFaults { node, faults } => {
+                if *node < self.config.node_count {
+                    actions.push(FaultAction::SetDiskFaults(*node, *faults));
                 }
             }
             FaultKind::SendInput { node, data } => {

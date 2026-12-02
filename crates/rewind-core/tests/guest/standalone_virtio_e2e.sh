@@ -8,10 +8,6 @@ test -c /dev/hwrng
 test -c /dev/rewind-console
 test -c /dev/sysgenid
 
-SYSGENID_HEX=$(dd if=/dev/sysgenid bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
-echo "STANDALONE_SYSGENID=$SYSGENID_HEX"
-test "$SYSGENID_HEX" = "00000000"
-
 URAND_HEX=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
 echo "STANDALONE_URAND_HEX=$URAND_HEX"
 test "${#URAND_HEX}" -eq 64

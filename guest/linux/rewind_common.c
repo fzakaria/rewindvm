@@ -28,6 +28,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
+#include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
@@ -1016,9 +1017,21 @@ static ssize_t rewind_mark_write(struct file *file, const char __user *buf,
  * /dev/sysgenid: read-only 4-byte VM generation counter page (Linux SysGenID /
  * UBE interface). Exposing this lets crypto libraries such as AWS-LC opt out of
  * CPU-jitter timing loops (which reject deterministic virtual clocks) in favor
- * of getrandom(), and detect fork reseeds immediately.
+ * of getrandom(), and detect hypervisor RNG reseeds immediately.
+ *
+ * Contract: the generation increments on REWIND_PENDING_RESEED (seeded forks
+ * and branches that reseed the guest CRNG), and stays unchanged on exact replay
+ * and same-seed schedule exploration so identical-seed schedules keep identical
+ * RNG state. Read-only mmap() returns the live u32 counter page; open()/read()/
+ * poll() implement a per-open change watcher (blocks or returns -EAGAIN until
+ * the counter advances past the descriptor's last-seen value, never EOF).
  */
 static u32 rewind_sysgenid_page[PAGE_SIZE / sizeof(u32)] __aligned(PAGE_SIZE);
+static DECLARE_WAIT_QUEUE_HEAD(rewind_sysgenid_waitq);
+
+struct rewind_sysgenid_watcher {
+	u32 seen_gen;
+};
 
 static void rewind_sysgenid_bump(void)
 {
@@ -1026,14 +1039,63 @@ static void rewind_sysgenid_bump(void)
 
 	WRITE_ONCE(rewind_sysgenid_page[0], next);
 	smp_wmb();
+	wake_up_interruptible_all(&rewind_sysgenid_waitq);
+}
+
+static int rewind_sysgenid_open(struct inode *inode, struct file *file)
+{
+	struct rewind_sysgenid_watcher *w;
+
+	w = kmalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	w->seen_gen = READ_ONCE(rewind_sysgenid_page[0]);
+	file->private_data = w;
+	return 0;
+}
+
+static int rewind_sysgenid_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
 }
 
 static ssize_t rewind_sysgenid_read(struct file *file, char __user *buf,
 				    size_t len, loff_t *off)
 {
-	u32 gen = READ_ONCE(rewind_sysgenid_page[0]);
+	struct rewind_sysgenid_watcher *w = file->private_data;
+	u32 cur;
+	int ret;
 
-	return simple_read_from_buffer(buf, len, off, &gen, sizeof(gen));
+	if (len < sizeof(cur))
+		return -EINVAL;
+
+	cur = READ_ONCE(rewind_sysgenid_page[0]);
+	if (cur == w->seen_gen) {
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(
+			rewind_sysgenid_waitq,
+			READ_ONCE(rewind_sysgenid_page[0]) != w->seen_gen);
+		if (ret)
+			return ret;
+		cur = READ_ONCE(rewind_sysgenid_page[0]);
+	}
+
+	if (copy_to_user(buf, &cur, sizeof(cur)))
+		return -EFAULT;
+	w->seen_gen = cur;
+	return sizeof(cur);
+}
+
+static __poll_t rewind_sysgenid_poll(struct file *file, poll_table *wait)
+{
+	struct rewind_sysgenid_watcher *w = file->private_data;
+
+	poll_wait(file, &rewind_sysgenid_waitq, wait);
+	if (READ_ONCE(rewind_sysgenid_page[0]) != w->seen_gen)
+		return EPOLLIN | EPOLLRDNORM;
+	return 0;
 }
 
 static int rewind_sysgenid_mmap(struct file *file, struct vm_area_struct *vma)
@@ -1050,9 +1112,13 @@ static int rewind_sysgenid_mmap(struct file *file, struct vm_area_struct *vma)
 }
 
 static const struct file_operations rewind_sysgenid_fops = {
-	.owner	= THIS_MODULE,
-	.read	= rewind_sysgenid_read,
-	.mmap	= rewind_sysgenid_mmap,
+	.owner		= THIS_MODULE,
+	.open		= rewind_sysgenid_open,
+	.release	= rewind_sysgenid_release,
+	.read		= rewind_sysgenid_read,
+	.poll		= rewind_sysgenid_poll,
+	.mmap		= rewind_sysgenid_mmap,
+	.llseek		= noop_llseek,
 };
 
 static const struct file_operations rewind_stdout_fops = {
