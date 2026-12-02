@@ -214,7 +214,7 @@ fn finish(job: &Job, root: &str) -> Result<()> {
 /// booted program, and powers off the VM when the job stops. Thus the
 /// booted program does not decide when the run ends, and the marks of the
 /// run are the same as without it. Returns only when `program` cannot
-/// start.
+/// start before the fork.
 fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
     // The booted program sees init's root, so the job must see it too.
     if root != "/" {
@@ -246,8 +246,10 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
     )?;
 
     // The helper waits for the Helper mark: the host accepts init's marks
-    // from the helper only after that mark. The exec closes the write end,
-    // and the helper then reads the end of the pipe.
+    // from the helper only after that mark, and no longer from PID 1. The
+    // exec closes the write end, and the helper then reads the end of the
+    // pipe. When the exec fails, PID 1 writes a byte instead, and the
+    // helper writes the Exit mark.
     let mut fds = [0; 2];
     // SAFETY: a valid array of two file descriptors.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -261,12 +263,17 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
         -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
         0 => {
             // SAFETY: file descriptors of this process. The read waits for
-            // the end of the pipe; its result is of no interest.
-            unsafe {
+            // the end of the pipe or for the byte of a failed exec.
+            let failed = unsafe {
                 libc::close(write_end);
                 let mut byte = 0u8;
-                libc::read(read_end, (&raw mut byte).cast(), 1);
+                let n = libc::read(read_end, (&raw mut byte).cast(), 1);
                 libc::close(read_end);
+                n == 1
+            };
+            if failed {
+                mark(&Mark::Exit { status: 127 << 8 });
+                power_off();
             }
             // The orphans of the job come to the helper, not to PID 1.
             // SAFETY: prctl with integer arguments only.
@@ -286,13 +293,18 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
             // SAFETY: null-terminated arrays of valid strings.
             unsafe { libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
             let error = std::io::Error::last_os_error();
-            // The caller writes the Exit mark, so the helper must not.
-            // SAFETY: signalling and reaping a child of this process.
+            eprintln!("rewind-init: executing {program}: {error}");
+            // The host no longer accepts marks from PID 1, so the helper
+            // writes the Exit mark and powers off the VM.
+            // SAFETY: a file descriptor of this process, and a child of it.
             unsafe {
-                libc::kill(helper, libc::SIGKILL);
+                libc::write(write_end, [1u8].as_ptr().cast(), 1);
                 libc::waitpid(helper, std::ptr::null_mut(), 0);
             }
-            Err(format!("executing {program}: {error}"))
+            loop {
+                // SAFETY: no arguments.
+                unsafe { libc::pause() };
+            }
         }
     }
 }
