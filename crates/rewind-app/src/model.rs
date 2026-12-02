@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use rewind_trace::failing::{self, Stopped};
 use rewind_trace::sdk::{SdkMark, TestResult};
 use rewind_trace::switches::Switch;
-use rewind_trace::{Event, EventKind, JobExit, Life, Process, Trace};
+use rewind_trace::{Event, EventKind, InitMarks, JobExit, Life, Process, Trace};
 
 use crate::shown_line::{Pen, shown};
 
@@ -765,11 +765,11 @@ fn starts_a_word(text: &str, marker: &str) -> bool {
 /// empty, and not one of init's own, which shape the timeline and the
 /// verdict instead, nor one of the Rewind SDK's, which the log and the
 /// timeline show as assertions and tests.
-fn user_mark(event: &Event) -> Option<&str> {
+fn user_mark<'a>(event: &'a Event, init_marks: &mut InitMarks) -> Option<&'a str> {
     let EventKind::Mark { text } = &event.kind else {
         return None;
     };
-    if text.trim().is_empty() || event.init_mark().is_some() || event.sdk_mark().is_some() {
+    if init_marks.mark(event).is_some() || text.trim().is_empty() || event.sdk_mark().is_some() {
         return None;
     }
     Some(text)
@@ -804,11 +804,12 @@ fn output_lines(trace: &Trace) -> Vec<LogLine> {
 
     // User marks join the log as lines of their own, in step order. Init's
     // marks and empty ones stay out.
+    let mut init_marks = InitMarks::default();
     let marks: Vec<LogLine> = trace
         .events
         .iter()
         .filter_map(|e| {
-            let text = user_mark(e)?;
+            let text = user_mark(e, &mut init_marks)?;
             Some(LogLine {
                 step: e.step,
                 pid: e.pid,
@@ -981,6 +982,7 @@ fn short_phase_name(name: &str) -> String {
 /// Opens for writing, unlinks and renames, and init's output marks, in
 /// step order. Device files are left out.
 fn file_events(trace: &Trace) -> Vec<FileEvent> {
+    let mut init_marks = InitMarks::default();
     trace
         .events
         .iter()
@@ -989,7 +991,7 @@ fn file_events(trace: &Trace) -> Vec<FileEvent> {
                 EventKind::Open { path, .. } => (FileOp::Write, path.clone(), None),
                 EventKind::Unlink { path } => (FileOp::Unlink, path.clone(), None),
                 EventKind::Rename { from, to } => (FileOp::Rename, to.clone(), Some(from.clone())),
-                EventKind::Mark { .. } => match e.init_mark()? {
+                EventKind::Mark { .. } => match init_marks.mark(e)? {
                     rewind_trace::Mark::Output { path, hash } => (FileOp::Output, path, Some(hash)),
                     _ => return None,
                 },

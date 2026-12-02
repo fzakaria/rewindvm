@@ -249,20 +249,40 @@ impl EventKind {
     }
 }
 
-impl Event {
-    /// The mark this event is when init wrote it: a mark from init's pid
-    /// that reads as one of init's. The job can write the same words, and
-    /// they stay plain marks.
-    pub fn init_mark(&self) -> Option<rewind_init::Mark> {
-        let EventKind::Mark { text } = &self.kind else {
+/// Finds init's marks in a run's events, in step order. Init writes them
+/// as PID 1, or, when it boots a system, from the helper that PID 1 names
+/// with [`rewind_init::Mark::Helper`]. The job can write the same words,
+/// and they stay plain marks.
+#[derive(Clone, Debug, Default)]
+pub struct InitMarks {
+    helper: Option<u32>,
+}
+
+impl InitMarks {
+    /// The mark `event` is when init wrote it. Give it each event in step
+    /// order.
+    pub fn mark(&mut self, event: &Event) -> Option<rewind_init::Mark> {
+        let EventKind::Mark { text } = &event.kind else {
             return None;
         };
-        if self.pid != rewind_init::INIT_PID {
+        let from_init = event.pid == rewind_init::INIT_PID;
+        if !from_init && Some(event.pid) != self.helper {
             return None;
         }
-        rewind_init::Mark::parse(text)
+        let mark = rewind_init::Mark::parse(text)?;
+        if let rewind_init::Mark::Helper { pid } = mark {
+            // Only PID 1 names the helper, and only once: after the boot,
+            // PID 1 is the booted system.
+            if !from_init || self.helper.is_some() {
+                return None;
+            }
+            self.helper = Some(pid);
+        }
+        Some(mark)
     }
+}
 
+impl Event {
     /// Decodes one event's record as a trace holds it: as the guest
     /// wrote it, with the clock the monitor stamped in.
     pub fn decode(step: u64, record: &[u8]) -> Result<Event, DecodeError> {
