@@ -132,10 +132,18 @@ in
   # builds that share the closure: each build then packs only the paths
   # that the layer does not hold. Paths that change often belong in the
   # build's own image, not in a layer that many builds share.
+  #
+  # A layer is packed by a builder and never fetched from a cache. The
+  # builds that mount a layer share its closure, so the builder has those
+  # paths for them anyway, and packing the paths costs 2 to 3 s per GiB
+  # where a substitute would download a second copy of the closure. Any
+  # builder may pack it, a remote one included, so a remote builder that
+  # runs the VM can pack the layer from the closure it holds.
   storeLayer =
     name: rootPaths:
     pkgs.runCommand name
       {
+        allowSubstitutes = false;
         closure = pkgs.closureInfo { inherit rootPaths; };
       }
       ''

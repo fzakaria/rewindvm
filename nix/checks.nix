@@ -2623,7 +2623,8 @@ in
   # checks.in-rewind-layers: a derivation with a store layer builds in
   # `inRewind`. The layer holds the closure of `hello`, and the builder
   # runs `hello` from it. The layer goes into `rewindLayers` and not into
-  # `rewindFlags`. Boots the VM, so it needs /dev/kvm.
+  # `rewindFlags`, and is packed by whichever builder Nix picks, never
+  # fetched from a cache. Boots the VM, so it needs /dev/kvm.
   in-rewind-layers =
     let
       layer = rewindLib.storeLayer "rewind-in-rewind-layer" [ pkgs.hello ];
@@ -2640,6 +2641,8 @@ in
       );
     in
     assert greeted.rewindLayers == toString layer;
+    assert !layer.allowSubstitutes;
+    assert !(layer.preferLocalBuild or false);
     pkgs.runCommand "rewind-in-rewind-layers-check" { } ''
       test "$(cat ${greeted})" = "Hello, world!"
       ${pkgs.erofs-utils}/bin/dump.erofs --ls --path=/ ${layer} \

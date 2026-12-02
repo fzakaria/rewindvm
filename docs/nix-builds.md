@@ -56,7 +56,9 @@ Each build packs its input closure into an image. Builds that share most
 of a closure, such as checks of one project, can share it as a store
 layer. `storeLayer name rootPaths` packs the closure of `rootPaths` into
 an image with `rewind layer`, which packs it as `rewind` packs a run's own
-image:
+image. The layer is packed by a builder, a remote one included, and never
+fetched from a binary cache, which would download a second copy of a
+closure the builds have already:
 
 ```nix
 let

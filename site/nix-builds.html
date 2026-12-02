@@ -177,7 +177,8 @@
           such as checks of one project, can share it as a store layer.
           <code>storeLayer name rootPaths</code> packs the closure of <code>rootPaths</code> into an
           image with <code>rewind layer</code>, which packs it as <code>rewind</code> packs a run's
-          own image:
+          own image. The layer is packed by a builder, a remote one included, and never fetched from
+          a binary cache, which would download a second copy of a closure the builds have already:
         </p>
         <pre class="console source"><code><span class="keyword">let</span>
   <span class="property">base</span> = rewindLib.storeLayer <span class="string">"base"</span> [ pkgs.python3 pkgs.coreutils ];
