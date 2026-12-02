@@ -534,6 +534,7 @@ fn worker_snapshot_disk(
 
 fn strip_disk_config(cfg: &Config) -> Config {
     let mut out = cfg.clone();
+    out.disk_attached = cfg.disk_mib.is_some() || cfg.disk_image.is_some() || cfg.disk_attached;
     out.disk_mib = None;
     out.disk_image = None;
     out.disk_image_hash = None;
@@ -9482,9 +9483,11 @@ mod tests {
                 disk_image: None,
                 disk_image_hash: None,
                 disk_dir: None,
+                disk_attached: false,
                 nested_kvm: false,
                 coverage: true,
                 virtio_devices: true,
+                virtio_devices_v2: true,
             },
             base_seed: 1,
             clock_skew_ns: 0,

@@ -4,11 +4,13 @@
 use std::collections::HashMap;
 
 use crate::arm64::layout::{
-    REWIND_GIC_SPI, REWIND_MMIO_BASE, REWIND_MMIO_SIZE, VIRTIO_FS_MMIO_BASE, VIRTIO_FS_MMIO_SIZE,
-    VIRTIO_FS_SPI, VIRTIO_GPU_MMIO_BASE, VIRTIO_GPU_MMIO_SIZE, VIRTIO_GPU_SPI,
-    VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_MMIO_SIZE, VIRTIO_INPUT_KBD_SPI,
-    VIRTIO_INPUT_PTR_MMIO_BASE, VIRTIO_INPUT_PTR_MMIO_SIZE, VIRTIO_INPUT_PTR_SPI,
-    VIRTIO_NET_MMIO_BASE, VIRTIO_NET_MMIO_SIZE, VIRTIO_NET_SPI, VIRTIO_VSOCK_MMIO_BASE,
+    REWIND_GIC_SPI, REWIND_MMIO_BASE, REWIND_MMIO_SIZE, VIRTIO_BLK_MMIO_BASE, VIRTIO_BLK_MMIO_SIZE,
+    VIRTIO_BLK_SPI, VIRTIO_CONSOLE_MMIO_BASE, VIRTIO_CONSOLE_MMIO_SIZE, VIRTIO_CONSOLE_SPI,
+    VIRTIO_FS_MMIO_BASE, VIRTIO_FS_MMIO_SIZE, VIRTIO_FS_SPI, VIRTIO_GPU_MMIO_BASE,
+    VIRTIO_GPU_MMIO_SIZE, VIRTIO_GPU_SPI, VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_MMIO_SIZE,
+    VIRTIO_INPUT_KBD_SPI, VIRTIO_INPUT_PTR_MMIO_BASE, VIRTIO_INPUT_PTR_MMIO_SIZE,
+    VIRTIO_INPUT_PTR_SPI, VIRTIO_NET_MMIO_BASE, VIRTIO_NET_MMIO_SIZE, VIRTIO_NET_SPI,
+    VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_MMIO_SIZE, VIRTIO_RNG_SPI, VIRTIO_VSOCK_MMIO_BASE,
     VIRTIO_VSOCK_MMIO_SIZE, VIRTIO_VSOCK_SPI,
 };
 
@@ -180,6 +182,12 @@ pub struct FdtConfig<'a> {
     pub virtio_net: bool,
     /// Whether to expose `virtio-gpu` and `virtio-input` devices.
     pub virtio_fb: bool,
+    /// Whether to expose the `virtio-mmio` `virtio-blk` disk device.
+    pub virtio_blk: bool,
+    /// Whether to expose the `virtio-mmio` `virtio-console` device.
+    pub virtio_console: bool,
+    /// Whether to expose the `virtio-mmio` `virtio-rng` entropy device.
+    pub virtio_rng: bool,
 }
 
 /// GIC FDT interrupt specifier constants (from `arm,gic-v3.yaml`).
@@ -364,6 +372,30 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
                 VIRTIO_INPUT_KBD_SPI,
             );
         }
+        if cfg.virtio_blk {
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_BLK_MMIO_BASE,
+                VIRTIO_BLK_MMIO_SIZE,
+                VIRTIO_BLK_SPI,
+            );
+        }
+        if cfg.virtio_console {
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_CONSOLE_MMIO_BASE,
+                VIRTIO_CONSOLE_MMIO_SIZE,
+                VIRTIO_CONSOLE_SPI,
+            );
+        }
+        if cfg.virtio_rng {
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_RNG_MMIO_BASE,
+                VIRTIO_RNG_MMIO_SIZE,
+                VIRTIO_RNG_SPI,
+            );
+        }
     }
 
     fdt.end_node();
@@ -405,6 +437,9 @@ mod tests {
             virtio_vsock: false,
             virtio_net: false,
             virtio_fb: false,
+            virtio_blk: false,
+            virtio_console: false,
+            virtio_rng: false,
         };
         let a = build(&cfg);
         let b = build(&cfg);
@@ -462,6 +497,9 @@ mod tests {
             virtio_vsock: true,
             virtio_net: false,
             virtio_fb: true,
+            virtio_blk: true,
+            virtio_console: true,
+            virtio_rng: true,
         };
         let dtb = build(&cfg);
         assert!(

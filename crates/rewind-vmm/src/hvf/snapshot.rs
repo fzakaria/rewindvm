@@ -437,6 +437,18 @@ impl Machine {
                     .virtio_input_kbd
                     .as_ref()
                     .map(crate::virtio_input::VirtioInput::snapshot),
+                blk: self
+                    .virtio_blk
+                    .as_ref()
+                    .map(crate::virtio_blk::VirtioBlk::snapshot),
+                console: self
+                    .virtio_console
+                    .as_ref()
+                    .map(crate::virtio_console::VirtioConsole::snapshot),
+                rng: self
+                    .virtio_rng
+                    .as_ref()
+                    .map(crate::virtio_rng::VirtioRng::snapshot),
             },
         };
         let irqchips = if self.vm.gic_enabled() {
@@ -763,6 +775,43 @@ impl Machine {
                 kbd.reset();
             }
         }
+        let had_blk = if let Some(snap) = d.virtio.blk.as_ref() {
+            if self.virtio_console.is_none() {
+                bail!("cannot restore virtio-blk snapshot onto a machine without VirtIO v2");
+            }
+            if self.virtio_blk.is_none() && self.dev.disk.is_none() && !self.config.disk_attached {
+                bail!("cannot restore virtio-blk snapshot onto a diskless VM");
+            }
+            let blk = self.virtio_blk.get_or_insert_with(|| {
+                crate::virtio_blk::VirtioBlk::new(
+                    snap.capacity_sectors
+                        .saturating_mul(crate::disk::SECTOR_SIZE as u64),
+                )
+            });
+            blk.restore(snap);
+            self.dev.virtio_blk_enabled = true;
+            false
+        } else {
+            self.dev.virtio_blk_enabled = false;
+            self.virtio_blk.take().is_some()
+        };
+        if let Some(con) = self.virtio_console.as_mut() {
+            if let Some(snap) = d.virtio.console.as_ref() {
+                con.restore(snap);
+            } else {
+                con.reset();
+            }
+            self.dev.virtio_console_pending = con.irq_pending();
+        } else {
+            self.dev.virtio_console_pending = false;
+        }
+        if let Some(rng) = self.virtio_rng.as_mut() {
+            if let Some(snap) = d.virtio.rng.as_ref() {
+                rng.restore(snap);
+            } else {
+                rng.reset();
+            }
+        }
         if self.vm.gic_enabled() {
             if let Some(vfs) = self.virtio_fs.as_ref() {
                 self.vm
@@ -792,6 +841,27 @@ impl Machine {
                 self.vm.set_gic_spi(
                     crate::hvf::layout::VIRTIO_INPUT_KBD_SPI_INTID,
                     kbd.irq_pending(),
+                )?;
+            }
+            if let Some(blk) = self.virtio_blk.as_ref() {
+                self.vm.set_gic_spi(
+                    crate::hvf::layout::VIRTIO_BLK_SPI_INTID,
+                    blk.irq_pending(),
+                )?;
+            } else if had_blk {
+                self.vm
+                    .set_gic_spi(crate::hvf::layout::VIRTIO_BLK_SPI_INTID, false)?;
+            }
+            if let Some(con) = self.virtio_console.as_ref() {
+                self.vm.set_gic_spi(
+                    crate::hvf::layout::VIRTIO_CONSOLE_SPI_INTID,
+                    con.irq_pending(),
+                )?;
+            }
+            if let Some(rng) = self.virtio_rng.as_ref() {
+                self.vm.set_gic_spi(
+                    crate::hvf::layout::VIRTIO_RNG_SPI_INTID,
+                    rng.irq_pending(),
                 )?;
             }
         }

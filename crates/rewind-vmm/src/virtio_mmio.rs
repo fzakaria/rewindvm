@@ -26,8 +26,48 @@ pub const VIRTIO_MMIO_VERSION: u32 = 2;
 pub const VIRTIO_VENDOR_ID: u32 = 0x5257_4e44; // "RWND"
 
 pub const VIRTIO_F_VERSION_1_HIGH: u32 = 1 << 0;
+pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
 
 pub const INT_VRING: u32 = 1 << 0;
+pub const INT_CONFIG: u32 = 1 << 1;
+
+pub const STATUS_DRIVER_OK: u32 = 1 << 2;
+pub const STATUS_FEATURES_OK: u32 = 1 << 3;
+
+/// Computes the next `REG_STATUS` value for a non-zero status write, enforcing
+/// VirtIO 1.2 feature negotiation (`FEATURES_OK` is cleared if the driver did
+/// not accept `VIRTIO_F_VERSION_1` or requested unoffered feature bits).
+pub fn negotiate_status(value: u32, driver_features: u64, offered_features: u64) -> u32 {
+    if (value & STATUS_FEATURES_OK) != 0
+        && ((driver_features & VIRTIO_F_VERSION_1) == 0
+            || (driver_features & !offered_features) != 0)
+    {
+        value & !STATUS_FEATURES_OK
+    } else {
+        value
+    }
+}
+
+/// Validates a synchronous device's snapshotted vring invariants shared by
+/// restore and `rewind gc`.
+pub fn validate_sync_vring(
+    dev_name: &str,
+    idx: usize,
+    q: &VringState,
+    max_num: u32,
+) -> Result<()> {
+    if q.ready && !q.is_valid(max_num) {
+        bail!("{dev_name} snapshot queue {idx} has invalid ready size {}", q.num);
+    }
+    if q.next_avail != q.next_used {
+        bail!(
+            "{dev_name} snapshot queue {idx} cursor mismatch (next_avail={} != next_used={})",
+            q.next_avail,
+            q.next_used
+        );
+    }
+    Ok(())
+}
 
 pub const VRING_DESC_F_NEXT: u16 = 1 << 0;
 pub const VRING_DESC_F_WRITE: u16 = 1 << 1;
@@ -341,6 +381,24 @@ pub fn read_chain_readable(
     Ok(out)
 }
 
+/// Validates all device-readable descriptor GPAs in `chain` and returns the
+/// total readable capacity in bytes without allocating host memory.
+pub fn readable_capacity(chain: &[Desc], ram_base: u64, ram: &Mapping) -> Result<usize> {
+    let ram_len = ram.as_slice().len();
+    let mut total = 0usize;
+    for d in chain {
+        if (d.flags & VRING_DESC_F_WRITE) == 0 {
+            let len = usize::try_from(d.len)
+                .map_err(|_| anyhow::anyhow!("virtio descriptor length exceeds usize"))?;
+            let _ = validate_gpa_range(ram_len, ram_base, d.addr, len)?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| anyhow::anyhow!("virtio readable chain length overflow"))?;
+        }
+    }
+    Ok(total)
+}
+
 /// Validates all device-writable descriptor GPAs in `chain` and returns the
 /// total writable capacity in bytes without mutating guest RAM.
 pub fn writable_capacity(chain: &[Desc], ram_base: u64, ram: &Mapping) -> Result<usize> {
@@ -420,6 +478,90 @@ pub fn write_chain_prefix(
     Ok(off)
 }
 
+/// Validates all writable descriptor GPAs up front and writes a single byte at
+/// `byte_offset` within the concatenated writable portion of `chain`.
+pub fn write_chain_byte_at(
+    chain: &[Desc],
+    byte_offset: usize,
+    value: u8,
+    ram_base: u64,
+    ram: &mut Mapping,
+    dirty: &mut Vec<usize>,
+) -> Result<()> {
+    let cap = writable_capacity(chain, ram_base, ram)?;
+    if byte_offset >= cap {
+        bail!(
+            "virtio writable offset {byte_offset} out of bounds for capacity {cap}"
+        );
+    }
+    let mut cursor = 0usize;
+    for d in chain {
+        if (d.flags & VRING_DESC_F_WRITE) == 0 {
+            continue;
+        }
+        let len = d.len as usize;
+        if byte_offset < cursor + len {
+            let gpa = d
+                .addr
+                .checked_add((byte_offset - cursor) as u64)
+                .ok_or_else(|| anyhow::anyhow!("virtio writable byte GPA overflow"))?;
+            let dst = gpa_slice_mut(ram, ram_base, gpa, 1)?;
+            dst[0] = value;
+            record_dirty(dirty, ram_base, gpa, 1);
+            return Ok(());
+        }
+        cursor += len;
+    }
+    bail!("virtio writable offset {byte_offset} not found in chain")
+}
+
+/// Reads `avail.idx` and returns the number of pending entries, rejecting an
+/// overrun (`avail_idx - next_avail > q.num`) that would replay stale entries.
+pub fn check_avail_pending(
+    q: &VringState,
+    max_num: u32,
+    ram_base: u64,
+    ram: &Mapping,
+) -> Result<u16> {
+    let avail_idx = read_avail_idx(q, max_num, ram_base, ram)?;
+    let pending = avail_idx.wrapping_sub(q.next_avail);
+    if u32::from(pending) > q.num {
+        bail!(
+            "virtqueue avail overrun: pending={pending} exceeds queue size {}",
+            q.num
+        );
+    }
+    Ok(pending)
+}
+
+/// Validates that `push_used` at `q.next_used.wrapping_add(offset)` will land
+/// inside guest RAM without mutating any state.
+pub fn preflight_push_used_at(
+    q: &VringState,
+    max_num: u32,
+    offset: u16,
+    ram_base: u64,
+    ram: &Mapping,
+) -> Result<()> {
+    if !q.is_valid(max_num) {
+        bail!("virtqueue is not ready or has invalid size {}", q.num);
+    }
+    let slot = u64::from(q.next_used.wrapping_add(offset)) % u64::from(q.num);
+    let elem_addr = q
+        .device_addr
+        .checked_add(4)
+        .and_then(|a| a.checked_add(slot * 8))
+        .ok_or_else(|| anyhow::anyhow!("virtqueue used.ring GPA overflow"))?;
+    let idx_addr = q
+        .device_addr
+        .checked_add(2)
+        .ok_or_else(|| anyhow::anyhow!("virtqueue used.idx GPA overflow"))?;
+    let ram_len = ram.as_slice().len();
+    let _ = validate_gpa_range(ram_len, ram_base, elem_addr, 8)?;
+    let _ = validate_gpa_range(ram_len, ram_base, idx_addr, 2)?;
+    Ok(())
+}
+
 /// Appends `(head, used_len)` to `used.ring` and advances `used.idx` using the
 /// device-owned `q.next_used` counter (never trusting guest-writable `used.idx`).
 pub fn push_used(
@@ -472,6 +614,34 @@ pub fn restore_queues<const N: usize>(dst: &mut [VringState; N], src: &[VringSta
     }
 }
 
+/// Historical 6-device VirtIO-MMIO snapshot layout serialized in `.kf` v2,
+/// `.ckf` v9, and saved cluster snapshots v9.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VirtioDevicesSnapshotV1 {
+    pub fs: Option<crate::virtio_fs::VirtioFs>,
+    pub vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
+    pub net: Option<crate::virtio_net::VirtioNetSnapshot>,
+    pub gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
+    pub input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
+    pub input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
+}
+
+impl From<VirtioDevicesSnapshotV1> for VirtioDevicesSnapshot {
+    fn from(v1: VirtioDevicesSnapshotV1) -> Self {
+        Self {
+            fs: v1.fs,
+            vsock: v1.vsock,
+            net: v1.net,
+            gpu: v1.gpu,
+            input_ptr: v1.input_ptr,
+            input_kbd: v1.input_kbd,
+            blk: None,
+            console: None,
+            rng: None,
+        }
+    }
+}
+
 /// Platform-neutral snapshot of all optional VirtIO-MMIO devices attached to a
 /// VM. Stored out-of-band in versioned keyframe/snapshot envelopes (`KEYFRAME_VERSION >= 2`,
 /// `CKF_VERSION >= 9`, `SAVED_SNAP_VERSION >= 9`) so pre-VirtIO bincode streams
@@ -484,6 +654,9 @@ pub struct VirtioDevicesSnapshot {
     pub gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
     pub input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
     pub input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
+    pub blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
+    pub console: Option<crate::virtio_console::VirtioConsoleSnapshot>,
+    pub rng: Option<crate::virtio_rng::VirtioRngSnapshot>,
 }
 
 impl VirtioDevicesSnapshot {
@@ -495,6 +668,26 @@ impl VirtioDevicesSnapshot {
             && self.gpu.is_none()
             && self.input_ptr.is_none()
             && self.input_kbd.is_none()
+            && self.blk.is_none()
+            && self.console.is_none()
+            && self.rng.is_none()
+    }
+
+    /// Returns true if any v2 VirtIO devices (`blk`, `console`, `rng`) are present.
+    pub fn has_v2_devices(&self) -> bool {
+        self.blk.is_some() || self.console.is_some() || self.rng.is_some()
+    }
+
+    /// Projects this snapshot down to the 6-device v1 wire layout.
+    pub fn to_v1(&self) -> VirtioDevicesSnapshotV1 {
+        VirtioDevicesSnapshotV1 {
+            fs: self.fs.clone(),
+            vsock: self.vsock.clone(),
+            net: self.net.clone(),
+            gpu: self.gpu.clone(),
+            input_ptr: self.input_ptr.clone(),
+            input_kbd: self.input_kbd.clone(),
+        }
     }
 
     /// Validates structural invariants of all serialized VirtIO device states
@@ -506,7 +699,39 @@ impl VirtioDevicesSnapshot {
         if let Some(vsock) = self.vsock.as_ref() {
             vsock.validate()?;
         }
+        if let Some(blk) = self.blk.as_ref() {
+            blk.validate()?;
+        }
+        if let Some(console) = self.console.as_ref() {
+            console.validate()?;
+        }
+        if let Some(rng) = self.rng.as_ref() {
+            rng.validate()?;
+        }
         Ok(())
+    }
+
+    /// Deterministic named byte fields for whole-machine keyframe comparison
+    /// (`Keyframe::state_differences` across x86_64 KVM, ARM64 KVM, and HVF).
+    pub fn state_fields(&self) -> Vec<(String, Vec<u8>)> {
+        let mut fields = Vec::new();
+        fn push<T: Serialize>(out: &mut Vec<(String, Vec<u8>)>, name: &str, v: &Option<T>) {
+            if let Some(item) = v
+                && let Ok(bytes) = bincode::serialize(item)
+            {
+                out.push((name.to_string(), bytes));
+            }
+        }
+        push(&mut fields, "virtio-fs", &self.fs);
+        push(&mut fields, "virtio-vsock", &self.vsock);
+        push(&mut fields, "virtio-net", &self.net);
+        push(&mut fields, "virtio-gpu", &self.gpu);
+        push(&mut fields, "virtio-input-ptr", &self.input_ptr);
+        push(&mut fields, "virtio-input-kbd", &self.input_kbd);
+        push(&mut fields, "virtio-blk", &self.blk);
+        push(&mut fields, "virtio-console", &self.console);
+        push(&mut fields, "virtio-rng", &self.rng);
+        fields
     }
 }
 
@@ -571,5 +796,34 @@ mod tests {
         assert_eq!(chain.len(), 2);
         assert!(read_chain_readable(&chain, 16, 0, &ram).is_err());
         assert_eq!(read_chain_readable(&chain, 32, 0, &ram).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn keyframe_state_differences_detects_virtio_changes() {
+        #[cfg(target_arch = "x86_64")]
+        let blank = || crate::snapshot::tests::with_cpu(&kvm_bindings::kvm_regs::default(), &[]);
+        #[cfg(not(target_arch = "x86_64"))]
+        let blank = crate::snapshot::Keyframe::default;
+
+        let mut a = blank();
+        let mut b = blank();
+        a.set_virtio_state(VirtioDevicesSnapshot {
+            vsock: Some(crate::virtio_vsock::VirtioVsock::default().snapshot()),
+            console: Some(crate::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(crate::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        b.set_virtio_state(VirtioDevicesSnapshot {
+            vsock: Some(crate::virtio_vsock::VirtioVsock::default().snapshot()),
+            console: Some(crate::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(crate::virtio_rng::VirtioRng::new([2u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        assert!(a.state_differences(&a).unwrap().is_empty());
+        let diffs = a.state_differences(&b).unwrap();
+        assert!(
+            diffs.iter().any(|d| d.name == "virtio-rng"),
+            "expected virtio-rng diff, got {diffs:?}"
+        );
     }
 }

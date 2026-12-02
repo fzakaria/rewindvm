@@ -537,6 +537,7 @@ fn selftest_spec(guest: &Guest) -> Spec {
         clock: rewind_vmm::ClockSource::Exits,
         preemption: rewind_vmm::Preemption::AtExits,
         extras: rewind_vmm::Extras::Absent,
+        virtio_devices: false,
         cmdline: BASE_CMDLINE.to_string(),
         job: Job {
             program: None,

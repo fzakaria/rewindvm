@@ -81,6 +81,21 @@ pub const VIRTIO_INPUT_KBD_MMIO_BASE: u64 = 0xd000_5000;
 pub const VIRTIO_INPUT_KBD_MMIO_SIZE: u64 = 4096;
 pub const VIRTIO_INPUT_KBD_IRQ: u32 = 14;
 
+/// Guest physical address of the VirtIO-MMIO `virtio-blk` device.
+pub const VIRTIO_BLK_MMIO_BASE: u64 = 0xd000_6000;
+pub const VIRTIO_BLK_MMIO_SIZE: u64 = 4096;
+pub const VIRTIO_BLK_IRQ: u32 = 7;
+
+/// Guest physical address of the VirtIO-MMIO `virtio-console` device.
+pub const VIRTIO_CONSOLE_MMIO_BASE: u64 = 0xd000_7000;
+pub const VIRTIO_CONSOLE_MMIO_SIZE: u64 = 4096;
+pub const VIRTIO_CONSOLE_IRQ: u32 = 9;
+
+/// Guest physical address of the VirtIO-MMIO `virtio-rng` device.
+pub const VIRTIO_RNG_MMIO_BASE: u64 = 0xd000_8000;
+pub const VIRTIO_RNG_MMIO_SIZE: u64 = 4096;
+pub const VIRTIO_RNG_IRQ: u32 = 15;
+
 /// Where RAM resumes above the 32-bit MMIO hole, for a guest with more
 /// memory than fits below it.
 pub const HIGH_RAM_START: u64 = 0x1_0000_0000;

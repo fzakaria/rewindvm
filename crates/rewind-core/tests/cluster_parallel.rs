@@ -1453,3 +1453,278 @@ fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen()
         "reopened session must preserve active branch switch_config"
     );
 }
+
+#[test]
+fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+
+    const GUEST_SCRIPT: &str = include_str!("guest/virtio_v2_e2e.sh");
+
+    let wait_for_output = |session: &mut ClusterSession, needle: &str| -> String {
+        for _ in 0..150 {
+            let (lines, _) = session
+                .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+                .expect("read n0 logs");
+            let joined = lines.join("\n");
+            if joined.contains(needle) {
+                return joined;
+            }
+            session
+                .advance(Some(100_000_000), None, None)
+                .expect("advance 100ms");
+        }
+        let (lines, _) = session
+            .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+            .expect("read n0 logs");
+        panic!(
+            "timed out waiting for {needle:?}; output:\n{}",
+            lines.join("\n")
+        );
+    };
+
+    let run_once =
+        |tag: &str, seed: u64, home: &Home, save_snap_to: Option<&std::path::Path>| -> (String, String) {
+            let mut node = node_spec("n0", "10.0.0.1", "driver", "true", 0, 0);
+        node.command = vec!["/bin/sh".into(), "/tmp/virtio_v2_e2e.sh".into()];
+        node.mem_mib = Some(256);
+        node.disk_mib = Some(16);
+        node.disk_mount = Some(String::new());
+        node.files = vec![rewind_trace::cluster::NodeFileSpec {
+            path: "/tmp/virtio_v2_e2e.sh".into(),
+            contents: GUEST_SCRIPT.into(),
+        }];
+        let spec = ClusterSpecFile {
+            name: tag.into(),
+            mem_mib: Some(256),
+            cores: Some(1),
+            stop_when: Some("driver".into()),
+            max_virtual_ms: Some(30_000),
+            slice_us: None,
+            packages: Vec::new(),
+            network: NetworkSpecFile {
+                subnet: Some("10.0.0.0/24".into()),
+                latency_ms: Some(1),
+                latency_us: None,
+                jitter_ms: None,
+                jitter_us: None,
+                drop_ppm: Some(0),
+                duplicate_ppm: Some(0),
+                links: Vec::new(),
+            },
+            faults: Vec::new(),
+            nemesis: None,
+            nodes: vec![node],
+        };
+        let opts = ClusterRunOptions {
+            seed,
+            schedule: 0,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Take,
+            ..ClusterRunOptions::default()
+        };
+        let mut session = ClusterSession::start(
+            home.clone(),
+            &guest,
+            &spec,
+            PathBuf::from(".").as_path(),
+            &opts,
+        )
+        .expect("start virtio v2 session");
+
+        let _ = wait_for_output(&mut session, "READY_FOR_CONSOLE");
+        session
+            .send_input("n0", b"PING-VIRTIO-CONSOLE\n".to_vec())
+            .expect("send virtio-console input");
+        let _ = wait_for_output(&mut session, "READY_FOR_CRASH");
+
+        // Verify the unflushed direct write actually landed in VirtioBlk's volatile
+        // cache before simulating power loss.
+        let pre_crash_stats = session
+            .disk_stats("n0")
+            .expect("query pre-crash disk_stats")
+            .expect("expected pre-crash disk_stats on n0");
+        assert!(
+            pre_crash_stats.dirty_sectors >= 8,
+            "expected volatile write in device dirty cache before crash: {pre_crash_stats:?}"
+        );
+
+        if let Some(snap_path) = save_snap_to {
+            session
+                .save_snapshot(Some("pre-crash".into()), snap_path)
+                .expect("save v10 snapshot with virtio-blk/console/rng");
+        }
+
+        session.crash("n0").expect("crash n0");
+        session.restart("n0").expect("restart n0");
+        let exited = session
+            .wait_exit(Some("n0"), Some(15_000_000_000), None)
+            .expect("wait n0 exit");
+        assert!(exited.exited, "expected n0 exit after restart: {exited:?}");
+
+        let (lines, _) = session
+            .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+            .expect("read final n0 logs");
+        let out = lines.join("\n");
+        assert!(out.contains("VIRTIO_BLK_SIZE=32768"), "bad blk size:\n{out}");
+        assert!(
+            out.contains("VIRTIO_BLK_SERIAL=rewind-vda"),
+            "bad blk serial:\n{out}"
+        );
+        assert!(
+            out.contains("CONSOLE_RX=PING-VIRTIO-CONSOLE"),
+            "missing virtio-console RX:\n{out}"
+        );
+        assert!(
+            out.contains("POST_CRASH_PERSISTED=durable-virtio-blk"),
+            "durable virtio-blk write lost on crash:\n{out}"
+        );
+        assert!(
+            out.contains("POST_CRASH_UNFLUSHED=dropped"),
+            "unflushed virtio-blk volatile write unexpectedly survived power loss:\n{out}"
+        );
+
+        let stats = session
+            .disk_stats("n0")
+            .expect("query disk_stats")
+            .expect("expected disk_stats on n0");
+        assert!(stats.flushes >= 1, "expected flushes >= 1: {stats:?}");
+        assert_eq!(stats.power_losses, 1, "expected 1 power loss: {stats:?}");
+        assert!(stats.writes > 0 && stats.reads > 0, "expected disk I/O: {stats:?}");
+
+        // Verify virtio-console TX arrived verbatim as fd=3 output records
+        // without TTY echo or ONLCR (\r\n) translation (proving raw mode persisted).
+        let trace = session.node_trace("n0").expect("read n0 trace");
+        let mut console_tx = Vec::new();
+        for ev in &trace.events {
+            if let rewind_trace::EventKind::Output { fd: 3, bytes } = &ev.kind {
+                console_tx.extend_from_slice(bytes);
+            }
+        }
+        let tx_text = String::from_utf8_lossy(&console_tx);
+        assert_eq!(
+            tx_text, "PONG-VIRTIO-CONSOLE\n",
+            "virtio-console TX must match raw output without echo/ONLCR: {tx_text:?}"
+        );
+
+        let rng_hex = out
+            .lines()
+            .find_map(|l| l.strip_prefix("VIRTIO_RNG_HEX="))
+            .expect("missing VIRTIO_RNG_HEX line")
+            .trim()
+            .to_string();
+        assert_eq!(rng_hex.len(), 64, "unexpected rng hex: {rng_hex:?}");
+
+        let run = session
+            .finish(Some(true), None)
+            .expect("finish virtio v2 run");
+        let replayed = run
+            .replay(home, CompareMachine::Every)
+            .expect("replay virtio v2 run");
+        assert!(
+            replayed.identical,
+            "virtio v2 replay diverged: {replayed:?}"
+        );
+        (rng_hex, out)
+    };
+
+    let snap_tmp = TempHome::new("virtio-v2-snap");
+    let snap_path = snap_tmp.dir.join("pre-crash.rwcsnap");
+    let tmp_b = TempHome::new("virtio-v2-seed42-b");
+    let tmp_c = TempHome::new("virtio-v2-seed99");
+    let (rng1, out1) = run_once("virtio-v2-seed42-a", 42, &snap_tmp.home, Some(&snap_path));
+    let (rng2, out2) = run_once("virtio-v2-seed42-b", 42, &tmp_b.home, None);
+    let (rng3, _) = run_once("virtio-v2-seed99", 99, &tmp_c.home, None);
+
+    assert_eq!(rng1, rng2, "virtio-rng must be deterministic across equal seeds");
+    assert_eq!(out1, out2, "virtio v2 guest output must match across equal seeds");
+    assert_ne!(rng1, rng3, "virtio-rng must vary across distinct seeds");
+
+    // Reopen the v10 saved snapshot and confirm virtio-blk power-loss recovery still works.
+    let mut reopened = ClusterSession::start_from_snapshot(
+        snap_tmp.home.clone(),
+        &snap_path,
+        None,
+        Keyframes::Take,
+        false,
+    )
+    .expect("reopen v10 virtio snapshot");
+    reopened.crash("n0").expect("crash reopened n0");
+    reopened.restart("n0").expect("restart reopened n0");
+    let exited = reopened
+        .wait_exit(Some("n0"), Some(15_000_000_000), None)
+        .expect("wait reopened n0 exit");
+    assert!(exited.exited, "expected reopened n0 exit: {exited:?}");
+    let (lines, _) = reopened
+        .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+        .expect("read reopened logs");
+    let reopened_out = lines.join("\n");
+    assert!(
+        reopened_out.contains("POST_CRASH_PERSISTED=durable-virtio-blk"),
+        "reopened v10 snapshot lost persisted virtio-blk data:\n{reopened_out}"
+    );
+    assert!(
+        reopened_out.contains("POST_CRASH_UNFLUSHED=dropped"),
+        "reopened v10 snapshot did not drop volatile virtio-blk write:\n{reopened_out}"
+    );
+
+    // Verify virtio-rng's background hwrng kthread parks without arming a
+    // periodic 300s reseed timer (zero virtio-rng IRQs over a 320s idle sleep).
+    let idle_tmp = TempHome::new("virtio-rng-idle");
+    let idle_spec = ClusterSpecFile {
+        name: "virtio-rng-idle".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(400_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![node_spec(
+            "n0",
+            "10.0.0.1",
+            "driver",
+            "sleep 1; D=$(basename /sys/bus/virtio/drivers/virtio_rng/virtio*); B=$(awk -v d=\"$D\" '$NF==d {print $2}' /proc/interrupts); sleep 320; A=$(awk -v d=\"$D\" '$NF==d {print $2}' /proc/interrupts); echo \"HWRNG_IRQ=$D:$B:$A\"; test -n \"$B\" && test \"$B\" = \"$A\"",
+            0,
+            0,
+        )],
+    };
+    let idle_opts = ClusterRunOptions {
+        seed: 7,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..ClusterRunOptions::default()
+    };
+    let mut idle_session = ClusterSession::start(
+        idle_tmp.home.clone(),
+        &guest,
+        &idle_spec,
+        PathBuf::from(".").as_path(),
+        &idle_opts,
+    )
+    .expect("start idle virtio-rng session");
+    let idle_exit = idle_session
+        .wait_exit(Some("n0"), Some(360_000_000_000), None)
+        .expect("wait idle virtio-rng exit");
+    assert!(
+        idle_exit.exited && idle_exit.exit_code == Some(0),
+        "virtio-rng fired background IRQs during 320s idle sleep: {idle_exit:?}"
+    );
+}

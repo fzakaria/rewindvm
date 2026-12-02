@@ -8,7 +8,23 @@ OUT_DIR="${2:-/work/linux-build/arm64-out}"
 mkdir -p "$OUT_DIR"
 
 echo "=== 1. Patching Linux tree at $LINUX_SRC ==="
-python3 "$REPO_ROOT/guest/linux/arm64/patch-kernel.py" "$REPO_ROOT" "$LINUX_SRC"
+for p in \
+  rewind-guest.patch \
+  rewind-dirents.patch \
+  rewind-switch.patch \
+  rewind-trace.patch \
+  rewind-time.patch \
+  rewind-cpus.patch \
+  rewind-arm64.patch \
+  rewind-arm64-nested-kvm.patch; do
+  if ! patch -p1 -d "$LINUX_SRC" --dry-run -R -s -f < "$REPO_ROOT/guest/linux/$p" >/dev/null 2>&1; then
+    patch -p1 -d "$LINUX_SRC" -N < "$REPO_ROOT/guest/linux/$p"
+  fi
+done
+cp "$REPO_ROOT/guest/linux/arm64/hypervisor.h" "$LINUX_SRC/arch/arm64/include/asm/rewind.h"
+cp "$REPO_ROOT/guest/linux/rewind_common.h" "$LINUX_SRC/arch/arm64/kernel/rewind_common.h"
+cp "$REPO_ROOT/guest/linux/rewind_common.c" "$LINUX_SRC/arch/arm64/kernel/rewind_common.c"
+cp "$REPO_ROOT/guest/linux/arm64/rewind.c" "$LINUX_SRC/arch/arm64/kernel/rewind.c"
 
 echo "=== 2. Configuring & building ARM64 Linux 7.2.15 Image ==="
 cd "$LINUX_SRC"

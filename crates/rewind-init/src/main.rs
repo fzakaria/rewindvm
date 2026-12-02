@@ -25,8 +25,10 @@ use rewind_init::{
 
 /// The image the monitor maps as persistent memory.
 const IMAGE_DEVICE: &str = "/dev/pmem0";
-/// The paravirtual crash-consistent block device attached when a node has
-/// `disk_mib` configured.
+/// The standard VirtIO crash-consistent block device attached when a node has
+/// `disk_mib` configured, plus the legacy paravirtual device name kept as a
+/// compatibility symlink/fallback for older kernels and scripts.
+const VIRTIO_DISK_DEVICE: &str = "/dev/vda";
 const DISK_DEVICE: &str = "/dev/rwd0";
 /// Static `mke2fs` bundled in the initramfs to format blank virtual disks as ext4.
 const MKE2FS_BIN: &str = "/rewind/tools/mke2fs";
@@ -80,7 +82,9 @@ const MAX_SENT_FILE: u64 = 256 * 1024 * 1024;
 /// The first bytes of an ELF file.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 
-/// The device a shell inspection's terminal is relayed through.
+/// The device a shell inspection's terminal is relayed through (`virtio-console`
+/// `/dev/hvc0` is bind-mounted over `/dev/rewind-console` at boot when present).
+const VIRTIO_CONSOLE_DEVICE: &str = "/dev/hvc0";
 const CONSOLE_DEVICE: &str = "/dev/rewind-console";
 
 /// A static busybox and a directory of its applets, in the initramfs, for
@@ -141,6 +145,12 @@ fn run() -> Result<()> {
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777")?;
     dev_links()?;
     mount_cov_fs()?;
+    // Keep the returned handle alive until `run()` exits so HVC's
+    // TTY_DRIVER_RESET_TERMIOS never resets raw mode between guest opens.
+    let _virtio_console_anchor = setup_virtio_console()?;
+    if Path::new(VIRTIO_DISK_DEVICE).exists() && !Path::new(DISK_DEVICE).exists() {
+        let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+    }
 
     let job: Job = serde_json::from_slice(
         &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
@@ -249,20 +259,25 @@ fn within(root: &str, path: &str) -> PathBuf {
     Path::new(root).join(path.trim_start_matches('/'))
 }
 
-/// Waits for `/dev/rwd0`, formats it as deterministic ext4 on first boot (when
-/// the ext4 superblock magic `0xEF53` is absent) and flushes the formatted
-/// filesystem to durable storage, then mounts it at `mount_point` inside `root`.
+/// Waits for `/dev/vda` (or legacy `/dev/rwd0`), creates a `/dev/rwd0`
+/// compatibility symlink when `/dev/vda` is used, formats it as deterministic
+/// ext4 on first boot (when the ext4 superblock magic `0xEF53` is absent) and
+/// flushes the formatted filesystem to durable storage, then mounts it at
+/// `mount_point` inside `root`.
 fn mount_disk(root: &str, mount_point: &str, uid: u32, gid: u32) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
 
-    wait_for(DISK_DEVICE)?;
+    let disk_dev = wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?;
+    if disk_dev == VIRTIO_DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
+        let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+    }
     let mut magic = [0u8; 2];
     {
-        let mut dev = File::open(DISK_DEVICE).map_err(|e| format!("opening {DISK_DEVICE}: {e}"))?;
+        let mut dev = File::open(disk_dev).map_err(|e| format!("opening {disk_dev}: {e}"))?;
         dev.seek(SeekFrom::Start(1024 + 56))
-            .map_err(|e| format!("seeking {DISK_DEVICE}: {e}"))?;
+            .map_err(|e| format!("seeking {disk_dev}: {e}"))?;
         dev.read_exact(&mut magic)
-            .map_err(|e| format!("reading superblock magic of {DISK_DEVICE}: {e}"))?;
+            .map_err(|e| format!("reading superblock magic of {disk_dev}: {e}"))?;
     }
     let formatted = magic == [0x53, 0xEF];
     if !formatted {
@@ -276,30 +291,30 @@ fn mount_disk(root: &str, mount_point: &str, uid: u32, gid: u32) -> Result<()> {
                 "00000000-0000-4000-8000-000000000001",
                 "-E",
                 "hash_seed=00000000-0000-4000-8000-000000000001,lazy_itable_init=0,lazy_journal_init=0",
-                DISK_DEVICE,
+                disk_dev,
             ])
             .env("SOURCE_DATE_EPOCH", "0")
             .env("E2FSPROGS_FAKE_TIME", "1700000000")
             .status()
-            .map_err(|e| format!("running {MKE2FS_BIN} on {DISK_DEVICE}: {e}"))?;
+            .map_err(|e| format!("running {MKE2FS_BIN} on {disk_dev}: {e}"))?;
         if !status.success() {
-            return Err(format!("{MKE2FS_BIN} on {DISK_DEVICE} exited with {status}"));
+            return Err(format!("{MKE2FS_BIN} on {disk_dev} exited with {status}"));
         }
         // Commit the freshly formatted ext4 superblock & journal to durable
         // storage so a subsequent power loss never loses the filesystem itself.
         let dev = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(DISK_DEVICE)
-            .map_err(|e| format!("reopening {DISK_DEVICE} for fsync: {e}"))?;
+            .open(disk_dev)
+            .map_err(|e| format!("reopening {disk_dev} for fsync: {e}"))?;
         dev.sync_all()
-            .map_err(|e| format!("fsyncing {DISK_DEVICE}: {e}"))?;
+            .map_err(|e| format!("fsyncing {disk_dev}: {e}"))?;
     }
 
     let target = within(root, mount_point);
     let target_str = target.to_string_lossy().into_owned();
     fs::create_dir_all(&target).map_err(|e| format!("creating {target_str}: {e}"))?;
-    mount(DISK_DEVICE, &target_str, "ext4", 0, "")?;
+    mount(disk_dev, &target_str, "ext4", 0, "")?;
     if !formatted {
         chown(&target_str, uid, gid)?;
         chmod(&target_str, 0o1777)?;
@@ -1308,7 +1323,7 @@ const PERMISSION_BITS: u32 = 0o7777;
 fn read_list() -> std::io::Result<String> {
     use std::io::Read;
 
-    let mut console = File::open(CONSOLE_DEVICE)?;
+    let mut console = open_console(false)?;
     let mut list = Vec::new();
     let mut buf = [0u8; 4096];
     while !list.ends_with(b"\n\n") {
@@ -1411,10 +1426,7 @@ fn shell(pid: i32, (cols, rows): (u16, u16), with: Option<Vec<String>>) -> Resul
 
     // Everything that lives outside the job's root is opened first: the
     // console, the pty and the environment.
-    let console = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(CONSOLE_DEVICE)
+    let console = open_console(true)
         .map_err(|e| format!("opening {CONSOLE_DEVICE}: {e}"))?;
     let job: Job = serde_json::from_slice(
         &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
@@ -1814,18 +1826,61 @@ fn resolve(job: &Job, root: &str) -> Result<PathBuf> {
 }
 
 fn wait_for(path: &str) -> Result<()> {
+    let _ = wait_for_any(&[path])?;
+    Ok(())
+}
+
+fn wait_for_any<'a>(paths: &[&'a str]) -> Result<&'a str> {
     let mut waited = std::time::Duration::ZERO;
-    while !Path::new(path).exists() {
+    loop {
+        for &path in paths {
+            if Path::new(path).exists() {
+                return Ok(path);
+            }
+        }
         if waited >= DEVICE_WAIT {
             return Err(format!(
-                "{path} did not appear within {DEVICE_WAIT:?}\n{}",
+                "{paths:?} did not appear within {DEVICE_WAIT:?}\n{}",
                 device_report()
             ));
         }
         std::thread::sleep(DEVICE_POLL);
         waited += DEVICE_POLL;
     }
-    Ok(())
+}
+
+/// Opens the console device (`/dev/rewind-console`, backed by `/dev/hvc0` when
+/// `virtio-console` is attached) and configures raw termios mode if it is a TTY
+/// so Linux's line discipline never echoes or translates control bytes.
+fn open_console(write: bool) -> std::io::Result<File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = if Path::new(CONSOLE_DEVICE).exists() {
+        CONSOLE_DEVICE
+    } else if Path::new(VIRTIO_CONSOLE_DEVICE).exists() {
+        VIRTIO_CONSOLE_DEVICE
+    } else {
+        CONSOLE_DEVICE
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)?;
+    set_raw_tty(file.as_raw_fd());
+    Ok(file)
+}
+
+fn set_raw_tty(fd: std::os::fd::RawFd) {
+    // SAFETY: `termios` is initialized by `tcgetattr` before `cfmakeraw`/`tcsetattr`.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut t) == 0 {
+            libc::cfmakeraw(&mut t);
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &t);
+        }
+    }
 }
 
 /// What the kernel knows about persistent memory, for the error when the
@@ -2075,7 +2130,19 @@ fn write_hosts(root: &Path, hosts: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
+fn has_virtiofs_device() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/bus/virtio/drivers/virtiofs") else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("virtio"))
+}
+
 fn mount_cov_fs() -> Result<()> {
+    if !has_virtiofs_device() {
+        return Ok(());
+    }
     let mnt = "/dev/.rewind-fs";
     mkdir(mnt)?;
     if let Err(e) = mount("rewind", mnt, "virtiofs", 0, "dax") {
@@ -2091,8 +2158,9 @@ fn mount_cov_fs() -> Result<()> {
     if Path::new(&src).exists() {
         let dst = "/dev/rewind-cov";
         if !Path::new(dst).exists() {
-            fs::OpenOptions::new()
+            OpenOptions::new()
                 .create(true)
+                .truncate(true)
                 .write(true)
                 .open(dst)
                 .map_err(|e| format!("creating {dst}: {e}"))?;
@@ -2101,6 +2169,40 @@ fn mount_cov_fs() -> Result<()> {
         mount(&src, dst, "", libc::MS_BIND, "")?;
     }
     Ok(())
+}
+
+/// When `virtio-console` (`/dev/hvc0`) is present, secures it to mode 0600,
+/// puts its TTY line discipline into raw mode, keeps an `O_NOCTTY | O_CLOEXEC`
+/// anchor descriptor open in PID 1 so Linux HVC's `TTY_DRIVER_RESET_TERMIOS`
+/// does not restore canonical/echo mode when guest processes close
+/// `/dev/rewind-console`, and bind-mounts `/dev/hvc0` onto
+/// `/dev/rewind-console`.
+fn setup_virtio_console() -> Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !Path::new(VIRTIO_CONSOLE_DEVICE).exists() {
+        return Ok(None);
+    }
+    chmod(VIRTIO_CONSOLE_DEVICE, 0o600)?;
+    let anchor = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(VIRTIO_CONSOLE_DEVICE)
+        .map_err(|e| format!("opening {VIRTIO_CONSOLE_DEVICE}: {e}"))?;
+    set_raw_tty(anchor.as_raw_fd());
+    if !Path::new(CONSOLE_DEVICE).exists() {
+        OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(CONSOLE_DEVICE)
+            .map_err(|e| format!("creating {CONSOLE_DEVICE}: {e}"))?;
+        chmod(CONSOLE_DEVICE, 0o600)?;
+    }
+    mount(VIRTIO_CONSOLE_DEVICE, CONSOLE_DEVICE, "", libc::MS_BIND, "")?;
+    Ok(Some(anchor))
 }
 
 fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: &str) -> Result<()> {

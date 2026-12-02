@@ -463,6 +463,18 @@ impl Machine {
                     .virtio_input_kbd
                     .as_ref()
                     .map(crate::virtio_input::VirtioInput::snapshot),
+                blk: self
+                    .virtio_blk
+                    .as_ref()
+                    .map(crate::virtio_blk::VirtioBlk::snapshot),
+                console: self
+                    .virtio_console
+                    .as_ref()
+                    .map(crate::virtio_console::VirtioConsole::snapshot),
+                rng: self
+                    .virtio_rng
+                    .as_ref()
+                    .map(crate::virtio_rng::VirtioRng::snapshot),
             },
         };
         Ok((self.cpu_state()?, irqchips, devices))
@@ -774,6 +786,56 @@ impl Machine {
             self.vm
                 .set_irq_line(crate::layout::VIRTIO_INPUT_KBD_IRQ, kbd.irq_pending())
                 .context("restoring virtio-input keyboard IRQ line")?;
+        }
+        if let Some(snap) = d.virtio.blk.as_ref() {
+            if self.virtio_console.is_none() {
+                bail!("cannot restore virtio-blk snapshot onto a machine without VirtIO v2");
+            }
+            if self.virtio_blk.is_none() && self.dev.disk.is_none() && !self.config.disk_attached {
+                bail!("cannot restore virtio-blk snapshot onto a diskless VM");
+            }
+            let blk = self.virtio_blk.get_or_insert_with(|| {
+                crate::virtio_blk::VirtioBlk::new(
+                    snap.capacity_sectors
+                        .saturating_mul(crate::disk::SECTOR_SIZE as u64),
+                )
+            });
+            blk.restore(snap);
+            self.dev.virtio_blk_enabled = true;
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, blk.irq_pending())
+                .context("restoring virtio-blk IRQ line")?;
+        } else {
+            let had_blk = self.virtio_blk.take().is_some();
+            self.dev.virtio_blk_enabled = false;
+            if had_blk {
+                self.vm
+                    .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, false)
+                    .context("clearing virtio-blk IRQ line")?;
+            }
+        }
+        if let Some(con) = self.virtio_console.as_mut() {
+            if let Some(snap) = d.virtio.console.as_ref() {
+                con.restore(snap);
+            } else {
+                con.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_CONSOLE_IRQ, con.irq_pending())
+                .context("restoring virtio-console IRQ line")?;
+            self.dev.virtio_console_pending = con.irq_pending();
+        } else {
+            self.dev.virtio_console_pending = false;
+        }
+        if let Some(rng) = self.virtio_rng.as_mut() {
+            if let Some(snap) = d.virtio.rng.as_ref() {
+                rng.restore(snap);
+            } else {
+                rng.reset();
+            }
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_RNG_IRQ, rng.irq_pending())
+                .context("restoring virtio-rng IRQ line")?;
         }
         self.work_base = d.branches;
         self.branch_stop = None;

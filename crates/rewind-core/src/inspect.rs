@@ -581,21 +581,26 @@ impl Observer for Answer<'_> {
                 _ => {}
             }
         }
-        if self.pid != Some(event.pid) {
-            return;
-        }
-
         // Its output is the answer; its errors explain a failure.
+        // Device-emitted `virtio-console` output arrives with `pid == 0` while
+        // the inspection is active (`self.pid.is_some()`).
         if let EventKind::Output { fd, bytes } = &event.kind {
+            if *fd == CONSOLE_FD
+                && self.pid.is_some()
+                && (event.pid == 0 || Some(event.pid) == self.pid)
+            {
+                if let Some(console) = &mut self.console {
+                    console(bytes);
+                }
+                return;
+            }
+            if self.pid != Some(event.pid) {
+                return;
+            }
             match (*fd, &mut self.tree) {
                 (STDOUT_FD, Some(tree)) => tree.feed(bytes),
                 (STDOUT_FD, None) => self.stdout.extend_from_slice(bytes),
                 (STDERR_FD, _) => self.stderr.extend_from_slice(bytes),
-                (CONSOLE_FD, _) => {
-                    if let Some(console) = &mut self.console {
-                        console(bytes);
-                    }
-                }
                 _ => {}
             }
         }
@@ -678,6 +683,29 @@ mod tests {
             a.into_inspection(status),
             Inspection::Contents(b"hello world\n".to_vec())
         );
+    }
+
+    #[test]
+    fn collects_device_emitted_virtio_console_output_only_while_inspecting() {
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let mut a = Answer {
+            console: Some(Box::new(move |bytes: &[u8]| {
+                sink.lock().unwrap().extend_from_slice(bytes);
+            })),
+            ..Answer::default()
+        };
+        // Console bytes before InspectBegin are ignored.
+        a.record(1, &record(KIND_OUTPUT, 0, CONSOLE_FD, b"before"));
+        a.record(2, &mark(40, Mark::InspectBegin));
+        // Device-emitted virtio-console bytes (pid 0) and inspecting-process bytes are delivered.
+        a.record(3, &record(KIND_OUTPUT, 0, CONSOLE_FD, b"prompt$ "));
+        // Another process's non-zero pid is still filtered out.
+        a.record(4, &record(KIND_OUTPUT, 7, CONSOLE_FD, b"noise"));
+        a.record(5, &record(KIND_OUTPUT, 40, CONSOLE_FD, b"ok\n"));
+        a.record(6, &mark(40, Mark::InspectEnd(InspectStatus::Done)));
+        drop(a);
+        assert_eq!(*received.lock().unwrap(), b"prompt$ ok\n");
     }
 
     #[test]

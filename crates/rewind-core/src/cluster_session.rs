@@ -520,15 +520,18 @@ const SAVED_SNAP_VERSION_V3: u32 = 3;
 pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
 const SAVED_SNAP_VERSION_V7: u32 = 7;
 const SAVED_SNAP_VERSION_V8: u32 = 8;
+const SAVED_SNAP_VERSION_V9: u32 = 9;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
 /// followed by per-keyframe optional JSON-encoded `NetSwitchConfig` so active
 /// branch network settings survive snapshot export/reopen. 9: v8 followed by
-/// per-keyframe [`crate::cluster::ClusterVirtioExtension`] carrying VirtIO
-/// device state and pending vsock barrier waiters. Unshipped dev versions 5
-/// and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 9;
+/// per-keyframe [`crate::cluster::ClusterVirtioExtensionV9`] carrying 6-device
+/// VirtIO state and pending vsock barrier waiters. 10: v8 followed by
+/// per-keyframe [`crate::cluster::ClusterVirtioExtension`] adding `virtio-blk`,
+/// `virtio-console`, and `virtio-rng`. Unshipped dev versions 5 and 6 are
+/// rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 10;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -760,7 +763,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             .expect("four bytes"),
     );
     let raw = match version {
-        SAVED_SNAP_VERSION => {
+        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V9 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
@@ -768,7 +771,13 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             let switch_configs_json: Vec<Option<String>> =
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
-                crate::cluster::bincode_deserialize_exact(rest)?;
+                if version == SAVED_SNAP_VERSION_V9 {
+                    let v9: Vec<crate::cluster::ClusterVirtioExtensionV9> =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    v9.into_iter().map(Into::into).collect()
+                } else {
+                    crate::cluster::bincode_deserialize_exact(rest)?
+                };
             if carries.len() != snap.keyframes.len() {
                 bail!(
                     "cluster snapshot carries coverage for {} keyframes, has {}",
@@ -3110,6 +3119,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
             nested_kvm: false,
             coverage: true,
             virtio_devices: true,
+            virtio_devices_v2: true,
             spec: Spec {
                 kernel: PathBuf::from("/tmp/fake-kernel"),
                 initrd: PathBuf::from("/tmp/fake-initrd"),
@@ -3131,6 +3141,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
                 clock: ClockSource::default(),
                 preemption: Preemption::default(),
                 extras: Extras::default(),
+                virtio_devices: false,
                 cmdline: "console=ttyS0".to_string(),
                 job: Job {
                     program: None,
@@ -3347,9 +3358,16 @@ mod saved_snapshot_tests {
         decode_saved_snapshot_live_assets(&v4).expect("gc accepts v4");
 
         // Valid v8 (pre-VirtIO extension) decodes in both restore and GC.
+        let mut legacy_manifest = test_cluster_manifest(&["n0", "n1"]);
+        for n in &mut legacy_manifest.nodes {
+            n.virtio_devices_v2 = false;
+        }
+        let mut legacy_snap = snap.clone();
+        legacy_snap.manifest_json =
+            serde_json::to_string(&legacy_manifest).expect("legacy manifest");
         let mut v8 = SAVED_SNAP_MAGIC.to_vec();
         v8.extend_from_slice(&SAVED_SNAP_VERSION_V8.to_le_bytes());
-        v8.extend_from_slice(&bincode::serialize(&snap).expect("serialize v8"));
+        v8.extend_from_slice(&bincode::serialize(&legacy_snap).expect("serialize v8"));
         let v8_carries: Vec<Vec<Option<Box<Coverage>>>> = vec![vec![None, None]];
         let v8_sc: Vec<Option<String>> = vec![None];
         v8.extend_from_slice(&bincode::serialize(&v8_carries).expect("carries"));
@@ -3357,6 +3375,70 @@ mod saved_snapshot_tests {
         let decoded_v8 = decode_saved_snapshot(&v8, &mut store).expect("decode v8");
         assert!(decoded_v8.keyframes[0].switch.control.vsock_barriers().is_empty());
         decode_saved_snapshot_live_assets(&v8).expect("gc accepts v8");
+
+        // Valid v9 (6-device VirtIO v1 extension) decodes in both restore and GC.
+        let mut v9 = SAVED_SNAP_MAGIC.to_vec();
+        v9.extend_from_slice(&SAVED_SNAP_VERSION_V9.to_le_bytes());
+        v9.extend_from_slice(&bincode::serialize(&legacy_snap).expect("serialize v9"));
+        v9.extend_from_slice(&bincode::serialize(&v8_carries).expect("carries"));
+        v9.extend_from_slice(&bincode::serialize(&v8_sc).expect("sc"));
+        let v9_ext = vec![crate::cluster::ClusterVirtioExtensionV9 {
+            node_virtio: vec![None, None],
+            pending_vsock_responses: vec![Vec::new(), Vec::new()],
+            vsock_barriers: BTreeMap::new(),
+        }];
+        v9.extend_from_slice(&bincode::serialize(&v9_ext).expect("v9 ext"));
+        let decoded_v9 = decode_saved_snapshot(&v9, &mut store).expect("decode v9");
+        assert_eq!(decoded_v9.keyframes.len(), 1);
+        decode_saved_snapshot_live_assets(&v9).expect("gc accepts v9");
+
+        // Corrupt v10 VirtIO extension (cursor mismatch on virtio-rng) fails both restore and GC.
+        let mut bad_rng_snap = rewind_vmm::virtio_rng::VirtioRng::new([3u8; 32]).snapshot();
+        bad_rng_snap.queues[0].next_used = 1;
+        let mut corrupt_v10_kf = rewind_vmm::snapshot::Keyframe::default();
+        corrupt_v10_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(bad_rng_snap),
+            ..Default::default()
+        });
+        let mut corrupt_v10_snap = snap.clone();
+        corrupt_v10_snap.keyframes[0].nodes[0].keyframe = Some(corrupt_v10_kf);
+        let corrupt_v10_bytes =
+            encode_saved_snapshot(&corrupt_v10_snap).expect("encode corrupt v10");
+        assert_both_reject(
+            &corrupt_v10_bytes,
+            &mut store,
+            "v10 corrupt virtio-rng cursor mismatch",
+        );
+
+        // Manifest vs VirtIO topology mismatch: live v2 node missing console/rng fails both.
+        let mut missing_v2_snap = snap.clone();
+        missing_v2_snap.keyframes[0].nodes[0].keyframe =
+            Some(rewind_vmm::snapshot::Keyframe::default());
+        let missing_v2_bytes =
+            encode_saved_snapshot(&missing_v2_snap).expect("encode missing v2 devices");
+        assert_both_reject(
+            &missing_v2_bytes,
+            &mut store,
+            "v10 live v2 node missing console/rng",
+        );
+
+        // Manifest vs VirtIO topology mismatch: non-v2 node carrying v2 devices fails both.
+        let mut unexpected_v2_kf = rewind_vmm::snapshot::Keyframe::default();
+        unexpected_v2_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([5u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        let mut unexpected_v2_snap = legacy_snap.clone();
+        unexpected_v2_snap.keyframes[0].nodes[0].keyframe = Some(unexpected_v2_kf);
+        let unexpected_v2_bytes =
+            encode_saved_snapshot(&unexpected_v2_snap).expect("encode unexpected v2 devices");
+        assert_both_reject(
+            &unexpected_v2_bytes,
+            &mut store,
+            "v10 non-v2 manifest carrying v2 devices",
+        );
 
         // Unshipped v5 and v6 fail closed in both restore and GC.
         for bad_ver in [5u32, 6u32] {
@@ -3678,6 +3760,11 @@ mod saved_snapshot_tests {
         let mut good_kf = rewind_vmm::snapshot::Keyframe::default();
         good_kf.parent = None;
         good_kf.pages = vec![((ram_pages - 1) as u32, non_zero_hash)];
+        good_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([2u8; 32]).snapshot()),
+            ..Default::default()
+        });
         let good_snap = sample_snapshot(vec![make_node(Some(good_kf.clone()), 1)]);
         let good_bytes = encode_saved_snapshot(&good_snap).expect("encode valid");
         assert!(decode_saved_snapshot(&good_bytes, &mut store).is_ok());

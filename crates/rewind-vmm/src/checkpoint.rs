@@ -81,6 +81,7 @@ pub(crate) struct InPlaceRollback {
     old_event_pending: bool,
     old_inspect: bool,
     old_input_sent: bool,
+    old_virtio_console_pending: bool,
     old_timer_armed_at: Option<u64>,
     old_cluster_mode: bool,
 }
@@ -105,6 +106,7 @@ pub(crate) struct LocalMachineBackupState {
     event_pending: bool,
     inspect: bool,
     input_sent: bool,
+    virtio_console_pending: bool,
     timer_armed_at: Option<u64>,
     cluster_mode: bool,
 }
@@ -984,6 +986,7 @@ impl Machine {
         let old_event_pending = self.dev.event_pending;
         let old_inspect = self.dev.inspect;
         let old_input_sent = self.dev.input_sent;
+        let old_virtio_console_pending = self.dev.virtio_console_pending;
         let old_timer_armed_at = self.dev.timer_armed_at;
         let old_cluster_mode = self.dev.cluster_mode;
         let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
@@ -1057,6 +1060,7 @@ impl Machine {
             old_event_pending,
             old_inspect,
             old_input_sent,
+            old_virtio_console_pending,
             old_timer_armed_at,
             old_cluster_mode,
         };
@@ -1109,6 +1113,7 @@ impl Machine {
         self.dev.event_pending = rb.old_event_pending;
         self.dev.inspect = rb.old_inspect;
         self.dev.input_sent = rb.old_input_sent;
+        self.dev.virtio_console_pending = rb.old_virtio_console_pending;
         self.dev.timer_armed_at = rb.old_timer_armed_at;
         self.dev.cluster_mode = rb.old_cluster_mode;
     }
@@ -1139,6 +1144,7 @@ impl Machine {
             event_pending: self.dev.event_pending,
             inspect: self.dev.inspect,
             input_sent: self.dev.input_sent,
+            virtio_console_pending: self.dev.virtio_console_pending,
             timer_armed_at: self.dev.timer_armed_at,
             cluster_mode: self.dev.cluster_mode,
         }
@@ -1165,6 +1171,7 @@ impl Machine {
         self.dev.event_pending = state.event_pending;
         self.dev.inspect = state.inspect;
         self.dev.input_sent = state.input_sent;
+        self.dev.virtio_console_pending = state.virtio_console_pending;
         self.dev.timer_armed_at = state.timer_armed_at;
         self.dev.cluster_mode = state.cluster_mode;
     }

@@ -35,9 +35,14 @@ pub struct BootSpec<'a> {
     pub coverage: bool,
     /// Whether `virtio-net` is attached.
     pub net: bool,
+    /// Whether `virtio-blk` is attached.
+    pub disk: bool,
     /// Whether standard VirtIO-MMIO devices are enabled (2 MiB coverage alignment,
     /// VirtIO FDT nodes, omitting `simple-framebuffer` in favor of `virtio-gpu`).
     pub virtio_devices: bool,
+    /// Whether v2 VirtIO-MMIO devices (`virtio-blk`, `virtio-console`,
+    /// `virtio-rng`) are exposed alongside `virtio_devices`.
+    pub virtio_devices_v2: bool,
     /// Optional GICv3 region layout `(dist_base, dist_size, redist_base, redist_size)`
     /// for nested virtualization (EL2 + GICv3) or VirtIO SPI delivery.
     pub gic: Option<(u64, u64, u64, u64)>,
@@ -153,6 +158,9 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         virtio_vsock: spec.virtio_devices && spec.gic.is_some(),
         virtio_net: spec.virtio_devices && spec.net,
         virtio_fb: spec.virtio_devices && spec.fb.is_some(),
+        virtio_blk: spec.virtio_devices && spec.virtio_devices_v2 && spec.disk && spec.gic.is_some(),
+        virtio_console: spec.virtio_devices && spec.virtio_devices_v2 && spec.gic.is_some(),
+        virtio_rng: spec.virtio_devices && spec.virtio_devices_v2 && spec.gic.is_some(),
     });
 
     // Place the DTB directly below the initrd, aligned to FDT_ALIGN.

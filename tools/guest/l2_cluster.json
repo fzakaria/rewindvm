@@ -1,0 +1,33 @@
+{
+  "name": "nested-l2-virtio",
+  "mem_mib": 128,
+  "cores": 1,
+  "stop_when": "driver",
+  "max_virtual_ms": 30000,
+  "network": {
+    "subnet": "10.0.1.0/24",
+    "latency_ms": 1,
+    "drop_ppm": 0,
+    "duplicate_ppm": 0
+  },
+  "nodes": [
+    {
+      "name": "a",
+      "ip": "10.0.1.1",
+      "root": "/opt/nested/busybox.erofs",
+      "role": "driver",
+      "disk_mib": 8,
+      "disk_mount": "",
+      "command": ["/bin/sh", "/tmp/l2_cluster_node_a.sh"],
+      "env": ["PATH=/bin:/rewind/tools/bin:/usr/bin"]
+    },
+    {
+      "name": "b",
+      "ip": "10.0.1.2",
+      "root": "/opt/nested/busybox.erofs",
+      "role": "service",
+      "command": ["/bin/sh", "/tmp/l2_cluster_node_b.sh"],
+      "env": ["PATH=/bin:/rewind/tools/bin:/usr/bin"]
+    }
+  ]
+}

@@ -344,12 +344,11 @@ struct Uses {
 #[derive(Deserialize)]
 struct UsesSpec {
     image: Option<PathBuf>,
+    #[serde(default)]
+    virtio_devices: bool,
 }
 
-/// The image the run in `dir` boots, if it has one. A directory with no
-/// manifest names none. A manifest that does not say is an error, since
-/// collecting could otherwise remove the image the run needs.
-fn named_image(dir: &Path) -> Result<Option<PathBuf>> {
+fn read_uses(dir: &Path) -> Result<Option<UsesSpec>> {
     let path = dir.join(crate::run::MANIFEST);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -362,7 +361,14 @@ fn named_image(dir: &Path) -> Result<Option<PathBuf>> {
             path.display()
         )
     })?;
-    Ok(uses.spec.image)
+    Ok(Some(uses.spec))
+}
+
+/// The image the run in `dir` boots, if it has one. A directory with no
+/// manifest names none. A manifest that does not say is an error, since
+/// collecting could otherwise remove the image the run needs.
+fn named_image(dir: &Path) -> Result<Option<PathBuf>> {
+    Ok(read_uses(dir)?.and_then(|spec| spec.image))
 }
 
 /// Whether a process with id `pid` is alive.
@@ -599,6 +605,7 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
     let mut live = PageSet::default();
     let unreadable = 0;
     for dir in run_dirs(home)? {
+        let uses = read_uses(&dir)?;
         let recorded = dir.join(crate::keyframes::DIR);
         let kept = recorded.join(crate::keyframes::KEPT);
         for keyframes in [recorded, kept] {
@@ -625,6 +632,15 @@ fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
                         path.display()
                     )
                 })?;
+                if let Some(spec) = uses.as_ref() {
+                    crate::keyframes::validate_standalone_virtio(spec.virtio_devices, &kf)
+                        .with_context(|| {
+                            format!(
+                                "validating standalone keyframe {} against manifest (repair or remove corrupt keyframe before running gc)",
+                                path.display()
+                            )
+                        })?;
+                }
                 live.extend(
                     kf.pages
                         .into_iter()
@@ -1014,30 +1030,114 @@ mod tests {
         let hashes = pages(&home, &[1, 2, 3]);
         let r = run(&home, "r", None, &[(256, &hashes[..1])]);
 
-        // Write a valid v2 keyframe referencing page 1, then corrupt its VirtIO trailer.
+        // Write a valid v3 keyframe referencing page 1, then corrupt its VirtIO trailer.
         let mut kf2 = Keyframe::default();
         kf2.step = 512;
         kf2.pages = vec![(0, hashes[1])];
         kf2.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
             fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+            blk: Some(rewind_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([9u8; 32]).snapshot()),
             ..Default::default()
         });
-        let mut v2_bytes = crate::keyframes::encode(&kf2).unwrap();
-        // Flip the final byte inside the VirtIO trailer.
-        *v2_bytes.last_mut().unwrap() ^= 0xff;
-        // Ensure it fails decoding (or append trailing garbage).
-        v2_bytes.push(0x42);
-        fs::write(r.join(crate::keyframes::DIR).join("0000000000000512.kf"), &v2_bytes).unwrap();
+        let good_bytes = crate::keyframes::encode(&kf2).unwrap();
+
+        // 1. Standalone 1-byte flip inside the VirtIO trailer (no trailing byte)
+        //    corrupts next_used != next_avail and must fail closed in both decode and GC.
+        let mut flipped = good_bytes.clone();
+        *flipped.last_mut().unwrap() ^= 0xff;
+        assert!(
+            crate::keyframes::decode(&flipped).is_err(),
+            "1-byte VirtIO trailer corruption must fail decode"
+        );
+        let kf_path = r.join(crate::keyframes::DIR).join("0000000000000512.kf");
+        fs::write(&kf_path, &flipped).unwrap();
 
         // GC must refuse to run and must NOT sweep page 1 or page 2.
-        let err = collect(&home, Act::Remove)
-            .expect_err("GC must fail closed when a standalone keyframe has a corrupt v2 trailer");
+        let err = collect(&home, Act::Remove).expect_err(
+            "GC must fail closed on 1-byte corrupt v3 VirtIO trailer without trailing garbage",
+        );
         assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
         let store = Store::open(&home.store()).unwrap();
         assert!(store.contains(&hashes[0]));
         assert!(store.contains(&hashes[1]));
         assert!(store.contains(&hashes[2]));
         drop(store);
+
+        // 2. Trailing garbage alone must also fail closed in both decode and GC.
+        let mut trailing = good_bytes;
+        trailing.push(0x42);
+        assert!(crate::keyframes::decode(&trailing).is_err());
+        fs::write(&kf_path, &trailing).unwrap();
+        let err = collect(&home, Act::Remove)
+            .expect_err("GC must fail closed when a standalone keyframe has trailing garbage");
+        assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
+        let store = Store::open(&home.store()).unwrap();
+        assert!(store.contains(&hashes[0]));
+        assert!(store.contains(&hashes[1]));
+        assert!(store.contains(&hashes[2]));
+        drop(store);
+        fs::remove_dir_all(home.root()).unwrap();
+    }
+
+    #[test]
+    fn gc_and_restore_share_standalone_virtio_manifest_validation() {
+        let home = home("standalone-virtio-manifest-parity");
+        let hashes = pages(&home, &[1, 2]);
+        let dir = home.runs().join("r");
+        fs::create_dir_all(&dir).unwrap();
+
+        let standalone_v3 = rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            vsock: Some(rewind_vmm::virtio_vsock::VirtioVsock::default().snapshot()),
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([7u8; 32]).snapshot()),
+            ..Default::default()
+        };
+
+        // 1. virtio_devices=true run with valid v3 standalone keyframe passes both validator and GC.
+        fs::write(
+            dir.join(crate::run::MANIFEST),
+            serde_json::json!({ "id": "r", "spec": { "image": null, "virtio_devices": true } })
+                .to_string(),
+        )
+        .unwrap();
+        let mut good_kf = Keyframe::default();
+        good_kf.step = 256;
+        good_kf.pages = vec![(0, hashes[0])];
+        good_kf.set_virtio_state(standalone_v3.clone());
+        assert!(crate::keyframes::validate_standalone_virtio(true, &good_kf).is_ok());
+        crate::keyframes::save(&dir, &good_kf).unwrap();
+        let planned = settled(&home, Act::DryRun);
+        assert_eq!(planned.pages.pages, 1);
+
+        // 2. virtio_devices=true run with missing VirtIO (v1) keyframe fails both validator and GC.
+        let mut missing_kf = Keyframe::default();
+        missing_kf.step = 256;
+        missing_kf.pages = vec![(0, hashes[0])];
+        assert!(crate::keyframes::validate_standalone_virtio(true, &missing_kf).is_err());
+        crate::keyframes::save(&dir, &missing_kf).unwrap();
+        assert!(collect(&home, Act::DryRun).is_err());
+
+        // 3. virtio_devices=true run with unexpected blk device fails both validator and GC.
+        let mut extra_blk = good_kf.clone();
+        let mut bad_virtio = standalone_v3.clone();
+        bad_virtio.blk = Some(rewind_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot());
+        extra_blk.set_virtio_state(bad_virtio);
+        assert!(crate::keyframes::validate_standalone_virtio(true, &extra_blk).is_err());
+        crate::keyframes::save(&dir, &extra_blk).unwrap();
+        assert!(collect(&home, Act::DryRun).is_err());
+
+        // 4. Legacy virtio_devices=false run with v3 keyframe fails both validator and GC.
+        fs::write(
+            dir.join(crate::run::MANIFEST),
+            serde_json::json!({ "id": "r", "spec": { "image": null } }).to_string(),
+        )
+        .unwrap();
+        assert!(crate::keyframes::validate_standalone_virtio(false, &good_kf).is_err());
+        crate::keyframes::save(&dir, &good_kf).unwrap();
+        assert!(collect(&home, Act::DryRun).is_err());
+
         fs::remove_dir_all(home.root()).unwrap();
     }
 
@@ -1520,6 +1620,11 @@ mod tests {
             )
             .unwrap();
             let mut node_kf = kf;
+            node_kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+                console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+                rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+                ..Default::default()
+            });
             if let Some((_, hash)) = node_kf.pages.first_mut() {
                 *hash = hashes[0];
             }

@@ -116,9 +116,14 @@ pub struct BootSpec<'a> {
     pub coverage: bool,
     /// Whether `virtio-net` is attached.
     pub net: bool,
+    /// Whether `virtio-blk` is attached.
+    pub disk: bool,
     /// Whether standard VirtIO-MMIO devices are enabled (`noapic`, `virtio_mmio`
     /// cmdline entries, 2 MiB coverage alignment). False preserves legacy replay.
     pub virtio_devices: bool,
+    /// Whether v2 VirtIO-MMIO devices (`virtio-blk`, `virtio-console`,
+    /// `virtio-rng`) are exposed alongside `virtio_devices`.
+    pub virtio_devices_v2: bool,
 }
 
 /// A loadable segment of the kernel's ELF: `filesz` bytes of the file at
@@ -323,6 +328,22 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
                 VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_IRQ
             ));
         }
+        if spec.virtio_devices_v2 {
+            if spec.disk {
+                virtio_devs.push(format!(
+                    "virtio_mmio.device=4K@{:#x}:{}",
+                    VIRTIO_BLK_MMIO_BASE, VIRTIO_BLK_IRQ
+                ));
+            }
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_CONSOLE_MMIO_BASE, VIRTIO_CONSOLE_IRQ
+            ));
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_IRQ
+            ));
+        }
         cmdline = format!("noapic {} {cmdline}", virtio_devs.join(" "));
     }
     if cmdline.len() >= CMDLINE_MAX {
@@ -486,7 +507,9 @@ mod tests {
             fb: None,
             coverage: false,
             net: false,
+            disk: false,
             virtio_devices: false,
+            virtio_devices_v2: false,
         }
     }
 

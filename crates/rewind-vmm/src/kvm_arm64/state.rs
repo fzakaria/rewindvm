@@ -170,6 +170,9 @@ impl Keyframe {
             }
             fields.push((reg_name(*id), bytes.clone()));
         }
+        for (i, blob) in self.irqchips.iter().enumerate() {
+            fields.push((format!("irqchip[{i}]"), blob.clone()));
+        }
         fields.push(("irq_pending".into(), vec![u8::from(self.cpu.irq_pending)]));
 
         let d = &self.devices;
@@ -182,6 +185,7 @@ impl Keyframe {
         ] {
             fields.push((name.to_string(), val.to_le_bytes().to_vec()));
         }
+        fields.extend(d.virtio.state_fields());
         fields
     }
 }

@@ -33,6 +33,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "1f359abd2bde91ab5c2580b7645c9ea4416dffbacc1b25f1d3bc19cf2047a7f9",
     ),
     (
+        "keyframe-3.kf",
+        "cc6623ae34de33668913a899404ffed1464c435b2160a1888cb6ec18e7083637",
+    ),
+    (
         "manifest-2.json",
         "1760004634e87ae88359afd7e683f4b59f31070f3a4e2bdad7cafbf076eb29d2",
     ),
@@ -107,8 +111,9 @@ fn store_sample() -> PathBuf {
 const STORE_FILES: [&str; 3] = ["format", "index", "packs/00000000.pack"];
 
 /// The keyframe the keyframe sample holds: every field its default but the
-/// step, the parent, a few pages, and a minimal VirtIO device so v2 encodes
-/// the VirtIO extension trailer while v1 encodes the standalone base format.
+/// step, the parent, a few pages, and VirtIO v1 + v2 devices so v3 encodes
+/// the full 9-device VirtIO extension trailer while v2 encodes 6-device v1
+/// VirtIO state and v1 encodes the standalone base format.
 fn sample_keyframe() -> Keyframe {
     let mut kf = Keyframe::default();
     kf.step = 4096;
@@ -116,6 +121,9 @@ fn sample_keyframe() -> Keyframe {
     kf.pages = vec![(0, [1; 32]), (7, [2; 32])];
     kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
         fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
+        blk: Some(rewind_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
+        console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+        rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([7u8; 32]).snapshot()),
         ..Default::default()
     });
     kf
@@ -247,6 +255,17 @@ fn the_keyframe_sample_reads_and_writes_back() {
         (want.step, want.parent, &want.pages)
     );
     assert_eq!(keyframes::encode(&v1_kf).unwrap(), v1_bytes);
+
+    // 6-device VirtIO v2 keyframe sample decodes cleanly and re-encodes back as v2.
+    let v2_bytes = fs::read(samples().join("keyframe-2.kf")).expect("v2 keyframe sample");
+    let v2_kf = keyframes::decode(&v2_bytes).unwrap();
+    assert_eq!(
+        (v2_kf.step, v2_kf.parent, &v2_kf.pages),
+        (want.step, want.parent, &want.pages)
+    );
+    assert!(v2_kf.virtio_state().fs.is_some());
+    assert!(!v2_kf.virtio_state().has_v2_devices());
+    assert_eq!(keyframes::encode(&v2_kf).unwrap(), v2_bytes);
 }
 
 /// A copy of the store sample opens, and gives back every page it holds.
