@@ -8836,9 +8836,13 @@ impl Cluster {
                 }
             }
 
-            // Collect all worker replies, interrupting active workers if `deadline` expires.
+            // Collect all worker replies, re-interrupting active workers every
+            // 50ms once `deadline` expires so a one-shot HVF `hv_vcpus_exit` or
+            // KVM signal that lands right before vCPU entry cannot wedge a
+            // spinning guest forever.
+            const INTERRUPT_RETRY: Duration = Duration::from_millis(50);
             let mut timed_out = false;
-            for &idx in &dispatched_workers {
+            for (pos, &idx) in dispatched_workers.iter().enumerate() {
                 let w = match &self.nodes[idx].backend {
                     NodeBackend::Worker(w) => w,
                     NodeBackend::Local(_) => unreachable!(),
@@ -8851,18 +8855,47 @@ impl Cluster {
                         Ok(r) => r,
                         Err(RecvTimeoutError::Timeout) => {
                             timed_out = true;
-                            for &widx in &dispatched_workers {
-                                if let NodeBackend::Worker(worker) = &self.nodes[widx].backend {
-                                    worker.interrupt();
+                            loop {
+                                for &widx in &dispatched_workers[pos..] {
+                                    if let NodeBackend::Worker(worker) = &self.nodes[widx].backend {
+                                        worker.interrupt();
+                                    }
+                                }
+                                match w.recv_timeout(INTERRUPT_RETRY) {
+                                    Ok(r) => break r,
+                                    Err(RecvTimeoutError::Timeout) => continue,
+                                    Err(RecvTimeoutError::Disconnected) => {
+                                        bail!(
+                                            "cluster worker for node {} panicked or disconnected",
+                                            self.nodes[idx].cfg.name
+                                        );
+                                    }
                                 }
                             }
-                            w.recv()?
                         }
                         Err(RecvTimeoutError::Disconnected) => {
                             bail!(
                                 "cluster worker for node {} panicked or disconnected",
                                 self.nodes[idx].cfg.name
                             );
+                        }
+                    }
+                } else if timed_out {
+                    loop {
+                        for &widx in &dispatched_workers[pos..] {
+                            if let NodeBackend::Worker(worker) = &self.nodes[widx].backend {
+                                worker.interrupt();
+                            }
+                        }
+                        match w.recv_timeout(INTERRUPT_RETRY) {
+                            Ok(r) => break r,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                bail!(
+                                    "cluster worker for node {} panicked or disconnected",
+                                    self.nodes[idx].cfg.name
+                                );
+                            }
                         }
                     }
                 } else {
@@ -8880,6 +8913,7 @@ impl Cluster {
         } else {
             // Sequential execution: run one node at a time even when nodes are
             // isolated in worker processes (macOS HVF).
+            const INTERRUPT_RETRY: Duration = Duration::from_millis(50);
             for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
                 let reply = match &mut self.nodes[idx].backend {
@@ -8890,12 +8924,19 @@ impl Cluster {
                             events: SliceEvents::default(),
                         };
                         m.set_coverage_now(horizon_cluster_ns)?;
+                        let _watchdog = deadline.map(|d| {
+                            crate::watchdog::Watchdog::start_with_interrupter(
+                                crate::Deadline::At(d),
+                                Some(m.interrupter()),
+                            )
+                        });
                         let outcome = SliceOutcome::from_outcome(m.run_cluster_slice(
                             horizon_local,
                             max_steps,
                             allow_idle_skip,
                             &mut buf,
                         )?)?;
+                        drop(_watchdog);
                         let tx_frames = m.take_tx_frames();
                         let vsock_requests = m.take_vsock_requests();
                         let vsock_closed = m.take_vsock_closed_conns();
@@ -8921,10 +8962,19 @@ impl Cluster {
                             let rem = d.saturating_duration_since(Instant::now());
                             match w.recv_timeout(rem) {
                                 Ok(r) => r,
-                                Err(RecvTimeoutError::Timeout) => {
+                                Err(RecvTimeoutError::Timeout) => loop {
                                     w.interrupt();
-                                    w.recv()?
-                                }
+                                    match w.recv_timeout(INTERRUPT_RETRY) {
+                                        Ok(r) => break r,
+                                        Err(RecvTimeoutError::Timeout) => continue,
+                                        Err(RecvTimeoutError::Disconnected) => {
+                                            bail!(
+                                                "cluster worker for node {} panicked or disconnected",
+                                                self.nodes[idx].cfg.name
+                                            );
+                                        }
+                                    }
+                                },
                                 Err(RecvTimeoutError::Disconnected) => {
                                     bail!(
                                         "cluster worker for node {} panicked or disconnected",

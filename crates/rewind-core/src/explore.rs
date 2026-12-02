@@ -3503,13 +3503,9 @@ impl ExplorePool {
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
         let first_wave = self.workers.len();
-        let search = Mutex::new(Search::new(
-            cfg,
-            self.root_ns(),
-            first_wave,
-            self.node_count,
-        ));
-        let timeout_ms = cfg.wall_timeout.map(|d| d.as_millis() as u64);
+        let search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
+        let budget_deadline = cfg.time_budget.map(|b| search_state.started + b);
+        let search = Mutex::new(search_state);
         let sample_ns = match cfg.mode {
             ExploreMode::Guided => cfg.sample_ns,
             ExploreMode::Flat => None,
@@ -3522,7 +3518,13 @@ impl ExplorePool {
                 let search = &search;
                 s.spawn(move || {
                     let mut burst: Option<Burst> = None;
-                    loop {
+                    while let Some((effective_timeout_ms, bounded_by_budget)) =
+                        effective_branch_timeout(
+                            cfg.wall_timeout,
+                            budget_deadline,
+                            Instant::now(),
+                        )
+                    {
                         let (job, steps, sancov_seen) = {
                             let mut st = search.lock().expect("explore search lock");
                             let Some(job) = st.next_job_in_burst(wid, &mut burst, FORK_BURST)
@@ -3533,9 +3535,24 @@ impl ExplorePool {
                             let sancov_seen = st.sancov.sancov_modules > 0;
                             (job, steps, sancov_seen)
                         };
-                        let res = worker
-                            .run(&steps, sample_ns, sancov_seen, timeout_ms)
-                            .map(|r| {
+                        let run_out = worker.run(
+                            &steps,
+                            sample_ns,
+                            sancov_seen,
+                            effective_timeout_ms,
+                        );
+                        // A trial interrupted only because the overall
+                        // `time_budget` elapsed (not the per-branch
+                        // `wall_timeout`) is incomplete, not a guest bug: stop
+                        // this worker cleanly without recording a spurious
+                        // `TimedOut` failure so completed branches are kept.
+                        if bounded_by_budget
+                            && let Ok(Ok(ref r)) = run_out
+                            && r.outcome.stop == ClusterStop::TimedOut
+                        {
+                            break;
+                        }
+                        let res = run_out.map(|r| {
                             let mut st = search.lock().expect("explore search lock");
                             match r {
                                 Ok(r) => st.take(job, r),
@@ -5405,6 +5422,33 @@ pub fn explore_cluster_spec(
         corpus: found.corpus,
         outcomes: found.outcomes,
     })
+}
+
+/// Computes the per-branch wall-clock timeout in milliseconds and whether the
+/// global `time_budget` is the binding limit.
+///
+/// Returns `None` once `budget_deadline` has already passed (`now >= deadline`),
+/// `Some((timeout_ms, true))` when `time_budget` caps the branch sooner than
+/// `wall_timeout` (or `wall_timeout` is `None`), and `Some((timeout_ms, false))`
+/// when `wall_timeout` (or unbounded execution) governs the branch.
+fn effective_branch_timeout(
+    wall_timeout: Option<Duration>,
+    budget_deadline: Option<Instant>,
+    now: Instant,
+) -> Option<(Option<u64>, bool)> {
+    let wall_ms = wall_timeout.map(|d| (d.as_millis() as u64).max(1));
+    let Some(dl) = budget_deadline else {
+        return Some((wall_ms, false));
+    };
+    let rem = dl.saturating_duration_since(now);
+    if rem.is_zero() {
+        return None;
+    }
+    let rem_ms = (rem.as_millis() as u64).max(1);
+    match wall_ms {
+        Some(w) if w <= rem_ms => Some((Some(w), false)),
+        _ => Some((Some(rem_ms), true)),
+    }
 }
 
 #[cfg(test)]
@@ -8044,5 +8088,50 @@ mod tests {
             "reproducer without base_cluster_id must fail closed on load (#1584)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_branch_timeout_bounds_in_flight_branches_by_time_budget() {
+        let now = Instant::now();
+        // Neither wall_timeout nor time_budget: unbounded.
+        assert_eq!(effective_branch_timeout(None, None, now), Some((None, false)));
+        // Only wall_timeout: governed by wall_timeout.
+        assert_eq!(
+            effective_branch_timeout(Some(Duration::from_millis(500)), None, now),
+            Some((Some(500), false))
+        );
+        // Only time_budget: bounded by remaining budget so spinning guests
+        // cannot hang explore past time_budget.
+        assert_eq!(
+            effective_branch_timeout(None, Some(now + Duration::from_millis(1200)), now),
+            Some((Some(1200), true))
+        );
+        // wall_timeout shorter than remaining time_budget: wall_timeout wins.
+        assert_eq!(
+            effective_branch_timeout(
+                Some(Duration::from_millis(500)),
+                Some(now + Duration::from_millis(1200)),
+                now,
+            ),
+            Some((Some(500), false))
+        );
+        // Remaining time_budget shorter than wall_timeout: budget wins.
+        assert_eq!(
+            effective_branch_timeout(
+                Some(Duration::from_millis(2000)),
+                Some(now + Duration::from_millis(300)),
+                now,
+            ),
+            Some((Some(300), true))
+        );
+        // Expired budget returns None so worker exits without dispatching.
+        assert_eq!(
+            effective_branch_timeout(Some(Duration::from_millis(2000)), Some(now), now),
+            None
+        );
+        assert_eq!(
+            effective_branch_timeout(None, Some(now - Duration::from_millis(10)), now),
+            None
+        );
     }
 }

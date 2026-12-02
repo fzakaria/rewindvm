@@ -765,6 +765,7 @@ impl Machine {
                 .as_ref()
                 .is_some_and(|e| e.load(Ordering::Relaxed))
             {
+                let _ = self.interrupt.take();
                 let stop = Stop::TimedOut(self.stall()?);
                 self.dev.stop = Some(stop);
                 self.dev.end_trace(stop, obs)?;
@@ -803,7 +804,11 @@ impl Machine {
             let port = match action {
                 ExitAction::Debug(stop) => return Ok(Outcome::Debug(stop)),
                 ExitAction::Continue => {
-                    if self.interrupt.take() {
+                    if !expired
+                        .as_ref()
+                        .is_some_and(|e| e.load(Ordering::Relaxed))
+                        && self.interrupt.take()
+                    {
                         return Ok(Outcome::Interrupted);
                     }
                     continue;
@@ -2566,6 +2571,71 @@ mod tests {
             assert_eq!(
                 cntkctl, 0,
                 "CNTKCTL_EL1 must remain 0 after Linux execve(/init) so EL0 CNTVCT_EL0 traps (got {cntkctl:#x})"
+            );
+        }
+    }
+
+    #[test]
+    fn hvf_interrupter_and_deadline_break_exit_free_guest_loop() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        struct NullObs;
+        impl Observer for NullObs {}
+
+        let mut cfg = test_config();
+        cfg.virtio_devices = true;
+        // Raw AArch64 tight infinite loop: `b .` (0x1400_0000), zero VM exits.
+        let loop_gpa = RAM_BASE + 0x2_0000;
+        let loop_insn = 0x1400_0000u32.to_le_bytes();
+
+        // 1. Deadline watchdog breaks out of hv_vcpu_run with Stop::TimedOut.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+            m.dev.ram.write(loop_gpa - RAM_BASE, &loop_insn).unwrap();
+            crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, loop_gpa, 0).unwrap();
+            let started = std::time::Instant::now();
+            m.set_deadline(Some(started + std::time::Duration::from_millis(60)));
+            let mut obs = NullObs;
+            let outcome = m.run(None, &mut obs).unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(outcome, Outcome::Stopped(Stop::TimedOut(_))),
+                "expected deadline to break exit-free HVF loop with Stop::TimedOut, got {outcome:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "deadline took too long to exit HVF loop: {elapsed:?}"
+            );
+        }
+
+        // 2. External Interrupter::interrupt() breaks out of hv_vcpu_run with Outcome::Interrupted.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+            m.dev.ram.write(loop_gpa - RAM_BASE, &loop_insn).unwrap();
+            crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, loop_gpa, 0).unwrap();
+            let intr = m.interrupter();
+            let started = std::time::Instant::now();
+            let kicker = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                for _ in 0..20 {
+                    intr.interrupt();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+            let mut obs = NullObs;
+            let outcome = m.run(None, &mut obs).unwrap();
+            let elapsed = started.elapsed();
+            let _ = kicker.join();
+            assert_eq!(
+                outcome,
+                Outcome::Interrupted,
+                "expected Interrupter to break exit-free HVF loop with Outcome::Interrupted"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "Interrupter took too long to exit HVF loop: {elapsed:?}"
             );
         }
     }
