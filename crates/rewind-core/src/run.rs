@@ -1384,7 +1384,10 @@ impl Run {
         if let Some(e) = recorder.error {
             return Err(e.context("writing the trace"));
         }
-        recorder.trace.finish()?.sync_all()?;
+        let trace = recorder.trace.finish()?;
+        if rewind_store::durable() {
+            trace.sync_all()?;
+        }
 
         // How the machine stopped, with the thread a run computing in user
         // space stopped in, read from the VM's kernel while the machine is

@@ -37,6 +37,7 @@ pub mod threads;
 pub mod tree;
 
 pub use home::{Guest, Home};
+pub use rewind_store::skip_syncs;
 
 /// This rewind, as `rewind --version` and run manifests name it: its
 /// version, and in parentheses the commit it was built from when the

@@ -70,6 +70,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
@@ -78,6 +79,24 @@ pub type Hash = [u8; 32];
 
 /// The name the all-zero page goes by; it is never written.
 pub const ZERO_PAGE: Hash = [0; 32];
+
+/// Whether this process makes what it writes durable.
+static DURABLE: AtomicBool = AtomicBool::new(true);
+
+/// Stops this process from syncing what it writes to the disk. Use it
+/// only when every file the process writes is thrown away after the
+/// process, as with the scratch home of `rewind build`: a crash then
+/// loses the whole home, so the order in which its files reach the disk
+/// has no effect, and each sync waits on the disk.
+pub fn skip_syncs() {
+    DURABLE.store(false, Ordering::Relaxed);
+}
+
+/// Whether this process syncs what it writes to the disk; see
+/// [`skip_syncs`].
+pub fn durable() -> bool {
+    DURABLE.load(Ordering::Relaxed)
+}
 
 /// The size of one index entry: hash, pack number, offset, length.
 const INDEX_ENTRY: usize = 32 + 4 + 8 + 4;
@@ -621,7 +640,7 @@ fn verified(dir: &Path, log: &File) -> Result<Option<u64>> {
 /// name of this writer's own until whole.
 fn mark_verified(dir: &Path, log: &File, entries: u64) -> Result<()> {
     static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
     let index = log.metadata()?;
     let tmp = dir.join(format!("{VERIFIED}.{}.{n}", std::process::id()));
     fs::write(&tmp, format!("{entries} {} {}\n", index.dev(), index.ino()))?;
@@ -821,7 +840,7 @@ fn write_segment(
     #[cfg(test)]
     tests::SORTED_WRITES.lock().unwrap().push(dir.to_path_buf());
     static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{SORTED}.{}.{n}", std::process::id()));
     let file = OpenOptions::new()
         .read(true)
@@ -846,7 +865,9 @@ fn write_segment(
         log.read_exact_at(end, at * INDEX_ENTRY as u64)?;
     }
     file.write_all_at(&header, 0)?;
-    file.sync_all()?;
+    if durable() {
+        file.sync_all()?;
+    }
     let path = dir.join(format!("{SEGMENT}{from}.{to}"));
     fs::rename(&tmp, &path)?;
     Sorted::of(file, &path, log).context("the segment just written does not read")
@@ -1024,7 +1045,7 @@ fn check_format(dir: &Path) -> Result<()> {
 
             // A new store's format, under a name of its own until whole.
             static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
             let tmp = dir.join(format!("{FORMAT}.{}.{n}", std::process::id()));
             fs::write(&tmp, format!("{STORE_VERSION}\n"))?;
             fs::rename(&tmp, &path)?;
@@ -1428,7 +1449,9 @@ impl Store {
                     // this store is writing.
                     if let Some(mut old) = self.pack.take() {
                         old.append(&w.compressed[start..end])?;
-                        old.file.sync_data()?;
+                        if durable() {
+                            old.file.sync_data()?;
+                        }
                     }
                     start = end;
                     self.pack = Some(self.claim_pack()?);
@@ -1527,8 +1550,12 @@ impl Store {
         Ok(())
     }
 
-    /// Makes everything written so far durable.
+    /// Makes everything written so far durable, unless this process
+    /// skips syncs.
     pub fn sync(&self) -> Result<()> {
+        if !durable() {
+            return Ok(());
+        }
         if let Some(pack) = &self.pack {
             pack.file.sync_data()?;
         }
@@ -1551,10 +1578,12 @@ impl Store {
         if self._lock.try_lock().is_err() || self.dir.join(TORN).exists() {
             return Ok(());
         }
-        for id in Self::pack_ids(&self.dir)? {
-            File::open(Self::pack_path(&self.dir, id))?.sync_data()?;
+        if durable() {
+            for id in Self::pack_ids(&self.dir)? {
+                File::open(Self::pack_path(&self.dir, id))?.sync_data()?;
+            }
+            self.index_log.sync_data()?;
         }
-        self.index_log.sync_data()?;
         let entries = self.index_log.metadata()?.len() / INDEX_ENTRY as u64;
         mark_verified(&self.dir, &self.index_log, entries)
     }

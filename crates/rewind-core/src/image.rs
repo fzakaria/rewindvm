@@ -389,12 +389,19 @@ pub fn temp_writer(name: &Path) -> Option<u32> {
 /// Puts the file written at `tmp` in place at `path`, durably: its bytes
 /// reach the disk before the rename, and the rename before this returns,
 /// so a crash never leaves a short image under its final name, where a
-/// later run would take it as whole.
+/// later run would take it as whole. A process that skips syncs (see
+/// [`rewind_store::skip_syncs`]) only renames.
 pub fn place(tmp: &Path, path: &Path) -> Result<()> {
-    fs::File::open(tmp)
-        .and_then(|f| f.sync_all())
-        .with_context(|| format!("syncing {}", tmp.display()))?;
+    let durable = rewind_store::durable();
+    if durable {
+        fs::File::open(tmp)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+    }
     fs::rename(tmp, path).with_context(|| format!("renaming {} into place", tmp.display()))?;
+    if !durable {
+        return Ok(());
+    }
 
     // The directory the name is in. A path of a file name alone has an
     // empty parent, which names the current directory.
@@ -421,7 +428,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_beside(path);
     let mut f = fs::File::create(&tmp)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
+    if rewind_store::durable() {
+        f.sync_all()?;
+    }
     fs::rename(&tmp, path)?;
     Ok(())
 }

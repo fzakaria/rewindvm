@@ -298,6 +298,9 @@ fn home_for(description: &Description) -> Result<Home> {
     if std::env::var_os(rewind_core::home::ENV_HOME).is_some() {
         return Home::open();
     }
+    // Nix throws the scratch away after the build, so a crash loses the
+    // whole home and no file in it needs to reach the disk in order.
+    rewind_core::skip_syncs();
     Home::at(description.scratch.join(SCRATCH_HOME))
 }
 
