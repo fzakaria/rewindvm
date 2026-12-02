@@ -60,6 +60,7 @@ CONFIG_FS_DAX=y
 CONFIG_FUSE_DAX=y
 CONFIG_USERFAULTFD=y
 CONFIG_PTE_MARKER_UFFD_WP=y
+CONFIG_CROSS_MEMORY_ATTACH=y
 
 # Filesystems: the read-only input image, an overlay for writes on top of
 # it, and tmpfs for /build and /tmp.

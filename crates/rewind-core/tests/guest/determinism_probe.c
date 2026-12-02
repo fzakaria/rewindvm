@@ -33,6 +33,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -344,6 +345,19 @@ int main(void)
 		return 23;
 	}
 	printf("UFFD_WP_OK\n");
+
+	/* Verify process_vm_readv(2) (CONFIG_CROSS_MEMORY_ATTACH=y). */
+	uint64_t src_val = 0x1122334455667788ULL;
+	uint64_t dst_val = 0;
+	struct iovec local_iov = { .iov_base = &dst_val, .iov_len = sizeof(dst_val) };
+	struct iovec remote_iov = { .iov_base = &src_val, .iov_len = sizeof(src_val) };
+	if (process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0) !=
+		    (ssize_t)sizeof(dst_val) ||
+	    dst_val != src_val) {
+		perror("process_vm_readv");
+		return 24;
+	}
+	printf("CMA_OK\n");
 
 	printf("DETERMINISM_PROBE_OK\n");
 	return 0;
