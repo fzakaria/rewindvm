@@ -7,6 +7,7 @@ test -c /dev/hvc0
 test -c /dev/hwrng
 test -c /dev/rewind-console
 test -c /dev/sysgenid
+test -c /dev/userfaultfd
 
 URAND_HEX=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
 echo "STANDALONE_URAND_HEX=$URAND_HEX"

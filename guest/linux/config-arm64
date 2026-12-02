@@ -70,6 +70,8 @@ CONFIG_DNOTIFY=y
 CONFIG_SECCOMP=y
 CONFIG_SECCOMP_FILTER=y
 CONFIG_SHMEM=y
+CONFIG_USERFAULTFD=y
+CONFIG_PTE_MARKER_UFFD_WP=y
 
 # Persistent memory (FDT pmem-region -> /dev/pmem0, /dev/pmem1) and filesystems.
 CONFIG_BLOCK=y

@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 test -c /dev/sysgenid
+test -c /dev/userfaultfd
 if [ ! -f /data/probe.txt ]; then
     echo ext4-ok > /data/probe.txt
     sync

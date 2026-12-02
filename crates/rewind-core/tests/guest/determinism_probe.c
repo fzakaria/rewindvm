@@ -22,12 +22,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/userfaultfd.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -57,6 +59,13 @@
 #ifndef HWCAP2_WFXT
 #define HWCAP2_WFXT (1UL << 31)
 #endif
+#endif
+
+#ifndef USERFAULTFD_IOC_NEW
+#define USERFAULTFD_IOC_NEW _IO(0xAA, 0x00)
+#endif
+#ifndef UFFD_FEATURE_PAGEFAULT_FLAG_WP
+#define UFFD_FEATURE_PAGEFAULT_FLAG_WP (1 << 0)
 #endif
 
 static uint64_t read_counter(void)
@@ -309,6 +318,33 @@ int main(void)
 
 	munmap(ro, sizeof(uint32_t));
 	close(fd);
+
+	/* Verify /dev/userfaultfd exposes UFFD with write-protect support. */
+	int uffd_dev = open("/dev/userfaultfd", O_RDWR | O_CLOEXEC);
+	if (uffd_dev < 0) {
+		perror("open(/dev/userfaultfd)");
+		return 20;
+	}
+	int uffd = ioctl(uffd_dev, USERFAULTFD_IOC_NEW, O_CLOEXEC | O_NONBLOCK);
+	close(uffd_dev);
+	if (uffd < 0) {
+		perror("ioctl(USERFAULTFD_IOC_NEW)");
+		return 21;
+	}
+	struct uffdio_api uapi = { .api = UFFD_API, .features = 0 };
+	if (ioctl(uffd, UFFDIO_API, &uapi) != 0) {
+		perror("ioctl(UFFDIO_API)");
+		close(uffd);
+		return 22;
+	}
+	close(uffd);
+	if ((uapi.features & UFFD_FEATURE_PAGEFAULT_FLAG_WP) == 0) {
+		fprintf(stderr, "missing UFFD_FEATURE_PAGEFAULT_FLAG_WP (features=0x%llx)\n",
+			(unsigned long long)uapi.features);
+		return 23;
+	}
+	printf("UFFD_WP_OK\n");
+
 	printf("DETERMINISM_PROBE_OK\n");
 	return 0;
 }
