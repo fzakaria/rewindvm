@@ -117,6 +117,30 @@ diff -ruN a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
  obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
  					   sys_compat.o
  obj-$(CONFIG_COMPAT)			+= sigreturn32.o
+diff -ruN a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+--- a/arch/arm64/kernel/cpufeature.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/cpufeature.c	2026-12-02 02:09:00.000000000 +0000
+@@ -1026,6 +1026,20 @@
+ 	const struct arm64_ftr_bits *ftrp;
+ 	struct arm64_ftr_reg *reg = get_arm64_ftr_reg(sys_reg);
+ 
++#ifdef CONFIG_REWIND_GUEST
++	/*
++	 * Hide host-dependent nondeterministic CPU features (RNDR, PMUVer,
++	 * WFxT) from kernel capabilities, AT_HWCAP2, and emulated EL0 MRS
++	 * reads even when the host hypervisor leaves them set in hardware.
++	 */
++	if (sys_reg == SYS_ID_AA64ISAR0_EL1)
++		new &= ~(0xfULL << ID_AA64ISAR0_EL1_RNDR_SHIFT);
++	else if (sys_reg == SYS_ID_AA64DFR0_EL1)
++		new &= ~(0xfULL << ID_AA64DFR0_EL1_PMUVer_SHIFT);
++	else if (sys_reg == SYS_ID_AA64ISAR2_EL1)
++		new &= ~(0xfULL << ID_AA64ISAR2_EL1_WFxT_SHIFT);
++#endif
++
+ 	if (!reg)
+ 		return;
+ 
 diff -ruN a/arch/arm64/kernel/cpuinfo.c b/arch/arm64/kernel/cpuinfo.c
 --- a/arch/arm64/kernel/cpuinfo.c	2026-09-25 14:37:14.000000000 +0000
 +++ b/arch/arm64/kernel/cpuinfo.c	2026-12-01 23:57:02.749300811 +0000
@@ -228,6 +252,44 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
  	/* Disable interrupts first */
  	local_irq_disable();
  	smp_send_stop();
+@@ -627,6 +640,13 @@
+ static void update_cntkctl_el1(struct task_struct *next)
+ {
+ 	struct thread_info *ti = task_thread_info(next);
++
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		sysreg_clear_set(cntkctl_el1, ARCH_TIMER_USR_VCT_ACCESS_EN, 0);
++		return;
++	}
++#endif
+ 
+ 	if (test_ti_thread_flag(ti, TIF_TSC_SIGSEGV) ||
+ 	    has_erratum_handler(read_cntvct_el0) ||
+@@ -651,6 +671,23 @@
+ static int do_set_tsc_mode(unsigned int val)
+ {
+ 	bool tsc_sigsegv;
++
++#ifdef CONFIG_REWIND_GUEST
++	/*
++	 * A Rewind guest traps CNTVCT_EL0/CNTVCTSS_EL0/CNTFRQ_EL0 in every
++	 * task so user space reads the deterministic virtual clock instead of
++	 * the host counter. Accept PR_TSC_ENABLE and PR_TSC_SIGSEGV without
++	 * enabling direct EL0 counter access.
++	 */
++	if (rewind_running) {
++		if (val != PR_TSC_SIGSEGV && val != PR_TSC_ENABLE)
++			return -EINVAL;
++		preempt_disable();
++		update_cntkctl_el1(current);
++		preempt_enable();
++		return 0;
++	}
++#endif
+ 
+ 	if (val == PR_TSC_SIGSEGV)
+ 		tsc_sigsegv = true;
 diff -ruN a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
 --- a/arch/arm64/kernel/setup.c	2026-09-25 14:37:14.000000000 +0000
 +++ b/arch/arm64/kernel/setup.c	2026-12-01 23:57:02.745307769 +0000
@@ -364,7 +426,32 @@ diff -ruN a/drivers/clocksource/arm_arch_timer.c b/drivers/clocksource/arm_arch_
  #include <asm/virt.h>
  
  #include <clocksource/arm_arch_timer.h>
-@@ -831,6 +832,11 @@
+@@ -715,6 +716,11 @@
+ static void arch_timer_evtstrm_enable(unsigned int divider)
+ {
+ 	u32 cntkctl = arch_timer_get_cntkctl();
++
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		return;
++#endif
+ 
+ #ifdef CONFIG_ARM64
+ 	/* ECV is likely to require a large divider. Use the EVNTIS flag. */
+@@ -797,6 +803,12 @@
+ 	 * need to be workaround. The vdso may have been already
+ 	 * disabled though.
+ 	 */
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		arch_timer_set_cntkctl(cntkctl);
++		return;
++	}
++#endif
+ 	if (arch_timer_this_cpu_has_cntvct_wa())
+ 		pr_info("CPU%d: Trapping CNTVCT access\n", smp_processor_id());
+ 	else
+@@ -831,6 +843,11 @@
  
  	__arch_timer_setup(clk);
  
@@ -376,7 +463,7 @@ diff -ruN a/drivers/clocksource/arm_arch_timer.c b/drivers/clocksource/arm_arch_
  	flags = check_ppi_trigger(arch_timer_ppi[arch_timer_uses_ppi]);
  	enable_percpu_irq(arch_timer_ppi[arch_timer_uses_ppi], flags);
  
-@@ -932,6 +938,12 @@
+@@ -932,6 +949,13 @@
  		}
  	}
  
@@ -384,6 +471,7 @@ diff -ruN a/drivers/clocksource/arm_arch_timer.c b/drivers/clocksource/arm_arch_
 +	if (rewind_running) {
 +		rd = rewind_kvm_counter_read;
 +		scr = rewind_kvm_counter_read;
++		vdso_default = VDSO_CLOCKMODE_NONE;
 +	}
 +#endif
  	arch_timer_read_counter = rd;

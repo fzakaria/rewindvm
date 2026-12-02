@@ -138,6 +138,35 @@ async def test_l1_hvf_virtio_v2(rewind_bin: str) -> None:
             await c2.finish(verdict="passed")
             reopen_replay = await c2.replay(machine="every")
             assert reopen_replay["identical"] is True, reopen_replay
+        # Verify blank disk_mib + disk_mount="/data" auto-formats ext4 via
+        # bundled /rewind/tools/mke2fs and persists across crash/restart.
+        ext4_script = (GUEST_DIR / "hvf_l1_ext4_autoformat.sh").read_text()
+        async with Cluster(
+            "hvf-mke2fs-autoformat",
+            seed=42,
+            epoch=1_700_000_000,
+            keyframes=True,
+            rewind_bin=rewind_bin,
+        ) as c_ext4:
+            n_ext4 = c_ext4.add_node(
+                "n0",
+                ["/bin/sh", "/tmp/hvf_l1_ext4_autoformat.sh"],
+                role="driver",
+                mem_mib=192,
+                disk_mib=32,
+                disk_mount="/data",
+                files={"/tmp/hvf_l1_ext4_autoformat.sh": ext4_script},
+            )
+            await c_ext4.start()
+            await wait_for_log(n_ext4, "READY_FOR_EXT4_CRASH", c_ext4)
+            await n_ext4.crash()
+            await n_ext4.restart()
+            await n_ext4.wait_exit(timeout_ms=15_000)
+            ext4_out = "\n".join(await n_ext4.logs())
+            assert "POST_CRASH_EXT4=ext4-ok" in ext4_out, ext4_out
+            await c_ext4.finish(verdict="passed")
+            ext4_replay = await c_ext4.replay(machine="every")
+            assert ext4_replay["identical"] is True, ext4_replay
     print("Suite 1 PASSED")
 
 

@@ -311,3 +311,135 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
         .expect("gc dry-run on standalone virtio home");
     assert_eq!(garbage.unreadable_keyframes, 0);
 }
+
+fn encode_b64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Determinism regression test: verifies EL0/ring-3 counter traps
+/// (`CNTVCT_EL0`/`CNTVCTSS_EL0` on ARM64, `RDTSC` on x86_64) stay enforced even
+/// after `prctl(PR_SET_TSC, PR_TSC_ENABLE)`, `/dev/sysgenid` is present and
+/// maps read-only (with writable mmap rejected), `AT_HWCAP2` hides `RNG`/`WFxT`,
+/// and `getrandom(2)` + counters are bit-for-bit identical across runs and
+/// replays.
+#[test]
+fn determinism_counter_traps_sysgenid_and_getrandom() {
+    let Some((guest, cpu)) = kvm_and_guest() else {
+        return;
+    };
+    let probe_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/guest/determinism_probe.c");
+    let build_dir = TempHome::new("det-probe-build");
+    let probe_bin = build_dir.dir.join("determinism_probe");
+    let compile = std::process::Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-static", "-o"])
+        .arg(&probe_bin)
+        .arg(&probe_src)
+        .output();
+    let probe_b64 = match compile {
+        Ok(out) if out.status.success() => {
+            encode_b64(&std::fs::read(&probe_bin).expect("read compiled determinism_probe"))
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            eprintln!("skipped: cc -static failed for determinism_probe.c: {stderr}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("skipped: cc unavailable for determinism_probe.c: {e}");
+            return;
+        }
+    };
+
+    let run_probe = |tag: &str, seed: u64| -> (TempHome, Run, String) {
+        let tmp = TempHome::new(tag);
+        let mut spec = standalone_spec(&guest, cpu, seed);
+        spec.job.program = Some("/bin/sh".into());
+        spec.job.argv = vec![
+            "sh".into(),
+            "-c".into(),
+            "base64 -d /tmp/probe.b64 > /tmp/determinism_probe && chmod +x /tmp/determinism_probe && exec /tmp/determinism_probe".into(),
+        ];
+        spec.job.files = vec![JobFile {
+            path: "/tmp/probe.b64".into(),
+            contents: probe_b64.clone(),
+        }];
+        let run = Run::execute(
+            &tmp.home,
+            tag.to_string(),
+            Source::Image {
+                root: "initramfs".into(),
+            },
+            spec,
+            Start::Boot,
+            Execution {
+                echo: Echo::Quiet,
+                keyframes: Keyframes::Take,
+                limit: TimeLimit::Wall(Duration::from_secs(60)),
+                store: RestoreStore::Own,
+                handoff: None,
+                created: None,
+            },
+        )
+        .expect("execute determinism_probe");
+        let trace = run.trace().expect("read trace");
+        let mut out = Vec::new();
+        for ev in &trace.events {
+            if let rewind_trace::EventKind::Output { fd: 1 | 2, bytes } = &ev.kind {
+                out.extend_from_slice(bytes);
+            }
+        }
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            text.contains("DETERMINISM_PROBE_OK"),
+            "probe failed:\n{text}"
+        );
+        (tmp, run, text)
+    };
+
+    let (tmp_a, run_a, out_a) = run_probe("det-a", 42);
+    let (_tmp_b, _run_b, out_b) = run_probe("det-b", 42);
+    let (_tmp_c, _run_c, out_c) = run_probe("det-c", 99);
+
+    assert_eq!(
+        out_a, out_b,
+        "counters, /dev/sysgenid, and getrandom() must be identical across runs with the same seed"
+    );
+    let rnd_a = out_a
+        .lines()
+        .find_map(|l| l.strip_prefix("GETRANDOM="))
+        .expect("GETRANDOM line");
+    let rnd_c = out_c
+        .lines()
+        .find_map(|l| l.strip_prefix("GETRANDOM="))
+        .expect("GETRANDOM line");
+    assert_ne!(rnd_a, rnd_c, "getrandom() must diverge across different seeds");
+
+    let replayed = run_a
+        .replay_machine(&tmp_a.home, None, CompareMachine::Every)
+        .expect("whole-machine replay of determinism_probe");
+    assert!(
+        replayed.divergence.is_none() && replayed.machine.first.is_none(),
+        "determinism_probe replay diverged: {replayed:?}"
+    );
+}

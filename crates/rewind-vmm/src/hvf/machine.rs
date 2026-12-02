@@ -2495,4 +2495,56 @@ mod tests {
         // Live VM remains usable after rejected restore.
         let _ = restored.vcpu.get_sys_reg(sys::HV_SYS_REG_MPIDR_EL1).unwrap();
     }
+
+    #[test]
+    fn hvf_determinism_masks_id_regs_and_keeps_cntkctl_zero_after_exec() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        let mut cfg = test_config();
+        cfg.virtio_devices = true;
+        {
+            let m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+            crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + 0x20000, 0).unwrap();
+            let dfr0 = m.vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64DFR0_EL1).unwrap();
+            let isar0 = m.vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64ISAR0_EL1).unwrap();
+            assert_eq!((dfr0 >> 8) & 0xf, 0, "ID_AA64DFR0_EL1.PMUVer must be masked");
+            assert_eq!((isar0 >> 60) & 0xf, 0, "ID_AA64ISAR0_EL1.RNDR must be masked");
+            if let Ok(isar2) = m.vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64ISAR2_EL1) {
+                assert_eq!(isar2 & 0xf, 0, "ID_AA64ISAR2_EL1.WFxT must be masked");
+            }
+        }
+
+        // Verify that booting Linux and exec'ing /init never re-enables
+        // CNTKCTL_EL1.EL0VCTEN (0x2), so EL0 CNTVCT_EL0 / CNTVCTSS_EL0 reads
+        // always trap into EL1 and return Rewind's deterministic virtual clock.
+        let kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/hvf-test-artifacts/Image");
+        let initrd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/hvf-test-artifacts/initrd");
+        if kernel.exists() && initrd.exists() {
+            struct NullObs;
+            impl Observer for NullObs {}
+            let mut kcfg = test_config();
+            kcfg.mem_bytes = 256 << 20;
+            kcfg.virtio_devices = true;
+            kcfg.kernel = kernel;
+            kcfg.initrd = std::fs::read(&initrd).unwrap();
+            kcfg.cmdline = "nolapic_timer lpj=1000000 panic=-1 rdinit=/init loglevel=3 mitigations=off rewind.cpus=1".into();
+            let mut m = Machine::boot(&kcfg, DirtyLog::Off).unwrap();
+            let mut obs = NullObs;
+            let outcome = m.run(Some(500), &mut obs).unwrap();
+            assert!(
+                m.dev.step >= 390,
+                "expected Linux guest to boot through execve(/init), stopped early at step {} ({outcome:?})",
+                m.dev.step
+            );
+            let cntkctl = m.vcpu.get_sys_reg(sys::HV_SYS_REG_CNTKCTL_EL1).unwrap();
+            assert_eq!(
+                cntkctl, 0,
+                "CNTKCTL_EL1 must remain 0 after Linux execve(/init) so EL0 CNTVCT_EL0 traps (got {cntkctl:#x})"
+            );
+        }
+    }
 }

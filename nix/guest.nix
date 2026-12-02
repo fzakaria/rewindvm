@@ -78,6 +78,42 @@ let
   # job's PATH lacks. rewind-init's TOOLS_DIR.
   tools = staticPkgs.busybox;
 
+  # Minimal static mke2fs for formatting blank virtual disks (`disk_mib`) as
+  # deterministic ext4 on first boot (rewind-init's MKE2FS_BIN). Built with
+  # e2fsprogs's bundled libuuid/libblkid and no fuse/libarchive/nls deps so
+  # cross and static builds stay fast and self-contained.
+  mke2fs = staticPkgs.stdenv.mkDerivation {
+    pname = "rewind-mke2fs";
+    inherit (linuxPkgs.e2fsprogs) version src;
+    depsBuildBuild = [ pkgs.stdenv.cc ];
+    configureFlags = [
+      "BUILD_CC=${pkgs.stdenv.cc}/bin/cc"
+      "--disable-nls"
+      "--disable-fuse2fs"
+      "--disable-defrag"
+      "--disable-debugfs"
+      "--disable-imager"
+      "--disable-resizer"
+      "--disable-uuidd"
+      "--disable-fsck"
+      "--disable-elf-shlibs"
+      "--enable-libuuid"
+      "--enable-libblkid"
+      "--with-libarchive=no"
+    ];
+    buildPhase = ''
+      runHook preBuild
+      make -j$NIX_BUILD_CORES libs
+      make -j$NIX_BUILD_CORES -C misc mke2fs
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 misc/mke2fs $out/bin/mke2fs
+      runHook postInstall
+    '';
+  };
+
   # Host-runnable busybox for listing applets when cross-building initrd on darwin.
   hostBusybox = if pkgs.stdenv.hostPlatform.isLinux then tools else pkgs.busybox;
 
@@ -106,6 +142,7 @@ let
         cp ${init}/bin/rewind-init root/init
         mkdir -p root/rewind/tools/bin
         cp ${tools}/bin/busybox root/rewind/tools/busybox
+        cp ${mke2fs}/bin/mke2fs root/rewind/tools/mke2fs
         for applet in $(${hostBusybox}/bin/busybox --list); do
           ln -s ../busybox root/rewind/tools/bin/$applet
         done

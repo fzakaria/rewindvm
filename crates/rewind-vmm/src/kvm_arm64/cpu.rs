@@ -66,6 +66,9 @@ pub const REG_FPCR: u64 = core_reg_u32(
     (FP_REGS_U32_OFF + std::mem::offset_of!(kvm_bindings::user_fpsimd_state, fpcr) / 4) as u64,
 );
 
+pub const SYS_ID_AA64DFR0_EL1: u64 = sys_reg(3, 0, 0, 5, 0);
+pub const SYS_ID_AA64ISAR0_EL1: u64 = sys_reg(3, 0, 0, 6, 0);
+pub const SYS_ID_AA64ISAR2_EL1: u64 = sys_reg(3, 0, 0, 6, 2);
 pub const SYS_SCTLR_EL1: u64 = sys_reg(3, 0, 1, 0, 0);
 pub const SYS_TTBR0_EL1: u64 = sys_reg(3, 0, 2, 0, 0);
 pub const SYS_TTBR1_EL1: u64 = sys_reg(3, 0, 2, 0, 1);
@@ -136,6 +139,18 @@ pub fn setup_boot_vcpu(vcpu: &VcpuFd, kernel_entry: u64, dtb_gpa: u64) -> Result
     let _ = set_u64(vcpu, SYS_CNTVCT_EL0, 0);
     let _ = set_u64(vcpu, SYS_CNTV_CTL_EL0, 0);
     let _ = set_u64(vcpu, SYS_CNTV_CVAL_EL0, 0);
+    // Hide guest PMU (ID_AA64DFR0_EL1.PMUVer, bits 11:8), hardware RNG
+    // (ID_AA64ISAR0_EL1.RNDR, bits 63:60), and WFxT (ID_AA64ISAR2_EL1.WFxT,
+    // bits 3:0) where host KVM allows writing ID registers.
+    if let Ok(dfr0) = get_u64(vcpu, SYS_ID_AA64DFR0_EL1) {
+        let _ = set_u64(vcpu, SYS_ID_AA64DFR0_EL1, dfr0 & !(0xf << 8));
+    }
+    if let Ok(isar0) = get_u64(vcpu, SYS_ID_AA64ISAR0_EL1) {
+        let _ = set_u64(vcpu, SYS_ID_AA64ISAR0_EL1, isar0 & !(0xf << 60));
+    }
+    if let Ok(isar2) = get_u64(vcpu, SYS_ID_AA64ISAR2_EL1) {
+        let _ = set_u64(vcpu, SYS_ID_AA64ISAR2_EL1, isar2 & !0xf);
+    }
     Ok(())
 }
 

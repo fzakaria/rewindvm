@@ -335,6 +335,8 @@ static void rewind_stall_current(void)
  * Shared pending-interrupt dispatcher called by both the x86 IDT callback
  * and the ARM64 IRQ / GICv3 SPI handler after acknowledging the arch IRQ.
  */
+static void rewind_sysgenid_bump(void);
+
 void rewind_common_dispatch_pending(u32 pending)
 {
 	struct clock_event_device *evt = rewind_arch_clockevent();
@@ -350,9 +352,11 @@ void rewind_common_dispatch_pending(u32 pending)
 	if (pending & REWIND_PENDING_STALL)
 		rewind_stall_current();
 
-	if (pending & REWIND_PENDING_RESEED)
+	if (pending & REWIND_PENDING_RESEED) {
 		rewind_rng_reseed(rewind_shared.reseed,
 				  sizeof(rewind_shared.reseed));
+		rewind_sysgenid_bump();
+	}
 
 	if (pending & REWIND_PENDING_INSPECT) {
 		WRITE_ONCE(rewind_inspecting, true);
@@ -1008,6 +1012,49 @@ static ssize_t rewind_mark_write(struct file *file, const char __user *buf,
 	return rewind_write(file, buf, len, REWIND_EV_MARK, 0);
 }
 
+/*
+ * /dev/sysgenid: read-only 4-byte VM generation counter page (Linux SysGenID /
+ * UBE interface). Exposing this lets crypto libraries such as AWS-LC opt out of
+ * CPU-jitter timing loops (which reject deterministic virtual clocks) in favor
+ * of getrandom(), and detect fork reseeds immediately.
+ */
+static u32 rewind_sysgenid_page[PAGE_SIZE / sizeof(u32)] __aligned(PAGE_SIZE);
+
+static void rewind_sysgenid_bump(void)
+{
+	u32 next = READ_ONCE(rewind_sysgenid_page[0]) + 1;
+
+	WRITE_ONCE(rewind_sysgenid_page[0], next);
+	smp_wmb();
+}
+
+static ssize_t rewind_sysgenid_read(struct file *file, char __user *buf,
+				    size_t len, loff_t *off)
+{
+	u32 gen = READ_ONCE(rewind_sysgenid_page[0]);
+
+	return simple_read_from_buffer(buf, len, off, &gen, sizeof(gen));
+}
+
+static int rewind_sysgenid_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	if (vma->vm_flags & VM_WRITE)
+		return -EACCES;
+	if (vma->vm_pgoff != 0 || (vma->vm_end - vma->vm_start) > PAGE_SIZE)
+		return -EINVAL;
+	vm_flags_clear(vma, VM_MAYWRITE);
+	return remap_pfn_range(vma, vma->vm_start,
+			       PFN_DOWN(__pa_symbol(rewind_sysgenid_page)),
+			       vma->vm_end - vma->vm_start,
+			       vma->vm_page_prot);
+}
+
+static const struct file_operations rewind_sysgenid_fops = {
+	.owner	= THIS_MODULE,
+	.read	= rewind_sysgenid_read,
+	.mmap	= rewind_sysgenid_mmap,
+};
+
 static const struct file_operations rewind_stdout_fops = {
 	.owner	= THIS_MODULE,
 	.write	= rewind_stdout_write,
@@ -1029,6 +1076,7 @@ static struct miscdevice rewind_devices[] = {
 	{ MISC_DYNAMIC_MINOR, "rewind-stderr", &rewind_stderr_fops,
 	  .mode = 0666 },
 	{ MISC_DYNAMIC_MINOR, "rewind", &rewind_mark_fops, .mode = 0666 },
+	{ MISC_DYNAMIC_MINOR, "sysgenid", &rewind_sysgenid_fops, .mode = 0444 },
 };
 
 /*
