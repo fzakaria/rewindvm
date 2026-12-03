@@ -68,6 +68,15 @@ CONFIG_PREEMPT_LAZY=y
 # Everything built in, so the initramfs carries only the init.
 # CONFIG_MODULES is not set
 
+# No way for a root process to reach past the guest kernel: ioperm and
+# iopl would let it write the monitor's ports, and so records of its own
+# making into the trace, /dev/port the same, and kexec would replace the
+# guest kernel. A derivation with rewindBoot runs its builder as root.
+# Nothing in the guest's user space needs any of them.
+# CONFIG_X86_IOPL_IOPERM is not set
+# CONFIG_DEVPORT is not set
+# CONFIG_KEXEC is not set
+
 # Watchdogs and pollers wake on host-independent timers here, but they
 # still cost exits and do nothing useful in a guest this simple.
 # CONFIG_SOFTLOCKUP_DETECTOR is not set
