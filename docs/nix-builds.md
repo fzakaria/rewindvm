@@ -133,12 +133,13 @@ process, the helper among them, and the run ends without the builder's
 exit status.
 
 A NixOS system boots this way from stage 2, since Rewind's initramfs
-takes the place of the system's. The system needs
-`boot.initrd.systemd.enable = false`, so that stage 2 activates it: a
-systemd initramfs would have set up `/etc`, and without it systemd finds
-no `default.target`. It also needs a store that is not mounted
-read-only, so that the builder can write its outputs: leave `ro` out of
-`boot.nixStoreMountOpts`.
+takes the place of the system's. Import the flake's
+`nixosModules.rewindBoot` into the system and give the derivation
+`rewindBoot = "${system.config.system.build.toplevel}/init"`. The module
+turns off the system's initramfs, so that stage 2 activates the system
+and sets up `/etc`: without this, systemd finds no `default.target`. It
+also keeps the store writable, so that the builder can write its
+outputs, and turns off the boot loader.
 
 ## The builder wrapper
 

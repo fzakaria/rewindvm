@@ -256,11 +256,13 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
         </p>
         <p>
           A NixOS system boots this way from stage 2, since Rewind's initramfs takes the place of
-          the system's. The system needs <code>boot.initrd.systemd.enable = false</code>, so that
-          stage 2 activates it: a systemd initramfs would have set up <code>/etc</code>, and without
-          it systemd finds no <code>default.target</code>. It also needs a store that is not mounted
-          read-only, so that the builder can write its outputs: leave <code>ro</code> out of
-          <code>boot.nixStoreMountOpts</code>.
+          the system's. Import the flake's <code>nixosModules.rewindBoot</code> into the system and
+          give the derivation
+          <code>rewindBoot = "${system.config.system.build.toplevel}/init"</code>. The module turns
+          off the system's initramfs, so that stage 2 activates the system and sets up
+          <code>/etc</code>: without this, systemd finds no <code>default.target</code>. It also
+          keeps the store writable, so that the builder can write its outputs, and turns off the
+          boot loader.
         </p>
       </section>
 

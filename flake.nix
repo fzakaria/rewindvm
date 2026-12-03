@@ -347,6 +347,10 @@
         app = self.packages.x86_64-linux.app;
       };
 
+      # For a NixOS system that a derivation boots with `rewindBoot`
+      # (nix/nixos-boot.nix)
+      nixosModules.rewindBoot = ./nix/nixos-boot.nix;
+
       formatter = forAllSystems (
         system: import ./nix/formatter.nix { pkgs = nixpkgs.legacyPackages.${system}; }
       );
