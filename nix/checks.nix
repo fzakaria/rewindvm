@@ -2897,6 +2897,80 @@ in
         touch $out
       '';
 
+  # checks.nixos-boot: a minimal NixOS system with `nixosModules.rewindBoot`
+  # (nix/nixos-boot.nix) boots as PID 1 of a build and reaches `running`,
+  # and the builder writes its output to the store. Boots the VM, so it
+  # needs /dev/kvm.
+  nixos-boot =
+    let
+      busybox = pkgs.pkgsStatic.busybox;
+      nixos = pkgs.nixos {
+        imports = [ ./nixos-boot.nix ];
+        fileSystems."/" = {
+          device = "none";
+          fsType = "tmpfs";
+        };
+        documentation.enable = false;
+        system.stateVersion = pkgs.lib.trivial.release;
+      };
+      inherit (nixos.config.system.build) toplevel;
+      systemctl = "${nixos.config.systemd.package}/bin/systemctl";
+      closure = pkgs.closureInfo {
+        rootPaths = [
+          busybox
+          rewind
+          toplevel
+        ];
+      };
+    in
+    pkgs.runCommand "rewind-nixos-boot"
+      {
+        nativeBuildInputs = [
+          rewind
+          pkgs.nix
+        ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        case $(awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo) in
+          AuthenticAMD) vendor=amd ;;
+          GenuineIntel) vendor=intel ;;
+          *)
+            echo "skipped: this CPU is neither AMD's nor Intel's"
+            touch $out
+            exit 0
+            ;;
+        esac
+
+        export HOME=$TMPDIR/home
+        store=$TMPDIR/store
+        mkdir -p $store/nix/store
+        xargs -I{} cp -a {} $store/nix/store/ < ${closure}/store-paths
+        nix-store --store $store --load-db < ${closure}/registration
+
+        # The builder waits until systemd answers and the system is up,
+        # then writes the state of the system.
+        cat > boot.nix <<EOF
+        derivation {
+          name = "nixos-boot";
+          system = "x86_64-rewind-$vendor";
+          builder = "\''${builtins.storePath ${busybox}}/bin/busybox";
+          args = [ "sh" "-c" "until \''${builtins.storePath ${systemctl}} is-system-running --wait > \\\$out; do \''${builtins.storePath ${busybox}}/bin/busybox sleep 1; done" ];
+          rewindFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
+          rewindRuntime = builtins.storePath ${rewind};
+          rewindBoot = "\''${builtins.storePath ${toplevel}}/init";
+        }
+        EOF
+        built=$(nix-build boot.nix --store $store --no-out-link \
+          --extra-experimental-features external-builders \
+          --external-builders '[{"systems":["x86_64-rewind-'$vendor'"],"program":"${rewind}/bin/rewind","args":["build","--external-builder"]}]' \
+          --option substituters "" 2> log) || { cat log; exit 1; }
+        cat log
+        cat $store$built
+        test "$(cat $store$built)" = running
+        touch $out
+      '';
+
   # checks.image-env: the image of a root, and so the run, is the same
   # whether rewind runs in a Nix development shell, which sets
   # SOURCE_DATE_EPOCH to 1980, or outside one. mkfs.erofs reads the
