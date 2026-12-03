@@ -15,8 +15,8 @@ use rewind_core::run::{
     RestoreStore, Start, Store, default_epoch,
 };
 use rewind_core::{
-    Created, Echo, Execution, Guest, Home, Keyframes, Run, Source, Spec, TimeLimit, compare, image,
-    nix,
+    AtExit, Created, Echo, Execution, Guest, Home, Keyframes, Run, Source, Spec, TimeLimit,
+    compare, image, nix,
 };
 use rewind_init::{Job, Output, Root};
 use rewind_trace::compare::Comparison;
@@ -53,7 +53,7 @@ pub(crate) fn run_command(home: &Home, args: RunArgs) -> Result<ExitCode> {
     } = args;
     let guest = Guest::from_env()?;
     let workload = Workload::Image(image);
-    let run = run_workload(home, &guest, &workload, &machine, Report::of(json))?;
+    let run = run_workload(home, &guest, &workload, &machine, Report::of(json), None)?;
     if json {
         println!("{}", json::run(&run)?);
     }
@@ -105,7 +105,7 @@ pub(crate) fn nix(home: &Home, args: NixArgs) -> Result<ExitCode> {
         installable,
         layers: resolved_layers(&layers)?,
     };
-    let run = run_workload(home, &guest, &workload, &machine, Report::of(json))?;
+    let run = run_workload(home, &guest, &workload, &machine, Report::of(json), None)?;
     let lookup = if no_compare {
         compare::Lookup::Off
     } else {
@@ -452,6 +452,7 @@ fn fork_window(
         limit: time_limit(machine.timeout, machine.late_timeout.as_ref()),
         store: RestoreStore::Shared(store),
         handoff: None,
+        at_exit: None,
         created,
     };
     Run::execute(
@@ -1690,6 +1691,7 @@ fn with_first_batch<T: Send>(
                 store: RestoreStore::Own,
                 handoff: Some(&handoff),
                 created: None,
+                at_exit: None,
             })
         },
         batch,
@@ -1923,6 +1925,7 @@ pub(crate) fn fork(home: &Home, args: ForkArgs) -> Result<ExitCode> {
         store: RestoreStore::Own,
         handoff: None,
         created: None,
+        at_exit: None,
     };
     let child = Run::execute(
         home,
@@ -2362,6 +2365,7 @@ impl Report {
 }
 
 /// Runs a workload with the given machine options, reported as `report`
+/// says, doing `at_exit` at the job's exit in place of the keyframe
 /// says.
 pub(super) fn run_workload(
     home: &Home,
@@ -2369,6 +2373,7 @@ pub(super) fn run_workload(
     workload: &Workload,
     machine: &MachineArgs,
     report: Report,
+    at_exit: Option<&dyn AtExit>,
 ) -> Result<Run> {
     refuse_unscheduled_stall_max(machine.schedule, machine.stall_max)?;
     let mut machine = machine.clone();
@@ -2387,7 +2392,10 @@ pub(super) fn run_workload(
         &machine,
         Start::Boot,
         announce,
-        Shares::ALONE,
+        Shares {
+            at_exit,
+            ..Shares::ALONE
+        },
     )
 }
 
@@ -2622,6 +2630,8 @@ struct Shares<'a> {
     store: RestoreStore<'a>,
     handoff: Option<&'a Handoff>,
     created: Option<&'a Created>,
+    /// What the run does at the job's exit in place of the keyframe there.
+    at_exit: Option<&'a dyn AtExit>,
 }
 
 impl Shares<'_> {
@@ -2631,6 +2641,7 @@ impl Shares<'_> {
         store: RestoreStore::Own,
         handoff: None,
         created: None,
+        at_exit: None,
     };
 }
 
@@ -2693,6 +2704,7 @@ fn execute(
         store: shares.store,
         handoff: shares.handoff,
         created: shares.created,
+        at_exit: shares.at_exit,
     };
     let run = Run::execute(
         home,
@@ -2732,6 +2744,7 @@ fn execute_all(
                         store: RestoreStore::Shared(store),
                         handoff: None,
                         created,
+                        at_exit: None,
                     };
                     execute(home, guest, prepared, &m, start, Announce::No, shared)
                 })

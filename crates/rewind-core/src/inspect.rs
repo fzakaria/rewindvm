@@ -199,6 +199,20 @@ pub fn tree(
     sink: &mut dyn TreeSink,
 ) -> Result<Sent> {
     let (mut machine, step) = fork_at(home, run, step)?;
+    tree_on(&mut machine, step, pid, path, sink)
+}
+
+/// What [`tree`] sends, read on `machine`, already at `step` of a run,
+/// instead of on a fork of its own. The inspection leaves the machine
+/// where it ended, so a caller that goes on with the machine puts it
+/// back first, as from a checkpoint.
+pub fn tree_on(
+    machine: &mut Machine,
+    step: u64,
+    pid: Option<u32>,
+    path: &str,
+    sink: &mut dyn TreeSink,
+) -> Result<Sent> {
     let path = path.to_string();
     machine.request_inspection(&InspectRequest::Tree { pid, path }.args())?;
 
@@ -210,7 +224,7 @@ pub fn tree(
         }),
         ..Answer::default()
     };
-    let status = finish(&mut machine, step, &mut answer, "the tree could be read")?;
+    let status = finish(machine, step, &mut answer, "the tree could be read")?;
     let message = String::from_utf8_lossy(&answer.stderr).trim().to_string();
     match status {
         InspectStatus::NotFound => return Ok(Sent::NotFound(message)),

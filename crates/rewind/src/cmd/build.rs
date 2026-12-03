@@ -16,6 +16,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -23,7 +24,8 @@ use rewind_core::inspect::{self, Sent};
 use rewind_core::nix::{self, Description};
 use rewind_core::pmu::Vendor;
 use rewind_core::tree::Unpack;
-use rewind_core::{Guest, Home, Run};
+use rewind_core::{AtExit, Guest, Home, Run};
+use rewind_vmm::Machine;
 
 use super::record::{self, MachineArgs, Report, Workload};
 
@@ -156,14 +158,50 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
         layers: layers_of(&description),
     };
     let machine = flags.machine.read_at_exit();
-    let run = record::run_workload(&home, &guest, &workload, &machine, Report::Text)?;
+    let at_exit = CopyAtExit {
+        description: &description,
+        copied: AtomicBool::new(false),
+    };
+    let run = record::run_workload(
+        &home,
+        &guest,
+        &workload,
+        &machine,
+        Report::Text,
+        Some(&at_exit),
+    )?;
     let status = run.manifest.outcome.as_ref().and_then(|o| o.status);
     if status != Some(0) {
         return Ok(record::exit_status(&run));
     }
 
-    copy_outputs(&home, &run, &description)?;
+    if !at_exit.copied.load(Ordering::Acquire) {
+        copy_outputs(&home, &run, &description)?;
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Copies the outputs out of the VM while it is paused at the builder's
+/// exit, when the run takes no keyframe there. This saves the keyframe
+/// and the fork that `copy_outputs` reads from.
+#[derive(Debug)]
+struct CopyAtExit<'a> {
+    description: &'a Description,
+    /// Whether the outputs are in the store on this machine.
+    copied: AtomicBool,
+}
+
+impl AtExit for CopyAtExit<'_> {
+    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32) -> Result<()> {
+        if status != 0 {
+            return Ok(());
+        }
+        each_output(self.description, |in_vm, unpack| {
+            inspect::tree_on(machine, step, None, in_vm, unpack)
+        })?;
+        self.copied.store(true, Ordering::Release);
+        Ok(())
+    }
 }
 
 /// The machine `description`'s derivation asks for, from its
@@ -306,13 +344,24 @@ fn home_for(description: &Description) -> Result<Home> {
 /// the run, so reading the outputs is no part of the build.
 fn copy_outputs(home: &Home, run: &Run, description: &Description) -> Result<()> {
     let end = run.last_step()?;
+    each_output(description, |in_vm, unpack| {
+        inspect::tree(home, run, end, None, in_vm, unpack)
+    })
+}
+
+/// Copies each output of `description` into the store on this machine,
+/// with `send` sending the tree at a path in the VM.
+fn each_output(
+    description: &Description,
+    mut send: impl FnMut(&str, &mut Unpack) -> Result<Sent>,
+) -> Result<()> {
     for (name, path) in &description.build.outputs {
         let file_name = path
             .file_name()
             .with_context(|| format!("output {name} has no name: {}", path.display()))?;
         let mut unpack = Unpack::new(description.real_store.join(file_name));
         let in_vm = path.to_string_lossy();
-        match inspect::tree(home, run, end, None, &in_vm, &mut unpack)
+        match send(&in_vm, &mut unpack)
             .with_context(|| format!("copying output {name} out of the VM"))?
         {
             Sent::Whole => unpack.finish()?,
