@@ -2724,8 +2724,11 @@ in
   # holds builds too: `rewind build` reads the layer from the directory
   # that store is kept in, and the build's image holds neither the
   # builder, which the layer has, nor the layer, so the build packs one
-  # store path fewer than the build without the layer. Boots the VM, so it
-  # needs /dev/kvm.
+  # store path fewer than the build without the layer. A derivation whose
+  # `rewindBoot` names a script builds with the script as PID 1 and the
+  # builder as root next to it, and one whose `rewindBoot` names a file
+  # that does not execute fails with exit status 127, saying why. Boots
+  # the VM, so it needs /dev/kvm.
   external-builder =
     let
       inherit (pkgs) lib;
@@ -2784,29 +2787,34 @@ in
         # The day derivation, or with `sandbox` the attributes `onRewind`
         # gives a derivation that asks for uid-range (or, with `features`,
         # the request left as it was) and a builder that writes its ids.
-        # With `layer`, the day derivation mounts that store layer.
+        # With `layer`, the day derivation mounts that store layer. With
+        # `boot`, it boots that program as PID 1 and writes PID 1's command
+        # line and its own uid.
         cat > day.nix <<EOF
         {
           runtime ? builtins.storePath ${rewind},
           sandbox ? null,
           features ? [ ],
           layer ? null,
+          boot ? null,
         }:
         let
           busybox = "\''${builtins.storePath ${busybox}}/bin/busybox";
           day = "echo the builder ran; \''${busybox} date -u +%F > \\\$out";
           ids = "\''${busybox} id -u > \\\$out; \''${busybox} cat /proc/self/uid_map >> \\\$out";
+          booted = "\''${busybox} cat /proc/1/cmdline > \\\$out; echo >> \\\$out; \''${busybox} id -u >> \\\$out";
         in
         derivation ({
           name = "day";
           system = "x86_64-rewind-$vendor";
           builder = busybox;
-          args = [ "sh" "-c" (if sandbox == null && features == [ ] then day else ids) ];
+          args = [ "sh" "-c" (if boot != null then booted else if sandbox == null && features == [ ] then day else ids) ];
           rewindFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
           rewindRuntime = runtime;
           requiredSystemFeatures = features;
         } // (if sandbox == null then { } else { rewindSandbox = sandbox; })
-          // (if layer == null then { } else { rewindLayers = builtins.storePath layer; }))
+          // (if layer == null then { } else { rewindLayers = builtins.storePath layer; })
+          // (if boot == null then { } else { rewindBoot = builtins.storePath boot; }))
         EOF
         build_day() {
           nix-build day.nix --store $store --no-out-link \
@@ -2858,6 +2866,31 @@ in
         cat log
         grep -q "packing $((packed - 1)) store paths" log
         test "$(cat $store$layered)" = 2026-10-03
+
+        # A script booted as PID 1, which sleeps for as long as the
+        # builder runs: PID 1's command line names it, and the builder
+        # next to it is root.
+        printf '#!${busybox}/bin/busybox sh\n${busybox}/bin/busybox sleep 1000000\n' > boot.sh
+        chmod +x boot.sh
+        program=$(nix-store --store $store --add boot.sh)
+        booted=$(build_day --argstr boot $program 2> log) || { cat log; exit 1; }
+        cat log
+        cat $store$booted
+        grep -aq "$program" $store$booted
+        test "$(tail -n 1 $store$booted)" = 0
+
+        # A boot program that does not execute ends the job with status
+        # 127, and the error says why.
+        printf 'not a program\n' > noexec
+        chmod +x noexec
+        noexec=$(nix-store --store $store --add noexec)
+        if build_day --argstr boot $noexec > noexec-out 2> noexec-log; then
+          echo "built with a boot program that does not execute" >&2
+          exit 1
+        fi
+        cat noexec-log
+        grep -q "executing $noexec: Exec format error" noexec-log
+        grep -q 'exited:127' noexec-log
         touch $out
       '';
 
