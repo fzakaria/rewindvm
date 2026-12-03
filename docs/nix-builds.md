@@ -125,8 +125,25 @@ with `rewindBoot` has fewer guarantees: the builder is root of the VM, so
 it can write marks as the helper, for example with ptrace. The host then
 reports what the job writes: its exit status, the hashes of its outputs
 and the answers of `rewind files` and `rewind cat`. Root of the VM can
-also open Rewind's devices. Without `rewindBoot`, the builder is not root of the
-VM and these guarantees stay.
+also open Rewind's devices. The guest kernel offers no port access and no
+kexec, so root cannot write the monitor's ports or replace the kernel,
+and the images and layers are read-only to the guest. Without
+`rewindBoot`, the builder is not root of the VM and these guarantees
+stay. A derivation with `rewindBoot` cannot also ask for the uid-range
+sandbox.
+
+The run ends when the builder does. A system that shuts down or reboots
+itself, as `machine.shutdown()` in a NixOS test does, stops every
+process, the helper among them, and the run ends without the builder's
+exit status.
+
+A NixOS system boots this way from stage 2, since Rewind's initramfs
+takes the place of the system's. The system needs
+`boot.initrd.systemd.enable = false`, so that stage 2 activates it: a
+systemd initramfs would have set up `/etc`, and without it systemd finds
+no `default.target`. It also needs a store that is not mounted
+read-only, so that the builder can write its outputs: leave `ro` out of
+`boot.nixStoreMountOpts`.
 
 ## The builder wrapper
 
