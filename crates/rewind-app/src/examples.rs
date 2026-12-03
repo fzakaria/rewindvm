@@ -219,9 +219,8 @@ mod tests {
         // The failing run fails with a SIGSEGV and the passing run passes.
         // The two are the same run until the deciding step, where their
         // schedules part. Their events part after it and before the crash:
-        // the failing run's worker reports its job after the queue is freed,
-        // where the passing run's same worker sees the pool stopping and
-        // exits.
+        // one worker reports its job in the failing run, where the other
+        // worker picks the next job in the passing run.
         crate::archive::test_cache();
         let session = open().unwrap();
 
@@ -251,10 +250,11 @@ mod tests {
             lines,
             vec![
                 "This run failed and the passing run did not.",
-                "The two runs are identical until step 4,773. There, Rewind asks the kernel to switch threads in this run only.",
-                "test_pool_shutdown did the same things in the same order in both runs until step 4,782.",
-                "Then in this run, thread 166/172 of test_pool_shutdown writes \"job 15 done: 42559\" to stdout.",
-                "In the passing run, thread 166/172 of test_pool_shutdown exits.",
+                "The two runs are identical until step 5,025. There, Rewind asks the kernel to switch threads in this run only.",
+                "test_pool_shutdown did the same things in the same order in both runs until step 5,029.",
+                "Then in this run, thread 166/168 of test_pool_shutdown writes \"job 17 done: 43360\" to stdout.",
+                "In the passing run, thread 166/167 of test_pool_shutdown writes \"worker picked job 18\" to stdout.",
+                "Both write to the same stream; the text differs.",
             ]
         );
     }
