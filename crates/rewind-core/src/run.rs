@@ -3155,27 +3155,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn runs_without_a_stall_max_keep_their_ids() {
-        // The ids of an unperturbed run, a fork and a fork of a fork,
-        // pinned as they were before a spec could carry a longest stall:
-        // a spec that leaves the default serializes, and so hashes, to the
-        // same bytes it always did.
-        let fork = spec().fork(4855, 10);
-        let fork_of_fork = fork.fork(6000, 3);
-        assert_eq!(spec().id(), "9501ba2bef8ad19c");
-        assert_eq!(fork.id(), "bce6e984a58c78bc");
-        assert_eq!(fork_of_fork.id(), "687617f510a03fa4");
-    }
-
-    #[test]
-    fn a_spec_without_a_stall_max_writes_back_unchanged() {
+    fn a_spec_at_the_default_stall_max_writes_back_unchanged() {
         // A spec at the default longest stall, a fork's included, writes
-        // no stall_max_ns, reads back as itself and writes back as the
-        // same bytes.
+        // its stall_max_ns like any other field, reads back as itself and
+        // writes back as the same bytes.
         let fork = spec().fork(4855, 10).fork(6000, 3);
         for s in [spec(), fork] {
             let bytes = serde_json::to_vec_pretty(&s).unwrap();
-            assert!(!String::from_utf8_lossy(&bytes).contains("stall_max"));
+            assert!(String::from_utf8_lossy(&bytes).contains("stall_max_ns"));
             let read: Spec = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(read, s);
             assert_eq!(serde_json::to_vec_pretty(&read).unwrap(), bytes);

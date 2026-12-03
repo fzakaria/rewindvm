@@ -1529,8 +1529,7 @@ length.
 
 The maximum is part of the schedule: the spec records it as `stall_max_ns`
 for the run's own window and for each inherited one, so a replay and a fork
-stall the same way. The field is left out at the default, so a run made
-without the flag has the spec and the id it always had. A
+stall the same way. A
 fork's own window takes the default unless `fork` or `check --run` is given
 `--stall-max`, as its seed takes its own value, while the windows it
 inherits keep their maxima. One seed under two maxima stalls at the same

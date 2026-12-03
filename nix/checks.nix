@@ -5219,7 +5219,7 @@ in
           and .verdict.reasons[0].why == "failed_assertions"
           and .verdict.reasons[0].assertions[0].text == "always \"even\" failed: byte 3 is odd"' run.json
         manifest=$(jq -r .dir run.json)/manifest.json
-        jq -e '.version == 5 and .outcome.status == 0' $manifest
+        jq -e '.version == 6 and .outcome.status == 0' $manifest
         [ "$(jq -cS .verdict $manifest)" = "$(jq -cS .verdict run.json)" ]
 
         # The list reads the same field: the run is failed, with its

@@ -1,0 +1,89 @@
+{
+  "version": 6,
+  "id": "e9395b3676fffda6",
+  "name": "sh -c printf \"rewind-sdk 1 always fail even byte 3 is odd\\n\" > /dev/rewind; echo hi; exit 0",
+  "created": 1796272204,
+  "source": {
+    "mode": "image",
+    "root": "/nix/store/00000000000000000000000000000000-rewind-busybox-root"
+  },
+  "spec": {
+    "kernel": "/nix/store/ykh80xpl7186n10br105i8f95071ka6b-rewind-guest-kernel-7.2.8/vmlinux",
+    "initrd": "/nix/store/w4wwqx6nhj61nila702vkjp8ggzikrfy-rewind-initrd/initrd",
+    "kernel_debug": null,
+    "image": "/home/user/.local/share/rewind/images/3/dir-00000000000000000000000000000000.erofs",
+    "image_hash": "e043eafa8eb8e420f550214c0debfe4358e9f0c63a715342fe6d77c94fef2142",
+    "layers": [],
+    "mem_mib": 1024,
+    "cores": 1,
+    "seed": 0,
+    "epoch": 1794268800,
+    "quantum": 5000,
+    "schedule": 3,
+    "schedule_from": 100,
+    "schedule_until": 18446744073709551615,
+    "stall_max_ns": 50000000,
+    "inherited_schedules": [],
+    "reseeds": [],
+    "cpu": "v3",
+    "clock": "exits",
+    "preemption": "at_exits",
+    "extras": "reserved",
+    "cmdline": "nolapic_timer lpj=1000000 panic=-1 rdinit=/init loglevel=7 mitigations=off",
+    "job": {
+      "program": null,
+      "argv": [
+        "sh",
+        "-c",
+        "printf \"rewind-sdk 1 always fail even byte 3 is odd\\n\" > /dev/rewind; echo hi; exit 0"
+      ],
+      "env": [
+        [
+          "PATH",
+          "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ]
+      ],
+      "cwd": "/",
+      "uid": 0,
+      "gid": 0,
+      "hostname": "localhost",
+      "root": "image",
+      "files": [],
+      "outputs": [],
+      "output": "plain",
+      "sandbox": "shared",
+      "layers": 0,
+      "boot": null
+    }
+  },
+  "parent": null,
+  "shared_keyframes": null,
+  "outcome": {
+    "stop": {
+      "how": "powered_off"
+    },
+    "step": 797,
+    "virtual_ns": 3980000,
+    "status": 0,
+    "wall_ms": 171
+  },
+  "verdict": {
+    "state": "failed",
+    "reasons": [
+      {
+        "why": "failed_assertions",
+        "assertions": [
+          {
+            "step": 782,
+            "pid": 34,
+            "tid": 34,
+            "text": "always \"even\" failed: byte 3 is odd"
+          }
+        ]
+      }
+    ]
+  },
+  "trace_hash": "9214199e1cd97d9ef88d434b348e89ef710a0b5bef157ec7387641b251d6ea77",
+  "first_difference": null,
+  "recorded_by": "0.19.0 (a2e95e2b8753)"
+}

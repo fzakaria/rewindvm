@@ -43,8 +43,10 @@ pub fn executing(dir: &Path) -> bool {
 
 /// The version of the manifest format. Every manifest before rewind 1.0
 /// said 1, whatever its fields, so 1.0's was 2; 3 adds a fork's reseeds,
-/// 4 a schedule's longest stall, and 5 the run's verdict.
-pub const MANIFEST_VERSION: u32 = 5;
+/// 4 a schedule's longest stall, 5 the run's verdict, and 6 names every
+/// field of the spec and its job, the store layers, the longest stall,
+/// the job's sandbox and its boot program, also where they hold nothing.
+pub const MANIFEST_VERSION: u32 = 6;
 
 /// The version every manifest before rewind 1.0 named.
 const BEFORE_1_0: u32 = 1;
@@ -181,10 +183,7 @@ pub struct Spec {
     pub image: Option<PathBuf>,
     pub image_hash: Option<String>,
     /// Images of more store paths under the image, each as a device of
-    /// its own, which the guest's store stacks under the image's. Left
-    /// out when there are none, so a run made without layers keeps the id
-    /// and the manifest it always had.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// its own, which the guest's store stacks under the image's.
     pub layers: Vec<Layer>,
     pub mem_mib: u64,
     /// The CPUs the guest tells user space it has, through the affinity
@@ -202,13 +201,8 @@ pub struct Spec {
     pub schedule_from: u64,
     pub schedule_until: u64,
     /// The longest stall the schedule asks for, as `--stall-max` sets it,
-    /// in nanoseconds. Left out at the default, so a run made without the
-    /// flag keeps the id and the manifest it always had.
-    #[serde(
-        default,
-        skip_serializing_if = "StallMax::is_default",
-        rename = "stall_max_ns"
-    )]
+    /// in nanoseconds.
+    #[serde(rename = "stall_max_ns")]
     pub stall_max: StallMax,
     /// For a fork of a fork, the perturbations of the runs it came from,
     /// each over its window and all ending by `schedule_from`, so the fork
@@ -232,17 +226,13 @@ pub struct Spec {
 }
 
 /// One schedule seed over the steps `from..until`, and the longest stall
-/// it asks for there, left out at the default as [`Spec::stall_max`] is.
+/// it asks for there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleSegment {
     pub seed: u64,
     pub from: u64,
     pub until: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "StallMax::is_default",
-        rename = "stall_max_ns"
-    )]
+    #[serde(rename = "stall_max_ns")]
     pub stall_max: StallMax,
 }
 
@@ -470,10 +460,13 @@ mod version_tests {
         let err = Manifest::parse(current.as_bytes()).unwrap_err();
         assert!(matches!(err, ManifestError::Json(_)), "{err}");
 
-        // The format before the verdict is refused by its version alone.
-        let before_verdict = format!(r#"{{"version": {}}}"#, MANIFEST_VERSION - 1);
-        let err = Manifest::parse(before_verdict.as_bytes()).unwrap_err();
-        assert!(matches!(err, ManifestError::Version(4)), "{err}");
+        // The format before this one is refused by its version alone.
+        let before = format!(r#"{{"version": {}}}"#, MANIFEST_VERSION - 1);
+        let err = Manifest::parse(before.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::Version(v) if v == MANIFEST_VERSION - 1),
+            "{err}"
+        );
         let err = Manifest::parse(b"not json").unwrap_err();
         assert!(matches!(err, ManifestError::Json(_)), "{err}");
     }
