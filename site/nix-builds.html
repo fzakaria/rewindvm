@@ -243,8 +243,24 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           fewer guarantees: the builder is root of the VM, so it can write marks as the helper, for
           example with ptrace. The host then reports what the job writes: its exit status, the
           hashes of its outputs and the answers of <code>rewind files</code> and
-          <code>rewind cat</code>. Root of the VM can also open Rewind's devices. Without
-          <code>rewindBoot</code>, the builder is not root of the VM and these guarantees stay.
+          <code>rewind cat</code>. Root of the VM can also open Rewind's devices. The guest kernel
+          offers no port access and no kexec, so root cannot write the monitor's ports or replace
+          the kernel, and the images and layers are read-only to the guest. Without
+          <code>rewindBoot</code>, the builder is not root of the VM and these guarantees stay. A
+          derivation with <code>rewindBoot</code> cannot also ask for the uid-range sandbox.
+        </p>
+        <p>
+          The run ends when the builder does. A system that shuts down or reboots itself, as
+          <code>machine.shutdown()</code> in a NixOS test does, stops every process, the helper
+          among them, and the run ends without the builder's exit status.
+        </p>
+        <p>
+          A NixOS system boots this way from stage 2, since Rewind's initramfs takes the place of
+          the system's. The system needs <code>boot.initrd.systemd.enable = false</code>, so that
+          stage 2 activates it: a systemd initramfs would have set up <code>/etc</code>, and without
+          it systemd finds no <code>default.target</code>. It also needs a store that is not mounted
+          read-only, so that the builder can write its outputs: leave <code>ro</code> out of
+          <code>boot.nixStoreMountOpts</code>.
         </p>
       </section>
 
