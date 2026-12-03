@@ -1248,16 +1248,6 @@ mod tests {
     }
 
     #[test]
-    fn a_job_without_boot_keeps_its_serialized_form() {
-        // The run id is a hash of the serialized job, so a job that boots
-        // nothing must not name the field.
-        let built = job(&sample(), &no_graphs(), 1).unwrap();
-        assert_eq!(built.boot, None);
-        let text = serde_json::to_string(&built).unwrap();
-        assert!(!text.contains("\"boot\""), "{text}");
-    }
-
-    #[test]
     fn placeholder_matches_nix() {
         // `nix eval --raw --expr 'builtins.placeholder "out"'`
         assert_eq!(

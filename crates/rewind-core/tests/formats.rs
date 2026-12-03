@@ -49,6 +49,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "daac67689a299adb07f5f1b0d3dd3895dfe2069cf3a5c1cf8ac50a99b1b37489",
     ),
     (
+        "manifest-6.json",
+        "d648c14b51a099cd61b895da1d08a54c30b9ae21cd2c14fccc505ce2046ec8ac",
+    ),
+    (
         "store-1/format",
         "50cc1102b1c612e6962547aacdcef9a400d4416ef8dd9388e885991853c400c9",
     ),
