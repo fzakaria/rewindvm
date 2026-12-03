@@ -224,6 +224,19 @@ pub struct Execution<'a> {
     /// Where the execution notes its run when it made the run's directory,
     /// rather than finding one there.
     pub created: Option<&'a Created>,
+    /// What a run that takes its one keyframe at the job's exit does
+    /// there in place of that keyframe.
+    pub at_exit: Option<&'a dyn AtExit>,
+}
+
+/// What a run does on the machine at the job's exit in place of a keyframe
+/// there, such as a copy of a build's outputs, which would otherwise fork
+/// the run at that step later. The run puts the machine back after, and
+/// goes on to its end as it would have.
+pub trait AtExit: std::fmt::Debug + Sync {
+    /// Called with the machine paused at `step`, where init reports that
+    /// the job exited with `status`. An error stops the run.
+    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32) -> Result<()>;
 }
 
 /// The runs whose directories executions made, rather than found already
@@ -1093,6 +1106,7 @@ impl Run {
             store: restore_store,
             handoff,
             created,
+            at_exit,
         } = how;
         let dir = home.runs().join(&manifest.id);
 
@@ -1355,8 +1369,9 @@ impl Run {
             Keyframes::Skip => machine.run(None, &mut recorder)?,
 
             // To the step where init reports the job's exit, a keyframe
-            // there holding every page, and on to the end as the run would
-            // have gone. A run that stops first takes none.
+            // there holding every page, or the run's hook there in its place,
+            // and on to the end as the run would have gone. A run that stops
+            // first takes none.
             Keyframes::AtExit => {
                 recorder.pause_at_exit = true;
                 match machine.run(None, &mut recorder)? {
@@ -1366,13 +1381,28 @@ impl Run {
                             Some(s) => s,
                             None => store.insert(Store::open(&home.store())?),
                         };
-                        let kf =
-                            machine.keyframe(&mut crate::keyframes::StorePages(store), None)?;
+                        if let Some(hook) = at_exit {
+                            // The hook in place of the keyframe, on the
+                            // machine as the job left it, which is then put
+                            // back. Pages from before the run come from the
+                            // store.
+                            let step = machine.step();
+                            let status = recorder
+                                .status
+                                .expect("a run pauses at the exit only once init reports it");
+                            let kept = machine.checkpoint()?;
+                            let done = hook.at_exit(&mut machine, step, status);
+                            machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
+                            done?;
+                        } else {
+                            let kf =
+                                machine.keyframe(&mut crate::keyframes::StorePages(store), None)?;
 
-                        // The pages first, durably, then the keyframe naming
-                        // them.
-                        store.sync()?;
-                        crate::keyframes::save(&dir, &kf)?;
+                            // The pages first, durably, then the keyframe
+                            // naming them.
+                            store.sync()?;
+                            crate::keyframes::save(&dir, &kf)?;
+                        }
                         machine.run(None, &mut recorder)?
                     }
                     stopped => stopped,
@@ -1543,6 +1573,7 @@ impl Run {
             store: RestoreStore::Own,
             handoff: None,
             created: None,
+            at_exit: None,
         };
         Run::execute_manifest(home, manifest, &StartFrom::Parent, how)
     }
@@ -3738,6 +3769,7 @@ pub(crate) mod tests {
                     store: RestoreStore::Own,
                     handoff: None,
                     created: None,
+                    at_exit: None,
                 },
             );
             assert!(fork.is_err());
@@ -3807,6 +3839,7 @@ pub(crate) mod tests {
                     store,
                     handoff: None,
                     created: None,
+                    at_exit: None,
                 },
             )
         };
