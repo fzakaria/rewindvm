@@ -540,7 +540,7 @@ pub fn describe(
 
     let structured = drv.parsed.structured_attrs();
     let sandbox = sandbox(&env, |name| structured?.get(name))?;
-    let boot = boot(&env, |name| structured?.get(name))?;
+    let boot = boot(&env, |name| structured?.get(name), sandbox)?;
 
     for var in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
         env.insert(var.into(), BUILD_DIR.into());
@@ -596,7 +596,7 @@ impl Build {
         // A builder next to a booted system runs as root, so that it can
         // control the services of that system.
         let (uid, gid) = match (self.sandbox, &self.boot) {
-            (_, Some(_)) | (Sandbox::UidRange, None) => (ROOT_UID, ROOT_GID),
+            (Sandbox::UidRange, _) | (Sandbox::Shared, Some(_)) => (ROOT_UID, ROOT_GID),
             (Sandbox::Shared, None) => (BUILDER_UID, BUILDER_GID),
         };
 
@@ -636,20 +636,29 @@ impl Build {
 
 /// The program that boots as PID 1 next to the builder, from the
 /// derivation's attributes as [`sandbox`] finds them. The program must be
-/// an absolute path, since init executes it before any `PATH` exists.
+/// an absolute path, since init executes it before any `PATH` exists. A
+/// booted system runs in init's namespaces, next to a builder that runs
+/// as root there, so a builder in the uid-range `sandbox`, root only of
+/// namespaces of its own, is refused with it.
 fn boot<'a>(
     env: &BTreeMap<String, String>,
     attr: impl Fn(&str) -> Option<&'a Value>,
+    sandbox: Sandbox,
 ) -> Result<Option<String>> {
     let named = match env.get(BOOT_ATTRIBUTE) {
         Some(value) => Some(value.as_str()),
         None => attr(BOOT_ATTRIBUTE).and_then(Value::as_str),
     };
-    match named {
-        Some(path) if !path.starts_with('/') => {
+    match (named, sandbox) {
+        (None, _) => Ok(None),
+        (Some(path), _) if !path.starts_with('/') => {
             bail!("{BOOT_ATTRIBUTE} is {path:?}, and it must be an absolute path")
         }
-        named => Ok(named.map(str::to_string)),
+        (Some(_), Sandbox::UidRange) => bail!(
+            "{BOOT_ATTRIBUTE} boots a system next to a builder that runs as root, and the \
+             {UID_RANGE_FEATURE:?} sandbox runs the builder in namespaces of its own"
+        ),
+        (Some(path), Sandbox::Shared) => Ok(Some(path.to_string())),
     }
 }
 
@@ -795,7 +804,7 @@ impl Description {
         };
 
         let sandbox = sandbox(&env, |name| attrs.as_ref()?.get(name))?;
-        let boot = boot(&env, |name| attrs.as_ref()?.get(name))?;
+        let boot = boot(&env, |name| attrs.as_ref()?.get(name), sandbox)?;
 
         let mut description = Description {
             build: Build {
@@ -1210,6 +1219,32 @@ mod tests {
         .unwrap();
         let err = format!("{:#}", job(&drv, &no_graphs(), 1).unwrap_err());
         assert!(err.contains("\"init\""), "{err}");
+    }
+
+    #[test]
+    fn a_boot_program_refuses_the_uid_range_sandbox() {
+        // A booted system runs next to the builder in init's namespaces,
+        // and a uid-range builder runs in namespaces of its own, as root
+        // only of them. The two are refused together, naming both, in the
+        // environment and in the structured attributes alike.
+        let init = "/nix/store/00000000000000000000000000000000-system/init";
+        let drv = parse(
+            Path::new(FIXTURE_DRV),
+            &fixture(&[
+                (BOOT_ATTRIBUTE, init),
+                ("requiredSystemFeatures", UID_RANGE_FEATURE),
+            ]),
+        )
+        .unwrap();
+        let err = format!("{:#}", job(&drv, &no_graphs(), 1).unwrap_err());
+        assert!(err.contains(BOOT_ATTRIBUTE), "{err}");
+        assert!(err.contains(UID_RANGE_FEATURE), "{err}");
+
+        let drv = sample_structured(json!({
+            "rewindBoot": init,
+            "requiredSystemFeatures": [UID_RANGE_FEATURE],
+        }));
+        assert!(job(&drv, &no_graphs(), 1).is_err());
     }
 
     #[test]
