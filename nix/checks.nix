@@ -2774,6 +2774,10 @@ in
       inherit (pkgs) lib;
       busybox = pkgs.pkgsStatic.busybox;
 
+      # The system calls that wait for what a process wrote to reach the
+      # disk, as strace's -e trace= names them.
+      syncCalls = "fsync,fdatasync,sync,syncfs,sync_file_range,msync";
+
       # `onRewind` of a derivation that asks for uid-range, as a NixOS
       # test with containers does. The day derivation below writes the
       # same attributes for the vendor of the check's CPU.
@@ -2870,6 +2874,29 @@ in
         grep -q 'the builder ran' log
         test "$(cat $store$built)" = 2026-10-03
         packed=$(sed -n 's/.*packing \([0-9]*\) store paths.*/\1/p' log)
+
+        # The day derivation built again under strace, which writes each
+        # sync system call of `rewind build` and its children to the file
+        # named first.
+        traced_day() {
+          nix-build day.nix --store $store --no-out-link --check \
+            --extra-experimental-features external-builders \
+            --external-builders '[{"systems":["x86_64-rewind-'$vendor'"],"program":"${pkgs.strace}/bin/strace","args":["-f","-qq","-e","signal=none","-e","trace=${syncCalls}","-o","'$PWD/$1'","${rewind}/bin/rewind","build","--external-builder"]}]' \
+            --option substituters "" > /dev/null 2> log || { cat log; exit 1; }
+          grep -q 'the builder ran' log
+        }
+
+        # A build whose home is in its scratch directory syncs nothing:
+        # Nix removes the directory after the build, so a crash loses the
+        # whole home. One whose REWIND_HOME names the home syncs it.
+        traced_day scratch-syncs
+        if [ -s scratch-syncs ]; then
+          cat scratch-syncs
+          echo "a build whose home is in its scratch directory synced" >&2
+          exit 1
+        fi
+        REWIND_HOME=$TMPDIR/rewind-home traced_day home-syncs
+        grep -q fsync home-syncs
 
         # A different package changes the recipe and fails before its job.
         if build_day --argstr runtime ${busybox} > mismatch-out 2> mismatch; then
