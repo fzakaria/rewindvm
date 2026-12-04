@@ -235,8 +235,10 @@ pub struct Execution<'a> {
 /// goes on to its end as it would have.
 pub trait AtExit: std::fmt::Debug + Sync {
     /// Called with the machine paused at `step`, where init reports that
-    /// the job exited with `status`. An error stops the run.
-    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32) -> Result<()>;
+    /// the job exited with `status`. The hook keeps what it found, a
+    /// failure included, for its owner to read once the run is recorded:
+    /// nothing the hook finds stops the run.
+    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32);
 }
 
 /// The runs whose directories executions made, rather than found already
@@ -1388,9 +1390,8 @@ impl Run {
                                 .status
                                 .expect("a run pauses at the exit only once init reports it");
                             let kept = machine.checkpoint()?;
-                            let done = hook.at_exit(&mut machine, step, status);
+                            hook.at_exit(&mut machine, step, status);
                             machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
-                            done?;
                         } else {
                             let kf =
                                 machine.keyframe(&mut crate::keyframes::StorePages(store), None)?;

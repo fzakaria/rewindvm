@@ -16,7 +16,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -161,7 +161,7 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
     let at_exit = CopyAtExit {
         home: &home,
         description: &description,
-        copied: AtomicBool::new(false),
+        copied: OnceLock::new(),
     };
     let run = record::run_workload(
         &home,
@@ -176,8 +176,12 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
         return Ok(record::exit_status(&run));
     }
 
-    if !at_exit.copied.load(Ordering::Acquire) {
-        copy_outputs(&home, &run, &description)?;
+    // The outputs: copied while the run was paused at the builder's exit,
+    // or else from a fork of the run there. A copy at the exit that
+    // failed fails the build, since a fork would read the same VM again.
+    match at_exit.copied.into_inner() {
+        Some(copied) => copied?,
+        None => copy_outputs(&home, &run, &description)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -190,24 +194,29 @@ struct CopyAtExit<'a> {
     /// The home the run is kept in.
     home: &'a Home,
     description: &'a Description,
-    /// Whether the outputs are in the store on this machine.
-    copied: AtomicBool,
+    /// How the copy went, once the run has paused at the exit of a
+    /// builder that exited 0. The run is recorded to its end whatever
+    /// the copy found, and `rewind build` reports a failed copy after.
+    copied: OnceLock<Result<()>>,
 }
 
 impl AtExit for CopyAtExit<'_> {
-    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32) -> Result<()> {
+    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32) {
+        // A builder that failed has no outputs to copy.
         if status != 0 {
-            return Ok(());
+            return;
         }
+
         // Each output is an inspection of its own, and `tree_on` puts
         // the machine back to the builder's exit after each one. The VM
         // starts no second inspection while the first one's process is
         // still there.
-        each_output(self.description, |in_vm, unpack| {
+        let copied = each_output(self.description, |in_vm, unpack| {
             inspect::tree_on(self.home, machine, step, None, in_vm, unpack)
-        })?;
-        self.copied.store(true, Ordering::Release);
-        Ok(())
+        });
+
+        // A run pauses at one exit, so no earlier copy is kept here.
+        let _ = self.copied.set(copied);
     }
 }
 
