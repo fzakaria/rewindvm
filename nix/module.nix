@@ -105,6 +105,23 @@ in
       nix.settings.extra-system-features = [ (feature cfg.systemFeature) ];
     })
 
+    # Rewind finds the PMUs of the host, and on a hybrid Intel CPU the core
+    # kind of each CPU, in sysfs (EVENT_SOURCES in
+    # crates/rewind-vmm/src/pmu.rs). A Nix build has no /sys, so these go
+    # into the sandbox. The entries in /sys/bus/event_source/devices are
+    # symlinks to /sys/devices/<pmu>, so the targets go in too. Without
+    # them, Rewind takes a hybrid host for a host with one core kind. The
+    # `?` skips a PMU that this host does not have.
+    (lib.mkIf cfg.enable {
+      nix.settings.extra-sandbox-paths = [
+        "/sys/bus/event_source"
+        "/sys/devices/cpu?"
+        "/sys/devices/cpu_core?"
+        "/sys/devices/cpu_atom?"
+        "/sys/devices/cpu_lowpower?"
+      ];
+    })
+
     (lib.mkIf cfg.app.enable {
       environment.systemPackages = [ cfg.app.package ];
     })
