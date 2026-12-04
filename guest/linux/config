@@ -162,3 +162,9 @@ CONFIG_NFT_NAT=y
 CONFIG_NFT_MASQ=y
 CONFIG_NETFILTER_XT_NAT=y
 CONFIG_BRIDGE_NETFILTER=y
+
+# runc with cgroup v2 controls the device access of a container with a
+# BPF program of type BPF_CGROUP_DEVICE. Without the `bpf()` system call,
+# `docker run` fails with ENOSYS from `bpf_prog_query`.
+CONFIG_BPF_SYSCALL=y
+CONFIG_CGROUP_BPF=y
