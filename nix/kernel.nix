@@ -85,6 +85,12 @@ pkgs.stdenv.mkDerivation {
     KBUILD_BUILD_USER = "rewind";
     KBUILD_BUILD_HOST = "rewind";
     KBUILD_BUILD_TIMESTAMP = "1970-01-01";
+    # zstd compiles some functions with `target("bmi2")`. In such a
+    # function, GCC reads the stack protector canary at `%gs:0x28`, not at
+    # the global `__stack_chk_guard` that a kernel without SMP uses. The GS
+    # base of the guest is 0, so each call of such a function causes an
+    # oops. `DYNAMIC_BMI2=0` removes these functions.
+    KCFLAGS = "-DDYNAMIC_BMI2=0";
   };
 
   configurePhase = ''
