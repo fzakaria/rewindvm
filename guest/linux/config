@@ -162,25 +162,32 @@ CONFIG_IP_NF_TARGET_REJECT=y
 CONFIG_IP6_NF_MATCH_RPFILTER=y
 CONFIG_IP6_NF_TARGET_REJECT=y
 
-# Docker in such a container. The default bridge network of Docker
-# makes a NAT rule with MASQUERADE for outgoing traffic, through
-# `iptables-nft`, and sets `net.bridge.bridge-nf-call-iptables`, which
-# the br_netfilter module supplies. Without them, `dockerd` cannot make
-# its bridge network and `docker run` fails.
+# Docker in such a container, or on a system that rewindBoot boots. Its
+# default bridge network writes the nat table through `iptables-nft`,
+# which needs the nat chain type of NFT_NAT: without it, `dockerd` cannot
+# make the network and does not start. The MASQUERADE rule of the network
+# uses the xtables target that x86_64_defconfig already has. The DNAT
+# rule of a published port, as `docker run -p` makes, uses the xtables
+# NAT targets of NETFILTER_XT_NAT. NFT_MASQ is masquerade in nf_tables'
+# own rules, as `nft` writes them. With br_netfilter, `dockerd` sets
+# `net.bridge.bridge-nf-call-iptables`, so that traffic between
+# containers on one bridge passes the firewall.
 CONFIG_NFT_NAT=y
 CONFIG_NFT_MASQ=y
 CONFIG_NETFILTER_XT_NAT=y
 CONFIG_BRIDGE_NETFILTER=y
 
-# runc with cgroup v2 controls the device access of a container with a
-# BPF program of type BPF_CGROUP_DEVICE. Without the `bpf()` system call,
-# `docker run` fails with ENOSYS from `bpf_prog_query`.
+# runc and crun with cgroup v2 control the device access of a container
+# with a BPF program of type BPF_CGROUP_DEVICE, which they load as root of
+# the VM. Without the `bpf()` system call, runc fails with ENOSYS from
+# `bpf_prog_query`, and without cgroup programs with EINVAL.
 CONFIG_BPF_SYSCALL=y
 CONFIG_CGROUP_BPF=y
 
-# Tools that NixOS tests use. bpftrace attaches to the syscall
-# tracepoints, and reads the kernel headers from `/sys/kernel/kheaders.tar.xz`.
-# envfs is a FUSE file system.
+# Tools that NixOS tests use. bpftrace attaches to the system call trace
+# events of FTRACE_SYSCALLS. IKHEADERS puts the kernel's headers at
+# `/sys/kernel/kheaders.tar.xz`, for tools that build against them. envfs
+# is a FUSE file system; Rewind's init leaves /dev/fuse to root.
 CONFIG_FTRACE_SYSCALLS=y
 CONFIG_IKHEADERS=y
 CONFIG_FUSE_FS=y
