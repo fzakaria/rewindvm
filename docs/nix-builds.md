@@ -32,7 +32,7 @@ and makes its marker available in Nix's sandbox. On another distribution,
 run `sudo rewind pmu enable` and add `extra-sandbox-paths = /run/rewind?`
 to `nix.conf`. Rewind reads the PMUs of the host in sysfs. With
 `programs.rewind.enable = true`, the NixOS module puts them in the
-sandbox. On another distribution, add `/sys/bus/event_source`,
+sandbox. On another distribution, add `/sys/bus/event_source?`,
 `/sys/devices/cpu?`, `/sys/devices/cpu_core?`, `/sys/devices/cpu_atom?`
 and `/sys/devices/cpu_lowpower?` to `extra-sandbox-paths`. Without them,
 Rewind refuses a hybrid Intel host and names these paths.
