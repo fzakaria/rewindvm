@@ -2710,6 +2710,134 @@ in
         ''
     );
 
+  # checks.build-no-keyframes: `rewind build` of a derivation whose
+  # `rewindFlags` give --no-keyframes copies the outputs out of the VM
+  # while the VM is paused at the builder's exit, and the run comes out
+  # as the run without the copy does. The check writes the description
+  # nix-daemon hands an external builder, with a static busybox as the
+  # builder, and gives the description to `rewind build` with a home that
+  # keeps the run. A derivation with one output and a derivation with two
+  # get every output, their runs take no keyframe, and a replay of each
+  # run, which copies nothing, makes the same trace. A builder that exits
+  # 3 gives the build that status, and nothing is copied. A CPU of
+  # neither vendor skips the check and says so. Boots the VM, so it needs
+  # /dev/kvm.
+  build-no-keyframes =
+    let
+      busybox = pkgs.pkgsStatic.busybox;
+    in
+    pkgs.runCommand "rewind-build-no-keyframes"
+      {
+        nativeBuildInputs = [
+          rewind
+          pkgs.jq
+        ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        case $(awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo) in
+          AuthenticAMD) vendor=amd ;;
+          GenuineIntel) vendor=intel ;;
+          *)
+            echo "skipped: this CPU is neither AMD's nor Intel's"
+            touch $out
+            exit 0
+            ;;
+        esac
+
+        # A store of the check's own that holds the builder.
+        export HOME=$TMPDIR/home
+        store=$TMPDIR/store/nix/store
+        mkdir -p $store
+        cp -a ${busybox} $store/
+
+        # output_path <name> <number> <output>: where the store of the
+        # check has an output of the build <name>.
+        output_path() {
+          echo "$store/$(printf %032d "$2")-$1-$3"
+        }
+
+        # describe <name> <outputs> <script>: the description of a build
+        # <name> whose builder runs <script> and makes <outputs>, which
+        # are separated by spaces, in the directory <name>.
+        describe() {
+          local name=$1 outputs=$2 script=$3 paths='{}' number=0 output
+          mkdir -p $name/build
+          for output in $outputs; do
+            number=$((number + 1))
+            paths=$(jq -c --arg output "$output" \
+              --arg path "/nix/store/$(basename "$(output_path $name $number $output)")" \
+              '. + {($output): $path}' <<< "$paths")
+          done
+          jq -n --arg name "$name" --arg script "$script" --arg vendor "$vendor" \
+            --arg store "$store" --arg dir "$PWD/$name" --argjson outputs "$paths" '{
+              version: 1,
+              builder: "${busybox}/bin/busybox",
+              args: ["sh", "-e", "-c", $script],
+              env: ({
+                name: $name,
+                PATH: "${busybox}/bin",
+                rewindFlags: "--epoch 1790985600 --cpu v3-compat --clock exits --no-keyframes",
+                rewindRuntime: "${rewind}"
+              } + $outputs),
+              inputPaths: ["${busybox}"],
+              outputs: $outputs,
+              storeDir: "/nix/store",
+              realStoreDir: $store,
+              system: ("x86_64-rewind-" + $vendor),
+              tmpDir: ($dir + "/build"),
+              tmpDirInSandbox: "/build",
+              topTmpDir: $dir
+            }' > $name/desc.json
+        }
+
+        # build <name>: the build <name>, in a home of its own.
+        build() {
+          REWIND_HOME=$TMPDIR/home-$1 rewind build $1/desc.json
+        }
+
+        # run_of <name>: the directory of the one run the build <name> made.
+        run_of() {
+          echo $TMPDIR/home-$1/runs/*
+        }
+
+        # replays <name>: a replay of the run of the build <name> makes
+        # the trace the run recorded.
+        replays() {
+          REWIND_HOME=$TMPDIR/home-$1 rewind replay "$(basename "$(run_of $1)")" \
+            | grep '^identical to the recording'
+        }
+
+        # One output: a file, an executable and a link arrive, and the
+        # run took no keyframe, so the copy came from the paused VM.
+        describe one "out" 'mkdir -p $out/bin; date -u +%F > $out/date; echo "#!/bin/sh" > $out/bin/tool; chmod +x $out/bin/tool; ln -s tool $out/bin/alias'
+        build one
+        one=$(output_path one 1 out)
+        test "$(cat $one/date)" = 2026-10-03
+        test -x $one/bin/tool
+        test "$(readlink $one/bin/alias)" = tool
+        test ! -e "$(run_of one)/keyframes"
+        replays one
+
+        # Two outputs: both arrive, each copied from the VM as the
+        # builder left it.
+        describe two "out doc" 'mkdir -p $out $doc; date -u +%F > $out/date; echo read me > $doc/readme'
+        build two
+        test "$(cat "$(output_path two 1 out)/date")" = 2026-10-03
+        test "$(cat "$(output_path two 2 doc)/readme")" = "read me"
+        test ! -e "$(run_of two)/keyframes"
+        replays two
+
+        # A builder that exits 3: the build exits 3 and copies nothing.
+        describe fails "out" 'mkdir $out; echo half > $out/half; exit 3'
+        status=0
+        build fails || status=$?
+        test "$status" = 3
+        test ! -e "$(output_path fails 1 out)"
+        replays fails
+        touch $out
+      '';
+
   # checks.external-builder: Nix hands a build for the platform
   # x86_64-rewind-<vendor> to `rewind build --external-builder`, and takes
   # the output the command copied into the store. A Nix inside the check
