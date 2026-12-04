@@ -6060,6 +6060,43 @@ in
         touch $out
       '';
 
+  # checks.initrd-zstd: the guest kernel unpacks an initramfs compressed
+  # with zstd, and the run replays. Unpacking an initramfs is the only
+  # zstd decompression the kernel's configuration has (CONFIG_RD_ZSTD),
+  # and the initramfs of nix/guest.nix is not compressed, so no other
+  # check runs the kernel's zstd code. Every CPU model shows the guest
+  # BMI2, so zstd takes its BMI2 functions when the kernel has them.
+  # With the canary of those functions read at %gs:0x28 (see
+  # checks.kernel-stack-guard) the worker that unpacks oopses and the
+  # boot waits for that worker forever, so a timeout turns the hang into
+  # a failure. Boots the VM, so it needs /dev/kvm.
+  initrd-zstd =
+    pkgs.runCommand "rewind-initrd-zstd"
+      {
+        nativeBuildInputs = [
+          rewind
+          pkgs.zstd
+        ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+
+        # The monitor appends the job's archive to the initramfs, and the
+        # kernel takes an archive after a compressed one only at a
+        # multiple of four bytes. The compressed initramfs is padded to
+        # one with zeros, which the kernel skips.
+        zstd -q -c ${guest.initrd}/initrd > initrd
+        truncate -s %4 initrd
+        export REWIND_INITRD=$PWD/initrd
+
+        rewind run -q --clock exits --timeout 60 --name zstd --root ${busyboxRoot} -- /bin/echo unpacked
+        rewind log zstd | tee log
+        grep -qx unpacked log
+        rewind replay zstd | grep '^identical'
+        touch $out
+      '';
+
   # checks.guest-tsc: RDTSC reads the guest's clock in every process,
   # whatever started it, and prctl cannot turn the trap off. A program
   # that asks for PR_TSC_ENABLE is told yes, still sees the trap on, and
