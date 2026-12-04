@@ -208,7 +208,9 @@ pub fn perf_event_paranoid() -> Option<i32> {
 /// Otherwise the self-test's verdict, cached in the home under the boot and
 /// whether the workaround is known, so setting it later tests again. A
 /// self-test that could not run on every kind of core is not cached, since
-/// a later process may run where this one could not.
+/// a later process may run where this one could not. A home with no
+/// verdict takes the one `rewind pmu selftest` kept for the host, where
+/// this process may open the counter.
 pub fn counter_usable_this_boot(
     home: &crate::Home,
     guest: &Guest,
@@ -227,6 +229,7 @@ pub fn counter_usable_this_boot(
         &cache_key(known),
         &home.root().join(SELFTEST_CACHE),
         Path::new(HOST_SELFTEST),
+        || may_count(vendor),
     );
     if let Some(exact) = cached {
         return Ok(counter_usable(needs, known, exact));
@@ -239,6 +242,15 @@ pub fn counter_usable_this_boot(
         remember(home, known, exact)?;
     }
     Ok(counter_usable(needs, known, exact))
+}
+
+/// Whether this process may open this vendor's branch counter, as a run
+/// with counter time must. A user other than root may not where
+/// perf_event_paranoid or a system call filter forbids the counter.
+fn may_count(vendor: &Vendor) -> bool {
+    vendor
+        .event()
+        .is_some_and(|event| Counter::open(event, Modes::UserOnly).is_ok())
 }
 
 /// The file in the home that caches the self-test's verdict, and the words
@@ -264,9 +276,27 @@ fn verdict_in(file: &Path, key: &str) -> Option<bool> {
 }
 
 /// The self-test verdict cached under `key`: the one in the home's file,
-/// else the one in the host's file.
-fn cached_verdict(key: &str, home_file: &Path, host_file: &Path) -> Option<bool> {
-    verdict_in(home_file, key).or_else(|| verdict_in(host_file, key))
+/// else the one in the host's file. The home's verdict is this user's
+/// own. The host's verdict is root's, who may always open the counter, so
+/// the host's verdict holds for this process only where `may_count` finds
+/// that this process may open the counter too.
+fn cached_verdict(
+    key: &str,
+    home_file: &Path,
+    host_file: &Path,
+    may_count: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if let Some(exact) = verdict_in(home_file, key) {
+        return Some(exact);
+    }
+    let exact = verdict_in(host_file, key)?;
+
+    // A process that may not open the counter gets no verdict here and
+    // goes on to its own self-test, which fails as the run would.
+    if !may_count() {
+        return None;
+    }
+    Some(exact)
 }
 
 /// Where `rewind pmu selftest` keeps its verdict for every user of the
@@ -619,13 +649,19 @@ mod tests {
         let dir = cache_dir("host-verdict");
         let (home_file, host_file) = (dir.join("home"), dir.join("host"));
         let key = cache_key(true);
-        assert_eq!(cached_verdict(&key, &home_file, &host_file), None);
+        assert_eq!(cached_verdict(&key, &home_file, &host_file, || true), None);
 
         fs::write(&host_file, verdict_line(true, true)).unwrap();
-        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(true));
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(true)
+        );
 
         fs::write(&host_file, verdict_line(true, false)).unwrap();
-        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(false));
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(false)
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -639,11 +675,17 @@ mod tests {
         let key = cache_key(true);
         fs::write(&home_file, verdict_line(true, false)).unwrap();
         fs::write(&host_file, verdict_line(true, true)).unwrap();
-        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(false));
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(false)
+        );
 
         fs::write(&home_file, verdict_line(true, true)).unwrap();
         fs::write(&host_file, verdict_line(true, false)).unwrap();
-        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(true));
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(true)
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -658,25 +700,49 @@ mod tests {
         let other_boot = format!("00000000-0000-0000-0000-000000000000+workaround {EXACT}\n");
         fs::write(&host_file, &other_boot).unwrap();
         assert_eq!(
-            cached_verdict(&cache_key(true), &home_file, &host_file),
+            cached_verdict(&cache_key(true), &home_file, &host_file, || true),
             None
         );
 
         fs::write(&host_file, verdict_line(false, true)).unwrap();
         assert_eq!(
-            cached_verdict(&cache_key(true), &home_file, &host_file),
+            cached_verdict(&cache_key(true), &home_file, &host_file, || true),
             None
         );
         fs::write(&host_file, verdict_line(true, true)).unwrap();
         assert_eq!(
-            cached_verdict(&cache_key(false), &home_file, &host_file),
+            cached_verdict(&cache_key(false), &home_file, &host_file, || true),
             None
         );
 
         fs::write(&home_file, &other_boot).unwrap();
         assert_eq!(
-            cached_verdict(&cache_key(true), &home_file, &host_file),
+            cached_verdict(&cache_key(true), &home_file, &host_file, || true),
             Some(true)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_hosts_verdict_is_not_taken_where_this_process_may_not_count() {
+        // Root's self-test passes on a host whose other users may not
+        // open the counter, as with perf_event_paranoid at 3. A run there
+        // must go on to its own self-test, which fails and gives the run
+        // exit time, where taking root's verdict would fail the run when
+        // the run opens the counter. Writes the host's file as exact and
+        // looks it up as a process that may not count, then writes the
+        // home's own verdict, which needs no such question.
+        let dir = cache_dir("may-not-count");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let key = cache_key(true);
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(cached_verdict(&key, &home_file, &host_file, || false), None);
+
+        fs::write(&home_file, verdict_line(true, false)).unwrap();
+        let unasked = || -> bool { panic!("the home's verdict needs no counter") };
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, unasked),
+            Some(false)
         );
         fs::remove_dir_all(&dir).unwrap();
     }
