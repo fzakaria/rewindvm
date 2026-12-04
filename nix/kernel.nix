@@ -90,6 +90,13 @@ pkgs.stdenv.mkDerivation {
     # the global `__stack_chk_guard` that a kernel without SMP uses. The GS
     # base of the guest is 0, so each call of such a function causes an
     # oops. `DYNAMIC_BMI2=0` removes these functions.
+    #
+    # The cause is GCC PR target/128960: a function with a `target`
+    # attribute loses `-mstack-protector-guard=global`. GCC 16.2.0 has
+    # the bug. The gcc-14, gcc-15 and gcc-16 branches carry the fix since
+    # 2026-12-03, so the releases after 16.2 will have it, and the flag
+    # can go once the kernel is built with one of them. If the flag goes
+    # too early, checks.kernel-stack-guard fails.
     KCFLAGS = "-DDYNAMIC_BMI2=0";
   };
 
