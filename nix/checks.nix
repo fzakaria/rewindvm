@@ -1559,6 +1559,96 @@ in
   # The guest's init passes the engine's lints (nix/guest.nix).
   init-clippy = guest.clippy;
 
+  # checks.kernel-config: a Kconfig fragment given to the guest kernel
+  # (`kernel.withConfig`, nix/kernel.nix) is merged over guest/linux/config,
+  # and the configure phase fails for a fragment that changes a line of
+  # guest/linux/config or that asks for a value the kernel does not take.
+  # Runs the configure phase of the kernel with each fragment, one after
+  # another in one unpacked tree, and compiles nothing: a kernel build per
+  # fragment would add minutes to every flake check.
+  kernel-config =
+    let
+      inherit (pkgs) lib;
+
+      # Fragments that must take, each with a line their .config must hold.
+      taken = {
+        wireguard = {
+          fragment = "CONFIG_WIREGUARD=y\n";
+          holds = "CONFIG_WIREGUARD=y";
+        };
+      };
+
+      # Fragments the configure phase must refuse, each with a line its
+      # log must hold: one that turns on SMP, which guest/linux/config
+      # turns off, and one that asks for a module in a kernel without
+      # modules.
+      refused = {
+        smp = {
+          fragment = "CONFIG_SMP=y\n";
+          says = "config did not take: # CONFIG_SMP is not set";
+        };
+        module = {
+          fragment = "CONFIG_WIREGUARD=m\n";
+          says = "config did not take: CONFIG_WIREGUARD=m";
+        };
+      };
+
+      # The configure phase of the kernel with `fragment`, as a script.
+      configure =
+        name: fragment:
+        pkgs.writeText "rewind-configure-${name}" (kernel.withConfig fragment).configurePhase;
+
+      # Runs the configure phase for one fragment and sets `status` to its
+      # exit status. The phase runs in a subshell of its own with `set -e`,
+      # as stdenv runs it, and its log goes to the named file.
+      run = name: fragment: ''
+        set +e
+        (
+          set -e
+          source ${configure name fragment}
+        ) > ${name}.log 2>&1
+        status=$?
+        set -e
+        cat ${name}.log
+      '';
+    in
+    kernel.overrideAttrs {
+      pname = "rewind-kernel-config";
+      separateDebugInfo = false;
+      outputs = [ "out" ];
+      configurePhase = ''
+        runHook preConfigure
+        runHook postConfigure
+      '';
+      buildPhase = ''
+        runHook preBuild
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: want: ''
+            # ${name} takes, and its .config holds ${want.holds}.
+            ${run name want.fragment}
+            test "$status" = 0
+            grep -qxF ${lib.escapeShellArg want.holds} .config
+          '') taken
+        )}
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: want: ''
+            # ${name} is refused, and its log says why.
+            ${run name want.fragment}
+            if [ "$status" = 0 ]; then
+              echo "kernel config fragment ${name} was not refused" >&2
+              exit 1
+            fi
+            grep -qxF ${lib.escapeShellArg want.says} ${name}.log
+          '') refused
+        )}
+        runHook postBuild
+      '';
+      installPhase = ''
+        touch $out
+      '';
+      dontFixup = true;
+    };
+
   # House style, checked rather than remembered: no em dashes and none of
   # the vocabulary that marks machine written prose, in docs, site copy and
   # code comments alike. Runs over a copy of the whole tree.
