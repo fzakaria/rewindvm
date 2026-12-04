@@ -687,7 +687,7 @@ fn refuse_hidden_hybrid(sources: &Path, hybrid: bool) -> Result<()> {
     }
     bail!(
         "this CPU has more than one kind of core, and {} cannot be read, so the counter of \
-         each kind cannot be found; in a Nix build, add /sys/bus/event_source and \
+         each kind cannot be found; in a Nix build, add /sys/bus/event_source? and \
          /sys/devices/cpu_core?, /sys/devices/cpu_atom? and /sys/devices/cpu_lowpower? to \
          extra-sandbox-paths (programs.rewind.enable does)",
         sources.display()

@@ -6503,7 +6503,7 @@ in
     assert
       builtins.sort builtins.lessThan config.nix.settings.extra-sandbox-paths == [
         "/run/rewind?"
-        "/sys/bus/event_source"
+        "/sys/bus/event_source?"
         "/sys/devices/cpu?"
         "/sys/devices/cpu_atom?"
         "/sys/devices/cpu_core?"

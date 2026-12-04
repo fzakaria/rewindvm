@@ -111,10 +111,12 @@ in
     # into the sandbox. The entries in /sys/bus/event_source/devices are
     # symlinks to /sys/devices/<pmu>, so the targets go in too. Without
     # them, Rewind refuses a hybrid host and names these paths. The `?`
-    # skips a PMU that this host does not have.
+    # skips a path that this host does not have: a PMU of another kind of
+    # core, or all of them on a kernel without perf events, so that the
+    # paths do not stop the machine's other builds.
     (lib.mkIf cfg.enable {
       nix.settings.extra-sandbox-paths = [
-        "/sys/bus/event_source"
+        "/sys/bus/event_source?"
         "/sys/devices/cpu?"
         "/sys/devices/cpu_core?"
         "/sys/devices/cpu_atom?"
