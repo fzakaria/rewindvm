@@ -1572,7 +1572,10 @@ impl Store {
     /// closed well wrote. A store whose index write came up short raised
     /// the flag, and the next such opener verifies instead. Taking the
     /// lock exclusively lets the shared hold go whether or not it is
-    /// taken, which a closing store no longer needs.
+    /// taken, which a closing store no longer needs. A process that skips
+    /// syncs (see [`skip_syncs`]) marks the index without syncing the
+    /// packs or the index, since its whole store is thrown away after the
+    /// process.
     fn close(&mut self) -> Result<()> {
         #[cfg(test)]
         if tests::crashing() {
