@@ -694,6 +694,16 @@ fn refuse_hidden_hybrid(sources: &Path, hybrid: bool) -> Result<()> {
     )
 }
 
+/// Why the counter of each kind of core cannot be found on this host: it
+/// is hybrid and its PMU directory is missing. None on any other host.
+/// The self-test turns the refusal in [`host`] into an inexact counter, so
+/// the messages for an inexact counter ask for this one.
+pub fn hidden_hybrid() -> Option<String> {
+    refuse_hidden_hybrid(Path::new(EVENT_SOURCES), cpu_is_hybrid())
+        .err()
+        .map(|e| format!("{e:#}"))
+}
+
 /// This host's, read once: a machine opens its counters every time it
 /// boots, and the host does not change under it.
 fn host() -> Result<&'static Host> {
