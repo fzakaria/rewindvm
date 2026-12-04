@@ -6498,7 +6498,17 @@ in
     assert builtins.elem "msr" config.boot.kernelModules;
     assert builtins.elem "https://rewindvm.cachix.org" config.nix.settings.extra-substituters;
     assert config.nix.settings.extra-system-features == [ "rewind-amd" ];
-    assert config.nix.settings.extra-sandbox-paths == [ "/run/rewind?" ];
+    # The marker's directory, the directory of PMUs that Rewind lists, and
+    # the optional directories its entries link to.
+    assert
+      builtins.sort builtins.lessThan config.nix.settings.extra-sandbox-paths == [
+        "/run/rewind?"
+        "/sys/bus/event_source"
+        "/sys/devices/cpu?"
+        "/sys/devices/cpu_atom?"
+        "/sys/devices/cpu_core?"
+        "/sys/devices/cpu_lowpower?"
+      ];
     assert config.systemd.services.rewind-pmu-selftest.after == [ "rewind-pmu.service" ];
     assert builtins.elem "kvm" config.nix.settings.system-features;
     # The nix.conf the system would install, which NixOS checks with Nix
