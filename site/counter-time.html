@@ -203,7 +203,11 @@ programs.rewind.amdBranchCounterWorkaround = true;</code></pre>
           The module loads the <code>msr</code> kernel module and runs
           <code>rewind pmu enable</code> at boot. It also puts <code>/run/rewind</code>, where
           <code>rewind pmu enable</code> notes the setting, in Nix's build sandbox, so a derivation
-          that runs Rewind in its build gets counter time too.
+          that runs Rewind in its build gets counter time too. With
+          <code>programs.rewind.systemFeature</code> set, it also runs
+          <code>rewind pmu selftest</code> at boot, which keeps the verdict of the self-test in
+          <code>/run/rewind/pmu-selftest</code> for every user, so builds do not run the self-test
+          again.
         </p>
       </section>
 

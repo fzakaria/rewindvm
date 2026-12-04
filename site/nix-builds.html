@@ -145,6 +145,14 @@
           <a href="counter-time.html">Time inside the VM</a> explains the clock models.
         </p>
         <p>
+          Each build has a new home, so each build runs the self-test of the counter, which takes
+          about one second. With <code>programs.rewind.systemFeature</code> set, the NixOS module
+          runs <code>rewind pmu selftest</code> one time at boot. That command keeps the verdict in
+          <code>/run/rewind/pmu-selftest</code>, which builds read in place of their own self-test.
+          On another distribution, run <code>sudo rewind pmu selftest</code> after each boot, after
+          <code>rewind pmu enable</code>.
+        </p>
+        <p>
           The machine settings are stored in <code>rewindFlags</code>, with defaults written out.
           <code>rewind build</code> refuses a missing epoch, an automatic clock, a host CPU model,
           or an unspecified CPU vendor. The vendor comes from <code>--vendor</code> or the
