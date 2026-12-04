@@ -23,6 +23,20 @@ if [ "$NIX_BUILD_TOP" != /build ]; then
   exit 1
 fi
 
+# `exportReferencesGraph`, and thus `closureInfo`, adds to the closure of
+# a `.drv` the outputs of each derivation in its graph that this machine
+# holds. These outputs are no input of the derivation, so the sandbox does
+# not hold them, and which ones the list names changes from machine to
+# machine. Keep only the paths the sandbox holds: the true closure of the
+# inputs. A store path can be a symlink to a path that is not there, hence
+# `-L`.
+while IFS= read -r path; do
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    printf '%s\n' "$path"
+  fi
+done < "$closure" > /tmp/closure
+closure=/tmp/closure
+
 # The environment as Nix gave it to this builder. bash has added variables
 # of its own to what its children see since, so the description takes the
 # environment bash itself was started with.
