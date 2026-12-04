@@ -520,14 +520,17 @@ fn bind_segments(dir: &Path, log: &File) -> Result<()> {
     }
 
     // Discard stale segments before the new generation can validate any
-    // segment name. The legacy sorted copy belongs to the current index.
+    // segment name, durably unless this process skips syncs. The legacy
+    // sorted copy belongs to the current index.
     for path in segment_files(dir)? {
         if path.file_name().is_some_and(|name| name == SORTED) {
             continue;
         }
         remove_if_there(&path)?;
     }
-    File::open(dir)?.sync_all()?;
+    if durable() {
+        File::open(dir)?.sync_all()?;
+    }
     remove_if_there(&dir.join(SEGMENT_INDEX))?;
     fs::hard_link(dir.join(INDEX), dir.join(SEGMENT_INDEX))?;
     Ok(())
