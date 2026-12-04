@@ -654,6 +654,46 @@ struct Host {
     only: Format,
 }
 
+/// CPUID leaf 7, subleaf 0, EDX bit 15: Intel sets it on a hybrid CPU, one
+/// with more than one kind of core.
+const CPUID_HYBRID_LEAF: u32 = 7;
+const CPUID_HYBRID_EDX_BIT: u32 = 1 << 15;
+
+/// The first four bytes of CPUID's vendor string on an Intel CPU,
+/// "Genu" in EBX; AMD's leaf 7 gives no hybrid bit, so only Intel is asked.
+const CPUID_INTEL_EBX: u32 = u32::from_le_bytes(*b"Genu");
+
+/// Whether this CPU says it has more than one kind of core.
+fn cpu_is_hybrid() -> bool {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    // CPUID is available on every x86_64 CPU; leaf 0 gives the vendor and
+    // the highest leaf.
+    let leaf0 = __cpuid(0);
+    if leaf0.ebx != CPUID_INTEL_EBX || leaf0.eax < CPUID_HYBRID_LEAF {
+        return false;
+    }
+    let leaf7 = __cpuid_count(CPUID_HYBRID_LEAF, 0);
+    leaf7.edx & CPUID_HYBRID_EDX_BIT != 0
+}
+
+/// Refuses a hybrid host whose PMU directory `sources` is missing. Without
+/// the directory, [`kinds_in`] finds no kinds of core and the host looks
+/// like one with a single kind, so one counter opens, which stops counting
+/// while the vCPU runs on a core of another kind. A Nix build sandbox, which
+/// has no /sys unless the paths are added, is such a place.
+fn refuse_hidden_hybrid(sources: &Path, hybrid: bool) -> Result<()> {
+    if !hybrid || sources.exists() {
+        return Ok(());
+    }
+    bail!(
+        "this CPU has more than one kind of core, and {} cannot be read, so the counter of \
+         each kind cannot be found; in a Nix build, add /sys/bus/event_source and \
+         /sys/devices/cpu_core?, /sys/devices/cpu_atom? and /sys/devices/cpu_lowpower? to \
+         extra-sandbox-paths (programs.rewind.enable does)",
+        sources.display()
+    )
+}
+
 /// This host's, read once: a machine opens its counters every time it
 /// boots, and the host does not change under it.
 fn host() -> Result<&'static Host> {
@@ -661,6 +701,7 @@ fn host() -> Result<&'static Host> {
         std::sync::OnceLock::new();
     let read = || -> Result<Host> {
         let sources = Path::new(EVENT_SOURCES);
+        refuse_hidden_hybrid(sources, cpu_is_hybrid())?;
         Ok(Host {
             kinds: kinds_in(sources)?,
             cpu: CpuModel::host()?,
@@ -1132,6 +1173,28 @@ mod tests {
             .unwrap(),
             (PERF_TYPE_HARDWARE, (10 << 32) | PERF_COUNT_HW_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    fn a_hybrid_host_with_no_pmu_directory_is_refused() {
+        // As in a Nix build sandbox without /sys/bus/event_source: a CPU
+        // with two kinds of core and no directory of PMUs to count each
+        // kind on is refused, naming the sandbox paths. A CPU with one
+        // kind of core, or a directory that exists, is not. A fake
+        // directory under the temp directory stands for sysfs.
+        let missing = std::env::temp_dir().join(format!("rewind-no-pmus-{}", std::process::id()));
+        let message = format!("{:#}", refuse_hidden_hybrid(&missing, true).unwrap_err());
+        assert!(message.contains("extra-sandbox-paths"), "{message}");
+        assert!(
+            message.contains(&missing.display().to_string()),
+            "{message}"
+        );
+        assert!(refuse_hidden_hybrid(&missing, false).is_ok());
+
+        std::fs::create_dir_all(&missing).unwrap();
+        let shown = refuse_hidden_hybrid(&missing, true);
+        std::fs::remove_dir_all(&missing).unwrap();
+        assert!(shown.is_ok());
     }
 
     #[test]
