@@ -15,9 +15,24 @@
 # nixseparatedebuginfod2 find by build ID, with links to the source and
 # the files the Rewind patch changes. Runs depend on `out` only, so the
 # DWARF is fetched only by someone who debugs.
-{ pkgs }:
+#
+# `extraConfig` is a Kconfig fragment merged after guest/linux/config, for
+# a job that needs a driver or feature this config leaves out. It cannot
+# change a symbol that guest/linux/config sets: every line of the two
+# fragments must come out exactly as written, so a fragment that turns on
+# SMP or modules, for example, fails the build. `withConfig` gives the
+# kernel with another fragment.
+{
+  pkgs,
+  extraConfig ? "",
+}:
 let
   inherit (pkgs) lib;
+
+  fragments = [
+    ../guest/linux/config
+  ]
+  ++ lib.optional (extraConfig != "") (pkgs.writeText "rewind-extra-config" extraConfig);
   # A named series rather than linux_latest, so updating nixpkgs never
   # moves the guest to a new major version without the patch being ported.
   upstream = pkgs.linux_7_2;
@@ -90,12 +105,12 @@ pkgs.stdenv.mkDerivation {
   configurePhase = ''
     runHook preConfigure
     make x86_64_defconfig
-    scripts/kconfig/merge_config.sh -m .config ${../guest/linux/config}
+    scripts/kconfig/merge_config.sh -m .config ${lib.escapeShellArgs fragments}
     make olddefconfig
 
     # merge_config warns and carries on when a symbol does not take. Here
     # that would mean a kernel that boots somewhere else than intended, so
-    # every symbol the fragment sets must come out exactly as written.
+    # every symbol the fragments set must come out exactly as written.
     failed=0
     while IFS= read -r line; do
       case "$line" in
@@ -105,7 +120,7 @@ pkgs.stdenv.mkDerivation {
           sym=''${line#\# }; sym=''${sym%% *}
           if grep -q "^$sym=" .config; then echo "config did not take: $line"; failed=1; fi ;;
       esac
-    done < ${../guest/linux/config}
+    done < <(cat ${lib.escapeShellArgs fragments})
     [ "$failed" = 0 ]
     runHook postConfigure
   '';
@@ -146,6 +161,12 @@ pkgs.stdenv.mkDerivation {
         install -D -m 444 "$file" "$overlay/$file"
       done
   '';
+
+  passthru.withConfig =
+    extraConfig:
+    import ./kernel.nix {
+      inherit pkgs extraConfig;
+    };
 
   meta = {
     description = "Linux for the Rewind VM guest";

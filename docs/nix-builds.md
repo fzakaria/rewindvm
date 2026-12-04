@@ -105,6 +105,26 @@ works in such a container with `iptables-nft` or with
 `networking.nftables`. The kernel also keeps x86_64_defconfig's legacy
 iptables filter table.
 
+A build that needs more of the kernel gives a Kconfig fragment in
+`kernelConfig`, next to the machine:
+
+```nix
+inRewind {
+  epoch = 1790985600;
+  kernelConfig = ''
+    CONFIG_WIREGUARD=y
+  '';
+} drv
+```
+
+The fragment is merged over Rewind's own config. Every line of the two
+must come out exactly as written, or the kernel build fails. Thus a
+fragment cannot change what Rewind's config sets: the guest keeps one
+CPU and no modules, so a driver must be built in (`=y`, not `=m`). The
+derivation pins a Rewind package with that kernel in `rewindRuntime`.
+For `onRewind`, the external builder must be configured with that
+package.
+
 `inRewind` and `onRewind` take `uid-range` out of the features the host
 must have and name the sandbox in the `rewindSandbox` attribute, since
 the VM gives the sandbox whatever the host's Nix can do. The host needs
