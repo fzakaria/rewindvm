@@ -2365,8 +2365,8 @@ impl Report {
 }
 
 /// Runs a workload with the given machine options, reported as `report`
-/// says, doing `at_exit` at the job's exit in place of the keyframe
-/// says.
+/// says. A run that takes its one keyframe at the job's exit does
+/// `at_exit` there in place of the keyframe.
 pub(super) fn run_workload(
     home: &Home,
     guest: &Guest,
