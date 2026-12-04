@@ -174,6 +174,12 @@ CONFIG_BRIDGE_NETFILTER=y
 # `bpf_prog_query`, and without cgroup programs with EINVAL.
 CONFIG_BPF_SYSCALL=y
 CONFIG_CGROUP_BPF=y
+# The programs run in the interpreter, and only root of the VM loads
+# them. Without the JIT, the kinds of program that need it, such as
+# struct_ops and the BPF LSM, do not exist. Other users, root of a user
+# namespace among them, cannot load any.
+# CONFIG_BPF_JIT is not set
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
 
 # Tools that NixOS tests use. bpftrace attaches to the system call trace
 # events of FTRACE_SYSCALLS. IKHEADERS puts the kernel's headers at
