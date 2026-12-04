@@ -226,6 +226,24 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           kernel also keeps x86_64_defconfig's legacy iptables filter table.
         </p>
         <p>
+          A build that needs more of the kernel gives a Kconfig fragment in
+          <code>kernelConfig</code>, next to the machine:
+        </p>
+        <pre class="console source"><code>inRewind {
+  <span class="property">epoch</span> = <span class="number">1790985600</span>;
+  <span class="property">kernelConfig</span> = <span class="string">''</span>
+<span class="string">    CONFIG_WIREGUARD=y</span>
+<span class="string">  ''</span>;
+} drv</code></pre>
+        <p>
+          The fragment is merged over Rewind's own config. Every line of the two must come out
+          exactly as written, or the kernel build fails. Thus a fragment cannot change what Rewind's
+          config sets: the guest keeps one CPU and no modules, so a driver must be built in
+          (<code>=y</code>, not <code>=m</code>). The derivation pins a Rewind package with that
+          kernel in <code>rewindRuntime</code>. For <code>onRewind</code>, the external builder must
+          be configured with that package.
+        </p>
+        <p>
           <code>inRewind</code> and <code>onRewind</code> take <code>uid-range</code> out of the
           features the host must have and name the sandbox in the
           <code>rewindSandbox</code> attribute, since the VM gives the sandbox whatever the host's
