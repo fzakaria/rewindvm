@@ -2915,9 +2915,10 @@ in
   # keeps the run. A derivation with one output and a derivation with two
   # get every output, their runs take no keyframe, and a replay of each
   # run, which copies nothing, makes the same trace. A builder that exits
-  # 3 gives the build that status, and nothing is copied. A CPU of
-  # neither vendor skips the check and says so. Boots the VM, so it needs
-  # /dev/kvm.
+  # 0 without its output fails the build, and a builder that exits 3
+  # gives the build that status: both runs are recorded whole, and both
+  # replay. A CPU of neither vendor skips the check and says so. Boots
+  # the VM, so it needs /dev/kvm.
   build-no-keyframes =
     let
       busybox = pkgs.pkgsStatic.busybox;
@@ -3023,6 +3024,18 @@ in
         test "$(cat "$(output_path two 2 doc)/readme")" = "read me"
         test ! -e "$(run_of two)/keyframes"
         replays two
+
+        # A builder that exits 0 without its output: the build fails and
+        # says why, and the run is recorded with how it ended.
+        describe none "out" 'echo the builder ran'
+        if build none 2> none.log; then
+          echo "built a derivation whose builder made no output" >&2
+          exit 1
+        fi
+        cat none.log
+        grep -q 'exited 0 without making output out' none.log
+        grep -q 'missing-output after' none.log
+        replays none
 
         # A builder that exits 3: the build exits 3 and copies nothing.
         describe fails "out" 'mkdir $out; echo half > $out/half; exit 3'
