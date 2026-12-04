@@ -1419,6 +1419,51 @@ let
         $CC -static -O1 -o $out/bin/openat2 openat2.c
       '';
 
+  # A root for checks.container-kernel: iptables-nft and crun with their
+  # closures, a static busybox, and at /bundle a container whose root is
+  # that busybox and whose process prints a line. The bundle keeps the
+  # device rules `runc spec` writes: every device denied but a few.
+  # `crun spec` would need a cgroup hierarchy in the build's sandbox.
+  containerRoot =
+    let
+      busybox = pkgs.pkgsStatic.busybox;
+      closure = pkgs.closureInfo {
+        rootPaths = [
+          pkgs.iptables
+          pkgs.crun
+        ];
+      };
+    in
+    pkgs.runCommand "rewind-container-root"
+      {
+        nativeBuildInputs = [
+          pkgs.runc
+          pkgs.jq
+        ];
+      }
+      ''
+        mkdir -p $out/bin $out/nix/store $out/run $out/var $out/tmp
+        while read -r path; do
+          cp -a "$path" $out/nix/store/
+        done < ${closure}/store-paths
+        ln -s ${pkgs.iptables}/bin/iptables ${pkgs.crun}/bin/crun $out/bin/
+        cp ${busybox}/bin/busybox $out/bin/
+        for tool in sh cat mkdir mount test; do
+          ln -s busybox $out/bin/$tool
+        done
+        ln -s ../run $out/var/run
+
+        mkdir -p $out/bundle/rootfs/bin
+        cp ${busybox}/bin/busybox $out/bundle/rootfs/bin/
+        ln -s busybox $out/bundle/rootfs/bin/sh
+        cd $out/bundle
+        runc spec
+        jq '.process.terminal = false
+          | .process.args = ["/bin/sh", "-c", "echo hello from the container"]' \
+          config.json > config.json.new
+        mv config.json.new config.json
+      '';
+
   # Background jobs racing through a pipe, the kernel's RNG, and a sleep:
   # everything that would differ between two runs of an ordinary VM.
   workload = ''
@@ -6289,6 +6334,45 @@ in
         prop '(echo a > /var/run/x.pid; sleep 1) & wait; (echo b > /run/x.pid) & wait'
         if prop '(exec 3>> /var/run/x.pid; echo a >&3; sleep 2) & (sleep 1; echo b >> /run/x.pid) & wait'; then exit 1; fi
         grep -q 'opened /run/x.pid for writing while process' out
+        touch $out
+      '';
+
+  # checks.container-kernel: the guest kernel has what Docker and the
+  # tools of NixOS tests need of it, for a job that is root of the VM.
+  # Through iptables-nft the job writes the nat table as dockerd writes it
+  # for its default bridge network: a chain of dockerd's own, the jump to
+  # it, the masquerade of the bridge's subnet and the DNAT of a published
+  # port. br_netfilter's switch, which dockerd sets, exists. crun starts a
+  # container (containerRoot), and filters the container's devices with a
+  # BPF program in the container's cgroup, as runc does. /dev/fuse
+  # exists, for envfs, and so do the system call trace events, for
+  # bpftrace. The run replays identically. Boots the VM, so it needs
+  # /dev/kvm.
+  container-kernel =
+    pkgs.runCommand "rewind-container-kernel"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        rewind run -q --clock exits --name docker --root ${containerRoot} -- sh -c '
+          set -e
+          iptables -t nat -N DOCKER
+          iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+          iptables -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+          iptables -t nat -A DOCKER ! -i docker0 -p tcp --dport 8080 \
+            -j DNAT --to-destination 172.17.0.2:8080
+          test -e /proc/sys/net/bridge/bridge-nf-call-iptables
+          mount -t cgroup2 none /sys/fs/cgroup
+          crun --cgroup-manager=cgroupfs run -b /bundle probe
+          test -c /dev/fuse
+          mount -t tracefs none /sys/kernel/tracing
+          test -d /sys/kernel/tracing/events/syscalls/sys_enter_openat
+        '
+        rewind log docker | tee log
+        grep -qx 'hello from the container' log
+        rewind replay docker | grep '^identical'
         touch $out
       '';
 
