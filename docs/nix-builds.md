@@ -30,7 +30,13 @@ Counter time requires an exact branch counter. On AMD, the NixOS option
 `programs.rewind.amdBranchCounterWorkaround = true` enables the counter
 and makes its marker available in Nix's sandbox. On another distribution,
 run `sudo rewind pmu enable` and add `extra-sandbox-paths = /run/rewind?`
-to `nix.conf`. [Time inside the VM](pmu.md) explains the clock models.
+to `nix.conf`. Rewind reads the PMUs of the host in sysfs. With
+`programs.rewind.enable = true`, the NixOS module puts them in the
+sandbox. On another distribution, add `/sys/bus/event_source`,
+`/sys/devices/cpu?`, `/sys/devices/cpu_core?`, `/sys/devices/cpu_atom?`
+and `/sys/devices/cpu_lowpower?` to `extra-sandbox-paths`. Without them,
+Rewind takes a hybrid Intel host for a host with one core kind.
+[Time inside the VM](pmu.md) explains the clock models.
 
 Each build has a new home, so each build runs the self-test of the
 counter, which takes about one second. With `programs.rewind.systemFeature`
