@@ -20,7 +20,8 @@
 # a job that needs a driver or feature this config leaves out. It cannot
 # change a symbol that guest/linux/config sets: every line of the two
 # fragments must come out exactly as written, so a fragment that turns on
-# SMP or modules, for example, fails the build. `withConfig` gives the
+# SMP or modules, for example, fails the build. So does a line that is
+# neither a symbol's value, a comment nor blank. `withConfig` gives the
 # kernel with another fragment.
 {
   pkgs,
@@ -29,10 +30,17 @@
 let
   inherit (pkgs) lib;
 
+  # The fragment ends with a newline, so that the check of the configure
+  # phase reads its last line too.
   fragments = [
     ../guest/linux/config
   ]
-  ++ lib.optional (extraConfig != "") (pkgs.writeText "rewind-extra-config" extraConfig);
+  ++ lib.optional (extraConfig != "") (
+    pkgs.writeText "rewind-extra-config" (
+      if lib.hasSuffix "\n" extraConfig then extraConfig else extraConfig + "\n"
+    )
+  );
+
   # A named series rather than linux_latest, so updating nixpkgs never
   # moves the guest to a new major version without the patch being ported.
   upstream = pkgs.linux_7_2;
@@ -124,6 +132,8 @@ pkgs.stdenv.mkDerivation {
     # merge_config warns and carries on when a symbol does not take. Here
     # that would mean a kernel that boots somewhere else than intended, so
     # every symbol the fragments set must come out exactly as written.
+    # merge_config also skips a line it cannot read, such as an indented
+    # one, so such a line fails too rather than set nothing.
     failed=0
     while IFS= read -r line; do
       case "$line" in
@@ -132,6 +142,9 @@ pkgs.stdenv.mkDerivation {
         "# CONFIG_"*" is not set")
           sym=''${line#\# }; sym=''${sym%% *}
           if grep -q "^$sym=" .config; then echo "config did not take: $line"; failed=1; fi ;;
+        "" | "#"*) ;;
+        *)
+          echo "not a Kconfig line: $line"; failed=1 ;;
       esac
     done < <(cat ${lib.escapeShellArgs fragments})
     [ "$failed" = 0 ]

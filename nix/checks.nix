@@ -1580,8 +1580,10 @@ in
 
       # Fragments the configure phase must refuse, each with a line its
       # log must hold: one that turns on SMP, which guest/linux/config
-      # turns off, and one that asks for a module in a kernel without
-      # modules.
+      # turns off, one that asks for a module in a kernel without
+      # modules, a misspelt symbol on a last line without a newline, and
+      # lines that are not Kconfig: one in the form of nixpkgs' kernel
+      # `extraConfig`, and an indented one.
       refused = {
         smp = {
           fragment = "CONFIG_SMP=y\n";
@@ -1590,6 +1592,18 @@ in
         module = {
           fragment = "CONFIG_WIREGUARD=m\n";
           says = "config did not take: CONFIG_WIREGUARD=m";
+        };
+        last-line = {
+          fragment = "CONFIG_WIREGAURD=y";
+          says = "config did not take: CONFIG_WIREGAURD=y";
+        };
+        nixpkgs-form = {
+          fragment = "WIREGUARD y\n";
+          says = "not a Kconfig line: WIREGUARD y";
+        };
+        indented = {
+          fragment = "  CONFIG_WIREGUARD=y\n";
+          says = "not a Kconfig line:   CONFIG_WIREGUARD=y";
         };
       };
 
