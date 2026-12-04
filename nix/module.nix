@@ -110,8 +110,8 @@ in
     # crates/rewind-vmm/src/pmu.rs). A Nix build has no /sys, so these go
     # into the sandbox. The entries in /sys/bus/event_source/devices are
     # symlinks to /sys/devices/<pmu>, so the targets go in too. Without
-    # them, Rewind takes a hybrid host for a host with one core kind. The
-    # `?` skips a PMU that this host does not have.
+    # them, Rewind refuses a hybrid host and names these paths. The `?`
+    # skips a PMU that this host does not have.
     (lib.mkIf cfg.enable {
       nix.settings.extra-sandbox-paths = [
         "/sys/bus/event_source"

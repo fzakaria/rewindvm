@@ -35,7 +35,7 @@ to `nix.conf`. Rewind reads the PMUs of the host in sysfs. With
 sandbox. On another distribution, add `/sys/bus/event_source`,
 `/sys/devices/cpu?`, `/sys/devices/cpu_core?`, `/sys/devices/cpu_atom?`
 and `/sys/devices/cpu_lowpower?` to `extra-sandbox-paths`. Without them,
-Rewind takes a hybrid Intel host for a host with one core kind.
+Rewind refuses a hybrid Intel host and names these paths.
 [Time inside the VM](pmu.md) explains the clock models.
 
 Each build has a new home, so each build runs the self-test of the
