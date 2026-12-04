@@ -10,7 +10,7 @@
   nixseparatedebuginfod2,
   gdb,
   commit,
-}:
+}@args:
 let
   inherit (pkgs) lib;
 
@@ -82,7 +82,19 @@ pkgs.runCommand "rewind"
       pkgs.lndir
     ];
     inherit (unwrapped) meta;
-    passthru = { inherit unwrapped; };
+    passthru = {
+      inherit unwrapped;
+      # This package with a guest kernel that has `extraConfig` merged
+      # over its config (nix/kernel.nix).
+      withKernelConfig =
+        extraConfig:
+        import ./rewind.nix (
+          args
+          // {
+            kernel = kernel.withConfig extraConfig;
+          }
+        );
+    };
   }
   ''
     mkdir -p $out/bin $out/share

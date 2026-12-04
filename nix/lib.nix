@@ -14,6 +14,12 @@
 # for the VM to mount below the build's own image. It is not part of the
 # machine: the layers go into `rewindLayers`, not `rewindFlags`.
 #
+# A `kernelConfig` string in the first argument is a Kconfig fragment for
+# the guest kernel, merged over Rewind's own config (nix/kernel.nix). It
+# cannot change a symbol that Rewind's config sets, so the guest keeps one
+# CPU and no modules. The derivation then pins a Rewind package with that
+# kernel in `rewindRuntime`, so the fragment changes the derivation's hash.
+#
 # Import the file with another `pkgs` to take bash, jq and closureInfo
 # from that nixpkgs instead of this flake's.
 { pkgs, rewind }:
@@ -98,10 +104,18 @@ let
     path = ./in-rewind.sh;
   };
 
-  # The machine and the layers of a function's first argument.
+  # The machine, the layers and the Rewind package of a function's first
+  # argument.
   split = args: {
-    machine = machineOf (removeAttrs args [ "layers" ]);
+    machine = machineOf (
+      removeAttrs args [
+        "layers"
+        "kernelConfig"
+      ]
+    );
     layers = args.layers or [ ];
+    rewind =
+      if (args.kernelConfig or "") == "" then rewind else rewind.withKernelConfig args.kernelConfig;
   };
 
   # The layers as `rewind build` reads them, or no attribute at all, so a
@@ -159,7 +173,7 @@ in
   inRewind =
     args: drv:
     let
-      inherit (split args) machine layers;
+      inherit (split args) machine layers rewind;
 
       # Every store path `drv` names, in one file, so the file's closure
       # is the closure `drv`'s builder may read.
@@ -214,7 +228,7 @@ in
   onRewind =
     args: drv:
     let
-      inherit (split args) machine layers;
+      inherit (split args) machine layers rewind;
     in
     lib.overrideDerivation drv (
       _:
