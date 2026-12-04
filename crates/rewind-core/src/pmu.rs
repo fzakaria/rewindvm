@@ -342,21 +342,51 @@ fn inexact_reason(vendor: &Vendor) -> &'static str {
 
 /// The warning a run made with exit time prints, and the app shows.
 pub fn exit_time_warning(vendor: &Vendor) -> String {
-    let why = inexact_reason(vendor);
+    exit_time_warning_for(vendor, rewind_vmm::pmu::hidden_hybrid())
+}
+
+/// [`exit_time_warning`], with `hidden` the reason from
+/// [`rewind_vmm::pmu::hidden_hybrid`].
+fn exit_time_warning_for(vendor: &Vendor, hidden: Option<String>) -> String {
+    let fix = "`sudo rewind pmu enable` (until reboot), then `rewind pmu status`, gives runs \
+               counter time";
+    let (why, fix) = match &hidden {
+        Some(hidden) => (hidden.as_str(), "the paths give runs counter time"),
+        None => (inexact_reason(vendor), fix),
+    };
     format!(
         "recording with exit time: {why}. Computation will not move the VM's clock, so a \
-         timer set during a long computation fires late. `sudo rewind pmu enable` (until \
-         reboot), then `rewind pmu status`, gives runs counter time, which makes the clock \
+         timer set during a long computation fires late. {}{fix}, which makes the clock \
          follow computation; with either clock a thread that computes without system calls \
-         keeps the CPU. Why: {DOCS_URL}"
+         keeps the CPU. Why: {DOCS_URL}",
+        if hidden.is_some() {
+            "In a Nix build, "
+        } else {
+            ""
+        }
     )
 }
 
 /// The error `--clock branches` gives where the counter is not exact: a run
 /// counted on it would neither replay nor match the same inputs on another
 /// host. On AMD Zen a Nix build sees the workaround only through its marker,
-/// which the sandbox lacks unless the build machine adds it.
+/// which the sandbox lacks unless the build machine adds it. On a hybrid
+/// Intel host a Nix build sees the counter of each kind of core only
+/// through the PMUs in sysfs, which the sandbox lacks unless the build
+/// machine adds them; the error then names those and not the workaround.
 pub fn branch_clock_refusal(vendor: &Vendor) -> String {
+    branch_clock_refusal_for(vendor, rewind_vmm::pmu::hidden_hybrid())
+}
+
+/// [`branch_clock_refusal`], with `hidden` the reason from
+/// [`rewind_vmm::pmu::hidden_hybrid`].
+fn branch_clock_refusal_for(vendor: &Vendor, hidden: Option<String>) -> String {
+    if let Some(hidden) = hidden {
+        return format!(
+            "--clock branches needs an exact branch counter, and {hidden}. Or record with \
+             --clock exits. Why: {DOCS_URL}"
+        );
+    }
     let why = inexact_reason(vendor);
     let sandbox = if vendor.needs_workaround() {
         format!(
@@ -761,7 +791,7 @@ mod tests {
         // clock follow computation; it does not preempt a thread that
         // computes without system calls, so the warning must not offer
         // the command as a fix for that. Builds the message for AMD.
-        let warning = exit_time_warning(&Vendor::Amd { family: 25 });
+        let warning = exit_time_warning_for(&Vendor::Amd { family: 25 }, None);
         assert!(warning.contains("sudo rewind pmu enable"), "{warning}");
         assert!(warning.contains("counter time"), "{warning}");
         assert!(!warning.contains("not preempted"), "{warning}");
@@ -773,19 +803,40 @@ mod tests {
         // On AMD Zen the refusal names the workaround and where a Nix build
         // must find its marker; on Intel only the counter. Both offer the
         // fix and exit time. Builds the messages for each vendor.
-        let amd = branch_clock_refusal(&Vendor::Amd { family: 25 });
+        let amd = branch_clock_refusal_for(&Vendor::Amd { family: 25 }, None);
         assert!(amd.contains("until rr's workaround is set"), "{amd}");
         assert!(amd.contains(WORKAROUND_MARKER), "{amd}");
         assert!(amd.contains("sudo rewind pmu enable"), "{amd}");
         assert!(amd.contains("--clock exits"), "{amd}");
 
-        let intel = branch_clock_refusal(&Vendor::Intel);
+        let intel = branch_clock_refusal_for(&Vendor::Intel, None);
         assert!(
             intel.contains("this CPU's branch counter is not exact"),
             "{intel}"
         );
         assert!(!intel.contains(WORKAROUND_MARKER), "{intel}");
         assert!(intel.contains("--clock exits"), "{intel}");
+    }
+
+    #[test]
+    fn a_hidden_hybrid_host_is_told_of_the_paths_and_not_the_workaround() {
+        // In a Nix build without the PMUs in the sandbox, a hybrid Intel
+        // host's self-test fails and the counter looks inexact. The refusal
+        // and the warning give the reason that names the paths, and do not
+        // offer `sudo rewind pmu enable`, which does not help there. The
+        // reason is a stand-in for the one `hidden_hybrid` gives.
+        let hidden =
+            || Some("this CPU has more than one kind of core (extra-sandbox-paths)".into());
+        let refusal = branch_clock_refusal_for(&Vendor::Intel, hidden());
+        assert!(refusal.contains("extra-sandbox-paths"), "{refusal}");
+        assert!(!refusal.contains("not exact"), "{refusal}");
+        assert!(!refusal.contains("sudo rewind pmu enable"), "{refusal}");
+        assert!(refusal.contains("--clock exits"), "{refusal}");
+
+        let warning = exit_time_warning_for(&Vendor::Intel, hidden());
+        assert!(warning.contains("extra-sandbox-paths"), "{warning}");
+        assert!(!warning.contains("not exact"), "{warning}");
+        assert!(!warning.contains("sudo rewind pmu enable"), "{warning}");
     }
 
     /// The counter's value at each probe mark of a run whose counter counts
