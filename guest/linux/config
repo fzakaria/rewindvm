@@ -65,6 +65,14 @@ CONFIG_PREEMPT_LAZY=y
 # not change between boots, and costs host time on every one.
 # CONFIG_DEBUG_WX is not set
 
+# kexec_file_load would replace the guest kernel, and /dev/mem over RAM
+# would let a root process write the kernel's memory. x86_64_defconfig
+# leaves kexec_file_load out and keeps /dev/mem to memory that is not
+# RAM. The two lines say so here, so that a fragment merged over this
+# config (nix/kernel.nix) cannot change either.
+# CONFIG_KEXEC_FILE is not set
+CONFIG_STRICT_DEVMEM=y
+
 # Everything built in, so the initramfs carries only the init.
 # CONFIG_MODULES is not set
 

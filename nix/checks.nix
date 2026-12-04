@@ -1581,9 +1581,11 @@ in
       # Fragments the configure phase must refuse, each with a line its
       # log must hold: one that turns on SMP, which guest/linux/config
       # turns off, one that asks for a module in a kernel without
-      # modules, a misspelt symbol on a last line without a newline, and
-      # lines that are not Kconfig: one in the form of nixpkgs' kernel
-      # `extraConfig`, and an indented one.
+      # modules, a misspelt symbol on a last line without a newline,
+      # lines that are not Kconfig (one in the form of nixpkgs' kernel
+      # `extraConfig`, and an indented one), and two that would let a
+      # root process replace or write the guest kernel: kexec_file_load,
+      # and /dev/mem over RAM.
       refused = {
         smp = {
           fragment = "CONFIG_SMP=y\n";
@@ -1604,6 +1606,14 @@ in
         indented = {
           fragment = "  CONFIG_WIREGUARD=y\n";
           says = "not a Kconfig line:   CONFIG_WIREGUARD=y";
+        };
+        kexec-file = {
+          fragment = "CONFIG_KEXEC_FILE=y\n";
+          says = "config did not take: # CONFIG_KEXEC_FILE is not set";
+        };
+        devmem = {
+          fragment = "# CONFIG_STRICT_DEVMEM is not set\n";
+          says = "config did not take: CONFIG_STRICT_DEVMEM=y";
         };
       };
 
