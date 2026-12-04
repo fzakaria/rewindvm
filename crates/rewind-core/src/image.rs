@@ -423,7 +423,8 @@ const CURRENT_DIR: &str = ".";
 /// Writes `bytes` to `path` atomically, so a crash never leaves a half
 /// written image where a whole one is expected. Writers of the same path in
 /// other processes or threads each get their own temporary file, and the
-/// last rename wins.
+/// last rename wins. A process that skips syncs (see
+/// [`rewind_store::skip_syncs`]) writes and renames without syncing.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_beside(path);
     let mut f = fs::File::create(&tmp)?;

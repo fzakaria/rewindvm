@@ -1012,7 +1012,8 @@ impl Taking {
     /// Makes the pages put since the last flush durable, then each
     /// keyframe saved since, oldest first, and lists each under its own
     /// name. The pages first, then the keyframes naming them, so a crash
-    /// never leaves a listed keyframe whose pages are gone.
+    /// never leaves a listed keyframe whose pages are gone. A process that
+    /// skips syncs (see [`rewind_store::skip_syncs`]) only lists them.
     pub fn flush(&mut self, store: &Store) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
