@@ -6032,6 +6032,34 @@ in
         touch $out
       '';
 
+  # checks.kernel-stack-guard: no function of the guest kernel reads
+  # memory through %gs. The kernel is built without CONFIG_SMP, so the
+  # stack protector canary is the global __stack_chk_guard and the GS
+  # base is 0. In a function with a `target` attribute GCC drops
+  # -mstack-protector-guard=global and reads the canary at %gs:0x28,
+  # which is then address 0x28: an oops at every call, as in zstd's BMI2
+  # functions before nix/kernel.nix turned them off. A kernel without
+  # SMP keeps no per-CPU data behind %gs either, so every %gs operand
+  # in the disassembly of vmlinux is such a read. Only disassembles the
+  # kernel, so it needs no KVM.
+  kernel-stack-guard =
+    pkgs.runCommand "rewind-kernel-stack-guard" { nativeBuildInputs = [ pkgs.binutils ]; }
+      ''
+        # A kernel with SMP reads its per-CPU data, the canary included,
+        # through %gs, and none of the above holds for one.
+        grep -qx '# CONFIG_SMP is not set' ${kernel}/.config
+
+        # Each function with a %gs operand, and how many operands.
+        objdump -d ${kernel}/vmlinux |
+          awk '/^[0-9a-f]+ <.*>:$/ { name = $2 }
+               /%gs:/ { sites[name]++ }
+               END { for (name in sites) print sites[name], name }' |
+          sort -k2 > through-gs
+        cat through-gs
+        test ! -s through-gs
+        touch $out
+      '';
+
   # checks.guest-tsc: RDTSC reads the guest's clock in every process,
   # whatever started it, and prctl cannot turn the trap off. A program
   # that asks for PR_TSC_ENABLE is told yes, still sees the trap on, and
