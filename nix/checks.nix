@@ -2650,6 +2650,43 @@ in
       touch $out
     '';
 
+  # checks.in-rewind-drv-input: a derivation whose inputs name a `.drv`
+  # builds in `inRewind`. `exportReferencesGraph` adds the outputs of every
+  # derivation in the graph that the machine holds to the closure of the
+  # inputs, and the sandbox holds none of them, so the list of store paths
+  # must lose them. The dependency is built before the derivation by a
+  # gate that does not refer to its output, so the output is in the store
+  # and in no input. The `.drv` is named without its output dependency,
+  # which would make the output an input. The builder checks that the
+  # output is not in the sandbox. Boots the VM, so it needs /dev/kvm.
+  in-rewind-drv-input =
+    let
+      machine = {
+        epoch = 1790985600;
+        clock = "exits";
+      };
+      flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 1 --mem 1024";
+      dep = pkgs.runCommand "rewind-in-rewind-drv-input-dep" { } "echo dep > $out";
+      gate = pkgs.runCommand "rewind-in-rewind-drv-input-gate" { built = dep; } "touch $out";
+      named = inRewindForCI { inherit machine flags; } (
+        pkgs.runCommand "rewind-in-rewind-drv-input"
+          {
+            depDrv = builtins.unsafeDiscardOutputDependency dep.drvPath;
+            depOut = builtins.unsafeDiscardStringContext (toString dep);
+            inherit gate;
+          }
+          ''
+            test ! -e "$depOut"
+            test -e "$depDrv"
+            echo named > $out
+          ''
+      );
+    in
+    pkgs.runCommand "rewind-in-rewind-drv-input-check" { } ''
+      test "$(cat ${named})" = named
+      touch $out
+    '';
+
   # checks.in-rewind-cores: a derivation that asks for nothing builds in
   # `inRewind` with 4 cores, and a user namespace inside the build, as
   # rootless podman or bubblewrap makes, mounts a proc and a sysfs of its
