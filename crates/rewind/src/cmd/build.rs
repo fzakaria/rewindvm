@@ -159,6 +159,7 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
     };
     let machine = flags.machine.read_at_exit();
     let at_exit = CopyAtExit {
+        home: &home,
         description: &description,
         copied: AtomicBool::new(false),
     };
@@ -186,6 +187,8 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
 /// and the fork that `copy_outputs` reads from.
 #[derive(Debug)]
 struct CopyAtExit<'a> {
+    /// The home the run is kept in.
+    home: &'a Home,
     description: &'a Description,
     /// Whether the outputs are in the store on this machine.
     copied: AtomicBool,
@@ -196,8 +199,12 @@ impl AtExit for CopyAtExit<'_> {
         if status != 0 {
             return Ok(());
         }
+        // Each output is an inspection of its own, and `tree_on` puts
+        // the machine back to the builder's exit after each one. The VM
+        // starts no second inspection while the first one's process is
+        // still there.
         each_output(self.description, |in_vm, unpack| {
-            inspect::tree_on(machine, step, None, in_vm, unpack)
+            inspect::tree_on(self.home, machine, step, None, in_vm, unpack)
         })?;
         self.copied.store(true, Ordering::Release);
         Ok(())
