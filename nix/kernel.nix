@@ -72,6 +72,8 @@ pkgs.stdenv.mkDerivation {
     pkgs.zstd
     pkgs.python3
     pkgs.hexdump
+    # `CONFIG_IKHEADERS` packs the kernel headers with cpio.
+    pkgs.cpio
   ];
 
   # The kernel's own Makefiles hardcode /bin/pwd and friends.
