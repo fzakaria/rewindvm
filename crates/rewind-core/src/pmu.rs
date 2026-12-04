@@ -16,7 +16,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rewind_init::{Job, Mark, Probe, Root, SELFTEST_ARG};
@@ -223,17 +223,11 @@ pub fn counter_usable_this_boot(
     // The home's verdict, else the one `rewind pmu selftest` kept for the
     // host this boot. A build's home is new each time, so a build sees
     // only the host's.
-    let key = cache_key(known);
-    let cached = [
-        home.root().join(SELFTEST_CACHE),
-        PathBuf::from(HOST_SELFTEST),
-    ]
-    .iter()
-    .find_map(|path| {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| text.strip_prefix(&key).map(|v| v.trim() == EXACT))
-    });
+    let cached = cached_verdict(
+        &cache_key(known),
+        &home.root().join(SELFTEST_CACHE),
+        Path::new(HOST_SELFTEST),
+    );
     if let Some(exact) = cached {
         return Ok(counter_usable(needs, known, exact));
     }
@@ -258,6 +252,21 @@ const INEXACT: &str = "inexact";
 fn cache_key(workaround_known: bool) -> String {
     let workaround = if workaround_known { "+workaround" } else { "" };
     format!("{}{workaround} ", boot_id())
+}
+
+/// The self-test verdict a cache file holds under `key`, as whether the
+/// counter was exact. None when the file is missing, or holds the verdict
+/// of another boot or of another state of the workaround.
+fn verdict_in(file: &Path, key: &str) -> Option<bool> {
+    let text = fs::read_to_string(file).ok()?;
+    let verdict = text.strip_prefix(key)?;
+    Some(verdict.trim() == EXACT)
+}
+
+/// The self-test verdict cached under `key`: the one in the home's file,
+/// else the one in the host's file.
+fn cached_verdict(key: &str, home_file: &Path, host_file: &Path) -> Option<bool> {
+    verdict_in(home_file, key).or_else(|| verdict_in(host_file, key))
 }
 
 /// Where `rewind pmu selftest` keeps its verdict for every user of the
@@ -593,6 +602,84 @@ mod tests {
             kernel_debug: None,
         };
         assert_eq!(selftest_spec(&guest).cpu, rewind_vmm::CpuModel::Host);
+    }
+
+    /// A directory of the test's own for cache files, empty.
+    fn cache_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rewind-pmu-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_run_with_no_verdict_in_its_home_takes_the_hosts() {
+        // A Nix build's home is new, so the build has only the verdict
+        // `rewind pmu selftest` kept for the host. Writes the host's file
+        // as that command does, with each verdict, and no home file.
+        let dir = cache_dir("host-verdict");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let key = cache_key(true);
+        assert_eq!(cached_verdict(&key, &home_file, &host_file), None);
+
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(true));
+
+        fs::write(&host_file, verdict_line(true, false)).unwrap();
+        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(false));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_homes_verdict_comes_before_the_hosts() {
+        // `rewind pmu status` tests again and caches in the home, so the
+        // home's verdict is the newer one for its user. Writes verdicts
+        // that disagree, each way round.
+        let dir = cache_dir("home-first");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let key = cache_key(true);
+        fs::write(&home_file, verdict_line(true, false)).unwrap();
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(false));
+
+        fs::write(&home_file, verdict_line(true, true)).unwrap();
+        fs::write(&host_file, verdict_line(true, false)).unwrap();
+        assert_eq!(cached_verdict(&key, &home_file, &host_file), Some(true));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_verdict_of_another_boot_or_workaround_state_is_passed_over() {
+        // A verdict holds for the boot and the workaround state the test
+        // ran under. Writes the host's file under another boot's id, and
+        // under this boot with the other workaround state, and a home
+        // file of another boot in front of a host file of this one.
+        let dir = cache_dir("other-key");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let other_boot = format!("00000000-0000-0000-0000-000000000000+workaround {EXACT}\n");
+        fs::write(&host_file, &other_boot).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(true), &home_file, &host_file),
+            None
+        );
+
+        fs::write(&host_file, verdict_line(false, true)).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(true), &home_file, &host_file),
+            None
+        );
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(false), &home_file, &host_file),
+            None
+        );
+
+        fs::write(&home_file, &other_boot).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(true), &home_file, &host_file),
+            Some(true)
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

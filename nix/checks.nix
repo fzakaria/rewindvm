@@ -5868,14 +5868,17 @@ in
         touch $out
       '';
 
-  # checks.pmu-boot: `rewind pmu enable` as the NixOS module's boot service
-  # runs it, with no HOME or anything else in its environment. Whether the
-  # workaround can be set depends on the machine, so this only checks that
-  # the command gets as far as trying.
+  # checks.pmu-boot: `rewind pmu enable` and `rewind pmu selftest` as the
+  # NixOS module's boot services run them, with no HOME or anything else in
+  # their environment. Whether the workaround can be set, and whether the
+  # self-test can run, depends on the machine, so this only checks that
+  # each command gets as far as trying.
   pmu-boot = pkgs.runCommand "rewind-pmu-boot" { nativeBuildInputs = [ rewind ]; } ''
-    env -i ${pkgs.lib.getExe rewind} pmu enable > out 2>&1 || true
-    cat out
-    test "$(grep -c 'HOME' out)" = 0
+    for action in enable selftest; do
+      env -i ${pkgs.lib.getExe rewind} pmu $action > out 2>&1 || true
+      cat out
+      test "$(grep -c 'HOME' out)" = 0
+    done
     touch $out
   '';
 
