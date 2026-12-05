@@ -59,6 +59,13 @@ const HEADROOM_DIVISOR: u64 = 4;
 
 #[derive(Default)]
 pub(crate) struct State {
+    // The KVM controls observe a boundary without delivering a timer.
+    #[cfg(test)]
+    pub(crate) observe: Option<u64>,
+    #[cfg(test)]
+    pub(crate) iretraps: usize,
+    #[cfg(test)]
+    pub(crate) delivered: Option<(u64, u64, u64)>,
     pub(crate) forced_margin: Option<u64>,
     returns: Option<Returns>,
     // The count that the next execution breakpoint must observe.
@@ -186,6 +193,8 @@ impl Machine {
             .total
             .saturating_add(ns.saturating_mul(PS_PER_NS) / PS_PER_BRANCH)
             .saturating_add(LATE_BRANCHES);
+        #[cfg(test)]
+        let target = self.preempt.observe.unwrap_or(target);
         let count = work.count()?;
         let left = target.saturating_sub(count);
         if left == 0 {
@@ -287,6 +296,10 @@ impl Machine {
         // from executing. Recompute the next hop from the return frame.
         let kernel = self.preempt.returns.is_some_and(|r| r.contains(pc));
         if kernel {
+            #[cfg(test)]
+            if self.preempt.returns.is_some_and(|r| r.iret == pc) {
+                self.preempt.iretraps += 1;
+            }
             if count >= target {
                 bail!("kernel return at or past fixed preemption branch {target}");
             }
@@ -301,6 +314,14 @@ impl Machine {
         }
         self.clear_debug()?;
         self.reset_preemption()?;
+        #[cfg(test)]
+        {
+            if self.preempt.observe.take().is_some() {
+                *debug = Some(DebugStop::Branches);
+                return Ok(false);
+            }
+            self.preempt.delivered = Some((self.dev.step + 1, count, pc));
+        }
         Ok(true)
     }
 

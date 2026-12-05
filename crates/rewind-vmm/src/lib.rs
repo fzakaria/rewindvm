@@ -1927,6 +1927,7 @@ mod tests {
 
 #[cfg(test)]
 mod machine_tests {
+    mod fixed;
     use super::*;
 
     /// A machine without the dirty log registers its RAM without KVM's
