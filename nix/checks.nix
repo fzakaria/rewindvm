@@ -6568,6 +6568,65 @@ in
         touch $out
       '';
 
+  # checks.kernel-host-reads: the functions of the guest kernel that hold
+  # an instruction that reads the host are the ones
+  # guest/linux/host-reads lists, each with the reason the instruction
+  # reads nothing of the host in a run. RDTSC, RDTSCP, RDRAND, RDSEED,
+  # RDPMC and RDPRU execute in the kernel as on the host's CPU: KVM gives
+  # the monitor no exit for them, so the kernel must not reach one, and
+  # a new kernel version, option or patch can add a function that does,
+  # as the x86-tsc trace clock did (see checks.guest-trace-clock). The
+  # list is keyed on the function, the instruction and how many times
+  # the function holds the instruction. The count catches a new
+  # instruction in a function already listed, which the name alone
+  # would let through. The names are those of the source: GCC's clones
+  # of a function (.constprop.0, .isra.0, .part.0, .cold) count as the
+  # function, so a compiler that clones another way changes nothing. A
+  # compiler that inlines a function somewhere else does move the
+  # instruction to another name and fails the check; the compiler
+  # changes only with nixpkgs, and the list is due a look then. Only
+  # disassembles the kernel, so it needs no KVM.
+  kernel-host-reads =
+    pkgs.runCommand "rewind-kernel-host-reads" { nativeBuildInputs = [ pkgs.binutils ]; }
+      ''
+        # Each function with such an instruction, the instruction, and
+        # how many of them. The alternatives' section has no functions
+        # and is counted under its own name.
+        objdump -d --no-show-raw-insn ${kernel}/vmlinux |
+          awk '/^Disassembly of section / { name = $4; sub(/:$/, "", name) }
+               /^[0-9a-f]+ <.*>:$/ {
+                 name = substr($2, 2, length($2) - 3)
+                 if (name !~ /^\./) sub(/\..*$/, "", name)
+               }
+               $2 ~ /^(rdtsc|rdtscp|rdrand|rdseed|rdpmc|rdpru)$/ { sites[name " " $2]++ }
+               END { for (site in sites) print site, sites[site] }' |
+          LC_ALL=C sort > found
+
+        # The reviewed list: the same three fields, then the reason,
+        # which every line must give.
+        grep -v -e '^#' -e '^$' ${../guest/linux/host-reads} > listed
+        if awk 'NF < 5 { missing = 1; print } END { exit !missing }' listed; then
+          echo "each of these lines of guest/linux/host-reads needs a class and a reason" >&2
+          exit 1
+        fi
+        awk '{ print $1, $2, $3 }' listed | LC_ALL=C sort > reviewed
+
+        if ! cmp -s found reviewed; then
+          echo "the guest kernel's functions that hold RDTSC, RDTSCP, RDRAND, RDSEED," \
+            "RDPMC or RDPRU are not the ones guest/linux/host-reads lists" >&2
+          echo "in vmlinux and not on the list (function, instruction, count):" >&2
+          LC_ALL=C comm -23 found reviewed | sed 's/^/  /' >&2
+          echo "on the list and not in vmlinux:" >&2
+          LC_ALL=C comm -13 found reviewed | sed 's/^/  /' >&2
+          echo "The reviewed list is guest/linux/host-reads. Before the list changes," \
+            "show for each function added that a run never executes the instruction" \
+            "or that the patch gives the function the guest's clock; the list's own" \
+            "comment names the classes." >&2
+          exit 1
+        fi
+        touch $out
+      '';
+
   # checks.inspect-idle: a run that went idle for good can still be
   # inspected at its last step. cat blocks opening a fifo nobody opens
   # for writing while the shell waits for cat, so nothing is runnable and

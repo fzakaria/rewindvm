@@ -242,6 +242,10 @@ platforms. The platform is detected by the CPUID signature `RewindRewind`.
   `x86-tsc` in tracefs gets time stamps in nanoseconds of the guest's
   clock, the counter `RDTSC` reads in user space, and
   `checks.guest-trace-clock` replays such a run.
+  `guest/linux/host-reads` lists every function of vmlinux that holds
+  `RDTSC`, `RDRAND`, `RDSEED` or `RDPMC`, each with the reason no run
+  executes the instruction, and `checks.kernel-host-reads` fails when a
+  kernel's functions are not the ones listed.
 
 An inspection is how `rewind cat`, `rewind files` and `rewind shell` look
 inside a run at a step. Rewind forks the run at the step and writes a request, a list of
