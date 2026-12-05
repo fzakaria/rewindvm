@@ -84,10 +84,11 @@ pub const ZERO_PAGE: Hash = [0; 32];
 static DURABLE: AtomicBool = AtomicBool::new(true);
 
 /// Stops this process from syncing what it writes to the disk. Use it
-/// only when every file the process writes is thrown away after the
-/// process, as with the scratch home of `rewind build`: a crash then
-/// loses the whole home, so the order in which its files reach the disk
-/// has no effect, and each sync waits on the disk.
+/// only when no one needs the files the process writes after a crash, as
+/// with the scratch home of `rewind build`, which Nix usually throws away:
+/// the order in which its files reach the disk then has no effect, and
+/// each sync waits on the disk. If the files stay, a power loss can leave
+/// them damaged.
 pub fn skip_syncs() {
     DURABLE.store(false, Ordering::Relaxed);
 }
@@ -1574,8 +1575,7 @@ impl Store {
     /// lock exclusively lets the shared hold go whether or not it is
     /// taken, which a closing store no longer needs. A process that skips
     /// syncs (see [`skip_syncs`]) marks the index without syncing the
-    /// packs or the index, since its whole store is thrown away after the
-    /// process.
+    /// packs or the index, since no one needs its store after a crash.
     fn close(&mut self) -> Result<()> {
         #[cfg(test)]
         if tests::crashing() {

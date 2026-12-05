@@ -298,8 +298,11 @@ fn home_for(description: &Description) -> Result<Home> {
     if std::env::var_os(rewind_core::home::ENV_HOME).is_some() {
         return Home::open();
     }
-    // Nix throws the scratch away after the build, so a crash loses the
-    // whole home and no file in it needs to reach the disk in order.
+    // Nix usually throws the scratch away after the build, so a crash
+    // loses the whole home and no file in it needs to reach the disk in
+    // order. With `--keep-failed`, or when you run `rewind build` by hand,
+    // the scratch stays, and a power loss can leave its home damaged. Set
+    // `REWIND_HOME` to keep a home that must stay correct.
     rewind_core::skip_syncs();
     Home::at(description.scratch.join(SCRATCH_HOME))
 }
