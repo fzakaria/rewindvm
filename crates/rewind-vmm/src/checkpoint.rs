@@ -18,6 +18,7 @@
 //! target's line holds, else the origin's.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 
@@ -255,11 +256,39 @@ struct Checkpoint {
     pages: KeptPages,
 }
 
+// A weak reference can outlive the last worker using a page. Box the
+// bytes separately so the weak reference retains only the small header.
+type Contents = Box<[u8]>;
+
+/// Parallel recordings often have identical kernel and program pages.
+/// Keep one candidate per guest page number for the lifetime of a batch.
+/// The candidate is only a hint. Compare every byte before sharing.
+#[derive(Clone, Debug, Default)]
+pub struct RetryPool {
+    candidates: Arc<Mutex<HashMap<Page, Weak<Contents>>>>,
+}
+
+impl RetryPool {
+    fn share(&self, page: Page, bytes: &[u8]) -> Arc<Contents> {
+        let mut candidates = self.candidates.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved) = candidates.get(&page).and_then(Weak::upgrade)
+            && saved.as_ref().as_ref() == bytes
+        {
+            return saved;
+        }
+
+        let saved = Arc::new(Contents::from(bytes));
+        candidates.insert(page, Arc::downgrade(&saved));
+        saved
+    }
+}
+
 /// Each worker keeps one version of each nonzero page. A recorder can
 /// update and restore the dirty pages without unpacking the rest of RAM.
 #[derive(Default)]
 struct RetryPages {
-    pages: HashMap<Page, Box<[u8]>>,
+    pages: HashMap<Page, Arc<Contents>>,
+    pool: Option<RetryPool>,
 }
 
 impl RetryPages {
@@ -279,7 +308,14 @@ impl RetryPages {
             // already compressed input a few bytes larger.
             let n = encoder.compress_to_buffer(bytes, scratch.as_mut_slice())?;
             let data = if n < PAGE_SIZE { &scratch[..n] } else { bytes };
-            self.pages.insert(page as Page, data.into());
+
+            // Compression happens outside the shared lock. A dirty
+            // page always replaces the worker's reference in full.
+            let saved = match &self.pool {
+                Some(pool) => pool.share(page as Page, data),
+                None => Arc::new(Contents::from(data)),
+            };
+            self.pages.insert(page as Page, saved);
         }
         Ok(())
     }
@@ -330,6 +366,7 @@ struct Resume {
 #[derive(Default)]
 pub(crate) struct Checkpoints {
     retry: Option<RetryPoint>,
+    pool: Option<RetryPool>,
     // A live retry can read the dirty log between two keyframes. Keep
     // the earlier writes visible to the next keyframe or checkpoint.
     pending: BTreeSet<usize>,
@@ -513,6 +550,11 @@ impl Machine {
         }
     }
 
+    /// Let recordings in the same batch reuse identical recovery pages.
+    pub fn share_retry_pages(&mut self, pool: &RetryPool) {
+        self.checkpoints.pool = Some(pool.clone());
+    }
+
     /// Save the recording at a settled step. Pass each keyframe before
     /// trimming its dirty pages, or None throughout a recording that
     /// saves no intermediate keyframes and can consume the dirty log here.
@@ -545,7 +587,10 @@ impl Machine {
             Some(previous) => previous.ram,
             None => {
                 dirty = self.dev.ram.written_pages();
-                RetryPages::default()
+                RetryPages {
+                    pool: self.checkpoints.pool.clone(),
+                    ..RetryPages::default()
+                }
             }
         };
         dirty.extend(self.shared_page().map(|p| p as usize));
@@ -992,6 +1037,35 @@ mod tests {
         ram.as_mut_slice().fill(!PATTERN);
         saved.restore(&mut ram, &pages)?;
         assert_eq!(ram.as_slice(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_retry_pages_share_only_equal_bytes() -> Result<()> {
+        // Two schedules start together. Change a page in one and check
+        // that each schedule can still recover its own original bytes.
+        const INITIAL: u8 = 0x15;
+        const CHANGED: u8 = 0x5a;
+        let mut ram = Mapping::anonymous(PAGE_SIZE)?;
+        let pool = RetryPool::default();
+        let worker = || RetryPages {
+            pool: Some(pool.clone()),
+            ..RetryPages::default()
+        };
+        let mut left = worker();
+        let mut right = worker();
+
+        ram.as_mut_slice().fill(INITIAL);
+        left.update(&ram, &[0])?;
+        right.update(&ram, &[0])?;
+        assert!(Arc::ptr_eq(&left.pages[&0], &right.pages[&0]));
+
+        ram.as_mut_slice().fill(CHANGED);
+        right.update(&ram, &[0])?;
+        left.restore(&mut ram, &[0])?;
+        assert_eq!(ram.as_slice(), [INITIAL; PAGE_SIZE]);
+        right.restore(&mut ram, &[0])?;
+        assert_eq!(ram.as_slice(), [CHANGED; PAGE_SIZE]);
         Ok(())
     }
 

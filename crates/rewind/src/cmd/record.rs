@@ -23,6 +23,7 @@ use rewind_trace::compare::Comparison;
 use rewind_trace::located::Located;
 use rewind_trace::manifest::Layer;
 use rewind_trace::schedule::{Reseed, StallMax};
+use rewind_vmm::checkpoint::RetryPool;
 
 use crate::color::{self, Paint, Same, Style};
 use crate::property::{self, Coverage, Judge, Property, Violation};
@@ -372,6 +373,7 @@ impl Subject<'_> {
         store: &Store,
         created: Option<&Created>,
     ) -> Result<Vec<Run>> {
+        let pool = RetryPool::default();
         match self {
             // A job's runs, recorded as `rewind run` and `nix` record them.
             Subject::Job {
@@ -401,6 +403,7 @@ impl Subject<'_> {
 
             // A run's forks, each on a thread of its own.
             Subject::Run { run, reseed } => std::thread::scope(|scope| {
+                let store = RestoreStore::Batch(store, &pool);
                 let handles: Vec<_> = windows
                     .iter()
                     .map(|w| {
@@ -429,7 +432,7 @@ fn fork_window(
     machine: &MachineArgs,
     window: Window,
     reseed: Option<&Reseed>,
-    store: &Store,
+    store: RestoreStore,
     created: Option<&Created>,
 ) -> Result<Run> {
     let Window { seed, from, until } = window;
@@ -450,7 +453,7 @@ fn fork_window(
         echo: Echo::Quiet,
         keyframes: keyframes_for(machine),
         limit: time_limit(machine.timeout, machine.late_timeout.as_ref()),
-        store: RestoreStore::Shared(store),
+        store,
         handoff: None,
         at_exit: None,
         created,
@@ -830,8 +833,17 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
                     // The seed's forks start from the recorded run, not
                     // from the seed's unperturbed run, so the first batch
                     // of them starts right away beside it.
-                    let fork =
-                        || fork_window(home, run, &machine, window, Some(&reseed), &store, None);
+                    let fork = || {
+                        fork_window(
+                            home,
+                            run,
+                            &machine,
+                            window,
+                            Some(&reseed),
+                            RestoreStore::Shared(&store),
+                            None,
+                        )
+                    };
                     let seed_base = match batch_alongside(i, dirents, schedules) {
                         Alongside::No => fork(),
                         Alongside::Yes => std::thread::scope(|scope| {
@@ -2736,6 +2748,8 @@ fn execute_all(
     store: &Store,
     created: Option<&Created>,
 ) -> Result<Vec<Run>> {
+    let pool = RetryPool::default();
+    let store = RestoreStore::Batch(store, &pool);
     std::thread::scope(|scope| {
         let handles: Vec<_> = machines
             .into_iter()
@@ -2743,7 +2757,7 @@ fn execute_all(
                 let start = start.clone();
                 scope.spawn(move || {
                     let shared = Shares {
-                        store: RestoreStore::Shared(store),
+                        store,
                         handoff: None,
                         created,
                         at_exit: None,
