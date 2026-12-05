@@ -294,8 +294,9 @@ impl Machine {
 
     /// As [`Machine::checkpoint`], but a forked child process holds the
     /// guest RAM until the machine is dropped, and a rewind reads from it
-    /// only the pages it puts back. Thus the checkpoint copies no pages:
-    /// the kernel copies a page only when the machine writes it after the
+    /// only the pages it puts back. Thus the checkpoint copies no pages
+    /// but the ones under a debugger's int3, which are few: the kernel
+    /// copies a page only when the machine writes it after the
     /// checkpoint. This is for a checkpoint that holds many pages and that
     /// the run rewinds to at most a few times. If the child cannot be
     /// forked or read, the checkpoint copies the pages as
@@ -316,10 +317,29 @@ impl Machine {
             None
         };
         let pages = if let Some(holder) = holder {
-            KeptPages {
+            let mut pages = KeptPages {
                 holder: Some(holder),
                 ..KeptPages::default()
+            };
+
+            // The child's memory has each int3 a debugger wrote. The
+            // pages under them are copied here as the guest wrote them,
+            // so a rewind puts back no int3 that the debugger has
+            // forgotten.
+            let under_int3: BTreeSet<Page> = self
+                .int3s
+                .replaced
+                .keys()
+                .map(|physical| (physical / PAGE_SIZE as u64) as Page)
+                .filter(|page| written.contains(page))
+                .collect();
+            let mut bytes = [0u8; PAGE_SIZE];
+            for page in under_int3 {
+                let at = page as u64 * PAGE_SIZE as u64;
+                self.read_physical(at, &mut bytes)?;
+                pages.insert(page, &bytes);
             }
+            pages
         } else {
             let mut pages = KeptPages::with_capacity(written.len());
             let mut bytes = [0u8; PAGE_SIZE];

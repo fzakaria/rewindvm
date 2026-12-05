@@ -2403,6 +2403,39 @@ mod machine_tests {
         assert_eq!(scratch(&m), 0);
     }
 
+    /// A forked checkpoint keeps a page under a debugger's int3 as the
+    /// guest wrote the page, as a copying checkpoint does. The child that
+    /// holds the checkpoint's pages has the int3 in its memory, so a
+    /// rewind that read the page from the child would leave an int3 that
+    /// no debugger knows of. The idle guest runs its timer step, the
+    /// scratch page is written, an int3 is written over its first byte,
+    /// and a forked checkpoint is taken. The page is written again past
+    /// the int3. A rewind to the checkpoint must take the int3 out and
+    /// leave the first byte as it was written before the int3. Needs
+    /// /dev/kvm; without one the test says so and passes.
+    #[test]
+    fn a_forked_checkpoint_keeps_the_byte_under_an_int3() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut m, KEPT_BYTE);
+        m.insert_int3(SCRATCH_AT).unwrap();
+        let kept = m.checkpoint_forked().unwrap();
+        m.dev.ram.write(SCRATCH_AT + 1, &[LATER_BYTE]).unwrap();
+        m.checkpoints.since.insert(SCRATCH_PAGE);
+
+        m.rewind(kept, &NoPages).unwrap();
+        assert!(m.int3s.replaced.is_empty());
+        let mut raw = [0u8; 2];
+        m.dev.ram.read(SCRATCH_AT, &mut raw).unwrap();
+        assert_eq!(raw, [KEPT_BYTE, 0]);
+    }
+
     /// A rewind of a machine restored from a keyframe tells the pages the
     /// keyframe holds from the pages it had as zero: the first get the
     /// keyframe's contents back and the second are zeroed. The idle guest
