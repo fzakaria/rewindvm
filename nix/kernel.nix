@@ -101,10 +101,25 @@ pkgs.stdenv.mkDerivation {
 
   # A fixed build identity, so the kernel's version banner does not change
   # between otherwise identical builds.
+  #
+  # The last two keep the derivation's output path out of the build.
+  # The path changes with any change to this file's text, a comment
+  # included, and a run's id hashes vmlinux, so every run's id moved
+  # with such a change. stdenv has the linker add `$out/lib` to the run
+  # path of what it links, and the kernel links its vDSO images as
+  # shared objects and keeps them inside vmlinux: NIX_NO_SELF_RPATH
+  # leaves the run path out, and the kernel loads no library through
+  # one. stdenv also seeds the compiler's random names with the start of
+  # the output path's hash, and GCC writes the flag into the DWARF,
+  # which the build IDs of the vDSOs and of vmlinux are hashes of:
+  # NIX_OUTPATH_USED_AS_RANDOM_SEED gives the seed a fixed name instead.
   env = {
     KBUILD_BUILD_USER = "rewind";
     KBUILD_BUILD_HOST = "rewind";
     KBUILD_BUILD_TIMESTAMP = "1970-01-01";
+    NIX_NO_SELF_RPATH = "1";
+    NIX_OUTPATH_USED_AS_RANDOM_SEED = "rewind-guest-kernel";
+
     # zstd compiles some functions with `target("bmi2")`. In such a
     # function, GCC reads the stack protector canary at `%gs:0x28`, not at
     # the global `__stack_chk_guard` that a kernel without SMP uses. The GS
@@ -150,6 +165,20 @@ pkgs.stdenv.mkDerivation {
 
   buildPhase = ''
     runHook preBuild
+
+    # No flag the compiler and linker wrappers add may name an output
+    # path (see `env` above). The seed stdenv gives the compiler is the
+    # first ten characters of the path's last part, the start of its
+    # hash, so those are what to look for.
+    for output in $outputs; do
+      path=''${!output}
+      name=''${path##*/}
+      if env | grep -E '^NIX_[A-Za-z0-9_]*FLAGS' | grep -F "''${name:0:10}"; then
+        echo "a flag of the compiler's or the linker's wrapper names the output $output" >&2
+        exit 1
+      fi
+    done
+
     make -j$NIX_BUILD_CORES vmlinux scripts_gdb
     runHook postBuild
   '';
@@ -175,6 +204,18 @@ pkgs.stdenv.mkDerivation {
   # the scripts patchShebangs changed, which would make `debug` depend on
   # perl and python. The overlay is made the patches' files instead.
   postFixup = ''
+    # vmlinux must be the same bytes whatever this derivation's output
+    # path and build directory are, so that only a change to the kernel
+    # moves a run's id. vmlinux, the vDSO images inside it included,
+    # names no store path and nothing under the build directory.
+    for path in "$NIX_STORE/" "$NIX_BUILD_TOP/"; do
+      if grep -a -q -F "$path" $out/vmlinux; then
+        echo "vmlinux holds a path under $path:" >&2
+        strings -a $out/vmlinux | grep -F "$path" >&2
+        exit 1
+      fi
+    done
+
     overlay=$debug/src/overlay/$sourceRoot
     rm -rf "$overlay"
     sed -n 's|^+++ b/||p' ${
