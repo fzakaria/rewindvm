@@ -1791,7 +1791,12 @@ in
       }
       ''
         export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --name a --root ${busyboxRoot} -- sh -c '${workload}'
+        # The epoch, pinned: by default it is today's date in UTC, and
+        # the check executes the inputs of two of its runs again, which
+        # is the same run only at the same epoch. Either side of
+        # midnight the second execution would be another run.
+        epoch=1790985600
+        rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c '${workload}'
         rewind replay a | tee replay
         grep -q '^identical' replay
 
@@ -1803,11 +1808,11 @@ in
         # the trace and the manifest byte for byte as they were. 200,000
         # writes take a few seconds, long enough to kill.
         writes='for i in $(seq 200000); do echo $i; done'
-        rewind run -q --name many --root ${busyboxRoot} -- sh -c "$writes"
+        rewind run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes"
         many=$(dirname "$(grep -l '"name": "many"' $REWIND_HOME/runs/*/manifest.json)")
         cp $many/trace.bin $many/manifest.json $TMPDIR/
         status=0
-        timeout -s INT 1 rewind run -q --name many --root ${busyboxRoot} -- sh -c "$writes" || status=$?
+        timeout -s INT 1 rewind run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes" || status=$?
         test $status = 124
         cmp $many/trace.bin $TMPDIR/trace.bin
         cmp $many/manifest.json $TMPDIR/manifest.json
@@ -1856,7 +1861,7 @@ in
         REWIND_HOME=$TMPDIR/long-elsewhere rewind import long-after.rwd
         REWIND_HOME=$TMPDIR/long-elsewhere rewind replay long | grep '^identical'
 
-        rewind run -q --name b --seed 1 --root ${busyboxRoot} -- sh -c '${workload}'
+        rewind run -q --epoch $epoch --name b --seed 1 --root ${busyboxRoot} -- sh -c '${workload}'
         # rewind diff exits 1 for runs that differ, 0 for identical ones.
         status=0
         rewind diff a b > diff || status=$?
@@ -1959,7 +1964,7 @@ in
 
         # Running the fork's inputs again as a plain run leaves the fork
         # with no parent, still reading a's keyframes, so a stays.
-        rewind run -q --schedule 3 --schedule-from 400 --root ${busyboxRoot} -- sh -c '${workload}'
+        rewind run -q --epoch $epoch --schedule 3 --schedule-from 400 --root ${busyboxRoot} -- sh -c '${workload}'
         grep -q '"parent": null' "$(manifest $fork)"
         if rewind remove a 2> refused; then exit 1; fi
         cat refused
@@ -2066,7 +2071,11 @@ in
         # steps of writes apart after the first at step 256, so 40,000
         # writes take four.
         writes='for i in $(seq 40000); do echo $i; done; head -c 64 /dev/urandom | od -An -tx1'
-        rewind run -q --name a --root ${busyboxRoot} -- sh -c "$writes"
+        # The epoch, pinned: by default it is today's date in UTC, and
+        # the run recorded again below is the same run, under the same
+        # id, only at the same epoch.
+        epoch=1790985600
+        rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes"
         a=$(dirname "$(grep -l '"name": "a"' $REWIND_HOME/runs/*/manifest.json)")
         keyframes() { ls "$a/keyframes" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//'; }
         echo "keyframes: $(keyframes | tr '\n' ' ')"
@@ -2075,7 +2084,7 @@ in
         # Recording the run again, in a home of its own where it keeps no
         # keyframes from the first, takes its keyframes at the same steps:
         # they follow the guest's progress, not the host's time for it.
-        REWIND_HOME=$TMPDIR/again rewind run -q --name a --root ${busyboxRoot} -- sh -c "$writes" > /dev/null
+        REWIND_HOME=$TMPDIR/again rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes" > /dev/null
         again=$TMPDIR/again/runs/$(basename "$a")
         ls "$again/keyframes" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//' > again-keyframes
         echo "keyframes again: $(tr '\n' ' ' < again-keyframes)"
@@ -2156,13 +2165,19 @@ in
       ''
         export REWIND_HOME=$TMPDIR/rewind
 
+        # The epoch, pinned: by default it is today's date in UTC. The
+        # check compares what two runs of a probe print, and executes
+        # rdrand's inputs again, which is the same run only at the same
+        # epoch.
+        epoch=1790985600
+
         # Every probe but rdrand's replays exactly, run twice under two
         # seeds so a value that leaked would differ between them as well.
         for probe in counters xinuse results; do
-          rewind run --name $probe --root ${determinismRoot} -- /bin/$probe | tee $probe.out
+          rewind run --epoch $epoch --name $probe --root ${determinismRoot} -- /bin/$probe | tee $probe.out
           rewind replay $probe | tee $probe.replay
           grep -q '^identical' $probe.replay
-          rewind run --seed 1 --name $probe-1 --root ${determinismRoot} -- /bin/$probe > $probe-1.out
+          rewind run --epoch $epoch --seed 1 --name $probe-1 --root ${determinismRoot} -- /bin/$probe > $probe-1.out
           cmp $probe.out $probe-1.out
         done
         rewind run --name cpuinfo --root ${determinismRoot} -- cat /proc/cpuinfo > cpuinfo
@@ -2182,7 +2197,7 @@ in
         fi
 
         if grep -q AuthenticAMD /proc/cpuinfo; then
-          rewind run -q --name rdrand --root ${determinismRoot} -- /bin/rdrand
+          rewind run -q --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand
           if rewind replay rdrand > rdrand.replay; then exit 1; fi
           cat rdrand.replay
           grep -q '^DIFFERENT' rdrand.replay
@@ -2231,7 +2246,7 @@ in
 
           # Executing the run's inputs again keeps its keyframes, makes
           # another trace, and blames the host rather than the build.
-          if rewind run --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> again.err; then exit 1; fi
+          if rewind run --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> again.err; then exit 1; fi
           cat again.err
           grep -q 'not deterministic on this host' again.err
 
@@ -3364,10 +3379,13 @@ in
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
+        # The run's epoch, pinned: by default it is today's date in UTC,
+        # and either side of midnight the two runs would differ by it.
+        epoch=1790985600
         REWIND_HOME=$TMPDIR/shell SOURCE_DATE_EPOCH=315532800 \
-          rewind run -q --root ${busyboxRoot} -- echo hi
+          rewind run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
         env -u SOURCE_DATE_EPOCH REWIND_HOME=$TMPDIR/plain \
-          rewind run -q --root ${busyboxRoot} -- echo hi
+          rewind run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
         shell=$(REWIND_HOME=$TMPDIR/shell rewind ls | awk '{print $1}')
         plain=$(REWIND_HOME=$TMPDIR/plain rewind ls | awk '{print $1}')
         echo "in a shell: $shell, outside one: $plain"
