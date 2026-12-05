@@ -17,3 +17,6 @@ kept changing after that day gives the last commit that changed it.
 | 2026-11-09 | review | `a552c79d` | [Review of Rewind 0.14.0](2026-11-09-review-0.14.0.md)                     |
 | 2026-11-09 | design | `67e6cdbf` | [Deterministic multicore builds](2026-11-09-multicore.md)                  |
 | 2026-11-13 | audit  | `bf1cfa9f` | [Release audit of Rewind 0.16.0](2026-11-13-release-audit-0.16.0.md)       |
+| 2026-12-17 | design | `dff90336` | [Can a seed determine where a computing thread stops?](2026-12-17-seed-deterministic-preemption.md) |
+| 2026-12-17 | design | `c930910d` | [Fixed preemption on KVM with live guest code](2026-12-17-live-preemption.md) |
+| 2026-12-17 | design | `412c1669` | [Fixed preemption in the CLI](2026-12-17-fixed-preemption-results.md) |
