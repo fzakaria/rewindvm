@@ -5,6 +5,7 @@ use crate::{ClockSource, Config, CounterEvent, Machine, PS_PER_BRANCH, Preemptio
 use anyhow::{Context, Result, bail};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use object::{Object, ObjectSymbol};
+use std::collections::BTreeMap;
 
 /// Allow 10 ms of computation past the timer. Ordinary exits deliver most
 /// timers before a thread needs interrupting.
@@ -49,15 +50,50 @@ pub(crate) fn validate(config: &Config) -> Result<()> {
 }
 
 const PS_PER_NS: u64 = 1000;
+// Sample once well before the target to measure local interrupt latency.
+// A syscall loop can skid far less than a spin loop on the same host.
+const PROBE_MARGIN: u64 = 262_144;
 const MIN_MARGIN: u64 = 256;
+const MAX_MARGIN: u64 = 131_072;
+const HEADROOM_DIVISOR: u64 = 4;
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) forced_margin: Option<u64>,
     returns: Option<Returns>,
     // The count that the next execution breakpoint must observe.
     next: Option<u64>,
     guarding: bool,
     debug_regs_free: Option<bool>,
+    // Per-step measurements never enter the spec or a keyframe.
+    margin: Option<u64>,
+    retries: BTreeMap<u64, u64>,
+}
+
+impl State {
+    fn widen(&mut self, skid: &Skid) -> Result<()> {
+        const RETRY_FACTOR: u64 = 2;
+        let previous = self
+            .retries
+            .get(&skid.step)
+            .copied()
+            .or(self.margin)
+            .unwrap_or(MIN_MARGIN);
+        if previous >= MAX_MARGIN {
+            bail!(
+                "fixed preemption missed step {} at the maximum margin of {MAX_MARGIN} branches",
+                skid.step
+            );
+        }
+        let measured = previous.saturating_add(skid.past);
+        self.retries.insert(
+            skid.step,
+            measured
+                .saturating_mul(RETRY_FACTOR)
+                .clamp(MIN_MARGIN, MAX_MARGIN),
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +141,21 @@ impl Machine {
         self.preempt.guarding = false;
     }
 
+    /// Carry retry margins into a fresh machine. Earlier timers in the
+    /// silent prefix keep their own margins if a later timer missed.
+    pub fn retry_fixed_preemption(&mut self, previous: &mut Machine, skid: &Skid) -> Result<()> {
+        let old = &mut previous.preempt;
+        old.widen(skid)?;
+        self.preempt.retries = std::mem::take(&mut old.retries);
+        self.preempt.returns = old.returns;
+        Ok(())
+    }
+
+    /// Override the measured lead time to exercise the retry path.
+    pub fn set_preemption_margin(&mut self, branches: u64) {
+        self.preempt.forced_margin = Some(branches);
+    }
+
     // Decide at the start of the step. Sampling DR7 again after a host
     // signal would let the timing of that signal change the schedule.
     pub(crate) fn can_preempt_step(&mut self) -> Result<bool> {
@@ -145,8 +196,21 @@ impl Machine {
             .into());
         }
 
+        // Unless a test or a retry forces a margin, measure the skid in
+        // the same stretch of computation as the intended interrupt.
         let state = &mut self.preempt;
-        let margin = MIN_MARGIN;
+        let retry = state.retries.get(&(self.dev.step + 1)).copied();
+        let margin = if let Some(margin) = retry.or(state.forced_margin).or(state.margin) {
+            margin.min(MAX_MARGIN)
+        } else if left > PROBE_MARGIN {
+            work.overflow.arm(left - PROBE_MARGIN)?;
+            return Ok(Some(target));
+        } else {
+            let skid = PROBE_MARGIN - left;
+            (skid + skid / HEADROOM_DIVISOR + MIN_MARGIN).min(MAX_MARGIN)
+        };
+        state.margin = Some(margin);
+
         if left > margin {
             work.overflow.arm(left - margin)?;
         } else {
@@ -242,6 +306,7 @@ impl Machine {
 
     pub(crate) fn reset_preemption(&mut self) -> Result<()> {
         self.preempt.debug_regs_free = None;
+        self.preempt.margin = None;
         self.fixed_disarmed();
         if self.preempt.next.take().is_some() {
             self.clear_debug()?;
@@ -403,4 +468,46 @@ fn user_successors(m: &Machine, root: u64, pc: u64, count: u64) -> Result<(Vec<T
         _ => bail!("unsupported {:?} at {:#x}", op.mnemonic(), op.ip()),
     }
     Ok((stops, next))
+}
+
+#[cfg(test)]
+mod tests {
+    // Check the retry policy without waiting for specific host latencies.
+    use super::*;
+
+    #[test]
+    fn a_missed_timer_only_widens_its_own_margin() {
+        // Retry a late sample at one step, then visit neighboring steps.
+        const STEP: u64 = 720;
+        let mut state = State {
+            margin: Some(MIN_MARGIN),
+            ..State::default()
+        };
+        let skid = Skid {
+            step: STEP,
+            past: MIN_MARGIN,
+        };
+        state.widen(&skid).unwrap();
+        assert!(state.retries[&STEP] > MIN_MARGIN + skid.past);
+        assert!(!state.retries.contains_key(&(STEP - 1)));
+        assert!(!state.retries.contains_key(&(STEP + 1)));
+
+        // An exact but asynchronous stop with zero initial margin
+        // needs a positive margin on retry.
+        let mut exact = State {
+            margin: Some(0),
+            ..State::default()
+        };
+        exact
+            .widen(&Skid {
+                step: STEP,
+                past: 0,
+            })
+            .unwrap();
+        assert!(exact.retries[&STEP] > 0);
+
+        // A second failure at the cap must stop retrying.
+        state.retries.insert(STEP, MAX_MARGIN);
+        assert!(state.widen(&skid).is_err());
+    }
 }
