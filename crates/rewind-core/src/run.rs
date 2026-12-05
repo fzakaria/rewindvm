@@ -477,6 +477,7 @@ pub(crate) fn replay_to(
 ) -> Result<Outcome> {
     let mut result = machine.run_once(until, obs);
     let mut delivered = 0;
+    let mut restarted = false;
     while let Err(error) = &result {
         let Some(skid) = error.downcast_ref::<rewind_vmm::Skid>() else {
             break;
@@ -490,6 +491,7 @@ pub(crate) fn replay_to(
             let mut next = restart()?;
             next.retry_fixed_preemption(machine, skid)?;
             *machine = next;
+            restarted = true;
         }
         result = machine.run_once(Some(delivered), &mut rewind_vmm::Ignore);
         if result.is_err() {
@@ -501,7 +503,14 @@ pub(crate) fn replay_to(
                 machine.step()
             );
         }
+        machine.advance_preemption_point()?;
         result = machine.run_once(until, obs);
+    }
+
+    // Retain the recorder's rolling point. A replay from the caller's
+    // restart closure only needs the extra copy during the retry loop.
+    if restarted {
+        machine.discard_preemption_point();
     }
     result
 }
@@ -3317,16 +3326,22 @@ pub(crate) mod tests {
         let mut expected = Captured::default();
         replay_to(&mut original, None, &mut expected, boot).unwrap();
 
-        let mut replay = boot().unwrap();
-        replay.set_preemption_margin(0);
+        // Force every timer to miss on its first attempt, even after
+        // reboot. Later misses must reuse the prefix already replayed.
+        let forced = || -> Result<Machine> {
+            let mut machine = boot()?;
+            machine.set_preemption_margin(0);
+            Ok(machine)
+        };
+        let mut replay = forced().unwrap();
         let mut actual = Captured::default();
         let mut retries = 0;
         let restart = || {
             retries += 1;
-            boot()
+            forced()
         };
         replay_to(&mut replay, None, &mut actual, restart).unwrap();
-        assert!(retries > 0);
+        assert_eq!(retries, 1);
         assert_eq!(actual.0, expected.0);
         assert_eq!(replay.branches(), original.branches());
 
@@ -3335,12 +3350,14 @@ pub(crate) mod tests {
         const FIRST: u64 = 256;
         const SECOND: u64 = 512;
         let mut recording = boot().unwrap();
+        let mut memory = crate::keyframes::Memory::new(recording.ram_pages());
         let mut observed = Captured::default();
         for (step, parent) in [(FIRST, None), (SECOND, Some(FIRST))] {
             replay_to(&mut recording, Some(step), &mut observed, boot).unwrap();
             let frame = recording
                 .keyframe(&mut crate::state::HashPages, parent)
                 .unwrap();
+            memory.apply(parent, &frame.pages).unwrap();
             recording.keep_preemption_point(Some(&frame)).unwrap();
         }
         recording.set_preemption_margin(0);
@@ -3350,6 +3367,19 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(observed.0, expected.0);
         assert_eq!(recording.branches(), original.branches());
+
+        // Reconstruct RAM from the final delta. A temporary retry
+        // point must not swallow writes since the second keyframe.
+        let delta = recording
+            .keyframe(&mut crate::state::HashPages, Some(SECOND))
+            .unwrap();
+        memory.apply(delta.parent, &delta.pages).unwrap();
+        let full = original
+            .keyframe(&mut crate::state::HashPages, None)
+            .unwrap();
+        let reference =
+            crate::keyframes::Memory::from_pages(&full.pages, original.ram_pages()).unwrap();
+        assert!(memory.differing(&reference).is_empty());
 
         // A recording without keyframes must have a recent stop too.
         let mut unsaved = boot().unwrap();
