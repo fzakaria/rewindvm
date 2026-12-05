@@ -130,24 +130,14 @@ inRewind {
 } drv
 ```
 
-The fragment is merged over Rewind's own config. Every line of the two
-must come out exactly as written, or the kernel build fails. Thus a
-fragment cannot change what Rewind's config sets: the guest keeps one
-CPU and no modules, so a driver must be built in (`=y`, not `=m`). A
-line that is neither a symbol's value, a comment nor blank fails the
-build too. The fragment is in the form of the kernel's `.config`, not
-in the `WIREGUARD y` form of the `extraConfig` of nixpkgs' kernels.
-
-A fragment can still set symbols that Rewind's config does not name,
-such as `CONFIG_PREEMPT_RT`. Rewind tests only its own config, so the
-author of a fragment tests that the guest stays deterministic with it.
-
-The derivation pins a Rewind package with that kernel in
-`rewindRuntime`. `rewind.packages.x86_64-linux.rewind.withKernelConfig`
-gives that package for a fragment. For `onRewind`, the external builder
-must be configured with that package. Nix runs the first entry of
-`external-builders` that names the platform, so one Nix builds the
-`onRewind` derivations of one Rewind package per CPU vendor.
+The fragment has the form of the kernel's `.config` and is merged over
+Rewind's own config, which it cannot change: the guest keeps one CPU and
+no modules, so a driver must be built in (`=y`). The kernel build fails
+if a line does not take. Rewind tests only its own config, so the author
+of a fragment tests that the guest stays deterministic with it. For
+`onRewind`, configure the external builder with
+`rewind.packages.x86_64-linux.rewind.withKernelConfig` of the same
+fragment.
 
 `inRewind` and `onRewind` take `uid-range` out of the features the host
 must have and name the sandbox in the `rewindSandbox` attribute, since
