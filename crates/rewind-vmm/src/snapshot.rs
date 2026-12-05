@@ -470,6 +470,7 @@ impl Machine {
         self.branch_stop = None;
         self.crossing = None;
         self.exception_trap = None;
+        self.reset_preemption()?;
         Ok(())
     }
 }

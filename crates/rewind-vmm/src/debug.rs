@@ -57,7 +57,7 @@ const RFLAGS_TF: u64 = 1 << 8;
 
 /// RFLAGS' resume flag: the next instruction runs without its breakpoint
 /// trapping, and the CPU clears it once that instruction has.
-const RFLAGS_RF: u64 = 1 << 16;
+pub(crate) const RFLAGS_RF: u64 = 1 << 16;
 
 /// The exception int3 raises.
 const BP_VECTOR: u32 = 3;
@@ -69,7 +69,7 @@ const PAGE_SHIFT: u32 = 12;
 /// table above it), and the physical address it points at, bits 12 to 51.
 const PTE_PRESENT: u64 = 1;
 const PTE_LARGE: u64 = 1 << 7;
-const PTE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+pub(crate) const PTE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 /// Each level of the walk indexes its table with 9 bits of the address.
 const INDEX_BITS: u32 = 9;
@@ -583,13 +583,13 @@ pub(crate) struct BranchStop {
 
 /// The kernel's returns to user space: `sysretq` goes to RCX, `iretq` to
 /// the frame on its stack, the address then the code segment.
-const SYSRETQ: [u8; 3] = [0x48, 0x0f, 0x07];
+pub(crate) const SYSRETQ: [u8; 3] = [0x48, 0x0f, 0x07];
 const IRETQ: [u8; 2] = [0x48, 0xcf];
 const WORD: usize = 8;
 
 /// The words of an `iretq` frame read: the address, the code segment and
 /// the flags.
-const IRET_FRAME_WORDS: usize = 3;
+pub(crate) const IRET_FRAME_WORDS: usize = 3;
 
 /// The way user space enters the kernel for a system call: `syscall`
 /// jumps to LSTAR from 64-bit code and to CSTAR from 32-bit code, with the

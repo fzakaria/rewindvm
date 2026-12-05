@@ -69,13 +69,14 @@ pub enum CounterEvent {
 }
 
 /// Where the monitor may interrupt the guest.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Preemption {
-    /// Only at exits the guest makes: a thread computing without system
-    /// calls runs until it makes one.
+    /// Only at exits the guest makes.
     #[default]
     AtExits,
+    /// Interrupt at the successor of a predetermined user conditional branch.
+    FixedV1,
 }
 
 /// Whether a machine reserves the extras slot, empty persistent memory a
@@ -95,6 +96,22 @@ mod tests {
     // How the CPU models are spelled in a manifest, by serializing each
     // model to JSON and reading it back.
     use super::*;
+
+    #[test]
+    fn an_experimental_recording_cannot_be_read_as_a_fixed_schedule() {
+        // Keep the two supported spec values stable and reject the old
+        // policies even when the recording contains zero interrupts.
+        for (policy, encoded) in [
+            (Preemption::AtExits, r#""at_exits""#),
+            (Preemption::FixedV1, r#""fixed_v1""#),
+        ] {
+            assert_eq!(serde_json::to_string(&policy).unwrap(), encoded);
+            assert_eq!(serde_json::from_str::<Preemption>(encoded).unwrap(), policy);
+        }
+        for old in [r#""at_branch_counts""#, r#"{"recorded":[]}"#] {
+            assert!(serde_json::from_str::<Preemption>(old).is_err());
+        }
+    }
 
     #[test]
     fn every_cpu_model_round_trips_under_its_manifest_name() {

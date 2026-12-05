@@ -20,7 +20,7 @@ use rewind_trace::schedule::Timer;
 use rewind_trace::stop::StalledThread;
 use rewind_trace::{Event, EventKind, Line, Records, Trace, TraceWriter};
 pub use rewind_vmm::LateLimit;
-use rewind_vmm::{Config, DirtyLog, Machine, Observer, Outcome, Stop};
+use rewind_vmm::{Config, DirtyLog, Machine, Observer, Outcome, Preemption, Stop};
 use serde::{Deserialize, Serialize};
 
 use crate::cpio;
@@ -120,6 +120,18 @@ impl SpecExt for Spec {
     }
 
     fn config(&self) -> Result<Config> {
+        // Imported recordings can come from a different CPU or boot.
+        // An early overflow compensates for skid, never for miscounting.
+        if self.preemption == Preemption::FixedV1 {
+            let vendor = crate::pmu::Vendor::detect()?;
+            if Some(self.clock) != vendor.event().map(rewind_vmm::ClockSource::Branches) {
+                bail!("preemption needs the host branch event for {vendor}");
+            }
+            if vendor.needs_workaround() && !crate::pmu::workaround_known() {
+                bail!(crate::pmu::branch_clock_refusal(&vendor));
+            }
+        }
+
         if self.job.layers as usize != self.layers.len() {
             bail!(
                 "the job mounts {} store layers, and the run has {}",
@@ -158,7 +170,7 @@ impl SpecExt for Spec {
             schedule: self.schedule(),
             cpu: self.cpu,
             clock: self.clock,
-            preemption: self.preemption,
+            preemption: self.preemption.clone(),
             extras: self.extras,
         })
     }
@@ -3119,7 +3131,7 @@ pub(crate) mod tests {
             reseeds: Vec::new(),
             cpu: rewind_vmm::CpuModel::V3,
             clock: rewind_vmm::ClockSource::Exits,
-            preemption: rewind_vmm::Preemption::AtExits,
+            preemption: Preemption::AtExits,
             extras: rewind_vmm::Extras::Reserved,
             cmdline: BASE_CMDLINE.into(),
             job: Job {
@@ -3150,6 +3162,33 @@ pub(crate) mod tests {
             schedule_until: until,
             ..spec()
         }
+    }
+
+    #[test]
+    fn preemption_requires_the_host_branch_event_before_opening_the_image() {
+        // Give a recording an instruction counter and nonexistent guest
+        // files. The counter check should fail before loading the guest.
+        let mut spec = spec();
+        spec.clock = rewind_vmm::ClockSource::Branches(rewind_vmm::CounterEvent::Instructions);
+        spec.preemption = Preemption::FixedV1;
+        let error = spec.config().err().unwrap();
+        assert!(error.to_string().contains("host branch event"), "{error}");
+    }
+
+    #[test]
+    fn a_fork_inherits_fixed_preemption() {
+        // Fork a fixed run, then compare identities with a run that only
+        // delivers timers at exits. Only the fork can share keyframes.
+        const STEP: u64 = 10;
+        const SEED: u64 = 3;
+        let exits = spec();
+        let mut fixed = exits.clone();
+        fixed.preemption = Preemption::FixedV1;
+        let child = fixed.fork(STEP, SEED);
+        assert_eq!(child.preemption, Preemption::FixedV1);
+        assert_eq!(fixed.same_through(&child), Some(STEP - 1));
+        assert_ne!(fixed.id(), exits.id());
+        assert_eq!(fixed.same_through(&exits), None);
     }
 
     #[test]

@@ -1,0 +1,389 @@
+//! FixedV1. Perf chooses where to start walking. Only the breakpoint
+//! immediately after the target branch can deliver the timer.
+use crate::debug::{self, DebugStop, Stepping, Trap};
+use crate::{ClockSource, Config, CounterEvent, Machine, PS_PER_BRANCH, Preemption, USER_DPL};
+use anyhow::{Context, Result, bail};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use object::{Object, ObjectSymbol};
+
+/// Allow 10 ms of computation past the timer. Ordinary exits deliver most
+/// timers before a thread needs interrupting.
+const LATE_BRANCHES: u64 = 10_000_000;
+/// DR7 local and global enable bits for DR0 through DR3.
+const DR7_ENABLES: u64 = 0xff;
+
+/// The asynchronous overflow reached or passed the target. Retry from
+/// a settled step with a wider margin.
+#[derive(Debug)]
+pub struct Skid {
+    pub step: u64,
+    pub past: u64,
+}
+
+impl std::fmt::Display for Skid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "counter overflow arrived {} branches past the preemption at step {}",
+            self.past, self.step
+        )
+    }
+}
+
+impl std::error::Error for Skid {}
+
+pub(crate) fn validate(config: &Config) -> Result<()> {
+    if config.preemption == Preemption::AtExits {
+        return Ok(());
+    }
+    if !matches!(
+        config.clock,
+        ClockSource::Branches(
+            CounterEvent::AmdRetiredConditionalBranches
+                | CounterEvent::IntelRetiredConditionalBranches
+        )
+    ) {
+        bail!("preemption needs --clock branches with a conditional branch counter");
+    }
+    Ok(())
+}
+
+const PS_PER_NS: u64 = 1000;
+const MIN_MARGIN: u64 = 256;
+
+#[derive(Default)]
+pub(crate) struct State {
+    returns: Option<Returns>,
+    // The count that the next execution breakpoint must observe.
+    next: Option<u64>,
+    guarding: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Returns {
+    sysret: u64,
+    iret: u64,
+}
+
+impl Returns {
+    // Read the same vmlinux that the spec hashes, including after import.
+    // Rewind boots the guest at its link address.
+    fn load(bytes: &[u8]) -> Result<Self> {
+        const SYSRET_END: &str = "entry_SYSRETQ_end";
+        const IRET: &str = "native_irq_return_iret";
+        let image = object::read::elf::ElfFile64::<object::LittleEndian>::parse(bytes)?;
+        let address = |name: &str| {
+            image
+                .symbol_by_name(name)
+                .map(|s| s.address())
+                .with_context(|| format!("preemption needs {name} in vmlinux"))
+        };
+        let sysret = address(SYSRET_END)?
+            .checked_sub(debug::SYSRETQ.len() as u64)
+            .context("invalid sysret address")?;
+        Ok(Self {
+            sysret,
+            iret: address(IRET)?,
+        })
+    }
+
+    fn contains(self, pc: u64) -> bool {
+        pc == self.sysret || pc == self.iret
+    }
+}
+
+impl Machine {
+    pub(crate) fn fixed_kernel(&mut self, kernel: &[u8]) -> Result<()> {
+        if self.config.preemption == Preemption::FixedV1 {
+            self.preempt.returns = Some(Returns::load(kernel)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fixed_disarmed(&mut self) {
+        self.preempt.guarding = false;
+    }
+
+    pub(crate) fn aim_preemption(&mut self) -> Result<Option<u64>> {
+        if self.config.preemption == Preemption::AtExits {
+            return Ok(None);
+        }
+        let Some(deadline) = self.dev.clock.deadline else {
+            return Ok(None);
+        };
+        let Some(work) = &mut self.work else {
+            return Ok(None);
+        };
+        let ns = deadline.saturating_sub(self.dev.clock.now);
+        let target = work
+            .total
+            .saturating_add(ns.saturating_mul(PS_PER_NS) / PS_PER_BRANCH)
+            .saturating_add(LATE_BRANCHES);
+        let count = work.count()?;
+        let left = target.saturating_sub(count);
+        if left == 0 {
+            return Err(Skid {
+                step: self.dev.step + 1,
+                past: count - target,
+            }
+            .into());
+        }
+
+        let state = &mut self.preempt;
+        let margin = MIN_MARGIN;
+        if left > margin {
+            work.overflow.arm(left - margin)?;
+        } else {
+            // Arm once per walk. A missed trap in a loop still stops the
+            // guest, without four perf ioctls at every branch.
+            if !state.guarding {
+                work.overflow.arm(left + 1)?;
+                state.guarding = true;
+            }
+            if state.next.is_none() {
+                self.arm_successors(count)?;
+            }
+        }
+        Ok(Some(target))
+    }
+
+    fn arm_successors(&mut self, count: u64) -> Result<()> {
+        if self.debugging.is_some() || !self.int3s.replaced.is_empty() {
+            bail!("fixed preemption needs the guest debug registers to be free");
+        }
+        if self.vcpu.get_debug_regs()?.dr7 & DR7_ENABLES != 0 {
+            bail!("guest hardware breakpoints in use during fixed preemption");
+        }
+        let returns = match self.preempt.returns {
+            Some(returns) => returns,
+            None => {
+                // A keyframe restore skips the boot loader.
+                let returns = Returns::load(&std::fs::read(&self.config.kernel)?)?;
+                self.preempt.returns = Some(returns);
+                returns
+            }
+        };
+        let pc = self.registers()?.rip;
+        let (mut stops, next) = successors(self, pc, count, returns)?;
+        // An instruction anywhere in the block can fault. Intercept the
+        // kernel's return before trusting another user instruction.
+        stops.push(Trap::Execute(returns.sysret));
+        stops.push(Trap::Execute(returns.iret));
+        self.set_debug(Stepping::No, &stops)?;
+        if stops.contains(&Trap::Execute(pc)) {
+            self.pass_breakpoint()?;
+        }
+        self.preempt.next = Some(next);
+        Ok(())
+    }
+
+    pub(crate) fn reached_preemption(
+        &mut self,
+        target: u64,
+        debug: &mut Option<DebugStop>,
+    ) -> Result<bool> {
+        let count = self
+            .branch_count()?
+            .context("preemption needs a branch counter")?;
+        let Some(next) = self.preempt.next else {
+            // Even at equality, an asynchronous signal can be a store late.
+            if count >= target {
+                return Err(Skid {
+                    step: self.dev.step + 1,
+                    past: count - target,
+                }
+                .into());
+            }
+            return Ok(false);
+        };
+        let Some(DebugStop::Breakpoint(pc)) = debug.take() else {
+            if count >= target {
+                bail!("missed fixed preemption breakpoint at branch {target}");
+            }
+            return Ok(false);
+        };
+
+        // At a kernel return an exception may have prevented the branch
+        // from executing. Recompute the next hop from the return frame.
+        let kernel = self.preempt.returns.is_some_and(|r| r.contains(pc));
+        if kernel {
+            if count >= target {
+                bail!("kernel return at or past fixed preemption branch {target}");
+            }
+        } else if count != next || self.special_registers()?.cs.dpl != USER_DPL {
+            bail!("unexpected transfer to {pc:#x} at branch {count}, expected {next}");
+        }
+        self.preempt.next = None;
+        if count < target {
+            // The next entry replaces the traps before the guest runs.
+            self.debugging = None;
+            return Ok(false);
+        }
+        self.clear_debug()?;
+        self.reset_preemption()?;
+        Ok(true)
+    }
+
+    pub(crate) fn reset_preemption(&mut self) -> Result<()> {
+        self.fixed_disarmed();
+        if self.preempt.next.take().is_some() {
+            self.clear_debug()?;
+        }
+        Ok(())
+    }
+}
+
+// Decode only as far as the next control transfer. Copy a short prefix
+// at a time so a page boundary need not terminate a straight-line block.
+fn transfer(m: &Machine, root: u64, mut pc: u64) -> Result<Instruction> {
+    const WINDOW: usize = 256;
+    const X86_MAX: usize = 15;
+    const LONG_MODE: u32 = 64;
+
+    // Bound decoding between watchdog checks on branchless code.
+    const MAX_BLOCK: u64 = 1 << 20;
+    let start = pc;
+    let mut buf = [0; WINDOW];
+    loop {
+        if pc.wrapping_sub(start) >= MAX_BLOCK {
+            bail!("no control transfer within {MAX_BLOCK} bytes at {start:#x}");
+        }
+        let n = m.read_virtual_in(root, pc, &mut buf)?;
+        let mut decoder = Decoder::with_ip(LONG_MODE, &buf[..n], pc, DecoderOptions::NONE);
+        loop {
+            let op = decoder.decode();
+            if op.is_invalid() {
+                bail!("cannot decode at {pc:#x}");
+            }
+            if op.flow_control() != FlowControl::Next {
+                return Ok(op);
+            }
+            pc = op.next_ip();
+            if decoder.position() + X86_MAX > n {
+                break;
+            }
+        }
+    }
+}
+
+// Query register values only after trapping at the indirect instruction.
+// Its own basic block may have just computed the address.
+fn destination(m: &Machine, root: u64, op: &Instruction) -> Result<u64> {
+    let r = m.registers()?;
+    let segments = m.special_registers()?;
+    let register = |reg: Register| {
+        Some(match reg.full_register() {
+            Register::RAX => r.rax,
+            Register::RBX => r.rbx,
+            Register::RCX => r.rcx,
+            Register::RDX => r.rdx,
+            Register::RSI => r.rsi,
+            Register::RDI => r.rdi,
+            Register::RBP => r.rbp,
+            Register::RSP => r.rsp,
+            Register::R8 => r.r8,
+            Register::R9 => r.r9,
+            Register::R10 => r.r10,
+            Register::R11 => r.r11,
+            Register::R12 => r.r12,
+            Register::R13 => r.r13,
+            Register::R14 => r.r14,
+            Register::R15 => r.r15,
+            Register::FS => segments.fs.base,
+            Register::GS => segments.gs.base,
+            Register::CS | Register::DS | Register::ES | Register::SS => 0,
+            _ => return None,
+        })
+    };
+    let address = match (op.mnemonic(), op.op0_kind()) {
+        (Mnemonic::Ret, _) => r.rsp,
+        (_, OpKind::Register) => return register(op.op0_register()).context("unknown register"),
+        (_, OpKind::Memory) => op
+            .virtual_address(0, 0, |reg, _, _| register(reg))
+            .context("unknown memory base")?,
+        _ => bail!("unsupported indirect transfer at {:#x}", r.rip),
+    };
+    let mut word = [0; size_of::<u64>()];
+    if m.read_virtual_in(root, address, &mut word)? != word.len() {
+        bail!("cannot read jump destination at {address:#x}");
+    }
+    Ok(u64::from_le_bytes(word))
+}
+
+fn successors(m: &Machine, pc: u64, count: u64, returns: Returns) -> Result<(Vec<Trap>, u64)> {
+    let segments = m.special_registers()?;
+    let root = segments.cr3 & debug::PTE_ADDRESS;
+    if segments.cs.dpl != USER_DPL {
+        if pc == returns.sysret {
+            return Ok((vec![Trap::Execute(m.registers()?.rcx)], count));
+        }
+        if pc == returns.iret {
+            let mut frame = [[0u8; size_of::<u64>()]; debug::IRET_FRAME_WORDS];
+            let rsp = m.registers()?.rsp;
+            let bytes = frame.as_flattened_mut();
+            if m.read_virtual_in(root, rsp, bytes)? != bytes.len() {
+                bail!("cannot read iret frame at {rsp:#x}");
+            }
+            let [dest, cs, flags] = frame.map(u64::from_le_bytes);
+            const RPL_MASK: u64 = 3;
+            if cs & RPL_MASK == u64::from(USER_DPL) && flags & debug::RFLAGS_RF == 0 {
+                return Ok((vec![Trap::Execute(dest)], count));
+            }
+            if cs & RPL_MASK == u64::from(USER_DPL) {
+                // RF suppresses an execution trap at the faulting pc. Decode
+                // the resumed block before allowing the retry to execute.
+                return user_successors(m, root, dest, count);
+            }
+        }
+        return Ok((Vec::new(), count));
+    }
+    if segments.cs.l == 0 {
+        bail!("unsupported guest mode at {pc:#x}");
+    }
+    user_successors(m, root, pc, count)
+}
+
+fn user_successors(m: &Machine, root: u64, pc: u64, count: u64) -> Result<(Vec<Trap>, u64)> {
+    // Stop on both outcomes of a conditional jump. Other control
+    // transfers must leave the conditional branch count unchanged.
+    let op = transfer(m, root, pc)?;
+    let branch = op.near_branch_target();
+    let mut stops = Vec::new();
+    let mut next = count;
+    match op.flow_control() {
+        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch | FlowControl::Call
+            if op.op0_kind() == OpKind::NearBranch64 =>
+        {
+            // A backward jump could land inside the block. Pass the
+            // first visit to the target before enabling its trap.
+            if branch > pc && branch <= op.ip() {
+                stops.push(Trap::Execute(op.ip()));
+            } else {
+                stops.push(Trap::Execute(branch));
+                if op.flow_control() == FlowControl::ConditionalBranch {
+                    next += 1;
+                    if op.next_ip() != branch {
+                        stops.push(Trap::Execute(op.next_ip()));
+                    }
+                }
+            }
+        }
+        FlowControl::IndirectBranch | FlowControl::IndirectCall | FlowControl::Return => {
+            let to = if op.ip() == pc {
+                if m.registers()?.rip != pc {
+                    bail!("cannot predict indirect transfer on a fault return to {pc:#x}");
+                }
+                destination(m, root, &op)?
+            } else {
+                op.ip()
+            };
+            stops.push(Trap::Execute(to));
+        }
+        // A syscall or deliberate fault can deliver a signal. Only the
+        // kernel return tells us which user instruction will run next.
+        FlowControl::Call if op.mnemonic() == Mnemonic::Syscall => {}
+        FlowControl::Exception if op.mnemonic() == Mnemonic::Ud2 => {}
+        _ => bail!("unsupported {:?} at {:#x}", op.mnemonic(), op.ip()),
+    }
+    Ok((stops, next))
+}

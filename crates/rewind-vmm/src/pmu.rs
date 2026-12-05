@@ -2,12 +2,11 @@
 //!
 //! Virtual time that moves only at exits makes computation free: a thread
 //! that computes for a millisecond between two exits sees no time pass,
-//! and neither does the scheduler. A hardware counter of retired branches,
-//! restricted to guest mode, measures the work between two exits, and
-//! because it is read only at exits, which are fixed points in the guest's
-//! instruction stream, the count read there is the same on every run, as
-//! long as the counter itself is exact. rr relies on the same property of
-//! the same counter.
+//! and neither does the scheduler. A hardware counter of retired conditional
+//! branches in guest user space measures the work between steps. The clock
+//! uses the count at each step, a fixed point in the guest instruction
+//! stream. Preemption also samples the counter between steps to locate
+//! a branch. Only the count at the chosen branch advances the clock.
 //!
 //! A hybrid Intel CPU has more than one kind of core, and Linux registers a
 //! PMU for each (see [`kinds_of_core`]). A counter on a thread counts only
