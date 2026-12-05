@@ -26,7 +26,7 @@ for probe in "$@"; do
     echo "$probe"
     argv='["/probe"]'
     env_pairs='[]'
-    unset FIXED_CONTROL FIXED_HTTP FIXED_FAULT
+    unset FIXED_CONTROL FIXED_HTTP FIXED_FAULT FIXED_HANDOFF
     case "$probe" in
         preempt|preempt-flags|preempt-syscall|preempt-fault|preempt-fetch|preempt-cold|preempt-table|preempt-signal)
             fixture="tests/$probe.c"
@@ -34,6 +34,7 @@ for probe in "$@"; do
                 export FIXED_CONTROL=1
             fi
             case "$probe" in
+                preempt) export FIXED_HANDOFF=1 ;;
                 preempt-fault|preempt-fetch|preempt-cold|preempt-table) export FIXED_FAULT=1 ;;
             esac
             flags=()

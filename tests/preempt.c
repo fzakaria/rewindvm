@@ -5,7 +5,10 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
-enum { rounds = 3 };
+#ifndef PREEMPT_ROUNDS
+#define PREEMPT_ROUNDS 3
+#endif
+enum { rounds = PREEMPT_ROUNDS };
 static atomic_int turn;
 static unsigned long spins[rounds];
 
