@@ -2204,7 +2204,9 @@ in
 
           # hidden keeps the number it drew and prints a fixed word: its
           # events replay identically, its machine does not, and the
-          # replay names the variable that holds the number. A look
+          # replay names the variable that holds the number. The replay
+          # names the first byte that differs, so one draw in 256, whose
+          # low byte is the recorded one, reads `secret+1`. A look
           # before that keyframe warns that it may show values the
           # recording never had. The clock is exit time, which the report
           # below names, on a machine whose sandbox shows the branch
@@ -2214,7 +2216,7 @@ in
           cat hidden.replay
           grep -q '^identical to the recording: ' hidden.replay
           grep -q '^the machine is DIFFERENT from the recording at the keyframe at step ' hidden.replay
-          grep -q 'secret, a variable (hidden.c:' hidden.replay
+          grep -Eq 'secret(\+[0-9]+)?, a variable \(hidden\.c:' hidden.replay
           differs=$(sed -n 's/^the machine is DIFFERENT from the recording at the keyframe at step \([0-9]*\)\..*/\1/p' hidden.replay)
           rewind cat hidden $((differs - 1)) /bin/hidden 2> look.err > /dev/null
           grep -q 'can be values the recording never had' look.err
