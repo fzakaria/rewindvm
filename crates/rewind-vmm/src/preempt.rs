@@ -381,8 +381,18 @@ fn transfer(m: &Machine, root: u64, mut pc: u64) -> Result<Option<Instruction>> 
 
 // Query register values only after trapping at the indirect instruction.
 // Its own basic block may have just computed the address.
-fn destination(m: &Machine, root: u64, op: &Instruction) -> Result<u64> {
-    let r = m.registers()?;
+fn destination(
+    m: &Machine,
+    root: u64,
+    op: &Instruction,
+    user_rsp: Option<u64>,
+) -> Result<Option<u64>> {
+    let mut r = m.registers()?;
+    // At iretq Linux has restored the integer registers. The CPU still
+    // has to load the user stack pointer from the return frame.
+    if let Some(rsp) = user_rsp {
+        r.rsp = rsp;
+    }
     let segments = m.special_registers()?;
     let register = |reg: Register| {
         Some(match reg.full_register() {
@@ -410,17 +420,29 @@ fn destination(m: &Machine, root: u64, op: &Instruction) -> Result<u64> {
     };
     let address = match (op.mnemonic(), op.op0_kind()) {
         (Mnemonic::Ret, _) => r.rsp,
-        (_, OpKind::Register) => return register(op.op0_register()).context("unknown register"),
+        (_, OpKind::Register) => {
+            return register(op.op0_register())
+                .map(Some)
+                .context("unknown register");
+        }
         (_, OpKind::Memory) => op
             .virtual_address(0, 0, |reg, _, _| register(reg))
             .context("unknown memory base")?,
         _ => bail!("unsupported indirect transfer at {:#x}", r.rip),
     };
     let mut word = [0; size_of::<u64>()];
-    if m.read_virtual_in(root, address, &mut word)? != word.len() {
+    let read = m.read_virtual_in(root, address, &mut word)?;
+    if read != word.len() {
+        // A missing operand faults before the transfer. Keep both
+        // kernel return traps and resolve the pointer on the retry.
+        if m.physical_in(root, address.wrapping_add(read as u64))?
+            .is_none()
+        {
+            return Ok(None);
+        }
         bail!("cannot read jump destination at {address:#x}");
     }
-    Ok(u64::from_le_bytes(word))
+    Ok(Some(u64::from_le_bytes(word)))
 }
 
 fn successors(m: &Machine, pc: u64, count: u64, returns: Returns) -> Result<(Vec<Trap>, u64)> {
@@ -431,13 +453,15 @@ fn successors(m: &Machine, pc: u64, count: u64, returns: Returns) -> Result<(Vec
             return Ok((vec![Trap::Execute(m.registers()?.rcx)], count));
         }
         if pc == returns.iret {
-            let mut frame = [[0u8; size_of::<u64>()]; debug::IRET_FRAME_WORDS];
+            // The user RSP follows RIP, CS and RFLAGS on the kernel stack.
+            const THROUGH_RSP: usize = debug::IRET_FRAME_WORDS + 1;
+            let mut frame = [[0u8; size_of::<u64>()]; THROUGH_RSP];
             let rsp = m.registers()?.rsp;
             let bytes = frame.as_flattened_mut();
             if m.read_virtual_in(root, rsp, bytes)? != bytes.len() {
                 bail!("cannot read iret frame at {rsp:#x}");
             }
-            let [dest, cs, flags] = frame.map(u64::from_le_bytes);
+            let [dest, cs, flags, user_rsp] = frame.map(u64::from_le_bytes);
             const RPL_MASK: u64 = 3;
             if cs & RPL_MASK == u64::from(USER_DPL) && flags & debug::RFLAGS_RF == 0 {
                 return Ok((vec![Trap::Execute(dest)], count));
@@ -445,7 +469,7 @@ fn successors(m: &Machine, pc: u64, count: u64, returns: Returns) -> Result<(Vec
             if cs & RPL_MASK == u64::from(USER_DPL) {
                 // RF suppresses an execution trap at the faulting pc. Decode
                 // the resumed block before allowing the retry to execute.
-                return user_successors(m, root, dest, count);
+                return user_successors(m, root, dest, count, Some(user_rsp));
             }
         }
         return Ok((Vec::new(), count));
@@ -453,10 +477,16 @@ fn successors(m: &Machine, pc: u64, count: u64, returns: Returns) -> Result<(Vec
     if segments.cs.l == 0 {
         bail!("unsupported guest mode at {pc:#x}");
     }
-    user_successors(m, root, pc, count)
+    user_successors(m, root, pc, count, None)
 }
 
-fn user_successors(m: &Machine, root: u64, pc: u64, count: u64) -> Result<(Vec<Trap>, u64)> {
+fn user_successors(
+    m: &Machine,
+    root: u64,
+    pc: u64,
+    count: u64,
+    user_rsp: Option<u64>,
+) -> Result<(Vec<Trap>, u64)> {
     // Stop on both outcomes of a conditional jump. Other control
     // transfers must leave the conditional branch count unchanged.
     let Some(op) = transfer(m, root, pc)? else {
@@ -486,15 +516,11 @@ fn user_successors(m: &Machine, root: u64, pc: u64, count: u64) -> Result<(Vec<T
             }
         }
         FlowControl::IndirectBranch | FlowControl::IndirectCall | FlowControl::Return => {
-            let to = if op.ip() == pc {
-                if m.registers()?.rip != pc {
-                    bail!("cannot predict indirect transfer on a fault return to {pc:#x}");
-                }
-                destination(m, root, &op)?
-            } else {
-                op.ip()
-            };
-            stops.push(Trap::Execute(to));
+            if op.ip() != pc {
+                stops.push(Trap::Execute(op.ip()));
+            } else if let Some(to) = destination(m, root, &op, user_rsp)? {
+                stops.push(Trap::Execute(to));
+            }
         }
         // A syscall or deliberate fault can deliver a signal. Only the
         // kernel return tells us which user instruction will run next.

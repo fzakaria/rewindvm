@@ -19,7 +19,7 @@ mkdir "$scratch/rewind"
 # Each trial boots the same archive independently. Pass probe names to
 # run a subset, e.g. FIXED_SCHEDULE=3 nix develop -c bash tests/fixed-preempt.sh gc
 if [[ $# == 0 ]]; then
-    set -- preempt-flags preempt preempt-syscall preempt-fault preempt-fetch preempt-signal awk gc http
+    set -- preempt-flags preempt preempt-syscall preempt-fault preempt-fetch preempt-cold preempt-table preempt-signal awk gc http
 fi
 export FIXED_INITRD="$scratch/initrd"
 for probe in "$@"; do
@@ -28,15 +28,19 @@ for probe in "$@"; do
     env_pairs='[]'
     unset FIXED_CONTROL FIXED_HTTP FIXED_FAULT
     case "$probe" in
-        preempt|preempt-flags|preempt-syscall|preempt-fault|preempt-fetch|preempt-signal)
+        preempt|preempt-flags|preempt-syscall|preempt-fault|preempt-fetch|preempt-cold|preempt-table|preempt-signal)
             fixture="tests/$probe.c"
             if [[ $probe == preempt-signal ]]; then
                 export FIXED_CONTROL=1
             fi
-            if [[ $probe == preempt-fault || $probe == preempt-fetch ]]; then
-                export FIXED_FAULT=1
-            fi
+            case "$probe" in
+                preempt-fault|preempt-fetch|preempt-cold|preempt-table) export FIXED_FAULT=1 ;;
+            esac
             flags=()
+            if [[ $probe == preempt-table ]]; then
+                fixture=tests/preempt-cold.c
+                flags+=(-DCOLD_TABLE)
+            fi
             if [[ $probe == preempt-syscall ]]; then
                 fixture=tests/preempt-flags.c
                 flags+=(-DPROBE_SYSCALL)
