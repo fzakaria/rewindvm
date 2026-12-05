@@ -2718,7 +2718,10 @@ in
   # builder, and gives the description to `rewind build` with a home that
   # keeps the run. A derivation with one output and a derivation with two
   # get every output, their runs take no keyframe, and a replay of each
-  # run, which copies nothing, makes the same trace. A builder that exits
+  # run, which copies nothing, makes the same trace. A forked child holds
+  # the job's pages meanwhile, which costs the build no second copy of
+  # them: the build's log does not say that the pages were copied, on a
+  # host that lets a process read its child's memory. A builder that exits
   # 0 without its output fails the build, and a builder that exits 3
   # gives the build that status: both runs are recorded whole, and both
   # replay. A CPU of neither vendor skips the check and says so. Boots
@@ -2809,10 +2812,22 @@ in
             | grep '^identical to the recording'
         }
 
+        # held_in_child <log>: the build with this log copied none of the
+        # job's pages at the exit. Yama's ptrace_scope from 2 up lets no
+        # process read its child, and the build then says that it copies.
+        held_in_child() {
+          if [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2> /dev/null || echo 0)" -ge 2 ]; then
+            return 0
+          fi
+          ! grep 'no child process could hold them' $1
+        }
+
         # One output: a file, an executable and a link arrive, and the
         # run took no keyframe, so the copy came from the paused VM.
         describe one "out" 'mkdir -p $out/bin; date -u +%F > $out/date; echo "#!/bin/sh" > $out/bin/tool; chmod +x $out/bin/tool; ln -s tool $out/bin/alias'
-        build one
+        build one 2> one.log || { cat one.log; exit 1; }
+        cat one.log
+        held_in_child one.log
         one=$(output_path one 1 out)
         test "$(cat $one/date)" = 2026-10-03
         test -x $one/bin/tool
@@ -2823,7 +2838,9 @@ in
         # Two outputs: both arrive, each copied from the VM as the
         # builder left it.
         describe two "out doc" 'mkdir -p $out $doc; date -u +%F > $out/date; echo read me > $doc/readme'
-        build two
+        build two 2> two.log || { cat two.log; exit 1; }
+        cat two.log
+        held_in_child two.log
         test "$(cat "$(output_path two 1 out)/date")" = 2026-10-03
         test "$(cat "$(output_path two 2 doc)/readme")" = "read me"
         test ! -e "$(run_of two)/keyframes"

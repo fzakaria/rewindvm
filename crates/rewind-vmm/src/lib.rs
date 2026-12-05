@@ -2403,6 +2403,83 @@ mod machine_tests {
         assert_eq!(scratch(&m), 0);
     }
 
+    /// A forked checkpoint keeps its pages in a child, copies none of
+    /// them, and a rewind puts back each page from the right place: the
+    /// child for a page written before the checkpoint, below the MMIO
+    /// hole and above it, and a copying checkpoint taken after for the
+    /// pages written between the two, as the copy of a build's outputs
+    /// nests one. The guest has RAM above the hole. A low and a high
+    /// page are written and a forked checkpoint is taken, which must say
+    /// that a child holds its pages. The low page is written again and a
+    /// copying checkpoint is taken. All of a third page, which nothing
+    /// wrote before, and the low and the high page are then written. A
+    /// rewind to the copying checkpoint must put back the low page as
+    /// that checkpoint copied it, the high page from the child, and
+    /// zero the third; a rewind to the forked checkpoint must then put
+    /// back the low page from the child. Needs /dev/kvm, and a host that
+    /// lets a process read its child; without either the test says so
+    /// and passes.
+    #[test]
+    fn a_forked_checkpoint_keeps_its_pages_in_a_child() {
+        /// RAM above the MMIO hole, past the 3 GiB below it.
+        const HIGH_RAM: u64 = 64 << 20;
+        const HIGH_PAGE: u32 = (HIGH_RAM_START / PAGE_SIZE as u64) as u32 + SCRATCH_PAGE;
+        const HIGH_AT: u64 = HIGH_PAGE as u64 * PAGE_SIZE as u64;
+        const NEW_PAGE: u32 = SCRATCH_PAGE + 1;
+        const NEW_AT: u64 = NEW_PAGE as u64 * PAGE_SIZE as u64;
+        const BETWEEN_BYTE: u8 = 0x3c;
+
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        if !checkpoint::reads_a_child() {
+            eprintln!("skipped: this host lets no process read its child's memory");
+            return;
+        }
+        let config = Config {
+            mem_bytes: RAM_MAX + HIGH_RAM,
+            ..config(cpu::default_model(&kvm).unwrap())
+        };
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+
+        // Writes `byte` at `at`, in page `page`, as the guest would.
+        let write = |m: &mut Machine, page: u32, at: u64, byte: u8| {
+            m.dev.ram.write(at, &[byte]).unwrap();
+            m.checkpoints.since.insert(page);
+        };
+        let read = |m: &Machine, at: u64| {
+            let mut byte = [0];
+            m.read_physical(at, &mut byte).unwrap();
+            byte[0]
+        };
+
+        // The forked checkpoint, whose pages a child holds.
+        write(&mut m, SCRATCH_PAGE, SCRATCH_AT, KEPT_BYTE);
+        write(&mut m, HIGH_PAGE, HIGH_AT, KEPT_BYTE);
+        let (forked, held) = m.checkpoint_forked().unwrap();
+        assert!(matches!(held, checkpoint::Held::InChild), "{held:?}");
+
+        // The copying checkpoint inside it, and the writes after both.
+        write(&mut m, SCRATCH_PAGE, SCRATCH_AT, BETWEEN_BYTE);
+        let copied = m.checkpoint().unwrap();
+        write(&mut m, SCRATCH_PAGE, SCRATCH_AT, LATER_BYTE);
+        write(&mut m, HIGH_PAGE, HIGH_AT, LATER_BYTE);
+        write(&mut m, NEW_PAGE, NEW_AT, LATER_BYTE);
+
+        m.rewind(copied, &NoPages).unwrap();
+        assert_eq!(read(&m, SCRATCH_AT), BETWEEN_BYTE);
+        assert_eq!(read(&m, HIGH_AT), KEPT_BYTE);
+        assert_eq!(read(&m, NEW_AT), 0);
+
+        m.rewind(forked, &NoPages).unwrap();
+        assert_eq!(read(&m, SCRATCH_AT), KEPT_BYTE);
+        assert_eq!(read(&m, HIGH_AT), KEPT_BYTE);
+        assert_eq!(read(&m, NEW_AT), 0);
+    }
+
     /// A forked checkpoint keeps a page under a debugger's int3 as the
     /// guest wrote the page, as a copying checkpoint does. The child that
     /// holds the checkpoint's pages has the int3 in its memory, so a
@@ -2425,7 +2502,7 @@ mod machine_tests {
         assert_eq!(paused, Outcome::Paused);
         write_scratch(&mut m, KEPT_BYTE);
         m.insert_int3(SCRATCH_AT).unwrap();
-        let kept = m.checkpoint_forked().unwrap();
+        let (kept, _held) = m.checkpoint_forked().unwrap();
         m.dev.ram.write(SCRATCH_AT + 1, &[LATER_BYTE]).unwrap();
         m.checkpoints.since.insert(SCRATCH_PAGE);
 
