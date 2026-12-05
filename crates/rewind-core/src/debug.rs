@@ -443,6 +443,8 @@ trait Int3Memory {
 /// Breakpoints past the registers are int3 in memory.
 #[derive(Clone, Default, Debug)]
 struct Traps {
+    /// Registers needed by the monitor while the guest is running.
+    reserved: usize,
     breakpoints: Vec<Breakpoint>,
     watches: Vec<Watch>,
     /// Breakpoints refused, said once each.
@@ -450,6 +452,10 @@ struct Traps {
 }
 
 impl Traps {
+    fn capacity(&self) -> usize {
+        MAX_TRAPS - self.reserved
+    }
+
     /// Adds a breakpoint in a free debug register, else for `break` as
     /// int3 written into `memory`. One that cannot be int3, `hbreak` or
     /// `break` where nothing is mapped yet, takes a register from a `break`
@@ -464,10 +470,12 @@ impl Traps {
             return Ok(true);
         }
         let int3 = match kind {
-            Kind::Software if self.registers().len() == MAX_TRAPS => memory.insert(address)?,
+            Kind::Software if self.registers().len() == self.capacity() => {
+                memory.insert(address)?
+            }
             Kind::Software | Kind::Hardware => None,
         };
-        let place = if self.registers().len() < MAX_TRAPS {
+        let place = if self.registers().len() < self.capacity() {
             Place::Register
         } else if let Some(physical) = int3 {
             Place::Int3(physical)
@@ -488,7 +496,7 @@ impl Traps {
     /// registers into `memory` as int3, one at a time. False when not
     /// enough can move; those moved stay in memory.
     fn free_registers(&mut self, needed: usize, memory: &mut impl Int3Memory) -> Result<bool> {
-        while MAX_TRAPS.saturating_sub(self.registers().len()) < needed {
+        while self.capacity().saturating_sub(self.registers().len()) < needed {
             let mut moved = false;
             for breakpoint in self
                 .breakpoints
@@ -518,6 +526,13 @@ impl Traps {
             return false;
         }
         self.refused.push(address);
+        if self.reserved != 0 {
+            eprintln!(
+                "rewind: cannot install breakpoint at {address:#x}, preemption reserves {} debug registers",
+                self.reserved
+            );
+            return false;
+        }
         match kind {
             Kind::Hardware => eprintln!(
                 "rewind: no debug register left for a hardware breakpoint at {address:#x}: \
@@ -916,9 +931,19 @@ impl<'h> Debuggee<'h> {
             (None, _) => None,
         };
         let position = Position::start(machine.step());
+        // Reserve space for the two branch successors and the kernel
+        // fault return. Further software breakpoints use int3 as usual.
+        const TIMER_TRAPS: usize = 3;
+        let reserved = match machine.config().preemption {
+            rewind_vmm::Preemption::FixedV1 => TIMER_TRAPS,
+            rewind_vmm::Preemption::AtExits => 0,
+        };
         let mut debuggee = Debuggee {
             machine,
-            traps: Traps::default(),
+            traps: Traps {
+                reserved,
+                ..Traps::default()
+            },
             mode: Mode::Continue,
             stepped: None,
             process,

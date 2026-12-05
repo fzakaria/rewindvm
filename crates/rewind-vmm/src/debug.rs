@@ -137,8 +137,8 @@ pub enum Trap {
 /// What a debugger has asked of the machine.
 #[derive(Clone, Debug)]
 pub(crate) struct Debugging {
-    stepping: Stepping,
-    traps: Vec<Trap>,
+    pub(crate) stepping: Stepping,
+    pub(crate) traps: Vec<Trap>,
 }
 
 /// The int3 instruction, one byte long.
@@ -663,7 +663,7 @@ impl Machine {
     /// Update the debugger and the monitor's traps together.
     pub(crate) fn apply_guest_debug(&mut self) -> Result<()> {
         let debug = guest_debug(
-            self.debugging.as_ref(),
+            self.preempt.walk.as_ref().or(self.debugging.as_ref()),
             self.approach_stepping(),
             &[self.crossing, self.exception_trap]
                 .into_iter()
@@ -756,13 +756,13 @@ impl Machine {
     }
 
     /// The debugger's traps, one per debug register, or none.
-    fn debugger_traps(&self) -> &[Trap] {
+    pub(crate) fn debugger_traps(&self) -> &[Trap] {
         self.debugging.as_ref().map_or(&[], |d| &d.traps)
     }
 
     /// Whether the machine single-steps, for the debugger or toward its
     /// branch count.
-    fn single_stepping(&self) -> bool {
+    pub(crate) fn single_stepping(&self) -> bool {
         let debugger = self
             .debugging
             .as_ref()
@@ -1202,7 +1202,14 @@ impl Machine {
             self.apply_guest_debug()?;
         }
 
-        match db_exit(dr6, self.debugger_traps(), debugger, machine) {
+        // The timer appends its execution traps after the debugger's so
+        // watchpoint register numbers remain valid for gdb.
+        let traps = self
+            .preempt
+            .walk
+            .as_ref()
+            .map_or_else(|| self.debugger_traps(), |walk| walk.traps.as_slice());
+        match db_exit(dr6, traps, debugger, machine) {
             // A step's instruction may have written what the watch whose
             // register the exception entry's trap borrowed watches.
             DbExit::Stop(DebugStop::Step) => {

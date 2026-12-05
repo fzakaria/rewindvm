@@ -1700,6 +1700,7 @@ mod tests {
             place,
         };
         let traps = crate::debug::Traps {
+            reserved: 0,
             breakpoints: vec![
                 breakpoint(ADD, crate::debug::Place::Int3(0x1185)),
                 breakpoint(ELSEWHERE, crate::debug::Place::Register),

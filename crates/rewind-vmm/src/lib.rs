@@ -776,7 +776,7 @@ impl Machine {
         }
         self.branch_interrupt_disarmed();
         self.fixed_disarmed();
-        Ok(())
+        self.release_walk()
     }
 
     fn run_counted(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {

@@ -72,6 +72,8 @@ pub(crate) struct State {
     returns: Option<Returns>,
     // The count that the next execution breakpoint must observe.
     next: Option<u64>,
+    // Combined traps for one hop. Keep gdb's requested traps intact.
+    pub(crate) walk: Option<debug::Debugging>,
     guarding: bool,
     debug_regs_free: Option<bool>,
     // Per-step measurements never enter the spec or a keyframe.
@@ -187,6 +189,7 @@ impl Machine {
         if !self.can_preempt_step()? {
             return Ok(None);
         }
+        let stepping = self.single_stepping();
         let Some(work) = &mut self.work else {
             return Ok(None);
         };
@@ -205,6 +208,11 @@ impl Machine {
                 past: count - target,
             }
             .into());
+        }
+
+        // A debugger step already stops at the next instruction.
+        if stepping {
+            return Ok(Some(target));
         }
 
         // Unless a test or a retry forces a margin, measure the skid in
@@ -239,9 +247,6 @@ impl Machine {
     }
 
     fn arm_successors(&mut self, count: u64) -> Result<()> {
-        if self.debugging.is_some() || !self.int3s.replaced.is_empty() {
-            bail!("fixed preemption needs the guest debug registers to be free");
-        }
         if self.vcpu.get_debug_regs()?.dr7 & DR7_ENABLES != 0 {
             bail!("guest hardware breakpoints in use during fixed preemption");
         }
@@ -258,10 +263,22 @@ impl Machine {
         let (mut stops, next) = successors(self, pc, count, returns)?;
         // An instruction anywhere in the block can fault. Intercept the
         // kernel's return before trusting another user instruction.
-        stops.push(Trap::Execute(returns.sysret));
+        // A block ending in a conditional jump cannot execute syscall.
+        // Its exception path returns through iret, leaving one register
+        // for gdb even when both branch successors need a trap.
+        if next == count {
+            stops.push(Trap::Execute(returns.sysret));
+        }
         stops.push(Trap::Execute(returns.iret));
-        self.set_debug(Stepping::No, &stops)?;
-        if stops.contains(&Trap::Execute(pc)) {
+        let pass = stops.contains(&Trap::Execute(pc));
+        let mut traps = self.debugger_traps().to_vec();
+        traps.extend(stops);
+        self.preempt.walk = Some(debug::Debugging {
+            stepping: Stepping::No,
+            traps,
+        });
+        self.apply_guest_debug()?;
+        if pass {
             self.pass_breakpoint()?;
         }
         self.preempt.next = Some(next);
@@ -277,6 +294,11 @@ impl Machine {
             .branch_count()?
             .context("preemption needs a branch counter")?;
         let Some(next) = self.preempt.next else {
+            // A synchronous single step stops before the next instruction.
+            if count == target && *debug == Some(DebugStop::Step) && self.single_stepping() {
+                self.reset_preemption()?;
+                return Ok(true);
+            }
             // Even at equality, an asynchronous signal can be a store late.
             if count >= target {
                 return Err(Skid {
@@ -287,12 +309,28 @@ impl Machine {
             }
             return Ok(false);
         };
-        let Some(DebugStop::Breakpoint(pc)) = debug.take() else {
+        let Some(DebugStop::Breakpoint(pc)) = *debug else {
             if count >= target {
                 bail!("missed fixed preemption breakpoint at branch {target}");
             }
             return Ok(false);
         };
+
+        // An unrelated debugger stop must reach gdb. If both parties
+        // requested the same address, process the timer first.
+        let requested = self.debugger_traps();
+        let trap = Trap::Execute(pc);
+        if !self
+            .preempt
+            .walk
+            .as_ref()
+            .is_some_and(|walk| walk.traps[requested.len()..].contains(&trap))
+        {
+            return Ok(false);
+        }
+        if !requested.contains(&trap) {
+            *debug = None;
+        }
 
         // At a kernel return an exception may have prevented the branch
         // from executing. Recompute the next hop from the return frame.
@@ -311,10 +349,8 @@ impl Machine {
         self.preempt.next = None;
         if count < target {
             // The next entry replaces the traps before the guest runs.
-            self.debugging = None;
             return Ok(false);
         }
-        self.clear_debug()?;
         self.reset_preemption()?;
         #[cfg(test)]
         {
@@ -331,8 +367,14 @@ impl Machine {
         self.preempt.debug_regs_free = None;
         self.preempt.margin = None;
         self.fixed_disarmed();
-        if self.preempt.next.take().is_some() {
-            self.clear_debug()?;
+        self.release_walk()
+    }
+
+    // An interruption can return control to gdb between any two hops.
+    pub(crate) fn release_walk(&mut self) -> Result<()> {
+        self.preempt.next = None;
+        if self.preempt.walk.take().is_some() {
+            self.apply_guest_debug()?;
         }
         Ok(())
     }
