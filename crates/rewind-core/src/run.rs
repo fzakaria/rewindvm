@@ -462,6 +462,44 @@ impl<'a> Checked<'a> {
     }
 }
 
+/// Retry a late overflow from the last compared keyframe, or from boot.
+/// The VMM reports skid before emitting anything for the missed step.
+/// Replay the prefix silently so the observer sees each record once.
+pub(crate) fn replay_to(
+    machine: &mut Machine,
+    until: Option<u64>,
+    obs: &mut dyn Observer,
+    mut restart: impl FnMut() -> Result<Machine>,
+) -> Result<Outcome> {
+    let mut result = machine.run(until, obs);
+    let mut delivered = 0;
+    while let Err(error) = &result {
+        let Some(skid) = error.downcast_ref::<rewind_vmm::Skid>() else {
+            break;
+        };
+
+        // Even the silent prefix can overshoot an earlier interrupt.
+        delivered = delivered.max(skid.step - 1);
+        // Only widen the timer that missed. An early wakeup for every
+        // interrupt in the silent prefix makes long restarts expensive.
+        let mut next = restart()?;
+        next.retry_fixed_preemption(machine, skid)?;
+        *machine = next;
+        result = machine.run(Some(delivered), &mut rewind_vmm::Ignore);
+        if result.is_err() {
+            continue;
+        }
+        if machine.step() != delivered {
+            bail!(
+                "retrying preemption after step {delivered} stopped at step {}",
+                machine.step()
+            );
+        }
+        result = machine.run(until, obs);
+    }
+    result
+}
+
 /// Where a replay toward a step of a run got to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arrival {
@@ -705,6 +743,11 @@ pub struct Replayed {
     pub divergence: Option<rewind_trace::Divergence>,
     /// What comparing the whole machine at the run's keyframes found.
     pub machine: crate::state::Compared,
+}
+
+fn write_manifest(home: &Home, dir: &Path, manifest: &Manifest) -> Result<()> {
+    crate::image::write_atomic(&dir.join(MANIFEST), &serde_json::to_vec_pretty(manifest)?)?;
+    crate::run_index::note(home, dir)
 }
 
 /// A trace an execution writes beside the run's recorded one. The new
@@ -1149,24 +1192,35 @@ impl Run {
             Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
             Keyframes::Skip => DirtyLog::Off,
         };
-        let (mut machine, mut store, last_keyframe) = match &shortcut {
-            Some(s) => {
-                let mut own = None;
-                let read: &Store = match restore_store {
-                    RestoreStore::Shared(shared) => shared,
-                    RestoreStore::Own => own.insert(Store::open(&home.store())?),
-                };
-                let machine = Machine::restore(
-                    &config,
-                    &s.chain,
-                    &crate::keyframes::ReadPages(read),
-                    &s.records,
-                    dirty_log,
-                )?;
-                (machine, own, Some(s.base))
+        // A late overflow in the inherited prefix needs the same starting
+        // state and wall-clock deadline as the first attempt.
+        let launch = |own: &mut Option<Store>| -> Result<Machine> {
+            let mut machine = match &shortcut {
+                Some(s) => {
+                    let read = match restore_store {
+                        RestoreStore::Shared(shared) => shared,
+                        RestoreStore::Own => own.insert(Store::open(&home.store())?),
+                    };
+                    Machine::restore(
+                        &config,
+                        &s.chain,
+                        &crate::keyframes::ReadPages(read),
+                        &s.records,
+                        dirty_log,
+                    )?
+                }
+                None => Machine::boot(&config, dirty_log)?,
+            };
+            match limit.clone() {
+                TimeLimit::None => {}
+                TimeLimit::Wall(limit) => machine.set_deadline(Some(start + limit)),
+                TimeLimit::Late(limit) => machine.set_late_deadline(start, limit),
             }
-            None => (Machine::boot(&config, dirty_log)?, None, None),
+            Ok(machine)
         };
+        let mut store = None;
+        let mut machine = launch(&mut store)?;
+        let restart = || launch(&mut None);
 
         // The run is registered, its directory, its executing lock and its
         // manifest, with the runs held, so a removal lists it or finds it
@@ -1180,10 +1234,6 @@ impl Run {
             created.note(&manifest.id);
         }
         let _executing = lock_executing(&dir)?;
-        let write_manifest = |m: &Manifest| -> Result<()> {
-            crate::image::write_atomic(&dir.join(MANIFEST), &serde_json::to_vec_pretty(m)?)?;
-            crate::run_index::note(home, &dir)
-        };
 
         // Keyframes a finished earlier execution of the same run took as
         // it executed stay, since other runs may read them, and this
@@ -1243,7 +1293,7 @@ impl Run {
         manifest.verdict = Verdict::Unfinished;
         manifest.trace_hash = None;
         if !recorded {
-            write_manifest(&manifest)?;
+            write_manifest(home, &dir, &manifest)?;
         }
         drop(registering);
 
@@ -1271,11 +1321,6 @@ impl Run {
                 recorder.record(*step, record);
             }
         }
-        match limit {
-            TimeLimit::None => {}
-            TimeLimit::Wall(limit) => machine.set_deadline(Some(start + limit)),
-            TimeLimit::Late(limit) => machine.set_late_deadline(start, limit),
-        }
 
         let outcome = match keyframes {
             Keyframes::Take => {
@@ -1283,7 +1328,7 @@ impl Run {
                     Some(s) => s,
                     None => store.insert(Store::open(&home.store())?),
                 };
-                let mut parent = last_keyframe;
+                let mut parent = shortcut.as_ref().map(|s| s.base);
                 let mut memory = shortcut
                     .as_ref()
                     .map(|s| crate::keyframes::Memory::of(&s.chain, machine.ram_pages()))
@@ -1297,7 +1342,8 @@ impl Run {
                 // owner keeps it beside its own and exports it only with
                 // the runs that part from it there.
                 if let Some(s) = shortcut.as_ref().filter(|s| s.base < s.shared.through)
-                    && let Outcome::Paused = machine.run(Some(s.shared.through), &mut recorder)?
+                    && let Outcome::Paused =
+                        replay_to(&mut machine, Some(s.shared.through), &mut recorder, restart)?
                 {
                     let mut kf =
                         machine.keyframe(&mut crate::keyframes::StorePages(store), parent)?;
@@ -1327,6 +1373,7 @@ impl Run {
                     store,
                     &mut taking,
                     pause_at,
+                    restart,
                 )?;
                 while let Outcome::Paused = outcome {
                     let exit = recorder.exit_due();
@@ -1371,6 +1418,7 @@ impl Run {
                         store,
                         &mut taking,
                         pause_at,
+                        restart,
                     )?;
                 }
 
@@ -1380,7 +1428,7 @@ impl Run {
                 crate::keyframes::mark_taken(&dir)?;
                 outcome
             }
-            Keyframes::Skip => machine.run(None, &mut recorder)?,
+            Keyframes::Skip => replay_to(&mut machine, None, &mut recorder, restart)?,
 
             // To the step where init reports the job's exit, a keyframe
             // there holding every page, or the run's hook there in its place,
@@ -1388,7 +1436,7 @@ impl Run {
             // first takes none.
             Keyframes::AtExit => {
                 recorder.pause_at_exit = true;
-                match machine.run(None, &mut recorder)? {
+                match replay_to(&mut machine, None, &mut recorder, restart)? {
                     Outcome::Paused => {
                         recorder.pause_at_exit = false;
                         let store = match &mut store {
@@ -1428,7 +1476,7 @@ impl Run {
                             store.sync()?;
                             crate::keyframes::save(&dir, &kf)?;
                         }
-                        machine.run(None, &mut recorder)?
+                        replay_to(&mut machine, None, &mut recorder, restart)?
                     }
                     stopped => stopped,
                 }
@@ -1493,7 +1541,7 @@ impl Run {
         {
             manifest.first_difference = parent.trace()?.divergence(&ours).map(|d| d.right_step);
         }
-        write_manifest(&manifest)?;
+        write_manifest(home, &dir, &manifest)?;
         Ok(Run {
             dir,
             manifest,
@@ -1518,8 +1566,10 @@ impl Run {
             pause_at_exit: false,
             handing: None,
         };
-        let mut machine = Machine::boot(&self.manifest.spec.config()?, DirtyLog::On)?;
-        machine.run(self.replay_end(), &mut recorder)?;
+        let config = self.manifest.spec.config()?;
+        let boot = || Machine::boot(&config, DirtyLog::On);
+        let mut machine = boot()?;
+        replay_to(&mut machine, self.replay_end(), &mut recorder, boot)?;
         self.end_replay(&mut machine, &mut recorder);
         recorder.trace.finish()?;
         let records = rewind_trace::records(tmp.path())?;
@@ -1766,7 +1816,18 @@ impl Run {
         let outcome = loop {
             let at = crate::keyframes::Progress::of(&machine);
             let stop = pace.next_stop(at.step, step);
-            let outcome = machine.run(Some(stop), &mut checked)?;
+            let outcome = replay_to(&mut machine, Some(stop), &mut checked, || {
+                match (base.step, &base.store) {
+                    (Some(kf), Some(store)) => Machine::restore(
+                        &config,
+                        &keyframes.chain(kf)?,
+                        &crate::keyframes::ReadPages(store),
+                        self.records()?,
+                        DirtyLog::On,
+                    ),
+                    _ => Machine::boot(&config, DirtyLog::On),
+                }
+            })?;
             pace.ran(at, crate::keyframes::Progress::of(&machine));
             if let Some(differs) = checked.differs_at {
                 return Err(self.went_another_way(differs));
@@ -1929,10 +1990,11 @@ impl Run {
             pause_at_exit: false,
             handing: None,
         };
-        let mut machine = match start {
-            Some(kf) => self.machine_at(home, kf, Keep::Nothing, &mut recorder)?,
-            None => Machine::boot(&self.manifest.spec.config()?, DirtyLog::On)?,
+        let restart = |from| match from {
+            Some(kf) => self.machine_at(home, kf, Keep::Nothing, &mut rewind_vmm::Ignore),
+            None => Machine::boot(&self.manifest.spec.config()?, DirtyLog::On),
         };
+        let mut machine = restart(start)?;
 
         // To each keyframe after the start, comparing the machine there,
         // then to the end. The recording's pages are read from the store
@@ -1957,14 +2019,18 @@ impl Run {
             CompareMachine::Last => after.last().copied().into_iter().collect(),
             CompareMachine::Never => Vec::new(),
         };
+        let mut base = start;
         for step in at {
-            let outcome = machine.run(Some(step), &mut recorder)?;
+            let outcome = replay_to(&mut machine, Some(step), &mut recorder, || restart(base))?;
             if !matches!(outcome, Outcome::Paused) || machine.step() != step {
                 break;
             }
             watch.at_keyframe(&mut machine)?;
+            base = Some(step);
         }
-        machine.run(self.replay_end(), &mut recorder)?;
+        replay_to(&mut machine, self.replay_end(), &mut recorder, || {
+            restart(base)
+        })?;
         self.end_replay(&mut machine, &mut recorder);
         recorder.trace.finish()?;
         // The replay's own records, read against the run's up to the
@@ -3173,6 +3239,55 @@ pub(crate) mod tests {
         spec.preemption = Preemption::FixedV1;
         let error = spec.config().err().unwrap();
         assert!(error.to_string().contains("host branch event"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "needs nix develop, KVM and an exact guest branch counter"]
+    fn a_late_counter_interrupt_retries_without_repeating_records() {
+        // Run an awk loop, then arm at the exact count to force skid.
+        // Reboot on retry and compare every record with the first execution.
+        let guest = crate::Guest::from_env().unwrap();
+        let mut spec = spec();
+        spec.kernel = guest.kernel;
+        spec.initrd = guest.initrd;
+        // Zen 3 hosts without ERMS need the compatibility model.
+        spec.cpu = rewind_vmm::CpuModel::V3Compat;
+        spec.clock = rewind_vmm::ClockSource::Branches(
+            crate::pmu::Vendor::detect().unwrap().event().unwrap(),
+        );
+        spec.job.argv = vec![
+            "/rewind/tools/busybox".into(),
+            "awk".into(),
+            "BEGIN { for (i=0; i<500000; i++) s+=i; print s }".into(),
+        ];
+
+        #[derive(Default)]
+        struct Captured(Vec<(u64, Vec<u8>)>);
+        impl Observer for Captured {
+            fn record(&mut self, step: u64, record: &[u8]) {
+                self.0.push((step, record.to_vec()));
+            }
+        }
+
+        spec.preemption = Preemption::FixedV1;
+        let config = spec.config().unwrap();
+        let boot = || Machine::boot(&config, DirtyLog::On);
+        let mut original = boot().unwrap();
+        let mut expected = Captured::default();
+        replay_to(&mut original, None, &mut expected, boot).unwrap();
+
+        let mut replay = boot().unwrap();
+        replay.set_preemption_margin(0);
+        let mut actual = Captured::default();
+        let mut retries = 0;
+        let restart = || {
+            retries += 1;
+            boot()
+        };
+        replay_to(&mut replay, None, &mut actual, restart).unwrap();
+        assert!(retries > 0);
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(replay.branches(), original.branches());
     }
 
     #[test]
