@@ -15,10 +15,8 @@
 # machine: the layers go into `rewindLayers`, not `rewindFlags`.
 #
 # A `kernelConfig` string in the first argument is a Kconfig fragment for
-# the guest kernel, merged over Rewind's own config (nix/kernel.nix). It
-# cannot change a symbol that Rewind's config sets, so the guest keeps one
-# CPU and no modules. The derivation then pins a Rewind package with that
-# kernel in `rewindRuntime`, so the fragment changes the derivation's hash.
+# the guest kernel (nix/kernel.nix). The derivation then pins a Rewind
+# package with that kernel in `rewindRuntime`.
 #
 # Import the file with another `pkgs` to take bash, jq and closureInfo
 # from that nixpkgs instead of this flake's.

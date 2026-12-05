@@ -16,13 +16,10 @@
 # the files the Rewind patch changes. Runs depend on `out` only, so the
 # DWARF is fetched only by someone who debugs.
 #
-# `extraConfig` is a Kconfig fragment merged after guest/linux/config, for
-# a job that needs a driver or feature this config leaves out. It cannot
-# change a symbol that guest/linux/config sets: every line of the two
-# fragments must come out exactly as written, so a fragment that turns on
-# SMP or modules, for example, fails the build. So does a line that is
-# neither a symbol's value, a comment nor blank. `withConfig` gives the
-# kernel with another fragment.
+# `extraConfig` is a Kconfig fragment merged after guest/linux/config. It
+# cannot change a symbol that guest/linux/config sets, since the configure
+# phase fails on any line of the two that does not come out as written.
+# `withConfig` gives the kernel with another fragment.
 {
   pkgs,
   extraConfig ? "",
