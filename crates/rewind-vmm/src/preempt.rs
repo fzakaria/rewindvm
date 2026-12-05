@@ -3,7 +3,9 @@
 use crate::debug::{self, DebugStop, Stepping, Trap};
 use crate::{ClockSource, Config, CounterEvent, Machine, PS_PER_BRANCH, Preemption, USER_DPL};
 use anyhow::{Context, Result, bail};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderError, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+};
 use object::{Object, ObjectSymbol};
 use std::collections::BTreeMap;
 
@@ -338,7 +340,7 @@ impl Machine {
 
 // Decode only as far as the next control transfer. Copy a short prefix
 // at a time so a page boundary need not terminate a straight-line block.
-fn transfer(m: &Machine, root: u64, mut pc: u64) -> Result<Instruction> {
+fn transfer(m: &Machine, root: u64, mut pc: u64) -> Result<Option<Instruction>> {
     const WINDOW: usize = 256;
     const X86_MAX: usize = 15;
     const LONG_MODE: u32 = 64;
@@ -356,10 +358,18 @@ fn transfer(m: &Machine, root: u64, mut pc: u64) -> Result<Instruction> {
         loop {
             let op = decoder.decode();
             if op.is_invalid() {
+                // The guest must fault before the next transfer. A short
+                // read from a mapped page or a bad opcode is still an error.
+                if decoder.last_error() == DecoderError::NoMoreBytes
+                    && n < buf.len()
+                    && m.physical_in(root, decoder.ip())?.is_none()
+                {
+                    return Ok(None);
+                }
                 bail!("cannot decode at {pc:#x}");
             }
             if op.flow_control() != FlowControl::Next {
-                return Ok(op);
+                return Ok(Some(op));
             }
             pc = op.next_ip();
             if decoder.position() + X86_MAX > n {
@@ -449,7 +459,11 @@ fn successors(m: &Machine, pc: u64, count: u64, returns: Returns) -> Result<(Vec
 fn user_successors(m: &Machine, root: u64, pc: u64, count: u64) -> Result<(Vec<Trap>, u64)> {
     // Stop on both outcomes of a conditional jump. Other control
     // transfers must leave the conditional branch count unchanged.
-    let op = transfer(m, root, pc)?;
+    let Some(op) = transfer(m, root, pc)? else {
+        // Trap only the kernel returns until Linux maps the instruction
+        // page or delivers a signal. Neither retires a user branch.
+        return Ok((Vec::new(), count));
+    };
     let branch = op.near_branch_target();
     let mut stops = Vec::new();
     let mut next = count;
