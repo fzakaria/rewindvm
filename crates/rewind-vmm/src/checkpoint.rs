@@ -32,6 +32,18 @@ pub struct CheckpointId(usize);
 /// A guest page number.
 type Page = u32;
 
+/// Where a checkpoint that asked for a child process to hold its pages
+/// keeps them.
+#[derive(Debug)]
+#[must_use]
+pub enum Held {
+    /// In a forked child, which shares the pages with the machine.
+    InChild,
+    /// In this process, each page copied, as much memory again as the
+    /// guest has written: no child could hold the pages, for this reason.
+    Copied(anyhow::Error),
+}
+
 /// The checkpoints' lines of parents and the pages each wrote, without
 /// the pages' contents: which pages a rewind writes back, and where each
 /// one's contents come from.
@@ -289,7 +301,8 @@ impl Machine {
     /// completed, to rewind to later. The memory a debugger's int3 holds
     /// is kept as the guest wrote it.
     pub fn checkpoint(&mut self) -> Result<CheckpointId> {
-        self.checkpoint_with(false)
+        self.settle_for_checkpoint()?;
+        self.keep_checkpoint(None)
     }
 
     /// As [`Machine::checkpoint`], but a forked child process holds the
@@ -300,22 +313,36 @@ impl Machine {
     /// checkpoint. This is for a checkpoint that holds many pages and that
     /// the run rewinds to at most a few times. If the child cannot be
     /// forked or read, the checkpoint copies the pages as
-    /// [`Machine::checkpoint`] does.
-    pub fn checkpoint_forked(&mut self) -> Result<CheckpointId> {
-        self.checkpoint_with(true)
+    /// [`Machine::checkpoint`] does, and the answer says why, since the
+    /// copy takes as much memory again as the guest has written.
+    ///
+    /// The kernel stops the child when the thread that forked it ends, so
+    /// the thread that takes the checkpoint must be the one that rewinds
+    /// to it, or must outlive every rewind to it.
+    pub fn checkpoint_forked(&mut self) -> Result<(CheckpointId, Held)> {
+        self.settle_for_checkpoint()?;
+        match Holder::fork(self.dev.ram.host_addr() as usize) {
+            Ok(holder) => Ok((self.keep_checkpoint(Some(holder))?, Held::InChild)),
+            Err(why) => Ok((self.keep_checkpoint(None)?, Held::Copied(why))),
+        }
     }
 
-    fn checkpoint_with(&mut self, forked: bool) -> Result<CheckpointId> {
+    /// Brings the machine's memory to where a checkpoint keeps it: the
+    /// pending exit completed, and the pages the guest wrote since the
+    /// last checkpoint named.
+    fn settle_for_checkpoint(&mut self) -> Result<()> {
         self.complete_pending_exit()?;
         self.dirty_pages()?;
+        Ok(())
+    }
+
+    /// Takes the checkpoint of a machine settled for one, with the pages
+    /// written since the last checkpoint held by `holder`, or copied when
+    /// there is none.
+    fn keep_checkpoint(&mut self, holder: Option<Holder>) -> Result<CheckpointId> {
         let mut written = std::mem::take(&mut self.checkpoints.since);
         written.extend(self.shared_page());
 
-        let holder = if forked {
-            Holder::fork(self.dev.ram.host_addr() as usize).ok()
-        } else {
-            None
-        };
         let pages = if let Some(holder) = holder {
             let mut pages = KeptPages {
                 holder: Some(holder),
@@ -620,6 +647,19 @@ fn to_rewrite(
         .collect()
 }
 
+/// Whether this host lets a process read the memory of its child, as a
+/// forked checkpoint does: Yama's `ptrace_scope` is below 2, or the host
+/// has no Yama. For the tests that expect a child to hold the pages.
+#[cfg(test)]
+pub(crate) fn reads_a_child() -> bool {
+    /// The lowest `ptrace_scope` that refuses a process its child.
+    const ADMIN_ONLY: u32 = 2;
+    let Ok(scope) = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") else {
+        return true;
+    };
+    scope.trim().parse::<u32>().is_ok_and(|s| s < ADMIN_ONLY)
+}
+
 #[cfg(test)]
 mod tests {
     // The checkpoints' bookkeeping on plain page numbers, with no VM: which
@@ -628,6 +668,37 @@ mod tests {
 
     fn pages(list: &[Page]) -> BTreeSet<Page> {
         list.iter().copied().collect()
+    }
+
+    /// A holder reads a mapping's pages as they were when the holder was
+    /// forked, whatever the mapping holds since. Two pages of a mapping
+    /// that prefers huge pages, as guest RAM does, are written, a holder
+    /// is forked, and the first page is written again: the holder reads
+    /// both pages as they were, and the mapping has the later byte. A
+    /// host that lets no process read its child skips the test and says
+    /// so.
+    #[test]
+    fn a_holder_reads_the_pages_as_they_were_at_the_fork() {
+        const BEFORE: u8 = 0xa5;
+        const AFTER: u8 = 0x5a;
+        if !reads_a_child() {
+            eprintln!("skipped: this host lets no process read its child's memory");
+            return;
+        }
+        let mut ram = crate::memory::Mapping::anonymous(4 * PAGE_SIZE).unwrap();
+        let _advice = ram.prefer_huge_pages();
+        ram.write(0, &[BEFORE]).unwrap();
+        ram.write(PAGE_SIZE as u64, &[BEFORE]).unwrap();
+
+        let holder = Holder::fork(ram.host_addr() as usize).unwrap();
+        ram.write(0, &[AFTER]).unwrap();
+
+        let mut page = [0u8; PAGE_SIZE];
+        holder.read(0, &mut page).unwrap();
+        assert_eq!(page[0], BEFORE);
+        holder.read(PAGE_SIZE, &mut page).unwrap();
+        assert_eq!(page[0], BEFORE);
+        assert_eq!(ram.as_slice()[0], AFTER);
     }
 
     /// A line of checkpoints over the origin, each over the one before:

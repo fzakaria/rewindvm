@@ -1394,7 +1394,17 @@ impl Run {
                             let status = recorder
                                 .status
                                 .expect("a run pauses at the exit only once init reports it");
-                            let kept = machine.checkpoint_forked()?;
+                            let (kept, held) = machine.checkpoint_forked()?;
+
+                            // A copy takes as much memory again as the
+                            // job wrote, which a builder may not have, so
+                            // the build's log says when the run made one.
+                            if let rewind_vmm::checkpoint::Held::Copied(why) = &held {
+                                eprintln!(
+                                    "rewind: copying the job's pages at its exit, since no \
+                                     child process could hold them: {why:#}"
+                                );
+                            }
                             hook.at_exit(&mut machine, step, status);
                             machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
                         } else {
