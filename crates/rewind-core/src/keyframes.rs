@@ -989,6 +989,7 @@ impl Taking {
     /// once [`KEYFRAMES_PER_FLUSH`] have gathered.
     pub fn take(&mut self, machine: &mut Machine, run_dir: &Path, store: &mut Store) -> Result<()> {
         let mut kf = machine.keyframe(&mut StorePages(store), self.parent)?;
+        machine.keep_preemption_point(Some(&kf))?;
         self.memory.trim(kf.parent, &mut kf.pages)?;
         self.save(run_dir, &kf, store)
     }

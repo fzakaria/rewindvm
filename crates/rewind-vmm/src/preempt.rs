@@ -82,7 +82,12 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn widen(&mut self, skid: &Skid) -> Result<()> {
+    // The recorder never returns to a step before its latest stop.
+    pub(crate) fn forget_through(&mut self, step: u64) {
+        self.retries.retain(|&missed, _| missed > step);
+    }
+
+    pub(crate) fn widen(&mut self, skid: &Skid) -> Result<()> {
         const RETRY_FACTOR: u64 = 2;
         let previous = self
             .retries

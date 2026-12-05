@@ -462,7 +462,8 @@ impl<'a> Checked<'a> {
     }
 }
 
-/// Retry a late overflow from the last compared keyframe, or from boot.
+/// Retry a late overflow from the recording's most recent stop, the
+/// last compared replay keyframe, or the original starting state.
 /// The VMM reports skid before emitting anything for the missed step.
 /// Replay the prefix silently so the observer sees each record once.
 pub(crate) fn replay_to(
@@ -482,9 +483,11 @@ pub(crate) fn replay_to(
         delivered = delivered.max(skid.step - 1);
         // Only widen the timer that missed. An early wakeup for every
         // interrupt in the silent prefix makes long restarts expensive.
-        let mut next = restart()?;
-        next.retry_fixed_preemption(machine, skid)?;
-        *machine = next;
+        if !machine.recover_preemption(skid)? {
+            let mut next = restart()?;
+            next.retry_fixed_preemption(machine, skid)?;
+            *machine = next;
+        }
         result = machine.run(Some(delivered), &mut rewind_vmm::Ignore);
         if result.is_err() {
             continue;
@@ -498,6 +501,34 @@ pub(crate) fn replay_to(
         result = machine.run(until, obs);
     }
     result
+}
+
+/// Without intermediate keyframes, use the same guest work intervals
+/// to refresh the one point kept in memory for a late interrupt.
+fn record_to_exit(
+    machine: &mut Machine,
+    obs: &mut dyn Observer,
+    mut restart: impl FnMut() -> Result<Machine>,
+) -> Result<Outcome> {
+    use crate::keyframes::{Progress, Spacing};
+    if machine.config().preemption != Preemption::FixedV1 {
+        return replay_to(machine, None, obs, restart);
+    }
+
+    let mut spacing = Spacing::default();
+    loop {
+        let from = Progress::of(machine);
+        let until = spacing.next_stop(from.step);
+        let outcome = replay_to(machine, Some(until), obs, &mut restart)?;
+        if !matches!(outcome, Outcome::Paused) || obs.stop() {
+            return Ok(outcome);
+        }
+        spacing.ran(from, Progress::of(machine));
+        if spacing.due() {
+            machine.keep_preemption_point(None)?;
+            spacing.kept();
+        }
+    }
 }
 
 /// Where a replay toward a step of a run got to.
@@ -1186,10 +1217,11 @@ impl Run {
         // that step.
         // A store a restore opened of its own stays open until this
         // execution knows whether it takes keyframes.
-        // A run that takes no keyframes needs no dirty log, and runs
-        // faster without one: KVM keeps its RAM in 2 MiB pages.
+        // A fixed timer can need a rollback even without keyframes.
+        // Otherwise skip the dirty log so KVM can keep 2 MiB pages.
         let dirty_log = match keyframes {
             Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
+            Keyframes::Skip if config.preemption == Preemption::FixedV1 => DirtyLog::On,
             Keyframes::Skip => DirtyLog::Off,
         };
         // A late overflow in the inherited prefix needs the same starting
@@ -1347,6 +1379,7 @@ impl Run {
                 {
                     let mut kf =
                         machine.keyframe(&mut crate::keyframes::StorePages(store), parent)?;
+                    machine.keep_preemption_point(Some(&kf))?;
                     memory.trim(kf.parent, &mut kf.pages)?;
 
                     // The pages first, durably, then the keyframe naming
@@ -1428,7 +1461,7 @@ impl Run {
                 crate::keyframes::mark_taken(&dir)?;
                 outcome
             }
-            Keyframes::Skip => replay_to(&mut machine, None, &mut recorder, restart)?,
+            Keyframes::Skip => record_to_exit(&mut machine, &mut recorder, restart)?,
 
             // To the step where init reports the job's exit, a keyframe
             // there holding every page, or the run's hook there in its place,
@@ -1436,9 +1469,12 @@ impl Run {
             // first takes none.
             Keyframes::AtExit => {
                 recorder.pause_at_exit = true;
-                match replay_to(&mut machine, None, &mut recorder, restart)? {
+                match record_to_exit(&mut machine, &mut recorder, restart)? {
                     Outcome::Paused => {
                         recorder.pause_at_exit = false;
+                        // Both the hook's checkpoint and the final keyframe
+                        // clear the dirty log. Align recovery with that stop.
+                        machine.keep_preemption_point(None)?;
                         let store = match &mut store {
                             Some(s) => s,
                             None => store.insert(Store::open(&home.store())?),
@@ -3288,6 +3324,38 @@ pub(crate) mod tests {
         assert!(retries > 0);
         assert_eq!(actual.0, expected.0);
         assert_eq!(replay.branches(), original.branches());
+
+        // Miss again after two keyframes. The retry must use the latest
+        // saved memory and encoder state, without going back to boot.
+        const FIRST: u64 = 256;
+        const SECOND: u64 = 512;
+        let mut recording = boot().unwrap();
+        let mut observed = Captured::default();
+        for (step, parent) in [(FIRST, None), (SECOND, Some(FIRST))] {
+            replay_to(&mut recording, Some(step), &mut observed, boot).unwrap();
+            let frame = recording
+                .keyframe(&mut crate::state::HashPages, parent)
+                .unwrap();
+            recording.keep_preemption_point(Some(&frame)).unwrap();
+        }
+        recording.set_preemption_margin(0);
+        replay_to(&mut recording, None, &mut observed, || {
+            bail!("restarted from boot after taking keyframes")
+        })
+        .unwrap();
+        assert_eq!(observed.0, expected.0);
+        assert_eq!(recording.branches(), original.branches());
+
+        // A recording without keyframes must have a recent stop too.
+        let mut unsaved = boot().unwrap();
+        unsaved.set_preemption_margin(0);
+        let mut observed = Captured::default();
+        record_to_exit(&mut unsaved, &mut observed, || {
+            bail!("restarted from boot without intermediate keyframes")
+        })
+        .unwrap();
+        assert_eq!(observed.0, expected.0);
+        assert_eq!(unsaved.branches(), original.branches());
     }
 
     #[test]
