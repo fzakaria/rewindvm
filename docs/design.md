@@ -38,7 +38,7 @@ the monitor controls.
 | Interrupts            | A timer or device interrupts the guest whenever the host gets to it | Only one interrupt exists, and the monitor sends it only while the vCPU is stopped at an exit the guest made                         |
 | Time                  | TSC, kvmclock, HPET and the PIT read host time                      | The monitor's virtual clock, read through a port. No PIT or HPET, TSC and kvmclock hidden                                            |
 | Idle                  | `HLT` waits for the next interrupt                                  | The idle routine writes a port; the monitor jumps virtual time to the armed timer                                                    |
-| `RDTSC` in the kernel | Read directly                                                       | `random_get_entropy()` and `get_cycles()` in a Rewind kernel respect the missing CPUID bit                                           |
+| `RDTSC` in the kernel | Read directly                                                       | Never executed: Linux asks CPUID first, and the patch covers entropy, the scheduler's clock and the `x86-tsc` trace clock            |
 | `RDTSC` in user space | Read directly                                                       | CR4.TSD is set for every task, and the kernel emulates the instruction with virtual time                                             |
 | Randomness            | `RDRAND`, `RDSEED`, interrupt timing                                | Hidden in CPUID. The kernel's RNG is seeded from a 32-byte seed the monitor passes at boot                                           |
 | KASLR                 | Picks addresses from `RDRAND` and the TSC                           | Built without it                                                                                                                     |
@@ -228,6 +228,18 @@ platforms. The platform is detected by the CPUID signature `RewindRewind`.
   `kernel/sched/syscalls.c`, and `rewind_rng_reseed` in
   `drivers/char/random.c`, which mixes bytes into the input pool and rekeys
   the crng at once, are the patch's only changes outside `arch/x86`.
+- It keeps the kernel from executing `RDTSC`. CR4.TSD faults the
+  instruction in user space only, and KVM gives the monitor neither an exit
+  for it nor a way to stop the counter, which the monitor starts at 0 and
+  which then runs with the host's. In the kernel the instruction would read
+  host time. With the TSC hidden in CPUID, Linux registers no TSC
+  clocksource, calibrates nothing against it and takes `get_cycles()` as 0.
+  The patch covers the places that do not ask CPUID: entropy collection
+  gets a fixed sequence, and the scheduler's clock and the `x86-tsc` trace
+  clock read the virtual clock from the shared page. A tool that selects
+  `x86-tsc` in tracefs gets time stamps in nanoseconds of the guest's
+  clock, the counter `RDTSC` reads in user space, and
+  `checks.guest-trace-clock` replays such a run.
 
 An inspection is how `rewind cat`, `rewind files` and `rewind shell` look
 inside a run at a step. Rewind forks the run at the step and writes a request, a list of

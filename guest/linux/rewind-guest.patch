@@ -1693,6 +1693,38 @@ diff -ruN a/arch/x86/kernel/process.c b/arch/x86/kernel/process.c
  	if (val == PR_TSC_SIGSEGV)
  		disable_TSC();
  	else if (val == PR_TSC_ENABLE)
+diff -ruN a/arch/x86/kernel/trace_clock.c b/arch/x86/kernel/trace_clock.c
+--- a/arch/x86/kernel/trace_clock.c	2026-09-25 07:37:14.000000000 -0700
++++ b/arch/x86/kernel/trace_clock.c	2026-12-04 19:00:00.000000000 -0800
+@@ -5,6 +5,9 @@
+ #include <asm/trace_clock.h>
+ #include <asm/barrier.h>
+ #include <asm/tsc.h>
++#ifdef CONFIG_REWIND_GUEST
++#include <asm/hypervisor.h>
++#endif
+ 
+ /*
+  * trace_clock_x86_tsc(): A clock that is just the cycle counter.
+@@ -13,5 +16,18 @@
+  */
+ u64 notrace trace_clock_x86_tsc(void)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	/*
++	 * RDTSC traps only in a Rewind guest's user space. Executed here,
++	 * the instruction reads the host's counter, which differs on every
++	 * run, and the trace buffer keeps what the instruction read. The
++	 * counter this clock reports is the guest's clock in nanoseconds
++	 * instead, the counter RDTSC reads in user space (see
++	 * rewind_fixup_rdtsc). The clock comes from the shared page, as the
++	 * local trace clock's does, so that a trace event costs no exit.
++	 */
++	if (rewind_running)
++		return rewind_sched_clock();
++#endif
+ 	return rdtsc_ordered();
+ }
 diff -ruN a/arch/x86/kernel/traps.c b/arch/x86/kernel/traps.c
 --- a/arch/x86/kernel/traps.c	2026-09-30 15:14:16.695108029 -0700
 +++ b/arch/x86/kernel/traps.c	2026-09-30 15:14:16.705151220 -0700

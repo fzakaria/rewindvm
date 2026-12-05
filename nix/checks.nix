@@ -6469,6 +6469,39 @@ in
         touch $out
       '';
 
+  # checks.guest-trace-clock: the x86-tsc trace clock reads the guest's
+  # clock, not the host's time stamp counter. A job mounts tracefs,
+  # selects the clock, records a kprobe event on the open system call and
+  # prints the event with its time stamp. The run replays identically,
+  # the machine included: with the kernel executing RDTSC, the time stamp
+  # the job prints and the trace buffer that holds it differ in the
+  # replay. Boots the VM, so it needs /dev/kvm.
+  guest-trace-clock =
+    pkgs.runCommand "rewind-guest-trace-clock"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        job='
+        /bin/busybox mount -t tracefs tracefs /tmp
+        echo x86-tsc > /tmp/trace_clock
+        cat /tmp/trace_clock
+        echo "p:opened do_sys_openat2" > /tmp/kprobe_events
+        echo 1 > /tmp/events/kprobes/enable
+        cat /dev/null
+        echo 0 > /tmp/events/kprobes/enable
+        grep "opened: " /tmp/trace
+        '
+        rewind run --clock exits --name clock --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        grep -q '\[x86-tsc\]' out
+        grep -q 'opened: (do_sys_openat2' out
+        rewind replay clock | tee replay
+        grep -q '^identical to the recording: .* and the whole machine at its ' replay
+        touch $out
+      '';
+
   # checks.inspect-idle: a run that went idle for good can still be
   # inspected at its last step. cat blocks opening a fifo nobody opens
   # for writing while the shell waits for cat, so nothing is runnable and
