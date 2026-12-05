@@ -238,9 +238,8 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           NAT in nf_tables, the xtables NAT targets and bridge netfilter. It has the
           <code>bpf()</code> system call with cgroup programs, with which runc and crun filter a
           container's devices. Only root of the VM can load a BPF program, and programs run in the
-          interpreter. The kernel has FUSE, for envfs, the system call trace events, for bpftrace,
-          and its own headers at <code>/sys/kernel/kheaders.tar.xz</code>. Init leaves /dev/fuse to
-          root.
+          interpreter. The kernel has FUSE, for envfs, and the system call trace events, for
+          bpftrace. Init leaves /dev/fuse to root.
         </p>
         <p>
           <code>inRewind</code> and <code>onRewind</code> take <code>uid-range</code> out of the

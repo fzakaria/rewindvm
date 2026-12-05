@@ -117,8 +117,8 @@ network: NAT in nf_tables, the xtables NAT targets and bridge netfilter.
 It has the `bpf()` system call with cgroup programs, with which runc and
 crun filter a container's devices. Only root of the VM can load a BPF
 program, and programs run in the interpreter. The kernel has FUSE, for
-envfs, the system call trace events, for bpftrace, and its own headers
-at `/sys/kernel/kheaders.tar.xz`. Init leaves /dev/fuse to root.
+envfs, and the system call trace events, for bpftrace. Init leaves
+/dev/fuse to root.
 
 `inRewind` and `onRewind` take `uid-range` out of the features the host
 must have and name the sandbox in the `rewindSandbox` attribute, since

@@ -191,9 +191,7 @@ CONFIG_CGROUP_BPF=y
 CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
 
 # Tools that NixOS tests use. bpftrace attaches to the system call trace
-# events of FTRACE_SYSCALLS. IKHEADERS puts the kernel's headers at
-# `/sys/kernel/kheaders.tar.xz`, for tools that build against them. envfs
-# is a FUSE file system; Rewind's init leaves /dev/fuse to root.
+# events of FTRACE_SYSCALLS. envfs is a FUSE file system; Rewind's init
+# leaves /dev/fuse to root.
 CONFIG_FTRACE_SYSCALLS=y
-CONFIG_IKHEADERS=y
 CONFIG_FUSE_FS=y
