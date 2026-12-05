@@ -57,6 +57,7 @@ pub(crate) struct State {
     // The count that the next execution breakpoint must observe.
     next: Option<u64>,
     guarding: bool,
+    debug_regs_free: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +105,18 @@ impl Machine {
         self.preempt.guarding = false;
     }
 
+    // Decide at the start of the step. Sampling DR7 again after a host
+    // signal would let the timing of that signal change the schedule.
+    pub(crate) fn can_preempt_step(&mut self) -> Result<bool> {
+        if let Some(free) = self.preempt.debug_regs_free {
+            return Ok(free);
+        }
+
+        let free = self.vcpu.get_debug_regs()?.dr7 & DR7_ENABLES == 0;
+        self.preempt.debug_regs_free = Some(free);
+        Ok(free)
+    }
+
     pub(crate) fn aim_preemption(&mut self) -> Result<Option<u64>> {
         if self.config.preemption == Preemption::AtExits {
             return Ok(None);
@@ -111,6 +124,9 @@ impl Machine {
         let Some(deadline) = self.dev.clock.deadline else {
             return Ok(None);
         };
+        if !self.can_preempt_step()? {
+            return Ok(None);
+        }
         let Some(work) = &mut self.work else {
             return Ok(None);
         };
@@ -225,6 +241,7 @@ impl Machine {
     }
 
     pub(crate) fn reset_preemption(&mut self) -> Result<()> {
+        self.preempt.debug_regs_free = None;
         self.fixed_disarmed();
         if self.preempt.next.take().is_some() {
             self.clear_debug()?;

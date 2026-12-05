@@ -2027,6 +2027,35 @@ mod machine_tests {
         assert!(preempt::validate(&cfg).is_err());
     }
 
+    #[test]
+    fn a_guest_watchpoint_defers_recording_a_preemption() -> Result<()> {
+        // A watchpoint at a step's start defers preemption for that step.
+        // Host signals must not alter the decision before the next exit.
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return Ok(());
+        };
+        let mut cfg = config(cpu::default_model(&kvm)?);
+        cfg.clock = ClockSource::Branches(CounterEvent::AmdRetiredConditionalBranches);
+        cfg.preemption = Preemption::FixedV1;
+        let mut m = Machine::create(&cfg, DirtyLog::Off)?;
+        const DR7_LOCAL_WRITE: u64 = 1 | (1 << 16);
+        let mut debug = m.vcpu.get_debug_regs()?;
+        debug.db[0] = BOOT_STACK;
+        debug.dr7 |= DR7_LOCAL_WRITE;
+        m.vcpu.set_debug_regs(&debug)?;
+        assert!(!m.can_preempt_step()?);
+        assert_eq!(m.vcpu.get_debug_regs()?.dr7, debug.dr7);
+
+        // Check again after the next exit, when DR7 is free.
+        debug.dr7 &= !DR7_LOCAL_WRITE;
+        m.vcpu.set_debug_regs(&debug)?;
+        assert!(!m.can_preempt_step()?);
+        m.reset_preemption()?;
+        assert!(m.can_preempt_step()?);
+        Ok(())
+    }
+
     /// The pages of a machine no keyframe restored: none, so a read of
     /// one is a failure of the test.
     struct NoPages;
