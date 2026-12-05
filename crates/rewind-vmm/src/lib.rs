@@ -185,14 +185,6 @@ pub(crate) enum BootInto {
     Scratch,
 }
 
-/// Whether a step adds the per-exit quantum: an exit does, a step the
-/// monitor forced at the timer's branch count does not.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Quantum {
-    Add,
-    Skip,
-}
-
 /// Virtual time per retired conditional branch: about one nanosecond, what
 /// current cores average.
 pub const PS_PER_BRANCH: u64 = 1000;
@@ -205,20 +197,7 @@ pub(crate) struct Work {
     base: u64,
     /// The branch count at the last step.
     pub(crate) total: u64,
-    /// The branch count at which the armed timer is due, while the guest
-    /// runs toward it.
-    target: Option<u64>,
-    /// Whether the vCPU is being single-stepped onto the target.
-    stepping: bool,
 }
-
-/// How far before the target the overflow is armed. The overflow interrupt
-/// lands some way past the point it was armed for (the counter's skid);
-/// the rest of the way is single-stepped. On a Zen 4 laptop the skid was 9
-/// to 73 branches over a hundred preemptions, with one outlier of 1269. A
-/// count that ever lands past the target stops the run rather than let it
-/// go on unrepeatably.
-const PREEMPT_MARGIN: u64 = 256;
 
 impl Work {
     fn open(event: CounterEvent, base: u64) -> Result<Work> {
@@ -227,8 +206,6 @@ impl Work {
             overflow: pmu::Overflow::open(event, pmu::Modes::UserOnly)?,
             base,
             total: base,
-            target: None,
-            stepping: false,
         })
     }
 
@@ -766,26 +743,15 @@ impl Machine {
         Interrupter(self.interrupt.clone())
     }
 
-    /// Counts again, and aims again at the timer the guest was running
-    /// toward when the machine last stopped: the overflow a margin short
-    /// of its branch count, or single steps when it is closer than that.
+    /// Resume counting on the vCPU thread. The run loop arms the overflow.
     fn resume_counting(&mut self) -> Result<()> {
         if let Some((counter, _)) = &self.pmu {
             counter.resume()?;
         }
-        let Some(work) = &mut self.work else {
-            return Ok(());
-        };
-        work.counter.resume()?;
-        let (Some(target), false) = (work.target, work.stepping) else {
-            return Ok(());
-        };
-        let left = target.saturating_sub(work.count()?);
-        if left > PREEMPT_MARGIN {
-            work.overflow.arm(left - PREEMPT_MARGIN)?;
-            return Ok(());
+        if let Some(work) = &self.work {
+            work.counter.resume()?;
         }
-        self.start_stepping()
+        Ok(())
     }
 
     /// Stops the counters until the machine runs again, the overflow
@@ -833,9 +799,6 @@ impl Machine {
             }
             if let Some(stop) = self.dev.stall_if_idle(obs)? {
                 return Ok(Outcome::Stopped(stop));
-            }
-            if self.work.is_some() && self.config.preemption == Preemption::AtBranchCounts {
-                self.aim_preemption()?;
             }
             if let Some(stop) = self.close_in_on_branches()? {
                 return Ok(Outcome::Debug(stop));
@@ -909,25 +872,8 @@ impl Machine {
                 self.last_exit = std::time::Instant::now();
             }
             let Some(port) = counted else {
-                // Close in on the timer's branch count; reaching it is a
-                // step, the one where the timer fires. A debugger's stop
-                // waits for that, so the count is not passed by while the
-                // debugger has the machine.
-                let mut preempted = false;
-                if self.work.is_some()
-                    && self.config.preemption == Preemption::AtBranchCounts
-                    && self.reached_preemption()?
-                {
-                    self.dev.step += 1;
-                    self.dev.drain_io(obs)?;
-                    self.after_step(Quantum::Skip)?;
-                    preempted = true;
-                }
                 if let Some(stop) = debug_stop {
                     return Ok(Outcome::Debug(stop));
-                }
-                if preempted && until.is_some_and(|u| self.dev.step >= u) {
-                    return Ok(Outcome::Paused);
                 }
                 // A signal pulled the vCPU out of the guest: an
                 // interrupter's, which stops the run here, between two
@@ -955,7 +901,7 @@ impl Machine {
                 let count = counter.read()?;
                 *hash = (*hash ^ count).wrapping_mul(0x100_0000_01b3);
             }
-            self.after_step(Quantum::Add)?;
+            self.after_step()?;
             self.dev.write_event(obs);
 
             if until.is_some_and(|u| self.dev.step >= u) || obs.stop() {
@@ -966,21 +912,12 @@ impl Machine {
 
     /// Moves time for the step just taken, and sends the interrupt if the
     /// timer is due or the schedule asks for a reschedule here.
-    fn after_step(&mut self, quantum: Quantum) -> Result<()> {
-        if quantum == Quantum::Add {
-            self.dev.clock.tick();
-        }
+    fn after_step(&mut self) -> Result<()> {
+        self.dev.clock.tick();
         if let Some(work) = &mut self.work {
             self.dev.clock.now += work.advance()? * PS_PER_BRANCH / 1000;
-            // Whatever the guest was stepping toward, this step settles it,
-            // and the debugger's traps stay as they were.
-            let stepped = std::mem::take(&mut work.stepping);
-            work.target = None;
             work.overflow.disarm()?;
             self.branch_interrupt_disarmed();
-            if stepped {
-                self.apply_guest_debug()?;
-            }
         }
         // The guest's scheduler clock reads this without an exit, so it is
         // refreshed at every step.
@@ -1131,77 +1068,6 @@ impl Machine {
         self.dev.ram.write(shared + pv::SHARED_REQUEST, &request)?;
         self.dev.inspect = !self.inject(pv::PENDING_INSPECT)?;
         Ok(())
-    }
-
-    /// Before entering the guest: the branch count where the armed timer
-    /// falls due, and the overflow set a margin short of it, so a guest
-    /// computing without exits is still interrupted there.
-    fn aim_preemption(&mut self) -> Result<()> {
-        let Some(work) = self.work.as_mut() else {
-            return Ok(());
-        };
-        if work.target.is_some() {
-            return Ok(());
-        }
-        let Some(deadline) = self.dev.clock.deadline else {
-            return Ok(());
-        };
-        if deadline <= self.dev.clock.now {
-            return Ok(());
-        }
-        let branches = (deadline - self.dev.clock.now) * 1000 / PS_PER_BRANCH;
-        let target = work.total + branches.max(1);
-        work.target = Some(target);
-        if branches > PREEMPT_MARGIN {
-            work.overflow.arm(branches - PREEMPT_MARGIN)?;
-        } else {
-            self.start_stepping()?;
-        }
-        Ok(())
-    }
-
-    /// After an interruption or a single step: true once the count is
-    /// exactly on the target; single-stepping once it is within the margin,
-    /// and the overflow armed again short of it before that, as an
-    /// interruption may come early: on a hybrid host, when the thread moved
-    /// to another kind of core.
-    fn reached_preemption(&mut self) -> Result<bool> {
-        let Some(work) = self.work.as_mut() else {
-            return Ok(false);
-        };
-        let Some(target) = work.target else {
-            return Ok(false);
-        };
-        let count = work.count()?;
-        if count > target {
-            bail!(
-                "the branch counter ran {} past a preemption point at step {}; \
-                 its skid exceeds the margin of {PREEMPT_MARGIN}",
-                count - target,
-                self.dev.step
-            );
-        }
-        if count == target {
-            return Ok(true);
-        }
-        if !work.stepping {
-            let left = target - count;
-            if left > PREEMPT_MARGIN {
-                work.overflow.arm(left - PREEMPT_MARGIN)?;
-            } else {
-                self.start_stepping()?;
-            }
-        }
-        Ok(false)
-    }
-
-    /// Single-steps the guest, interrupts held, alongside whatever a
-    /// debugger traps.
-    fn start_stepping(&mut self) -> Result<()> {
-        if let Some(work) = self.work.as_mut() {
-            work.stepping = true;
-        }
-        self.apply_guest_debug()
     }
 
     /// Records why in the shared page and sends the monitor's interrupt as

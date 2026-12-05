@@ -479,14 +479,10 @@ fn exception_register(traps: &[Trap], at: u64, crossing: Option<usize>) -> Optio
         .filter(|register| Some(*register) != crossing)
 }
 
-/// What KVM traps for the debugger, the monitor and the int3s together:
-/// the debugger's debug registers and steps; with int3 written anywhere,
-/// every #BP, so none reaches the guest unseen; and while the monitor
-/// steps toward a preemption point or an int3 is lifted, single steps
-/// with interrupts held, so each lands after its one instruction.
+/// Combine execution and data traps with debugger steps and int3s.
+/// A lifted int3 takes one single step with interrupts held.
 fn guest_debug(
     debugging: Option<&Debugging>,
-    monitor: Stepping,
     approach: Stepping,
     crossings: &[Crossing],
     int3s: &Int3s,
@@ -523,7 +519,7 @@ fn guest_debug(
     if !int3s.replaced.is_empty() {
         debug.control |= KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP;
     }
-    if monitor == Stepping::Yes || int3s.lifted.is_some() {
+    if int3s.lifted.is_some() {
         debug.control |= KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_SINGLESTEP | KVM_GUESTDBG_BLOCKIRQ;
     }
     // Closing in on a branch count steps as the debugger does, interrupts
@@ -664,17 +660,10 @@ impl Machine {
         self.apply_guest_debug()
     }
 
-    /// Tells KVM what to trap for the debugger, the monitor's steps toward
-    /// a preemption point and the int3s together, after any of them
-    /// changes.
+    /// Update the debugger and the monitor's traps together.
     pub(crate) fn apply_guest_debug(&mut self) -> Result<()> {
-        let monitor = match &self.work {
-            Some(work) if work.stepping => Stepping::Yes,
-            _ => Stepping::No,
-        };
         let debug = guest_debug(
             self.debugging.as_ref(),
-            monitor,
             self.approach_stepping(),
             &[self.crossing, self.exception_trap]
                 .into_iter()
@@ -720,7 +709,7 @@ impl Machine {
             if !matches!(self.config.clock, crate::ClockSource::Branches(_)) {
                 bail!("stopping at a branch count needs counter time");
             }
-            if self.config.preemption == crate::Preemption::AtBranchCounts {
+            if self.config.preemption != crate::Preemption::AtExits {
                 bail!(
                     "stopping at a branch count needs the counter's interrupt, which preemption at branch counts takes"
                 );
@@ -1157,13 +1146,7 @@ impl Machine {
             return Ok(None);
         }
 
-        // A #DB: the machine's own steps first, toward a preemption point
-        // or a debugger's branch count.
-        let mut machine = match (&self.work, self.approach_stepping()) {
-            (Some(work), _) if work.stepping => Stepping::Yes,
-            (_, Stepping::Yes) => Stepping::Yes,
-            _ => Stepping::No,
-        };
+        let mut machine = self.approach_stepping();
         if dr6 & DR6_SINGLE_STEP != 0
             && let Some(physical) = self.int3s.lifted.take()
         {
@@ -1734,7 +1717,6 @@ mod tests {
             });
             let debug = guest_debug(
                 Some(&debugging),
-                Stepping::No,
                 Stepping::Yes,
                 &crossing.into_iter().collect::<Vec<_>>(),
                 &Int3s::default(),
@@ -1962,8 +1944,8 @@ mod tests {
     }
 
     /// A #DB exit is the debugger's stop when one of its traps matched or
-    /// it asked to step. A single step the monitor took toward a
-    /// preemption point, or one a lifted int3 took, is the machine's own,
+    /// it asked to step. A step toward a branch count or over a lifted
+    /// int3 is the machine's own,
     /// and one nobody took is TF that a step left in a saved copy of
     /// RFLAGS. A watched access is reported even when a step trapped with
     /// it, since the step's instruction made it; a breakpoint only when no
@@ -2028,10 +2010,8 @@ mod tests {
         assert_eq!(hit, [1, 2]);
     }
 
-    /// KVM's debug settings combine the debugger's traps and steps, the
-    /// monitor's steps toward a preemption point and the int3s written, so
-    /// neither the monitor's steps nor a lifted int3 drop the debugger's
-    /// traps, and no int3's #BP reaches the guest while one is written.
+    /// A lifted int3 keeps the debugger's traps, and no int3's #BP reaches
+    /// the guest while an int3 is written.
     /// Steps toward a debugger's branch count let interrupts through, and
     /// the user address they step toward takes the register after the
     /// debugger's.
@@ -2055,42 +2035,26 @@ mod tests {
         written.replaced.insert(0x5000, 0x55);
         let mut lifted = written.clone();
         lifted.lifted = Some(0x5000);
-        let control = |d: Option<&Debugging>, monitor, int3s| {
-            guest_debug(d, monitor, Stepping::No, &[], int3s)
-                .unwrap()
-                .control
+        let control = |d: Option<&Debugging>, int3s| {
+            guest_debug(d, Stepping::No, &[], int3s).unwrap().control
         };
 
-        assert_eq!(control(None, Stepping::No, &none), 0);
+        assert_eq!(control(None, &none), 0);
+        assert_eq!(control(Some(&debugger), &none), ENABLE | HW_BP);
+        assert_eq!(control(Some(&stepping), &none), ENABLE | HW_BP | SINGLESTEP);
+        assert_eq!(control(Some(&debugger), &written), ENABLE | HW_BP | SW_BP);
         assert_eq!(
-            control(None, Stepping::Yes, &none),
-            ENABLE | SINGLESTEP | BLOCKIRQ
-        );
-        assert_eq!(
-            control(Some(&stepping), Stepping::No, &none),
-            ENABLE | HW_BP | SINGLESTEP
-        );
-        assert_eq!(
-            control(Some(&debugger), Stepping::No, &written),
-            ENABLE | HW_BP | SW_BP
-        );
-        assert_eq!(
-            control(Some(&debugger), Stepping::Yes, &written),
+            control(Some(&debugger), &lifted),
             ENABLE | HW_BP | SW_BP | SINGLESTEP | BLOCKIRQ
         );
         assert_eq!(
-            control(Some(&debugger), Stepping::No, &lifted),
-            ENABLE | HW_BP | SW_BP | SINGLESTEP | BLOCKIRQ
-        );
-        assert_eq!(
-            guest_debug(Some(&debugger), Stepping::No, Stepping::Yes, &[], &none)
+            guest_debug(Some(&debugger), Stepping::Yes, &[], &none)
                 .unwrap()
                 .control,
             ENABLE | HW_BP | SINGLESTEP
         );
         let to_user = guest_debug(
             Some(&debugger),
-            Stepping::No,
             Stepping::Yes,
             &[Crossing {
                 address: 0x2000,
@@ -2103,9 +2067,6 @@ mod tests {
         .unwrap();
         assert_eq!(to_user.arch.debugreg[1], 0x2000);
         assert_eq!(to_user.arch.debugreg[DR7_INDEX], 0b101);
-        let d = guest_debug(Some(&debugger), Stepping::Yes, Stepping::No, &[], &written).unwrap();
-        assert_eq!(d.arch.debugreg[0], 0x1000);
-        assert_eq!(d.arch.debugreg[DR7_INDEX], 1);
     }
 
     /// Reads see the bytes int3 replaced, not int3, and a write over an

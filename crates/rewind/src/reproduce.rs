@@ -115,9 +115,6 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
         rewind_vmm::ClockSource::Branches(_) => "branches",
     };
     flag(&mut args, "clock", clock.into());
-    if spec.preemption == rewind_vmm::Preemption::AtBranchCounts {
-        args.push("--experimental-preempt".into());
-    }
     let extra = spec
         .cmdline
         .strip_prefix(BASE_CMDLINE)

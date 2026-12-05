@@ -76,14 +76,6 @@ pub enum Preemption {
     /// calls runs until it makes one.
     #[default]
     AtExits,
-    /// Experimental, with counter time only: also at the branch count
-    /// where the armed timer falls due, reached by arming the counter's
-    /// overflow short of it and single-stepping the rest. Single-stepping
-    /// sets the trap flag, which the guest can see through pushf and
-    /// syscall; a process that saves and restores it takes a SIGTRAP that
-    /// would not happen outside the VM, as a nixpkgs build of GNU hello
-    /// does. So it stays off until the steps are made invisible.
-    AtBranchCounts,
 }
 
 /// Whether a machine reserves the extras slot, empty persistent memory a

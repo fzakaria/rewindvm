@@ -292,7 +292,7 @@ enum Arrival {
 /// How many branches short of a branch count the counter's interrupt is
 /// asked for: the first try, then wider ones for a counter whose interrupt
 /// came later than that. The counter's skid on a Zen 4 laptop was 9 to 73
-/// branches, with one outlier of 1269 (see rewind-vmm's PREEMPT_MARGIN).
+/// branches, with one outlier of 1269.
 const MARGINS: [u64; 3] = [512, 8192, 1 << 17];
 
 /// How many VM exits running backwards makes between looks at gdb's
