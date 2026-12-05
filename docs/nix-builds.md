@@ -161,10 +161,11 @@ reports what the job writes: its exit status, the hashes of its outputs
 and the answers of `rewind files` and `rewind cat`. Root of the VM can
 also open Rewind's devices. The guest kernel offers no port access and no
 kexec, so root cannot write the monitor's ports or replace the kernel,
-and the images and layers are read-only to the guest. Without
-`rewindBoot`, the builder is not root of the VM and these guarantees
-stay. A derivation with `rewindBoot` cannot also ask for the uid-range
-sandbox.
+and the images and layers are read-only to the guest. The kernel has no
+msr device and no `/dev/mem` either, through which root would read the
+host's time from KVM. Without `rewindBoot`, the builder is not root of
+the VM and these guarantees stay. A derivation with `rewindBoot` cannot
+also ask for the uid-range sandbox.
 
 The run ends when the builder does. A system that shuts down or reboots
 itself, as `machine.shutdown()` in a NixOS test does, stops every

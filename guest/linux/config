@@ -65,13 +65,11 @@ CONFIG_PREEMPT_LAZY=y
 # not change between boots, and costs host time on every one.
 # CONFIG_DEBUG_WX is not set
 
-# kexec_file_load would replace the guest kernel, and /dev/mem over RAM
-# would let a root process write the kernel's memory. x86_64_defconfig
-# leaves kexec_file_load out and keeps /dev/mem to memory that is not
-# RAM. The two lines say so here, so that a fragment merged over this
-# config (nix/kernel.nix) cannot change either.
+# kexec_file_load would replace the guest kernel. x86_64_defconfig
+# leaves it out. The line says so here, so that a fragment merged over
+# this config (nix/kernel.nix) cannot turn it on. /dev/mem is off
+# further down, and a fragment cannot bring it back either.
 # CONFIG_KEXEC_FILE is not set
-CONFIG_STRICT_DEVMEM=y
 
 # Everything built in, so the initramfs carries only the init.
 # CONFIG_MODULES is not set
@@ -84,6 +82,19 @@ CONFIG_STRICT_DEVMEM=y
 # CONFIG_X86_IOPL_IOPERM is not set
 # CONFIG_DEVPORT is not set
 # CONFIG_KEXEC is not set
+
+# No way for a root process to reach what KVM serves past the monitor,
+# either. Through the msr device a process reads the time stamp counter's
+# MSR, which KVM answers from the host's counter, and writes the MSR that
+# turns on KVM's paravirtual clock, after which KVM writes host time into
+# a page of the guest's memory. Through /dev/mem a process maps the local
+# APIC's registers and arms the APIC's timer, which KVM runs on host
+# time: the count the process reads back differs from run to run, and so
+# does the instruction the timer's interrupt arrives at. Every job of
+# `rewind run` is root. Nothing in the guest's user space needs either
+# device.
+# CONFIG_X86_MSR is not set
+# CONFIG_DEVMEM is not set
 
 # Watchdogs and pollers wake on host-independent timers here, but they
 # still cost exits and do nothing useful in a guest this simple.

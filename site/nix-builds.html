@@ -280,9 +280,11 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           hashes of its outputs and the answers of <code>rewind files</code> and
           <code>rewind cat</code>. Root of the VM can also open Rewind's devices. The guest kernel
           offers no port access and no kexec, so root cannot write the monitor's ports or replace
-          the kernel, and the images and layers are read-only to the guest. Without
-          <code>rewindBoot</code>, the builder is not root of the VM and these guarantees stay. A
-          derivation with <code>rewindBoot</code> cannot also ask for the uid-range sandbox.
+          the kernel, and the images and layers are read-only to the guest. The kernel has no msr
+          device and no <code>/dev/mem</code> either, through which root would read the host's time
+          from KVM. Without <code>rewindBoot</code>, the builder is not root of the VM and these
+          guarantees stay. A derivation with <code>rewindBoot</code> cannot also ask for the
+          uid-range sandbox.
         </p>
         <p>
           The run ends when the builder does. A system that shuts down or reboots itself, as

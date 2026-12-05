@@ -1585,7 +1585,7 @@ in
       # lines that are not Kconfig (one in the form of nixpkgs' kernel
       # `extraConfig`, and an indented one), and two that would let a
       # root process replace or write the guest kernel: kexec_file_load,
-      # and /dev/mem over RAM.
+      # and /dev/mem.
       refused = {
         smp = {
           fragment = "CONFIG_SMP=y\n";
@@ -1612,8 +1612,8 @@ in
           says = "config did not take: # CONFIG_KEXEC_FILE is not set";
         };
         devmem = {
-          fragment = "# CONFIG_STRICT_DEVMEM is not set\n";
-          says = "config did not take: CONFIG_STRICT_DEVMEM=y";
+          fragment = "CONFIG_DEVMEM=y\n";
+          says = "config did not take: # CONFIG_DEVMEM is not set";
         };
       };
 
@@ -6498,6 +6498,72 @@ in
         grep -q '\[x86-tsc\]' out
         grep -q 'opened: (do_sys_openat2' out
         rewind replay clock | tee replay
+        grep -q '^identical to the recording: .* and the whole machine at its ' replay
+        touch $out
+      '';
+
+  # checks.guest-msr: the guest kernel has no msr device, through which
+  # root reads the time stamp counter's MSR, which KVM answers from the
+  # host's counter, and can write the MSR that turns KVM's paravirtual
+  # clock on. A job makes the device's node itself, so the check does not
+  # rest on devtmpfs leaving the node out, and reads MSR 0x10 if the node
+  # opens. The job must find no device, and its run must replay
+  # identically. Boots the VM, so it needs /dev/kvm.
+  guest-msr =
+    pkgs.runCommand "rewind-guest-msr"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        job='
+        /bin/busybox mknod /tmp/msr c 202 0
+        if (exec 3< /tmp/msr) 2> /dev/null; then
+          echo "the msr device opens"
+          /bin/busybox dd if=/tmp/msr bs=8 skip=2 count=1 2> /dev/null | /bin/busybox hexdump -C
+        else
+          echo "no msr device"
+        fi
+        '
+        rewind run --clock exits --name msr --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        grep -qx 'no msr device' out
+        rewind replay msr | tee replay
+        grep -q '^identical to the recording: .* and the whole machine at its ' replay
+        touch $out
+      '';
+
+  # checks.guest-devmem: the guest kernel has no /dev/mem, through which
+  # root maps the local APIC's registers, arms the APIC's timer and reads
+  # its current count, which KVM computes from host time. A job makes the
+  # device's node itself, so the check does not rest on devtmpfs leaving
+  # the node out, and if the node opens arms the timer, masked, and reads
+  # the count. The job must find no device, and its run must replay
+  # identically. Boots the VM, so it needs /dev/kvm.
+  guest-devmem =
+    pkgs.runCommand "rewind-guest-devmem"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        # The local APIC's timer registers: divide configuration (0xb
+        # divides by 1), initial count and current count.
+        job='
+        /bin/busybox mknod /tmp/mem c 1 1
+        if (exec 3< /tmp/mem) 2> /dev/null; then
+          echo "the mem device opens"
+          /bin/busybox devmem 0xfee003e0 32 0xb
+          /bin/busybox devmem 0xfee00380 32 0xffffffff
+          /bin/busybox devmem 0xfee00390 32
+        else
+          echo "no mem device"
+        fi
+        '
+        rewind run --clock exits --name mem --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        grep -qx 'no mem device' out
+        rewind replay mem | tee replay
         grep -q '^identical to the recording: .* and the whole machine at its ' replay
         touch $out
       '';
