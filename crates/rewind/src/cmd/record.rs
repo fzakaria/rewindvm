@@ -263,7 +263,7 @@ pub(crate) struct CheckArgs {
 
 /// The options of `rewind check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 18] = [
+const RUN_FIXES: [&str; 19] = [
     "installable",
     "layers",
     "root",
@@ -275,6 +275,7 @@ const RUN_FIXES: [&str; 18] = [
     "schedule",
     "cpu",
     "clock",
+    "preempt",
     "mem",
     "cores",
     "epoch",
@@ -2134,6 +2135,10 @@ pub(crate) struct MachineArgs {
     /// `auto` uses the counter when `rewind pmu status` finds it exact.
     #[arg(long, value_enum, default_value_t = ClockArg::Auto)]
     clock: ClockArg,
+    /// Preempt computing threads at reproducible user branch boundaries.
+    /// Needs an exact branch counter and the Rewind guest kernel.
+    #[arg(long)]
+    preempt: bool,
     /// The clock `clock` resolved to, once per command.
     #[arg(skip)]
     resolved_clock: Option<rewind_vmm::ClockSource>,
@@ -2410,6 +2415,9 @@ fn prepare(
     if machine.resolved_clock.is_none() {
         machine.resolved_clock = Some(resolve_clock(home, guest, machine.clock)?);
     }
+    if machine.preempt && machine.resolved_clock == Some(rewind_vmm::ClockSource::Exits) {
+        bail!("--preempt needs --clock branches and an exact branch counter");
+    }
     let (name, source, image, job) = match workload {
         Workload::Nix {
             installable,
@@ -2673,7 +2681,11 @@ fn execute(
         reseeds: Vec::new(),
         cpu,
         clock: machine.resolved_clock.unwrap_or_default(),
-        preemption: rewind_vmm::Preemption::AtExits,
+        preemption: if machine.preempt {
+            rewind_vmm::Preemption::FixedV1
+        } else {
+            rewind_vmm::Preemption::AtExits
+        },
         extras: rewind_vmm::extras_for(cpu)?,
         cmdline: format!("{BASE_CMDLINE} {}", machine.kernel_args)
             .trim()

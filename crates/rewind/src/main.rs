@@ -597,6 +597,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preempt_selects_the_only_mid_step_timer_policy() {
+        // Parse both spellings so a retired flag cannot silently select
+        // a different schedule for an old command.
+        let parses = |flag| {
+            Cli::try_parse_from(["rewind", "run", flag, "--root", "/", "--", "/bin/job"]).is_ok()
+        };
+        assert!(parses("--preempt"));
+        assert!(!parses("--experimental-preempt"));
+    }
+
+    #[test]
     fn a_step_follows_the_run_in_every_command() {
         // Each command that looks at one step takes it as the argument
         // after the run, optional where the run's end is a default; the
