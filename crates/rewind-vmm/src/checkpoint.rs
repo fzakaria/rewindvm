@@ -319,6 +319,13 @@ impl Machine {
     /// The kernel stops the child when the thread that forked it ends, so
     /// the thread that takes the checkpoint must be the one that rewinds
     /// to it, or must outlive every rewind to it.
+    ///
+    /// The child shares every private page of the process, the RAM of
+    /// the process's other machines included. While the child lives, the
+    /// kernel copies each page that any of those machines writes. A
+    /// process that runs several machines at once, as `rewind check`
+    /// does, pays that for all of them, and takes a copying checkpoint
+    /// instead.
     pub fn checkpoint_forked(&mut self) -> Result<(CheckpointId, Held)> {
         self.settle_for_checkpoint()?;
         match Holder::fork(self.dev.ram.host_addr() as usize) {
