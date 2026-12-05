@@ -8,8 +8,8 @@ revision: 412c1669
 
 Use `--preempt` when a job needs a thread switch in the middle of
 computation. Keep exit-based timer delivery as the default. A job that
-already yields regularly pays for extra counter interrupts and a copy
-of the pages the guest has touched. See [operating limits](../pmu.md#preempting-a-computing-thread).
+already yields regularly pays for extra counter interrupts and memory
+for retries. See [operating limits](../pmu.md#preempting-a-computing-thread).
 
 The [initial investigation](2026-12-17-seed-deterministic-preemption.md)
 found two independent recordings 24 iterations apart. The [prototype](2026-12-17-live-preemption.md)
@@ -38,11 +38,12 @@ The [run loop](../../crates/rewind-core/src/run.rs) retries from the
 latest recording stop or the last compared replay keyframe. Until the
 first stop it uses the original starting state. The VMM checks the
 counter before publishing a port or MMIO exit. It repeats the prefix
-silently so observers see each record once. Only the missed step gets
+silently so observers see each record once, then saves the start of
+the missed step for the next retry. Only the missed step gets
 twice the measured skid, clamped to 256 through 131,072 branches. A miss
 at the cap is an error.
 
-A recorder keeps one sparse copy of RAM. The first stop includes pages
+A recorder keeps one compressed copy of RAM. The first stop includes pages
 inherited from a fork. Later stops update the dirty pages and the shared
 page the monitor writes. A rollback restores those pages, the vCPU,
 interrupt controllers, devices and both trace encoders. With keyframes
@@ -125,9 +126,10 @@ The recorder restored step 49,371 and repeated 1,467 completed steps.
 
 All three builds matched the store output and had byte-identical
 traces over 111,577 steps. Peak RSS went from 341 MiB before the
-change to 488 MiB with the rolling copy. The forced run used 489 MiB.
-These are individual runs. The amount of memory depends on how much
-RAM the guest writes.
+change to 488 MiB with the uncompressed copy. The forced run used
+489 MiB. I repeated the build with compressed recovery pages. Peak RSS
+was 372 MiB and the trace and store output still matched. These are
+individual runs. Memory use depends on what the guest writes.
 
 The eleven KVM probes passed on the Ryzen. A GDB client attached to
 the spin test at step 718 could continue to normal exit and, in a new
@@ -138,6 +140,78 @@ Each workload produced one run id and one trace hash across five
 fresh stores. Median VM times were 208 ms for the handoff, 284 ms
 for awk, 196 ms for HTTP/2 and 505 ms for the GC loop. With plain
 branch time awk took 171 ms. The handoff and GC controls timed out.
+
+## Continuing in GDB
+
+Three handoffs rarely exposed a missed interrupt. With 96 handoffs,
+all ten GDB sessions failed after continuing from step 718. Ordinary
+replay of the same recording matched all seven keyframes. GDB resumed
+the VMM directly and skipped the recorder's retry loop.
+
+I checked the callers of `Machine::run`. GDB, reverse searches, watchpoint
+searches, bisection, file inspection and timer inspection now use the
+same live retry path. Single-stepping needs no overflow interrupt.
+The two callers of `run_once` outside the VMM run loop handle misses
+themselves. One is the core recording and replay loop. The other is
+the KVM test that varies the lead time.
+
+A debugger can change memory and stop halfway through a step. On
+continue, the VMM saves the live machine, including the counter value
+and the count already charged to guest time. A child process holds
+RAM through copy-on-write. If the host refuses the child or a test
+read of its memory, the VMM copies the written pages. The VMM refreshes
+the snapshot after 100 million branches at a step boundary and after
+each console poll so a retry cannot consume the same input twice.
+
+All nine repeat sessions exited normally. I also changed `spins` by
+12,345 and broke at `printf`. The first count rose from 16,678,620 to
+16,690,965. The KVM test forces a miss after a stop inside a step and
+compares the resulting machine with an uninterrupted run.
+
+## Repeated misses between keyframes
+
+One fresh recording of the 96 handoffs timed out after 90 seconds at
+step 1,915. Another took 40.76 seconds. The first two keyframes were
+at steps 256 and 1,676. A miss in that gap could force the recorder
+to repeat more than a hundred timers. Another miss in the same gap
+sent the recorder back to step 256 again.
+
+I forced the first attempt at every timer in the awk test to arrive
+late. Replay restarted from boot 16 times. Saving the prefix after
+catching up brought the restart count down to one. The VMM keeps the
+page numbers from each intervening dirty log read for the next keyframe.
+The test reconstructs RAM from the deltas and compares every page
+against a full snapshot of the reference run.
+
+Three fresh recordings of the handoffs then took 3.28, 2.54 and
+8.80 seconds. All three matched the earlier trace byte for byte
+and matched all seven keyframes on replay.
+
+## Memory per batch
+
+The recorder skips zero pages and compresses dirty pages individually
+with zstd. Pages that do not shrink stay raw. Each batch keeps a weak
+reference to one candidate per guest page number. Workers compare every
+byte before sharing a page. A write replaces the worker's reference,
+so a peer can still restore the old contents.
+
+I ran BusyBox awk for a million iterations on the Ryzen with four
+workers, four schedules and the unperturbed job. Each measurement
+started with a fresh store. RSS covers the entire process.
+
+| Clock and recovery policy     | Peak RSS (MiB) | Wall time (s) |
+| ----------------------------- | -------------: | ------------: |
+| Branches without preemption   |       329, 330 |    1.80, 1.79 |
+| Preemption with raw pages     |       670, 705 |    2.32, 2.34 |
+| Compressed pages              |       578, 532 |    2.55, 2.52 |
+| Compressed pages with sharing |       516, 525 |    2.52, 2.54 |
+| Sharing and saving the prefix |       500, 464 |    2.62, 2.60 |
+
+All 20 trace files from the last build matched the original build
+byte for byte, including the runs without preemption. The memory
+script below repeated the last two preemption batches at 465 and
+477 MiB in 2.58 and 2.56 seconds. The savings depend on how much
+memory the workers have in common.
 
 ## Release measurements before in-memory recovery
 
@@ -192,12 +266,16 @@ nix develop -c bash tests/preempt.sh
 nix develop -c bash tests/preempt-bench.sh
 nix develop -c bash tests/fixed-preempt.sh
 nix develop -c cargo test -p rewind-core a_late_counter_interrupt_retries -- --ignored
+nix develop -c bash tests/preempt-gdb.sh
+nix develop -c bash tests/preempt-memory.sh
 ```
 
 The first script compares trace files from two fresh stores, then tests
 replay, restore, GDB with and without a breakpoint, a fork and a
 replayable export. The second compares the release CLI modes. The
-third tests the live VMM on KVM. The last check
+third tests the live VMM on KVM. The core test
 forces a late sample in the CLI's retry path and checks every record
 against the reference run with the measured margin. The test forbids a
 reboot after two keyframes and also when recording without keyframes.
+The last two scripts exercise the 96 handoffs in GDB and measure peak
+memory across parallel schedules.
