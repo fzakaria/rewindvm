@@ -28,10 +28,10 @@ site publishes it at <https://rewindvm.dev/counter-time.html>, the link
 
 ## What the two clocks do
 
-Rewind sees the VM only at the points where the VM stops and hands control to
-Rewind: a system call that reports a file or a process, a read of the clock,
-going idle. Each of those points is a step. Steps happen at the same places
-in every run, so a clock that moves only at steps is the same in every run.
+By default, Rewind advances time when the VM hands control back to the
+monitor. A clock read or a system call that reports a file or a process
+counts as one step. With the same inputs, each step occurs at the same
+point in the program.
 
 **Exit time** moves the clock 5 microseconds per step. When nothing is
 runnable, it jumps straight to the next timer, so `sleep 10` takes ten
@@ -41,8 +41,8 @@ a second of real time sees a few microseconds pass.
 
 **Counter time** also adds the work done since the last step. Your CPU's
 performance counter counts the conditional branches the VM's programs run,
-and each one adds a nanosecond. Rewind reads the count only at steps, so it
-is the same in every run, as long as the counter counts exactly.
+and each one adds a nanosecond. Rewind adds the count to the clock at
+each step. An exact counter gives the same count on every run.
 
 Building GNU hello in the VM shows the difference:
 
@@ -56,13 +56,62 @@ computation finishes within a second always passes, and a timeout that
 should fire during a long computation never does. Counter time gives such
 code a clock close to the real one.
 
-With either clock, a thread gives up the CPU only at a step. A loop that
-spins waiting for another thread, without making a system call, keeps the
-CPU and the run hangs. Locks, sleeps and I/O all make system calls, so they
-are fine. Go's garbage collector is the common exception: at `GOMAXPROCS`
-above 1, which `--cores` above 1 sets by default, it spins this way
-waiting for another thread. Run Go programs with `GOGC=off` if they fit in
-the VM's memory.
+## Preempting a computing thread
+
+Even with `--clock branches`, Rewind normally delivers timers at guest
+exits. A thread spinning on a lock can keep the only vCPU while the
+thread that could release the lock waits to run. With an exact branch
+counter, `--preempt` lets a timer interrupt the loop.
+
+Go's garbage collector can spin this way when `GOMAXPROCS` is above 1.
+To keep GC enabled with `GOMAXPROCS=4`, run the job with preemption.
+
+```console
+$ rewind pmu status
+$ rewind run --root ./root --cores 4 --clock branches --preempt -- /bin/job
+$ rewind replay @
+```
+
+The Go 1.26.10 HTTP/2 test that previously stalled and a four-worker
+allocation loop both completed with GC enabled on Ryzen and EPYC.
+Without an exact counter, try `--env GOMAXPROCS=1`. Disabling automatic
+collection with `--env GOGC=off` is an option if the heap fits in the VM.
+
+On a long stretch without exits, the interrupt comes immediately after
+the conditional branch that takes the thread 10 million user branches
+past its timer deadline. A guest exit before that point handles the
+timer normally. The run spec calls the policy `fixed_v1`. Fresh runs
+compute the same position from the same inputs, including the guest
+image, CPU model, seed, epoch and schedule. Use `rewind show @` to see
+the command with the epoch fixed. A fork keeps the policy.
+
+The CPU's overflow interrupt can arrive late. Rewind measures how late
+in the same stretch of code, then asks for another interrupt early.
+Hardware breakpoints and the instructions in guest memory tell Rewind
+where the target branch went. If the counter has already reached the
+target, Rewind retries that step with more lead time. A miss at the
+maximum margin stops the run. The guest deadline stays fixed.
+
+While recording, Rewind keeps one recovery point in memory and updates
+it at keyframe intervals, even with `--no-keyframes`. A late interrupt
+repeats the work since the last point. Before the first point, a retry
+starts at boot or the inherited keyframe. Allow up to another copy of
+the RAM the guest has touched. Each branch left to walk also costs at
+least one trip from the guest to the monitor. Keep the default for jobs
+that already yield often enough.
+
+The implementation targets ordinary 64-bit user code on one vCPU and
+needs the Rewind kernel's symbols. A guest hardware breakpoint or
+watchpoint enabled at the start of a step defers preemption until the
+next guest exit. With `rewind gdb`, the timer reserves three hardware
+debug registers. GDB has one left and can put additional software
+breakpoints in mapped memory. Reverse debugging operations that need
+the counter interrupt are unavailable.
+
+Avoid self-modifying code and programs that debug themselves. An
+unsupported transfer or unexpected count stops the run. A loop in the
+kernel or without conditional branches still needs a timeout. The KVM
+tests have run on AMD Zen 3 and Zen 4. Intel preemption is unverified.
 
 ## Why AMD needs a setting
 

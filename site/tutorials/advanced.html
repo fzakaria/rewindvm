@@ -790,9 +790,11 @@ rewind: packing 21 store paths for --with
 4
 4</code></pre>
         <p>
-          Go programs see the extra CPUs too, and Go's garbage collector can then spin waiting for a
-          thread that never runs. Run them with <code>GOGC=off</code> if they fit in the VM's
-          memory.
+          Go uses the reported CPU count to set <code>GOMAXPROCS</code>. Above 1, the garbage
+          collector can spin waiting for another thread on the VM's single vCPU. With an exact
+          branch counter, add <code>--preempt</code> to let a
+          <a href="../counter-time.html#preempting-a-computing-thread">timer interrupt the loop</a>
+          and keep GC enabled. Otherwise try <code>GOMAXPROCS=1</code>.
         </p>
       </section>
 

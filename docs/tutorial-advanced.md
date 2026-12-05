@@ -542,9 +542,11 @@ rewind: a shell at step 2677 of 5e862af037a329f0; exit it to leave
 4
 ```
 
-Go programs see the extra CPUs too, and Go's garbage collector can then
-spin waiting for a thread that never runs. Run them with `GOGC=off` if they
-fit in the VM's memory.
+Go uses the reported CPU count to set `GOMAXPROCS`. Above 1, the garbage
+collector can spin waiting for another thread on the VM's single vCPU.
+With an exact branch counter, add `--preempt`
+to let a [timer interrupt the loop](pmu.md#preempting-a-computing-thread)
+and keep GC enabled. Otherwise try `GOMAXPROCS=1`.
 
 ## See where the time went
 

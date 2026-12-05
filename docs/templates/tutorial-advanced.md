@@ -381,9 +381,11 @@ $ printf 'nproc; echo $NIX_BUILD_CORES; exit\n' | rewind shell {{cores_run|short
 
 <!-- assert: test "$(tail -2 {{out:nproc}} | tr '\n' ' ')" = '4 4 ' -->
 
-Go programs see the extra CPUs too, and Go's garbage collector can then
-spin waiting for a thread that never runs. Run them with `GOGC=off` if they
-fit in the VM's memory.
+Go uses the reported CPU count to set `GOMAXPROCS`. Above 1, the garbage
+collector can spin waiting for another thread on the VM's single vCPU.
+With an exact branch counter, add `--preempt`
+to let a [timer interrupt the loop](pmu.md#preempting-a-computing-thread)
+and keep GC enabled. Otherwise try `GOMAXPROCS=1`.
 
 ## See where the time went
 

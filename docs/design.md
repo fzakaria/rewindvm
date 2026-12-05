@@ -75,22 +75,25 @@ AVIC, and hybrid Intel parts have not been tried this way.
 
 ### Steps and virtual time
 
-A step is one exit the guest makes: a port or MMIO access. Steps count from
-boot, and the step number is how everything in a run is addressed. The
+By default, each guest port or MMIO access counts as one step. Steps
+count from boot, and the step number identifies a point in a run. The
 guest exits for its events, for a clock read, when it goes idle, when it
 arms its timer, and at every context switch (see [Exploring
 interleavings](#exploring-interleavings)).
 
-Virtual time moves in two ways. Every exit adds a fixed quantum of 5
+Each port or MMIO access adds a fixed quantum of 5
 microseconds, about what a system call and a context switch cost on current
 hardware. An idle exit jumps time to the armed timer, the way a halted CPU
 wakes at its next deadline. Neither depends on how long anything took on the
 host, so `sleep 1` in the guest takes one virtual second and almost no real
 time.
 
-The cost of this model is that computation between exits is free. A thread
-that computes for a millisecond without a system call sees no time pass, and
-nothing preempts it. See [Limits](#limits).
+With exit time, computation between exits is free. Counter time also
+charges for conditional branches in user space. With
+[`--preempt`](pmu.md#preempting-a-computing-thread) a timer can interrupt
+a computing thread at a predetermined branch successor. The interrupt
+counts as one step. The exits to locate that branch advance neither the
+step number nor the clock.
 
 ### Checking the whole machine
 
@@ -304,9 +307,15 @@ back for that one instruction, stepped with interrupts held, and writing `int3`
 again. An `int3` of the guest's own goes back to the guest. gdb and Rewind's
 own reads of memory see the byte `int3` replaced. A process that reads the
 file a page of code belongs to sees the `int3` in it, though, and the fork then
-goes its own way, which Rewind reports as it reports any. Rewind's own single
-steps toward a preemption point, for counter time, keep every one of the
-debugger's traps.
+goes its own way, which Rewind reports as it reports any.
+
+With `--preempt`, a guest watchpoint or hardware breakpoint at the start
+of a step defers preemption until the next exit. Rewind reserves three
+registers for the final walk. A conditional branch needs two traps for
+its successors and one for the kernel's fault return through `iretq`.
+A block that can execute `syscall` needs at most one user trap, leaving
+room to trap `sysretq` too. GDB keeps one register and can place further
+software breakpoints in mapped memory.
 
 gdb's first thread is the CPU, named for the task on it, with the same id at
 every stop. Every thread of the process gdb debugs, the one running at the step
@@ -763,18 +772,19 @@ no keyframes, as most of `rewind check`'s runs do, maps guest RAM without dirty
 logging: KVM then backs the RAM with 2 MiB pages, where logging splits the RAM
 into 4 KiB pages to note each write. The monitor then loads vmlinux's segments
 where they were linked, enters the kernel with the 64-bit boot protocol and
-runs one vCPU. Its run loop handles each exit, counts it, moves time, and sends
-the interrupt if the timer
-is due and the APIC will take it. If the guest goes idle with no timer armed,
+runs one vCPU. At each step the monitor advances time and sends an
+interrupt if the timer is due and the APIC will take it. If the guest
+goes idle with no timer armed,
 nothing can ever wake it; the monitor stops the run as stalled instead of
 hanging.
 
 ## Inputs
 
 A run's inputs are the kernel, the initramfs, a read-only input image, a job,
-the memory size, the RNG seed, the boot wall clock, the quantum and the
-schedule. The run's id is the BLAKE3 hash of all of them, so the same inputs
-land in the same run directory.
+the CPU model, the memory size, the RNG seed, the boot wall clock, the
+clock source, the quantum, the preemption policy and the schedule. The
+run's id is the BLAKE3 hash of all of them, so the same inputs land in
+the same run directory.
 
 The input image is erofs, built by `mkfs.erofs` with everything pinned that
 could differ between two builds of the same files: owners, timestamps, the
@@ -1756,27 +1766,23 @@ trace.
 
 ## Limits
 
-- **CPU-bound threads are not preempted.** A thread gives up the CPU only at
-  a step, so one that computes without system calls runs until it makes one.
-  A thread spinning on a flag without yielding stalls the VM; futex-based
-  waits are fine, and so is a loop of `sched_yield`, since each yield is an
-  exit. Races that need preemption in the middle of pure computation are
-  out of reach, unless the program marks the place with the SDK's
-  `point()`, a write of nothing to `/dev/rewind` that makes one exit and
-  records nothing. With exit time computation also takes no time; counter
-  time ([pmu.md](pmu.md)) fixes that, not the preemption.
-- **Go programs can hang in garbage collection.** At `GOMAXPROCS` above 1,
-  the collector's thread registers as a sweeper and restarts the world; the
-  restart makes an exit, and the vCPU goes to `bgsweep`, which loops on
-  `isSweepDone` in user space, without system calls, and does not yield
-  while it sees an idle P. The collector's thread never runs again to end
-  its registration, so the run makes no more steps. `--cores N` makes N the
-  default `GOMAXPROCS`, but `--cores` does not matter beyond that:
-  `--cores 1` with `GOMAXPROCS=4` hangs the same way. Set `GOGC=off` when
-  the program fits in `--mem`. `GOMAXPROCS=1` avoids the hang too, but runs every
-  goroutine on one thread, where only a system call inside a goroutine, such
-  as the SDK's `point()`, lets another one in; schedules alone did not
-  change goroutine order in any Go test tried.
+- **CPU-bound threads keep the CPU by default.** A thread spinning on
+  a flag without yielding stalls the VM. The SDK's `point()` makes an
+  exit where the scheduler can switch threads. With an exact branch
+  counter, [`--preempt`](pmu.md#preempting-a-computing-thread)
+  can interrupt long stretches of user code without an explicit exit.
+- **Go garbage collection can stall with default timer delivery.** With
+  `GOMAXPROCS` above 1, the collector can register as a sweeper and
+  restart the world. At that exit the vCPU can switch to `bgsweep`,
+  which spins on `isSweepDone` while an idle P exists. The collector
+  never gets to end its registration. `--cores` sets the default value
+  of `GOMAXPROCS`, so an explicit `GOMAXPROCS=4` can trigger the same
+  hang even with `--cores 1`. With `--preempt`, the
+  [Go HTTP/2 reproducer](notes/2026-12-17-live-preemption.md#the-original-hang)
+  passed with GC enabled on both AMD hosts. Without an exact counter,
+  try `GOMAXPROCS=1` or, if the heap fits in `--mem`, `GOGC=off`.
+  With one P, changing the schedule alone did not change goroutine order
+  in the Go tests we tried.
 - **One vCPU.** Threads interleave but never run at the same instant, even
   with `--cores` reporting more CPUs. Throughput comes from running many
   machines at once: `check` runs one per core.
@@ -1816,12 +1822,14 @@ trace.
 
 ### Counter time
 
-With exit time, computation between exits takes no virtual time. Counter time
-adds the guest's work: a guest-mode hardware counter of retired conditional
-branches, the counter rr uses, read at every exit and worth a nanosecond a
-branch. The count is read only at exits, which are fixed points in the
-guest's instruction stream, so it is the same on every run when the counter is
-exact. It is on Intel. On AMD Zen it overcounts around locked instructions
+With exit time, computation between exits takes no virtual time. Counter
+time adds one nanosecond per conditional branch retired in guest user
+space. At each step Rewind charges the work since the previous step.
+With `--preempt`, the monitor also samples the counter between steps to
+locate a branch. The sampling points can vary between runs. The count
+at the chosen branch must agree on every run.
+
+On AMD Zen the counter overcounts around locked instructions
 unless the workaround rr documents is set, a bit in a model-specific register
 that needs root; `rewind pmu enable` sets it and leaves a note in /run for
 runs as the user. A self-test that provokes the overcount can pass by chance
