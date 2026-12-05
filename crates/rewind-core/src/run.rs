@@ -472,7 +472,7 @@ pub(crate) fn replay_to(
     obs: &mut dyn Observer,
     mut restart: impl FnMut() -> Result<Machine>,
 ) -> Result<Outcome> {
-    let mut result = machine.run(until, obs);
+    let mut result = machine.run_once(until, obs);
     let mut delivered = 0;
     while let Err(error) = &result {
         let Some(skid) = error.downcast_ref::<rewind_vmm::Skid>() else {
@@ -488,7 +488,7 @@ pub(crate) fn replay_to(
             next.retry_fixed_preemption(machine, skid)?;
             *machine = next;
         }
-        result = machine.run(Some(delivered), &mut rewind_vmm::Ignore);
+        result = machine.run_once(Some(delivered), &mut rewind_vmm::Ignore);
         if result.is_err() {
             continue;
         }
@@ -498,7 +498,7 @@ pub(crate) fn replay_to(
                 machine.step()
             );
         }
-        result = machine.run(until, obs);
+        result = machine.run_once(until, obs);
     }
     result
 }
@@ -1217,11 +1217,10 @@ impl Run {
         // that step.
         // A store a restore opened of its own stays open until this
         // execution knows whether it takes keyframes.
-        // A fixed timer can need a rollback even without keyframes.
-        // Otherwise skip the dirty log so KVM can keep 2 MiB pages.
+        // Ask for the log when taking keyframes. Fixed preemption
+        // enables the log in the VMM even when skipping keyframes.
         let dirty_log = match keyframes {
             Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
-            Keyframes::Skip if config.preemption == Preemption::FixedV1 => DirtyLog::On,
             Keyframes::Skip => DirtyLog::Off,
         };
         // A late overflow in the inherited prefix needs the same starting
@@ -3356,6 +3355,15 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(observed.0, expected.0);
         assert_eq!(unsaved.branches(), original.branches());
+
+        // The debugger and inspectors run a live machine directly.
+        // Force misses and check that the observer sees each record once.
+        let mut live = boot().unwrap();
+        live.set_preemption_margin(0);
+        let mut observed = Captured::default();
+        live.run(None, &mut observed).unwrap();
+        assert_eq!(observed.0, expected.0);
+        assert_eq!(live.branches(), original.branches());
     }
 
     #[test]

@@ -159,7 +159,8 @@ pub struct Config {
 /// Whether KVM logs the pages the guest writes, which keyframes and
 /// checkpoints read to list the pages that changed. Logging makes KVM map
 /// the guest's RAM in 4 KiB pages, so a run that takes neither keyframes
-/// nor checkpoints runs faster without the log, in 2 MiB pages.
+/// nor checkpoints runs faster without the log, in 2 MiB pages. Fixed
+/// preemption always enables the log for rollback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirtyLog {
     On,
@@ -451,6 +452,11 @@ impl Machine {
     /// either [`Machine::boot`] or a snapshot restore supplies that.
     fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         preempt::validate(config)?;
+        // A live preemption retry must be able to undo guest writes.
+        let dirty_log = match config.preemption {
+            Preemption::FixedV1 => DirtyLog::On,
+            Preemption::AtExits => dirty_log,
+        };
         if config.mem_bytes > MEM_MAX || config.mem_bytes < (64 << 20) {
             bail!("VM memory must be between 64 MiB and {} MiB", MEM_MAX >> 20);
         }
@@ -737,9 +743,31 @@ impl Machine {
     /// another machine between two calls, as `rewind gdb` runs the forks
     /// it inspects the process with before the fork it debugs goes on.
     pub fn run(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {
+        if self.config.preemption == Preemption::FixedV1
+            && !self.single_stepping()
+            && self.dev.stop.is_none()
+            && until.is_none_or(|n| n > self.step())
+        {
+            return self.run_live(until, obs);
+        }
+        self.run_once(until, obs)
+    }
+
+    /// Run one attempt when the caller owns a restart point and handles
+    /// [`Skid`]. Live machines should use [`Machine::run`].
+    pub fn run_once(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {
+        self.run_attempt(until, obs, None)
+    }
+
+    fn run_attempt(
+        &mut self,
+        until: Option<u64>,
+        obs: &mut dyn Observer,
+        refresh: Option<u64>,
+    ) -> Result<Outcome> {
         self.resume_counting()?;
         self.interrupt.entered();
-        let outcome = self.run_counted(until, obs);
+        let outcome = self.run_counted(until, obs, refresh);
         self.interrupt.left();
         let paused = self.pause_counting();
         let outcome = outcome?;
@@ -779,7 +807,12 @@ impl Machine {
         self.release_walk()
     }
 
-    fn run_counted(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {
+    fn run_counted(
+        &mut self,
+        until: Option<u64>,
+        obs: &mut dyn Observer,
+        refresh: Option<u64>,
+    ) -> Result<Outcome> {
         self.skipped.clear();
         if let Some(stop) = self.dev.stop {
             return Ok(Outcome::Stopped(stop));
@@ -918,7 +951,11 @@ impl Machine {
                 if let Some(stop) = debug_stop {
                     return Ok(Outcome::Debug(stop));
                 }
-                if preempted && (until.is_some_and(|u| self.dev.step >= u) || obs.stop()) {
+                if preempted
+                    && (until.is_some_and(|u| self.dev.step >= u)
+                        || obs.stop()
+                        || self.refresh_due(refresh, None))
+                {
                     return Ok(Outcome::Paused);
                 }
                 // A signal pulled the vCPU out of the guest: an
@@ -953,10 +990,24 @@ impl Machine {
             self.after_step(Quantum::Add)?;
             self.dev.write_event(obs);
 
-            if until.is_some_and(|u| self.dev.step >= u) || obs.stop() {
+            if until.is_some_and(|u| self.dev.step >= u)
+                || obs.stop()
+                || self.refresh_due(refresh, Some(port))
+            {
                 return Ok(Outcome::Paused);
             }
         }
+    }
+
+    // Never replay through a console poll. The input stream may have
+    // consumed bytes even when the poll returned an empty buffer.
+    fn refresh_due(&self, refresh: Option<u64>, port: Option<u16>) -> bool {
+        refresh.is_some_and(|limit| {
+            self.branches() >= limit
+                || (self.dev.input.is_some()
+                    && (port == Some(pv::PORT_IDLE)
+                        || self.step().is_multiple_of(INPUT_POLL_STEPS)))
+        })
     }
 
     /// Moves time for the step just taken, and sends the interrupt if the

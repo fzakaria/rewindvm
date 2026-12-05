@@ -73,6 +73,32 @@ fn fixed_preemption() -> Result<()> {
     let reference = trial(&cfg, None)?;
     assert!(!reference.points.is_empty());
 
+    // Stop on an earlier visit to the same instruction in the spin
+    // loop. Resume mid-step, miss the timer, and compare the entire VM.
+    if std::env::var_os("FIXED_HANDOFF").is_some() {
+        use crate::debug::{Stepping, Trap};
+        let (step, _, ip) = reference.points[0];
+        let mut live = cfg.clone();
+        live.preemption = Preemption::FixedV1;
+        let mut m = Machine::boot(&live, DirtyLog::On)?;
+        let mut resumed = Trial::default();
+        m.run(Some(step - 1), &mut resumed)?;
+        m.set_debug(Stepping::No, &[Trap::Execute(ip)])?;
+        assert_eq!(
+            m.run(Some(step), &mut resumed)?,
+            Outcome::Debug(DebugStop::Breakpoint(ip))
+        );
+        assert!(m.branch_count()?.unwrap() > m.branches());
+        m.clear_debug()?;
+        m.set_preemption_margin(LATE);
+        assert_eq!(m.run(Some(step), &mut resumed)?, Outcome::Paused);
+        let frame = m.keyframe(&mut resumed.pages, None)?;
+        let expected = &reference.frames[0];
+        let diff = expected.state_differences(&frame)?;
+        assert!(diff.is_empty(), "{diff:?}");
+        assert_eq!(expected.pages, frame.pages);
+    }
+
     // Measure the cost of a wider margin against the same reference.
     let mut margins = vec![SMALL, LARGE, LATE];
     // Cross at least one first write to an unmapped page during the walk.
@@ -241,7 +267,7 @@ fn trial(cfg: &Config, first: Option<u64>) -> Result<Trial> {
     let mut result = Trial::default();
     loop {
         m.preempt.forced_margin = margin;
-        match m.run(Some(m.step() + 1), &mut result) {
+        match m.run_once(Some(m.step() + 1), &mut result) {
             Ok(Outcome::Paused) => {}
             Ok(Outcome::Stopped(Stop::Guest(GuestExit::PowerOff))) => break,
             Ok(other) => bail!("unexpected stop {other:?}"),
