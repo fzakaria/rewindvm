@@ -112,14 +112,103 @@ struct KeptPages {
     /// Where each page's contents start in `bytes`.
     at: HashMap<Page, usize>,
     bytes: Vec<u8>,
+    /// A child process that holds the guest RAM as it was at the
+    /// checkpoint, for the pages that are not in `bytes`.
+    holder: Option<Holder>,
+}
+
+/// A forked child that holds the parent's memory as it was at the fork.
+/// The kernel shares the pages and copies a page only when one of the two
+/// processes writes it. Thus the child costs memory only for the pages
+/// that the parent writes after the fork. The child does nothing until
+/// the parent kills it, and the kernel kills it if the parent thread
+/// that forked it stops first.
+#[derive(Debug)]
+struct Holder {
+    pid: libc::pid_t,
+    /// Where guest RAM starts, in the child as in the parent.
+    ram: usize,
+}
+
+impl Holder {
+    /// Forks a holder of the guest RAM at `ram`. This fails if the
+    /// kernel cannot fork the process, or if it does not let this process
+    /// read the child's memory, for example with Yama's `ptrace_scope` at
+    /// 2 or more.
+    fn fork(ram: usize) -> Result<Holder> {
+        // SAFETY: getpid has no preconditions.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the parent has other threads, thus the child calls only
+        // async-signal-safe functions.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(std::io::Error::last_os_error()).context("forking the holder");
+        }
+        if pid == 0 {
+            // SAFETY: as above. If the parent stopped before the prctl,
+            // the kernel sends no signal, thus the child stops itself.
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != parent {
+                    libc::_exit(0);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let holder = Holder { pid, ram };
+        holder.read(0, &mut [0u8; 1])?;
+        Ok(holder)
+    }
+
+    fn read(&self, at: usize, out: &mut [u8]) -> Result<()> {
+        let local = libc::iovec {
+            iov_base: out.as_mut_ptr().cast(),
+            iov_len: out.len(),
+        };
+        let remote = libc::iovec {
+            iov_base: (self.ram + at) as *mut libc::c_void,
+            iov_len: out.len(),
+        };
+        // SAFETY: `out` is ours and writable for its length.
+        let n = unsafe { libc::process_vm_readv(self.pid, &local, 1, &remote, 1, 0) };
+        if n != out.len() as isize {
+            return Err(std::io::Error::last_os_error()).context("reading a page from the holder");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        // SAFETY: our own child.
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+            libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+        }
+    }
 }
 
 impl KeptPages {
+    /// Page `page`'s contents, read from the holder once if not kept.
+    fn fetch(&mut self, page: Page) -> Result<Option<&[u8]>> {
+        if !self.at.contains_key(&page)
+            && let Some(holder) = &self.holder
+        {
+            let mut bytes = [0u8; PAGE_SIZE];
+            holder.read(page as usize * PAGE_SIZE, &mut bytes)?;
+            self.insert(page, &bytes);
+        }
+        Ok(self.get(page))
+    }
+
     /// Room for `pages` pages without growing.
     fn with_capacity(pages: usize) -> KeptPages {
         KeptPages {
             at: HashMap::with_capacity(pages),
             bytes: Vec::with_capacity(pages * PAGE_SIZE),
+            holder: None,
         }
     }
 
@@ -200,18 +289,47 @@ impl Machine {
     /// completed, to rewind to later. The memory a debugger's int3 holds
     /// is kept as the guest wrote it.
     pub fn checkpoint(&mut self) -> Result<CheckpointId> {
+        self.checkpoint_with(false)
+    }
+
+    /// As [`Machine::checkpoint`], but a forked child process holds the
+    /// guest RAM until the machine is dropped, and a rewind reads from it
+    /// only the pages it puts back. Thus the checkpoint copies no pages:
+    /// the kernel copies a page only when the machine writes it after the
+    /// checkpoint. This is for a checkpoint that holds many pages and that
+    /// the run rewinds to at most a few times. If the child cannot be
+    /// forked or read, the checkpoint copies the pages as
+    /// [`Machine::checkpoint`] does.
+    pub fn checkpoint_forked(&mut self) -> Result<CheckpointId> {
+        self.checkpoint_with(true)
+    }
+
+    fn checkpoint_with(&mut self, forked: bool) -> Result<CheckpointId> {
         self.complete_pending_exit()?;
         self.dirty_pages()?;
         let mut written = std::mem::take(&mut self.checkpoints.since);
         written.extend(self.shared_page());
 
-        let mut pages = KeptPages::with_capacity(written.len());
-        let mut bytes = [0u8; PAGE_SIZE];
-        for &page in &written {
-            let at = page as u64 * PAGE_SIZE as u64;
-            self.read_physical(at, &mut bytes)?;
-            pages.insert(page, &bytes);
-        }
+        let holder = if forked {
+            Holder::fork(self.dev.ram.host_addr() as usize).ok()
+        } else {
+            None
+        };
+        let pages = if let Some(holder) = holder {
+            KeptPages {
+                holder: Some(holder),
+                ..KeptPages::default()
+            }
+        } else {
+            let mut pages = KeptPages::with_capacity(written.len());
+            let mut bytes = [0u8; PAGE_SIZE];
+            for &page in &written {
+                let at = page as u64 * PAGE_SIZE as u64;
+                self.read_physical(at, &mut bytes)?;
+                pages.insert(page, &bytes);
+            }
+            pages
+        };
         let (cpu, irqchips, devices) = self.state()?;
         let parent = self.checkpoints.anchor;
         let id = self.checkpoints.tree.add(parent, written);
@@ -284,13 +402,11 @@ impl Machine {
             if source == Source::Origin {
                 self.read_origin_page(page, pages)?;
             }
-            let kept = match source {
-                Source::Checkpoint(from) => &self.checkpoints.taken[from.0].pages,
-                Source::Origin => &self.checkpoints.origin_pages,
-            };
-            let contents = kept
-                .get(page)
-                .expect("the page is kept where its source says");
+            let contents = match source {
+                Source::Checkpoint(from) => self.checkpoints.taken[from.0].pages.fetch(page)?,
+                Source::Origin => self.checkpoints.origin_pages.get(page),
+            }
+            .expect("the page is kept where its source says");
             self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].copy_from_slice(contents);
             self.dev.ram.mark_page(page as usize);
         }

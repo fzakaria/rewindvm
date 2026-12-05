@@ -1384,12 +1384,14 @@ impl Run {
                             // The hook in place of the keyframe, on the
                             // machine as the job left it, which is then put
                             // back. Pages from before the run come from the
-                            // store.
+                            // store. A forked child holds the job's pages,
+                            // thus the checkpoint copies none of them and
+                            // the run needs no memory for a second copy.
                             let step = machine.step();
                             let status = recorder
                                 .status
                                 .expect("a run pauses at the exit only once init reports it");
-                            let kept = machine.checkpoint()?;
+                            let kept = machine.checkpoint_forked()?;
                             hook.at_exit(&mut machine, step, status);
                             machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
                         } else {
