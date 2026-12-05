@@ -18,6 +18,9 @@ rewind-trace = { path = "../rewind-trace" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 
+# Keep the recorder's recovery pages compressed between stops.
+zstd = "0.13"
+
 # Locate the guest kernel's user return instructions and decode live user code.
 object = { version = "0.39", default-features = false, features = ["read_core", "elf", "std"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }

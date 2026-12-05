@@ -255,10 +255,57 @@ struct Checkpoint {
     pages: KeptPages,
 }
 
-/// A recorder only goes back to its latest stop. Reuse one sparse RAM
-/// mapping instead of retaining a debugger checkpoint at every stop.
+/// Each worker keeps one version of each nonzero page. A recorder can
+/// update and restore the dirty pages without unpacking the rest of RAM.
+#[derive(Default)]
+struct RetryPages {
+    pages: HashMap<Page, Box<[u8]>>,
+}
+
+impl RetryPages {
+    fn update(&mut self, ram: &Mapping, dirty: &[usize]) -> Result<()> {
+        const LEVEL: i32 = 1;
+        let mut encoder = zstd::bulk::Compressor::new(LEVEL)?;
+        let mut scratch = vec![0; zstd::zstd_safe::compress_bound(PAGE_SIZE)];
+        for &page in dirty {
+            let at = page * PAGE_SIZE;
+            let bytes = &ram.as_slice()[at..at + PAGE_SIZE];
+            if bytes == [0; PAGE_SIZE] {
+                self.pages.remove(&(page as Page));
+                continue;
+            }
+
+            // A full page always means raw bytes. Compression can make
+            // already compressed input a few bytes larger.
+            let n = encoder.compress_to_buffer(bytes, scratch.as_mut_slice())?;
+            let data = if n < PAGE_SIZE { &scratch[..n] } else { bytes };
+            self.pages.insert(page as Page, data.into());
+        }
+        Ok(())
+    }
+
+    fn restore(&self, ram: &mut Mapping, dirty: &[usize]) -> Result<()> {
+        let mut decoder = zstd::bulk::Decompressor::new()?;
+        for &page in dirty {
+            let at = page * PAGE_SIZE;
+            let dest = &mut ram.as_mut_slice()[at..at + PAGE_SIZE];
+            match self.pages.get(&(page as Page)) {
+                None => dest.fill(0),
+                Some(bytes) if bytes.len() == PAGE_SIZE => dest.copy_from_slice(bytes),
+                Some(bytes) => {
+                    if decoder.decompress_to_buffer(bytes, dest)? != PAGE_SIZE {
+                        bail!("short recovery page {page}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The latest recording stop replaces the previous one in place.
 struct RetryPoint {
-    ram: Mapping,
+    ram: RetryPages,
     cpu: CpuState,
     irqchips: Vec<Vec<u8>>,
     devices: DeviceState,
@@ -299,16 +346,6 @@ pub(crate) struct Checkpoints {
     /// Boot's writes, made again into memory of their own, for a machine
     /// that booted.
     pub(crate) booted: Option<Mapping>,
-}
-
-// The machine already tracks written pages via dirty_pages. Copying a
-// page back also restores zeroes for pages first touched after the stop.
-fn copy_pages(from: &Mapping, to: &mut Mapping, pages: Vec<usize>) {
-    for page in pages {
-        let start = page * PAGE_SIZE;
-        let range = start..start + PAGE_SIZE;
-        to.as_mut_slice()[range.clone()].copy_from_slice(&from.as_slice()[range]);
-    }
 }
 
 impl Machine {
@@ -508,11 +545,11 @@ impl Machine {
             Some(previous) => previous.ram,
             None => {
                 dirty = self.dev.ram.written_pages();
-                Mapping::anonymous(self.dev.ram.len())?
+                RetryPages::default()
             }
         };
         dirty.extend(self.shared_page().map(|p| p as usize));
-        copy_pages(&self.dev.ram, &mut ram, dirty);
+        ram.update(&self.dev.ram, &dirty)?;
         self.preempt.forget_through(self.dev.step);
         self.checkpoints.retry = Some(RetryPoint {
             ram,
@@ -536,7 +573,7 @@ impl Machine {
         let mut dirty = self.dirty_pages()?;
         dirty.extend(self.shared_page().map(|p| p as usize));
         dirty.extend(point.devices.shared.map(|s| s as usize / PAGE_SIZE));
-        copy_pages(&point.ram, &mut self.dev.ram, dirty);
+        point.ram.restore(&mut self.dev.ram, &dirty)?;
 
         self.apply_state(&point.cpu, &point.irqchips, &point.devices)?;
         self.dev.io = point.io.clone();
@@ -920,6 +957,43 @@ mod tests {
     // The checkpoints' bookkeeping on plain page numbers, with no VM: which
     // pages a rewind writes back, and where each one's contents come from.
     use super::*;
+
+    #[test]
+    fn retry_pages_shrink_repeated_data_and_replace_dirty_pages() -> Result<()> {
+        // Compare a full save and a delta. Include a raw page, a page
+        // cleared after the first save and a first write after the last.
+        const COUNT: usize = 8;
+        const RAW: usize = 1;
+        const CLEARED: usize = 2;
+        const UNTOUCHED: usize = COUNT - 1;
+        const PATTERN: u8 = 0x5a;
+        let mut ram = Mapping::anonymous(COUNT * PAGE_SIZE)?;
+        ram.as_mut_slice()[..UNTOUCHED * PAGE_SIZE].fill(PATTERN);
+
+        // Reproducible noise exercises the uncompressed fallback.
+        let mut state = 1u32;
+        for byte in &mut ram.as_mut_slice()[RAW * PAGE_SIZE..(RAW + 1) * PAGE_SIZE] {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let mut saved = RetryPages::default();
+        let pages: Vec<usize> = (0..COUNT).collect();
+        saved.update(&ram, &pages)?;
+        let size: usize = saved.pages.values().map(|bytes| bytes.len()).sum();
+        assert!(size < ram.len() / 2);
+        assert_eq!(saved.pages[&(RAW as Page)].len(), PAGE_SIZE);
+
+        ram.as_mut_slice()[CLEARED * PAGE_SIZE..(CLEARED + 1) * PAGE_SIZE].fill(0);
+        saved.update(&ram, &[CLEARED])?;
+        assert!(!saved.pages.contains_key(&(CLEARED as Page)));
+        let expected = ram.as_slice().to_vec();
+        ram.as_mut_slice().fill(!PATTERN);
+        saved.restore(&mut ram, &pages)?;
+        assert_eq!(ram.as_slice(), expected);
+        Ok(())
+    }
 
     fn pages(list: &[Page]) -> BTreeSet<Page> {
         list.iter().copied().collect()

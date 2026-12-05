@@ -813,6 +813,7 @@ dependencies = [
  "object",
  "rewind-trace",
  "serde",
+ "zstd",
 ]
 
 [[package]]
