@@ -4039,10 +4039,10 @@ in
   # the new page table and its record does not stop it. A session at the
   # step the message names stops in the new program. A Ctrl-C in a step back across 10 million
   # rounds of a loop stops it there, where gdb goes on. A Ctrl-C while a
-  # continue runs a loop that makes no exit stops it in the loop within a
-  # second, between two steps, where going back is refused until the
-  # fork reaches the next step, and SIGTERM stops a replay through the
-  # same loop. Boots the VM, so it needs /dev/kvm.
+  # continue runs a loop that makes no exit stops it in the loop, between
+  # two steps, where going back is refused until the fork reaches the
+  # next step, and SIGTERM stops a replay through the same loop. Boots
+  # the VM, so it needs /dev/kvm.
   gdb-reverse =
     pkgs.runCommand "rewind-gdb-reverse"
       {
@@ -4402,8 +4402,12 @@ in
 
           # A watch on the first byte of a 1 MiB read() stops once, after
           # the read returns, at the instruction after its syscall
-          # instruction, in under 5 seconds: the kernel copies the rest at
-          # full speed, not a single step at a time, which took 14.
+          # instruction: the kernel copies the rest at full speed, not a
+          # single step at a time. The session takes about 1 second on
+          # an idle builder and took up to 6.7 on one loaded with other
+          # builds; single-stepped through the copy it took 14 on an
+          # idle one. The limit of 10 seconds lies between the two.
+          large_limit_ms=10000
           rewind run -q --clock "$clock" --name "large-$clock" --root ${gdbRoot} \
             -- /bin/large > /dev/null
           start=$(rewind events "large-$clock" | grep 'write(1, "start' | awk '{print $1}')
@@ -4419,7 +4423,7 @@ in
           test "$(grep -c 'hit Hardware watchpoint 1: buffer\[0\]' large)" = 1
           grep -q "New value = 120 'x'" large
           grep -q '^0x[0-9a-f]* <[^>]*>:[[:space:]]*0x0f[[:space:]]*0x05$' large
-          test "$took" -lt 5000
+          test "$took" -lt $large_limit_ms
 
           # The kernel makes each record with an out, in a step that began
           # in user space and entered the kernel by a syscall instruction,
@@ -4733,8 +4737,12 @@ in
           spend "$parent" 5
           kill "-$signal" "$gdb"
 
-          # The second stop, or the session's end, within 1 s of the signal.
-          for _ in $(seq 1 10); do
+          # The second stop, or the session's end, within 5 s of the
+          # signal. Either comes in well under a second on an idle
+          # builder; the 5 leave room for a loaded one. A command that
+          # ran on to its own end instead is no SIGINT stop, which the
+          # count below tells apart.
+          for _ in $(seq 1 50); do
             if [ "$(grep -c 'received signal SIGINT' "$out")" = 2 ] \
               || ! kill -0 "$parent" 2> /dev/null; then
               break
@@ -4763,10 +4771,18 @@ in
 
         # SIGTERM, as the desktop app's Cancel sends it, stops a replay
         # through the loop between two instructions: the command ends
-        # within a second, saying the replay was interrupted. It runs
-        # before any session keeps a keyframe near the loop, and the
-        # signal goes a moment after the replay says it began, so the
-        # replay is in the loop or on its way there.
+        # saying the replay was interrupted. It runs before any session
+        # keeps a keyframe near the loop, and the signal goes a moment
+        # after the replay says it began, so the replay is in the loop or
+        # on its way there. The command ends a few milliseconds after
+        # the signal on an idle builder and took 1.1 seconds on a loaded
+        # one. Two seconds after the signal a command that has not
+        # stopped its machines exits as the signal would have ended it
+        # (TERM_GRACE in crates/rewind/src/main.rs), without the line
+        # the check looks for below. The limit is just under those two
+        # seconds, so the stop was the interruption's and not the
+        # grace's end.
+        term_limit_ms=1900
         rewind --progress json cat spin "$exec" /etc/hosts > /dev/null 2> cancelled &
         cat=$!
         for _ in $(seq 1 600); do grep -q replaying cancelled && break; sleep 0.1; done
@@ -4778,18 +4794,20 @@ in
         took=$(( ($(date +%s%N) - began) / 1000000 ))
         cat cancelled
         echo "the replay ended $took ms after SIGTERM"
-        test "$took" -lt 1000
+        test "$took" -lt $term_limit_ms
         grep -q "to step $exec was interrupted at step" cancelled
 
         # A continue from the spin's write runs its loop, which makes no
         # exit for a second or two. A Ctrl-C half a second in stops the
-        # fork in the loop, within a second, where gdb reads the pc, in
-        # main. Stopped between two steps, the fork has no position to go
-        # back from: a reverse-stepi there says so and stays. The next
-        # continue runs on to the exec, then goes back to the step's
-        # start, where it stops; a continue is refused there, and a
-        # reverse-stepi moves. A session that hangs is cut short, and
-        # fails.
+        # fork in the loop, where gdb reads the pc, in main. The stop is
+        # waited for 5 seconds, for a loaded builder; a continue that the
+        # Ctrl-C did not stop ends at the exec instead, which the counts
+        # below tell apart. Stopped between two steps, the fork has no
+        # position to go back from: a reverse-stepi there says so and
+        # stays. The next continue runs on to the exec, then goes back to
+        # the step's start, where it stops; a continue is refused there,
+        # and a reverse-stepi moves. A session that hangs is cut short,
+        # and fails.
         rewind gdb spin "$spin" -- -batch -ex 'echo begin-forward\n' -ex continue \
           -ex 'echo stopped-in-loop\n' -ex 'print $pc' -ex reverse-stepi -ex 'print $pc' \
           -ex continue -ex 'print $pc' -ex continue -ex 'print $pc' -ex reverse-stepi \
@@ -4799,7 +4817,7 @@ in
         grep -q begin-forward spun
         sleep 0.5
         kill -INT "$(pgrep -P "$parent" -x gdb)"
-        for _ in $(seq 1 10); do grep -q stopped-in-loop spun && break; sleep 0.1; done
+        for _ in $(seq 1 50); do grep -q stopped-in-loop spun && break; sleep 0.1; done
         grep -q stopped-in-loop spun
         timeout 120 tail --pid="$parent" -f /dev/null
         wait "$parent" || true
