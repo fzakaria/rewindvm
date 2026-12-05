@@ -6,17 +6,31 @@ revision: 9b340c53
 
 # Preempting a guest that computes without exits
 
-Not built. `--experimental-preempt` exists but is hidden, slow and
-unreliable, and nothing here is on the site. Two designs have been tried.
-The first, which is what the flag does, picks the branch count to preempt
-at in advance and steps the guest to it; the measurements below show it
-cannot be made both reliable and fast on AMD. The second records where
-the interrupt landed on the first run and finds that place again on
-replay, the way rr does. A prototype of it, 898 lines in
-`crates/rewind-vmm` that were not kept, finished two programs that hang
-today and cost about 1% on recording. On 2026-11-10 the decision
-was to leave both unbuilt for now. This page records what was measured
-and what the second design still needs, for whoever picks it up.
+On 2026-11-10 we shelved both designs. The December retest used the
+second design below. The [current policy](../pmu.md#preempting-a-computing-thread)
+chooses a fixed branch before the interrupt.
+
+## December 2026 retest
+
+The two-thread spin test in `tests/preempt.sh` used to fail 119 branches
+past its target. The new version records the interrupted instruction
+and finds it again with a hardware breakpoint. The test compares the spin
+counts across replay, forks at an interrupt and replays an exported fork.
+The KVM test `a_late_counter_interrupt_retries_without_repeating_records`
+forces an overshoot by setting the initial margin to zero.
+
+On a Ryzen 7 7840U and an EPYC 7763, all 12 schedules per host of a
+four-core Go allocation loop replayed identically. GNU hello matched at
+all 36 keyframes on the Ryzen and all 37 on the EPYC.
+
+The AMD workaround mattered even when the counter self-test passed.
+Without the workaround on the EPYC, 11 of 12 self-tests passed, but
+replaying a Go recording from the Ryzen missed interrupts at different
+steps. After enabling the workaround, 16 of 16 replays of the same file
+matched. Both hosts used `--cpu v3-compat` for the cross-host test.
+
+The rest of the note describes the original single-step implementation
+and the November prototype.
 
 ## The problem
 
@@ -49,7 +63,7 @@ To fix it the monitor has to interrupt a computing thread. The
 interruption has to come at the same instruction on every replay, or the
 replay is a different run.
 
-## What exists
+## Original implementation
 
 With counter time, `Preemption::AtBranchCounts` (`crates/rewind-vmm/src/lib.rs`:
 `aim_preemption`, `reached_preemption`, `start_stepping`) aims at the timer's
@@ -274,7 +288,7 @@ Zen 3's skid has a far longer tail than Zen 4's, and the cause is not
 known. So no single margin is both safe and cheap there. That is what
 rr's "unbounded" flag says too.
 
-## What is left to build
+## What the prototype lacked
 
 1. **Retry after an overshoot.** Go back to the last keyframe and try
    again with a larger margin. This is what makes Zen 3 reliable. It also
