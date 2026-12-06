@@ -274,14 +274,18 @@ pub(crate) struct Checkpoints {
 
 impl Machine {
     /// Reads KVM's dirty log, which it clears, and notes the pages it
-    /// names as written since the anchor. Returns their numbers. A
+    /// names, and the pages the monitor wrote outside the shared page, as
+    /// written since the anchor. Returns their numbers. A
     /// machine without the log cannot say which pages changed, so asking
     /// one is an error rather than an empty answer.
     pub(crate) fn dirty_pages(&mut self) -> Result<Vec<usize>> {
         if self.dirty_log == crate::DirtyLog::Off {
             bail!("the machine runs without a dirty log");
         }
-        let pages = crate::read_dirty_log(&self.vm, self.dev.ram.len())?;
+        let mut pages = crate::read_dirty_log(&self.vm, self.dev.ram.len())?;
+        pages.append(&mut self.dev.unlogged);
+        pages.sort_unstable();
+        pages.dedup();
         self.checkpoints
             .since
             .extend(pages.iter().map(|&i| i as Page));

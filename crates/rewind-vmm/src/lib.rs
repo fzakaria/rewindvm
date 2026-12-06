@@ -522,6 +522,10 @@ pub(crate) struct Devices {
     pub input_sent: bool,
     /// The machine's NICs, when it is on a network.
     pub net: Option<net::Net>,
+    /// The pages outside the shared page that the monitor wrote since
+    /// the dirty log was last read. The dirty log sees only the guest's
+    /// writes.
+    pub unlogged: Vec<usize>,
     /// The step of the exit that last armed the timer, since this machine
     /// was booted or restored: a schedule's late timer at a step changes
     /// the run only if that step armed one.
@@ -752,6 +756,7 @@ impl Machine {
                 typed: std::collections::VecDeque::new(),
                 input_sent: false,
                 net: None,
+                unlogged: Vec::new(),
                 timer_armed_at: None,
                 io: None,
                 switches: None,
@@ -1814,6 +1819,9 @@ impl Devices {
         net.sent = true;
         self.clock.rx_at = None;
         self.ram.write(rx, &buf)?;
+        let first = rx as usize / PAGE_SIZE;
+        let last = (rx as usize + buf.len() - 1) / PAGE_SIZE;
+        self.unlogged.extend(first..=last);
         self.ram.write(
             shared + pv::SHARED_NET_RX_HEAD,
             &(buf.len() as u32).to_le_bytes(),
@@ -1996,6 +2004,7 @@ mod tests {
             typed: std::collections::VecDeque::new(),
             input_sent: false,
             net: None,
+            unlogged: Vec::new(),
             timer_armed_at: None,
             io: Some(rewind_trace::io_records::Encoder::new()),
             switches: None,
@@ -3070,6 +3079,35 @@ mod machine_tests {
         let mut raw = [0u8; 2];
         m.dev.ram.read(SCRATCH_AT, &mut raw).unwrap();
         assert_eq!(raw, [KEPT_BYTE, 0]);
+    }
+
+    /// A page that the monitor writes outside the shared page, as it
+    /// writes a received frame, is written since the checkpoint, though
+    /// the dirty log does not name it. The idle guest runs its timer step,
+    /// the scratch page is written and a checkpoint is taken. The monitor
+    /// then writes the page and names it only in `unlogged`. A rewind to
+    /// the checkpoint must put the page back. Needs /dev/kvm; without one
+    /// the test says so and passes.
+    #[test]
+    fn a_rewind_puts_back_a_page_the_monitor_wrote() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut m, KEPT_BYTE);
+        let kept = m.checkpoint().unwrap();
+        m.dev.ram.write(SCRATCH_AT, &[LATER_BYTE]).unwrap();
+        m.dev.unlogged.push(SCRATCH_PAGE as usize);
+
+        m.rewind(kept, &NoPages).unwrap();
+        let mut byte = [0u8];
+        m.dev.ram.read(SCRATCH_AT, &mut byte).unwrap();
+        assert_eq!(byte, [KEPT_BYTE]);
+        assert!(m.dev.unlogged.is_empty());
     }
 
     /// A rewind of a machine restored from a keyframe tells the pages the
