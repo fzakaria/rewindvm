@@ -363,6 +363,45 @@ impl<O: Observer> cluster::Node for Member<O> {
     }
 }
 
+/// A cluster between turns: the cluster's state and a keyframe of each
+/// machine, in the order of the cluster's machines.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClusterKeyframe {
+    pub cluster: cluster::ClusterState,
+    pub machines: Vec<snapshot::Keyframe>,
+}
+
+impl<O: Observer> cluster::Cluster<Member<O>> {
+    /// A keyframe of the cluster, between two turns. `parents` holds the
+    /// parent step of each machine's keyframe, as
+    /// [`Machine::keyframe`] takes it.
+    ///
+    /// To continue from it, restore each machine with [`Machine::restore`],
+    /// give it its NICs with [`Machine::set_network`], and give the
+    /// machines to [`cluster::Cluster::resume`] with the cluster state.
+    pub fn keyframe(
+        &mut self,
+        pages: &mut dyn snapshot::Pages,
+        parents: &[Option<u64>],
+    ) -> Result<ClusterKeyframe> {
+        if parents.len() != self.nodes.len() {
+            bail!(
+                "{} parents for a cluster of {} machines",
+                parents.len(),
+                self.nodes.len()
+            );
+        }
+        let mut machines = Vec::with_capacity(self.nodes.len());
+        for (member, parent) in self.nodes.iter_mut().zip(parents) {
+            machines.push(member.machine.keyframe(pages, *parent)?);
+        }
+        Ok(ClusterKeyframe {
+            cluster: self.state(),
+            machines,
+        })
+    }
+}
+
 /// An observer that ignores everything.
 #[derive(Debug)]
 pub struct Ignore;
@@ -1148,9 +1187,13 @@ impl Machine {
     }
 
     /// Gives the machine the NICs `nics`. The guest kernel finds them at
-    /// setup.
+    /// setup. A restored machine keeps the sent flag of its keyframe.
     pub fn set_network(&mut self, nics: Vec<net::Nic>) -> Result<()> {
-        self.dev.net = Some(net::Net::new(nics)?);
+        let sent = self.dev.net.as_ref().is_some_and(|net| net.sent);
+        self.dev.net = Some(net::Net {
+            sent,
+            ..net::Net::new(nics)?
+        });
         Ok(())
     }
 
@@ -2378,11 +2421,17 @@ mod machine_tests {
     /// The link latency of the cluster tests, in the clock's units.
     const LATENCY: u64 = 1_000_000;
 
-    fn members(config: &Config, count: usize) -> cluster::Cluster<Member<Ignore>> {
+    /// A switch with `count` machines on segment 0.
+    fn switch(count: usize) -> cluster::Switch {
         let mut switch = cluster::Switch::new(count, LATENCY, 0, 0).unwrap();
         for i in 0..count {
             switch.connect(0, i);
         }
+        switch
+    }
+
+    fn members(config: &Config, count: usize) -> cluster::Cluster<Member<Ignore>> {
+        let switch = switch(count);
         let nodes = (0..count)
             .map(|_| Member {
                 machine: idle_guest(config),
@@ -2410,6 +2459,63 @@ mod machine_tests {
             let now = member.machine.dev.clock.now;
             assert!(now >= LATENCY, "machine {i} at {now}");
             assert!(member.machine.dev.parked, "machine {i}");
+        }
+    }
+
+    /// A cluster restored from a cluster keyframe runs on as the cluster
+    /// that took the keyframe: each machine stops at the same time, after
+    /// the same count of turns. The keyframe also keeps the sent flag of
+    /// a network device, which [`Machine::set_network`] does not clear.
+    /// Needs /dev/kvm; without one the test says so and passes.
+    #[test]
+    fn a_restored_cluster_runs_on_as_the_recording_did() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let nics = |i| vec![net::Nic::qemu(0, i)];
+        let mut recorded = members(&config, 2);
+        for (i, member) in recorded.nodes.iter_mut().enumerate() {
+            member.machine.set_network(nics(i)).unwrap();
+        }
+        assert_eq!(recorded.run(Some(1)).unwrap(), cluster::Ending::Paused);
+        let net = |m: &Machine| m.dev.net.as_ref().unwrap().sent;
+        recorded.nodes[1].machine.dev.net.as_mut().unwrap().sent = true;
+        let mut pages = PagesInMemory::default();
+        let kf = recorded.keyframe(&mut pages, &[None, None]).unwrap();
+        let kf: ClusterKeyframe = bincode::deserialize(&bincode::serialize(&kf).unwrap()).unwrap();
+        assert_eq!(recorded.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+
+        let nodes = kf
+            .machines
+            .iter()
+            .enumerate()
+            .map(|(i, machine_kf)| {
+                let mut machine = Machine::restore(
+                    &config,
+                    std::slice::from_ref(machine_kf),
+                    &pages,
+                    &[],
+                    DirtyLog::On,
+                )
+                .unwrap();
+                machine.set_network(nics(i)).unwrap();
+                Member {
+                    machine,
+                    observer: Ignore,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(!net(&nodes[0].machine));
+        assert!(net(&nodes[1].machine));
+        let mut restored = cluster::Cluster::resume(nodes, &switch(2), kf.cluster).unwrap();
+        assert_eq!(restored.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+        assert!(recorded.turns > 1, "{} turns", recorded.turns);
+        assert_eq!(restored.turns, recorded.turns);
+        for (a, b) in recorded.nodes.iter().zip(&restored.nodes) {
+            assert_eq!(a.machine.dev.clock.now, b.machine.dev.clock.now);
+            assert_eq!(a.machine.dev.step, b.machine.dev.step);
         }
     }
 
