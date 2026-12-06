@@ -49,8 +49,12 @@ pub struct Net {
     pub nics: Vec<Nic>,
     /// Frames for this machine, in delivery order, during its turn.
     pub rx: VecDeque<Frame>,
-    /// Frames the guest sent during its turn, in the order sent.
+    /// Frames the guest sent during its turn, in the order sent. Only a
+    /// linked machine keeps them.
     pub tx: Vec<Sent>,
+    /// Whether the machine is in a cluster: a machine that replays a
+    /// cluster run without its peers sends its frames nowhere.
+    pub linked: bool,
     /// Frames are in the receive buffer and the VM's APIC has not taken
     /// their interrupt yet.
     pub sent: bool,
@@ -88,8 +92,14 @@ impl Net {
     }
 
     /// Takes the frames in the guest's send buffer `buf`, sent at `now`.
+    /// An unlinked machine drops them, after it checks them as a linked
+    /// one does.
     pub fn take_sent(&mut self, buf: &[u8], now: u64) -> Result<()> {
-        for (nic, data) in parse_tx(buf, self.nics.len())? {
+        let frames = parse_tx(buf, self.nics.len())?;
+        if !self.linked {
+            return Ok(());
+        }
+        for (nic, data) in frames {
             self.tx.push(Sent {
                 now,
                 vlan: self.nics[nic].vlan,
@@ -206,6 +216,11 @@ mod tests {
     #[test]
     fn take_sent_stamps_the_time_and_segment() {
         let mut net = Net::new(vec![Nic::qemu(1, 0), Nic::qemu(3, 0)]).unwrap();
+        // An unlinked machine sends nothing, but checks the buffer.
+        net.take_sent(&record(1, b"hi"), 41).unwrap();
+        assert!(net.tx.is_empty());
+        assert!(net.take_sent(&record(2, b"hi"), 41).is_err());
+        net.linked = true;
         net.take_sent(&record(1, b"hi"), 42).unwrap();
         assert_eq!(
             net.tx,

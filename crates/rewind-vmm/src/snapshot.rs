@@ -106,6 +106,12 @@ pub(crate) struct DeviceState {
     /// Whether frames are in the guest's receive buffer and the VM's APIC
     /// has not taken their interrupt yet.
     pub(crate) net_sent: bool,
+    /// The horizon of the cluster turn the machine is in, and when the
+    /// next frame can go into the guest's receive buffer.
+    pub(crate) horizon: Option<u64>,
+    pub(crate) rx_at: Option<u64>,
+    /// The frames that wait for the machine in its turn.
+    pub(crate) net_rx: Vec<crate::cluster::Frame>,
 }
 
 /// XSTATE_BV, the XSAVE header's bitmap of the parts the area holds: the
@@ -299,6 +305,11 @@ impl Machine {
             branches: self.branches(),
             idle: self.dev.idle,
             net_sent: self.dev.net.as_ref().is_some_and(|net| net.sent),
+            horizon: self.dev.clock.horizon,
+            rx_at: self.dev.clock.rx_at,
+            net_rx: (self.dev.net.as_ref())
+                .map(|net| net.rx.iter().cloned().collect())
+                .unwrap_or_default(),
         };
         Ok((self.cpu_state()?, irqchips, devices))
     }
@@ -455,10 +466,8 @@ impl Machine {
             now: d.now,
             deadline: d.deadline,
             quantum: self.config.quantum,
-            // A cluster sets these again from its own state before the
-            // machine runs.
-            rx_at: None,
-            horizon: None,
+            rx_at: d.rx_at,
+            horizon: d.horizon,
         };
         self.dev.shared = d.shared;
         // A keyframe taken after setup restores the interface the guest
@@ -472,12 +481,16 @@ impl Machine {
         self.dev.inspect = false;
         self.dev.idle = d.idle;
         // The caller gives a restored machine its NICs after this, and
-        // `set_network` keeps the flag.
+        // `set_network` keeps the flag and the frames.
         match &mut self.dev.net {
-            Some(net) => net.sent = d.net_sent,
-            None if d.net_sent => {
+            Some(net) => {
+                net.sent = d.net_sent;
+                net.rx = d.net_rx.iter().cloned().collect();
+            }
+            None if d.net_sent || !d.net_rx.is_empty() => {
                 self.dev.net = Some(crate::net::Net {
-                    sent: true,
+                    sent: d.net_sent,
+                    rx: d.net_rx.iter().cloned().collect(),
                     ..Default::default()
                 });
             }
