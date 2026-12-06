@@ -1313,7 +1313,9 @@ impl Devices {
                 // A pending request wakes the VM like a timer would.
                 // With neither, the guest is idle for good unless an
                 // interrupt is sent before it runs again (stall_if_idle).
-                if !self.clock.idle() && !self.inspect {
+                // A machine parked at its horizon is not idle for good:
+                // a peer can still send it a frame.
+                if self.clock.idle() == pv::Idle::Never && !self.inspect {
                     self.idle = true;
                 }
             }

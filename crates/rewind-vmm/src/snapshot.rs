@@ -451,6 +451,10 @@ impl Machine {
             now: d.now,
             deadline: d.deadline,
             quantum: self.config.quantum,
+            // A cluster sets these again from its own state before the
+            // machine runs.
+            rx_at: None,
+            horizon: None,
         };
         self.dev.shared = d.shared;
         // A keyframe taken after setup restores the interface the guest

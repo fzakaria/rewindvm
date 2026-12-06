@@ -49,13 +49,17 @@ impl GuestExit {
     }
 }
 
-/// The virtual clock and its one timer.
+/// The virtual clock, its one timer, and the earliest frame arrival.
 ///
 /// Time moves in two ways only. Every exit advances it by a fixed quantum,
 /// so a guest that keeps exiting (reading the clock in a loop, writing
-/// output) sees time pass. An idle exit jumps it to the armed deadline, the
-/// way a halted CPU wakes at its next timer. Neither depends on how long the
-/// host took, so the guest sees the same times on every run.
+/// output) sees time pass. An idle exit jumps it to the next event, the
+/// way a halted CPU wakes at its next interrupt. Neither depends on how
+/// long the host took, so the guest sees the same times on every run.
+///
+/// In a cluster of machines, a machine may not run past its horizon: the
+/// earliest time at which a peer can still send it a frame. An idle jump
+/// stops there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Clock {
     /// Nanoseconds since boot.
@@ -64,6 +68,24 @@ pub struct Clock {
     pub deadline: Option<u64>,
     /// How far one exit moves time.
     pub quantum: u64,
+    /// When the earliest frame in the receive queue arrives, if one is
+    /// queued.
+    pub rx_at: Option<u64>,
+    /// The time the machine may not run past, if it is in a cluster.
+    pub horizon: Option<u64>,
+}
+
+/// What an idle jump did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Idle {
+    /// Time is at the timer or at a frame arrival: the guest wakes.
+    Woken,
+    /// Time is at the horizon, before the next event: the machine waits
+    /// for its peers, and a frame from them can still wake it.
+    Parked,
+    /// Nothing is armed, nothing is queued and no peer limits the jump:
+    /// the guest will never wake.
+    Never,
 }
 
 impl Clock {
@@ -72,6 +94,8 @@ impl Clock {
             now: 0,
             deadline: None,
             quantum,
+            rx_at: None,
+            horizon: None,
         }
     }
 
@@ -87,20 +111,53 @@ impl Clock {
         };
     }
 
-    /// Jumps to the armed deadline. False when nothing is armed: the guest
-    /// has nothing runnable and nothing scheduled, and will never wake.
-    pub fn idle(&mut self) -> bool {
-        match self.deadline {
-            Some(deadline) => {
-                self.now = self.now.max(deadline);
-                true
+    /// The time of the earliest wake event: the timer or a frame arrival.
+    pub fn wake_at(&self) -> Option<u64> {
+        min_some(self.deadline, self.rx_at)
+    }
+
+    /// The time the machine must stop at next to look again: the earliest
+    /// of the wake events and the horizon.
+    pub fn next_event(&self) -> Option<u64> {
+        min_some(self.wake_at(), self.horizon)
+    }
+
+    /// Jumps to the next wake event, but not past the horizon.
+    pub fn idle(&mut self) -> Idle {
+        if let Some(at) = self.wake_at()
+            && self.horizon.is_none_or(|h| at <= h)
+        {
+            self.now = self.now.max(at);
+            return Idle::Woken;
+        }
+        match self.horizon {
+            Some(horizon) => {
+                self.now = self.now.max(horizon);
+                Idle::Parked
             }
-            None => false,
+            None => Idle::Never,
         }
     }
 
     pub fn due(&self) -> bool {
         self.deadline.is_some_and(|d| self.now >= d)
+    }
+
+    /// True when the earliest queued frame has arrived.
+    pub fn rx_due(&self) -> bool {
+        self.rx_at.is_some_and(|at| self.now >= at)
+    }
+
+    /// True when the machine is at or past its horizon.
+    pub fn at_horizon(&self) -> bool {
+        self.horizon.is_some_and(|h| self.now >= h)
+    }
+}
+
+fn min_some(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -380,7 +437,7 @@ mod tests {
     fn idle_jumps_to_deadline() {
         let mut clock = Clock::new(1000);
         clock.arm(1_000_000);
-        assert!(clock.idle());
+        assert_eq!(clock.idle(), Idle::Woken);
         assert_eq!(clock.now, 1_000_000);
         assert!(clock.due());
     }
@@ -388,9 +445,69 @@ mod tests {
     #[test]
     fn idle_without_a_timer_never_wakes() {
         let mut clock = Clock::new(1000);
-        assert!(!clock.idle());
+        assert_eq!(clock.idle(), Idle::Never);
         clock.arm(10);
         clock.arm(0);
-        assert!(!clock.idle());
+        assert_eq!(clock.idle(), Idle::Never);
+        assert_eq!(clock.now, 0);
+    }
+
+    #[test]
+    fn idle_wakes_at_the_earlier_of_timer_and_arrival() {
+        let mut clock = Clock::new(1000);
+        clock.arm(5000);
+        clock.rx_at = Some(3000);
+        assert_eq!(clock.next_event(), Some(3000));
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert_eq!(clock.now, 3000);
+        assert!(clock.rx_due());
+        assert!(!clock.due());
+
+        let mut clock = Clock::new(1000);
+        clock.rx_at = Some(7000);
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert_eq!(clock.now, 7000);
+        assert!(clock.rx_due());
+    }
+
+    #[test]
+    fn idle_parks_at_the_horizon() {
+        // An event past the horizon: the jump stops at the horizon, and
+        // the event is not due yet.
+        let mut clock = Clock::new(1000);
+        clock.arm(9000);
+        clock.horizon = Some(4000);
+        assert_eq!(clock.next_event(), Some(4000));
+        assert_eq!(clock.idle(), Idle::Parked);
+        assert_eq!(clock.now, 4000);
+        assert!(clock.at_horizon());
+        assert!(!clock.due());
+
+        // No event at all: a peer can still send a frame, so the machine
+        // parks, it does not stall.
+        let mut clock = Clock::new(1000);
+        clock.horizon = Some(4000);
+        assert_eq!(clock.idle(), Idle::Parked);
+        assert_eq!(clock.now, 4000);
+
+        // An event at the horizon itself wakes the guest.
+        let mut clock = Clock::new(1000);
+        clock.rx_at = Some(4000);
+        clock.horizon = Some(4000);
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert!(clock.rx_due());
+    }
+
+    #[test]
+    fn idle_never_moves_time_back() {
+        let mut clock = Clock::new(1000);
+        clock.now = 6000;
+        clock.rx_at = Some(2000);
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert_eq!(clock.now, 6000);
+        clock.rx_at = None;
+        clock.horizon = Some(5000);
+        assert_eq!(clock.idle(), Idle::Parked);
+        assert_eq!(clock.now, 6000);
     }
 }
