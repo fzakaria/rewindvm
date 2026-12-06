@@ -2514,16 +2514,24 @@ fn run_cluster(
     use rewind_vmm::cluster::{Cluster, Switch};
     use rewind_vmm::net::Nic;
 
-    // MACs as QEMU gives them, with the machines counted from 1.
+    // MACs as QEMU gives them in a NixOS test, from the number of each
+    // machine.
     let mut switch = Switch::new(1 + network.peers.len(), network.latency_ns, 0, spec.seed)?;
-    machine.set_network(network.vlans.iter().map(|&v| Nic::qemu(v, 1)).collect())?;
+    machine.set_network(
+        network
+            .vlans
+            .iter()
+            .map(|&v| Nic::qemu(v, network.number()))
+            .collect(),
+    )?;
     for &vlan in &network.vlans {
         switch.connect(vlan, 0);
     }
     let mut members = vec![Member::new(machine, Some(recorder))];
     for (i, peer) in network.peers.iter().enumerate() {
+        let number = network.peer_number(i);
         let mut machine = Machine::boot(&spec.peer(i, peer).config()?, DirtyLog::Off)?;
-        machine.set_network(peer.vlans.iter().map(|&v| Nic::qemu(v, i + 2)).collect())?;
+        machine.set_network(peer.vlans.iter().map(|&v| Nic::qemu(v, number)).collect())?;
         for &vlan in &peer.vlans {
             switch.connect(vlan, i + 1);
         }
@@ -2579,7 +2587,13 @@ pub(crate) fn replay_network(machine: &mut Machine, dir: &Path, spec: &Spec) -> 
     let (Some(network), Some(turns)) = (&spec.network, read_turns(dir, spec)?) else {
         return Ok(());
     };
-    machine.set_network(network.vlans.iter().map(|&v| Nic::qemu(v, 1)).collect())?;
+    machine.set_network(
+        network
+            .vlans
+            .iter()
+            .map(|&v| Nic::qemu(v, network.number()))
+            .collect(),
+    )?;
     machine.set_turns(turns)
 }
 
@@ -3439,7 +3453,9 @@ pub(crate) mod tests {
                 boot: "/nix/store/x-system/init".into(),
                 mem_mib: 512,
                 vlans: vec![1],
+                number: Some(3),
             }],
+            number: Some(2),
             latency_ns: Network::DEFAULT_LATENCY_NS,
         });
         let read: Spec = serde_json::from_value(serde_json::to_value(&networked).unwrap()).unwrap();
@@ -3459,6 +3475,7 @@ pub(crate) mod tests {
             boot: "/nix/store/x-system/init".into(),
             mem_mib: 512,
             vlans: vec![1],
+            number: None,
         };
         let first = run.peer(0, &peer);
         assert_eq!(first.mem_mib, 512);
@@ -3507,6 +3524,7 @@ pub(crate) mod tests {
         let mut networked = spec();
         networked.network = Some(Network {
             vlans: vec![1],
+            number: None,
             peers: Vec::new(),
             latency_ns: Network::DEFAULT_LATENCY_NS,
         });

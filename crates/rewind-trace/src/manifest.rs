@@ -241,6 +241,10 @@ pub struct Spec {
 pub struct Network {
     /// The VLANs of machine 0, one NIC on each.
     pub vlans: Vec<usize>,
+    /// The number of machine 0 in the last byte of its MACs, as a NixOS
+    /// test numbers its nodes. Without it, the number is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u8>,
     /// The other machines, machine 1 first.
     pub peers: Vec<Peer>,
     /// The virtual time a frame takes from its sender to its receivers,
@@ -253,6 +257,18 @@ impl Network {
     /// real LAN. A larger latency lets each machine run longer turns, but
     /// makes each exchange of frames slower in virtual time.
     pub const DEFAULT_LATENCY_NS: u64 = 100_000;
+
+    /// The number of machine 0 in the last byte of its MACs.
+    pub fn number(&self) -> usize {
+        self.number.map_or(1, usize::from)
+    }
+
+    /// The number of peer `index` in the last byte of its MACs. Without
+    /// a number of its own, peer `index` is machine `index + 1` and has
+    /// the number `index + 2`.
+    pub fn peer_number(&self, index: usize) -> usize {
+        self.peers[index].number.map_or(index + 2, usize::from)
+    }
 }
 
 /// A machine of a run besides machine 0.
@@ -264,6 +280,10 @@ pub struct Peer {
     pub mem_mib: u64,
     /// The VLANs of the machine, one NIC on each.
     pub vlans: Vec<usize>,
+    /// The number of the machine in the last byte of its MACs; see
+    /// `Network::peer_number`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u8>,
 }
 
 /// One schedule seed over the steps `from..until`, and the longest stall

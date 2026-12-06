@@ -21,7 +21,9 @@
 # A `nodes` list in the first argument makes the build one machine of a
 # network. Node 0 is the build: it gives only `vlans`, the VLANs of its
 # NICs. Each other node is a peer that boots `boot` as PID 1, with `mem`
-# MiB of memory (default 1024) and a NIC on each of its `vlans`. The
+# MiB of memory (default 1024) and a NIC on each of its `vlans`. Each node
+# can give the `number` in the last byte of its MACs, as a NixOS test
+# numbers its nodes; node `i` has the number `i + 1` otherwise. The
 # nodes go into `rewindNodes`, and the hash of the derivation covers each
 # `boot`. Rewind records the turns of node 0 only.
 #
@@ -141,11 +143,15 @@ let
       name = "rewind: node ${toString index}";
       allowed =
         if index == 0 then
-          [ "vlans" ]
+          [
+            "number"
+            "vlans"
+          ]
         else
           [
             "boot"
             "mem"
+            "number"
             "vlans"
           ];
       unknown = lib.subtractLists allowed (lib.attrNames node);
@@ -156,6 +162,7 @@ let
     );
     assert lib.assertMsg (index == 0 || node ? boot) "${name} gives no boot";
     assert lib.assertMsg (lib.all builtins.isInt (node.vlans or [ ])) "${name}: vlans are numbers";
+    assert lib.assertMsg (builtins.isInt (node.number or 1)) "${name}: number is a number";
     node
     # Interpolation keeps the context of `boot`, so its derivation is an
     # input of the build.

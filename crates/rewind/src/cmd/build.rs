@@ -292,6 +292,8 @@ struct Node {
     /// The VLANs of the machine, one NIC on each.
     #[serde(default)]
     vlans: Vec<usize>,
+    /// The number of the machine in the last byte of its MACs.
+    number: Option<u8>,
 }
 
 /// The network `description`'s derivation asks for, from its
@@ -299,7 +301,9 @@ struct Node {
 /// first node is the build: its program and memory come from the
 /// derivation, so the node gives only its VLANs. Each other node is a
 /// peer that boots its own program, which must be in an input of the
-/// derivation, so that the derivation's hash covers it.
+/// derivation, so that the derivation's hash covers it. A node can give
+/// the number in the last byte of its MACs; node `i` has the number
+/// `i + 1` otherwise.
 fn network_of(description: &Description) -> Result<Option<Network>> {
     let name = &description.build.name;
     let Some(text) = description.attribute(NODES_ATTRIBUTE) else {
@@ -339,14 +343,28 @@ fn network_of(description: &Description) -> Result<Option<Network>> {
                 boot: boot.clone(),
                 mem_mib: node.mem.unwrap_or(record::DEFAULT_MEM_MIB),
                 vlans: node.vlans.clone(),
+                number: node.number,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(Network {
+    let network = Network {
         vlans: first.vlans.clone(),
+        number: first.number,
         peers,
         latency_ns: Network::DEFAULT_LATENCY_NS,
-    }))
+    };
+    // Two machines with one number would have one MAC on a common VLAN.
+    let numbers: Vec<usize> = std::iter::once(network.number())
+        .chain((0..network.peers.len()).map(|i| network.peer_number(i)))
+        .collect();
+    for (index, number) in numbers.iter().enumerate() {
+        if let Some(other) = numbers[..index].iter().position(|n| n == number) {
+            bail!(
+                "{name}'s {NODES_ATTRIBUTE} gives node {other} and node {index} the number {number}"
+            );
+        }
+    }
+    Ok(Some(network))
 }
 
 /// Refuses a build whose runtime differs from the package the Nix wrapper
@@ -655,13 +673,16 @@ mod tests {
             "nodes",
             json!([
                 {"vlans": [1]},
-                {"boot": format!("{TOOLS}/bin/server"), "mem": 512, "vlans": [1, 2]},
+                {"boot": format!("{TOOLS}/bin/server"), "mem": 512, "vlans": [1, 2], "number": 5},
                 {"boot": format!("{TOOLS}/bin/client")},
             ]),
         )
         .unwrap()
         .unwrap();
         assert_eq!(network.vlans, vec![1]);
+        assert_eq!(network.number(), 1);
+        assert_eq!(network.peer_number(0), 5);
+        assert_eq!(network.peer_number(1), 3);
         assert_eq!(network.latency_ns, Network::DEFAULT_LATENCY_NS);
         assert_eq!(
             network.peers,
@@ -670,11 +691,13 @@ mod tests {
                     boot: format!("{TOOLS}/bin/server"),
                     mem_mib: 512,
                     vlans: vec![1, 2],
+                    number: Some(5),
                 },
                 Peer {
                     boot: format!("{TOOLS}/bin/client"),
                     mem_mib: record::DEFAULT_MEM_MIB,
                     vlans: vec![],
+                    number: None,
                 },
             ]
         );
@@ -704,6 +727,12 @@ mod tests {
             "not in an input",
         );
         refused("unknown", json!([{"name": "a"}]), "not a list of nodes");
+        refused(
+            "same",
+            json!([{"number": 2}, {"boot": server}]),
+            "gives node 0 and node 1 the number 2",
+        );
+        refused("large", json!([{"number": 256}]), "not a list of nodes");
         refused("text", json!("server"), "not a list of nodes");
     }
 
