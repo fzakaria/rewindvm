@@ -96,6 +96,47 @@ hashes each layer first and refuses one that changed since the run was
 recorded.
 A derivation with no layers has no `rewindLayers` attribute.
 
+## Networks
+
+A build can be one machine of a network, as a NixOS test with more than
+one node is. `nodes` in the first argument lists the machines. Node 0 is
+the build itself and gives only `vlans`. Each other node is a peer: it
+boots `boot` as PID 1, with `mem` MiB of memory (default 1024) and one NIC
+on each of its `vlans`. Machines with a VLAN in common are on one link.
+The MAC of each NIC is `52:54:00:12:<vlan>:<number>`, as QEMU gives it in
+a NixOS test. A node can give its `number`, for example the `nodeNumber`
+of a NixOS test node; node `i` has the number `i + 1` otherwise. Two
+nodes cannot have one number:
+
+```nix
+rewindLib.inRewind {
+  epoch = 1790985600;
+  nodes = [
+    { vlans = [ 1 ]; }
+    { boot = "${server}/init"; vlans = [ 1 ]; }
+  ];
+} client
+```
+
+Both functions put the nodes in `rewindNodes` as a JSON list. Each `boot`
+must be a store path in an input of the derivation, so the hash of the
+derivation covers each peer. A peer boots from the store image of the
+run, and its seed comes from the seed of the run and the index of the
+peer. Each link adds a latency of 100 us, so that each machine can run
+that far ahead of the others before it waits for them.
+
+Rewind records each machine with its turns: the steps at which a frame
+came in, and the frames. Node 0 is the run. Peer `i` is a run of its own
+in `peers/<i>` in the directory of the run, and its manifest names the
+run in `peer_of`. `rewind` finds it as `<run>/peers/<i>`, for example
+`rewind replay @/peers/0`. A replay of a machine runs that machine alone
+and gives it the same frames at the same steps, so the other machines do
+not run again. A peer that did not stop when node 0 stopped ends there,
+with the stop `ended`. A network run takes no keyframes, so each replay
+starts from the boot. An export of the run holds node 0 only; export a
+peer as `<run>/peers/<i>`.
+A derivation of one machine has no `rewindNodes` attribute.
+
 ## Containers
 
 A derivation that names `uid-range` in `requiredSystemFeatures` gets the

@@ -1455,7 +1455,8 @@ impl Machine {
 
     /// Writes the VM's memory at a virtual address, all or nothing per page.
     /// A byte written where the debugger wrote int3 becomes the byte int3
-    /// stands for, and int3 stays.
+    /// stands for, and int3 stays. The pages written go in `unlogged`, so
+    /// a checkpoint or keyframe holds them and a rewind puts them back.
     pub fn write_virtual(&mut self, address: u64, data: &[u8]) -> Result<()> {
         let mut done = 0;
         while done < data.len() {
@@ -1466,6 +1467,8 @@ impl Machine {
             let mut chunk = data[done..done + n].to_vec();
             self.int3s.write_through(physical, &mut chunk);
             self.dev.ram.write(physical, &chunk)?;
+            // The dirty log sees only the guest's writes.
+            self.dev.unlogged.push((physical / PAGE_SIZE) as usize);
             done += n;
         }
         Ok(())

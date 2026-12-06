@@ -19,6 +19,16 @@ pub const MANIFEST: &str = "manifest.json";
 /// The trace inside a run directory.
 pub const TRACE: &str = "trace.bin";
 
+/// The turns of a machine of a run of more than one machine, which a
+/// replay gives the machine in place of the other machines: `bincode` of
+/// a list of `rewind_vmm::TurnRecord`.
+pub const TURNS: &str = "turns.bin";
+
+/// The directory of the peers of a run of more than one machine. Peer `i`
+/// is a run of its own in `peers/<i>`, whose manifest names the run in
+/// `peer_of`.
+pub const PEERS: &str = "peers";
+
 /// The desktop app's bookmarks of a run, kept in the run's directory and
 /// carried in its exports. The engine never reads them.
 pub const BOOKMARKS: &str = "bookmarks.json";
@@ -223,6 +233,62 @@ pub struct Spec {
     pub extras: Extras,
     pub cmdline: String,
     pub job: Job,
+    /// The other machines of the run and the network between them, for a
+    /// run of more than one machine. This machine is machine 0. The others
+    /// run from the same image, and each is recorded as a run of its own
+    /// in the directory [`PEERS`]`/<i>` of this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+}
+
+/// The network of a run of more than one machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Network {
+    /// The VLANs of machine 0, one NIC on each.
+    pub vlans: Vec<usize>,
+    /// The number of machine 0 in the last byte of its MACs, as a NixOS
+    /// test numbers its nodes. Without it, the number is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u8>,
+    /// The other machines, machine 1 first.
+    pub peers: Vec<Peer>,
+    /// The virtual time a frame takes from its sender to its receivers,
+    /// in nanoseconds. It must not be 0.
+    pub latency_ns: u64,
+}
+
+impl Network {
+    /// The latency of a network that sets none: 100 us, the order of a
+    /// real LAN. A larger latency lets each machine run longer turns, but
+    /// makes each exchange of frames slower in virtual time.
+    pub const DEFAULT_LATENCY_NS: u64 = 100_000;
+
+    /// The number of machine 0 in the last byte of its MACs.
+    pub fn number(&self) -> usize {
+        self.number.map_or(1, usize::from)
+    }
+
+    /// The number of peer `index` in the last byte of its MACs. Without
+    /// a number of its own, peer `index` is machine `index + 1` and has
+    /// the number `index + 2`.
+    pub fn peer_number(&self, index: usize) -> usize {
+        self.peers[index].number.map_or(index + 2, usize::from)
+    }
+}
+
+/// A machine of a run besides machine 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    /// The program the machine boots as PID 1, from the store image of
+    /// the run.
+    pub boot: String,
+    pub mem_mib: u64,
+    /// The VLANs of the machine, one NIC on each.
+    pub vlans: Vec<usize>,
+    /// The number of the machine in the last byte of its MACs; see
+    /// `Network::peer_number`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u8>,
 }
 
 /// One schedule seed over the steps `from..until`, and the longest stall
@@ -289,6 +355,20 @@ pub struct Manifest {
     pub first_difference: Option<u64>,
     /// The rewind that recorded the run, as [`crate::VERSION`] names it.
     pub recorded_by: String,
+    /// For a peer of a network, the run of the network's machine 0 that
+    /// recorded it, and which peer it is. A peer only replays: a new
+    /// execution or a fork starts from the run of machine 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_of: Option<PeerOf>,
+}
+
+/// The network run a peer's run is part of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerOf {
+    /// The run of machine 0 of the network.
+    pub run: RunId,
+    /// The peer's index in the spec's `network.peers`.
+    pub index: usize,
 }
 
 /// Keyframes a run reads from another run's directory instead of keeping

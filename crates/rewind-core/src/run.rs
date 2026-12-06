@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use rewind_init::Job;
 pub use rewind_store::Store;
 use rewind_trace::lines::Reached;
-use rewind_trace::schedule::Timer;
+use rewind_trace::schedule::{StallMax, Timer};
 use rewind_trace::stop::StalledThread;
 use rewind_trace::{Event, EventKind, Line, Records, Trace, TraceWriter};
 pub use rewind_vmm::LateLimit;
@@ -27,8 +27,9 @@ use crate::cpio;
 use crate::home::Home;
 
 pub use rewind_trace::manifest::{
-    BOOKMARKS, EXECUTING_LOCK, ID_LEN, MANIFEST, MANIFEST_VERSION, Manifest, Parent, RunId,
-    RunOutcome, ScheduleSegment, Source, Spec, TRACE, executing,
+    BOOKMARKS, EXECUTING_LOCK, ID_LEN, MANIFEST, MANIFEST_VERSION, Manifest, Network, PEERS,
+    Parent, Peer, PeerOf, RunId, RunOutcome, ScheduleSegment, Source, Spec, TRACE, TURNS,
+    executing,
 };
 pub use rewind_trace::verdict::Verdict;
 
@@ -90,6 +91,18 @@ pub trait SpecExt {
 
     /// The machine config: the base initramfs with the job appended.
     fn config(&self) -> Result<Config>;
+
+    /// The spec of peer `index` (0 is the first peer, machine 1 of the
+    /// cluster): this spec's kernel, initramfs, images and CPU, with the
+    /// peer's memory and a boot-only job that runs `peer.boot` as PID 1.
+    /// The peer's seed comes from the run's seed and the index, so two
+    /// peers do not share an RNG seed. A peer has no schedule
+    /// perturbation: a replay of a peer gets the frames of the other
+    /// machines from the recorded turns, and a schedule that changes when
+    /// the peer sends a frame would change what the other machines get.
+    /// The network of the peer spec is the peer's VLANs and MAC number in
+    /// `network`, with no peers, as its replay gives them to the machine.
+    fn peer(&self, index: usize, peer: &Peer, network: &Network) -> Spec;
 }
 
 impl SpecExt for Spec {
@@ -161,6 +174,38 @@ impl SpecExt for Spec {
             preemption: self.preemption,
             extras: self.extras,
         })
+    }
+
+    fn peer(&self, index: usize, peer: &Peer, network: &Network) -> Spec {
+        let mut hasher = blake3::Hasher::new_derive_key("rewind-vm peer seed");
+        hasher.update(&self.seed.to_le_bytes());
+        hasher.update(&(index as u64).to_le_bytes());
+        let mut seed = [0; 8];
+        seed.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+        Spec {
+            mem_mib: peer.mem_mib,
+            seed: u64::from_le_bytes(seed),
+            schedule: 0,
+            schedule_from: 0,
+            schedule_until: u64::MAX,
+            stall_max: StallMax::default(),
+            inherited_schedules: Vec::new(),
+            reseeds: Vec::new(),
+            job: Job {
+                argv: Vec::new(),
+                boot: Some(peer.boot.clone()),
+                files: Vec::new(),
+                outputs: Vec::new(),
+                ..self.job.clone()
+            },
+            network: Some(Network {
+                vlans: peer.vlans.clone(),
+                number: u8::try_from(network.peer_number(index)).ok(),
+                peers: Vec::new(),
+                latency_ns: network.latency_ns,
+            }),
+            ..self.clone()
+        }
     }
 }
 
@@ -512,6 +557,9 @@ struct Recorder<'a> {
     pause_at_exit: bool,
     /// A handoff still to come, and what the recorder keeps for it.
     handing: Option<Handing<'a>>,
+    /// The machine's cluster turns, in a run with a network: a replay
+    /// gives them back to the machine in place of its peers.
+    turns: Vec<rewind_vmm::TurnRecord>,
 }
 
 /// What a recorder keeps for a handoff still to come: the trace's records
@@ -664,6 +712,17 @@ impl Observer for Recorder<'_> {
     fn stop(&self) -> bool {
         let last_step = self.handing.as_ref().map_or(0, |h| h.last_step);
         self.exit_due() || self.aim_due(last_step)
+    }
+
+    fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[rewind_vmm::cluster::Frame]) {
+        push_turn(
+            &mut self.turns,
+            rewind_vmm::TurnRecord {
+                step,
+                horizon,
+                frames: frames.to_vec(),
+            },
+        );
     }
 }
 
@@ -1089,6 +1148,7 @@ impl Run {
             trace_hash: None,
             first_difference: None,
             recorded_by: crate::VERSION.to_string(),
+            peer_of: None,
         };
         Run::execute_manifest(home, manifest, &start_from, how)
     }
@@ -1111,6 +1171,22 @@ impl Run {
             at_exit,
         } = how;
         let dir = home.runs().join(&manifest.id);
+        if manifest.peer_of.is_some() {
+            bail!("a peer of a run executes only with its run");
+        }
+
+        // A run with a network starts from no other run's keyframes: a
+        // keyframe holds only node 0, not its peers, so a run started from
+        // one would have no peers to exchange frames with. Node 0 takes
+        // its keyframes between cluster turns, where it is paused already,
+        // so they add no pause to the turns. It takes none only at the
+        // job's exit: that pause would end a turn at a step where a replay
+        // of the turns does not pause.
+        let network = manifest.spec.network.clone();
+        let keyframes = match (&network, keyframes) {
+            (Some(_), Keyframes::AtExit) => Keyframes::Skip,
+            (_, keyframes) => keyframes,
+        };
 
         // The machine is built before anything of the run is written: a
         // run whose config does not read, or whose machine this host
@@ -1122,7 +1198,7 @@ impl Run {
         // still refused below, only after building its machine.
         let start = Instant::now();
         let config = manifest.spec.config()?;
-        let shortcut = Shortcut::find(home, &manifest, start_from);
+        let shortcut = Shortcut::find(home, &manifest, start_from).filter(|_| network.is_none());
 
         // A run that shares its start with its parent is restored at the
         // parent's keyframe, and replays the parent's events up to there
@@ -1248,8 +1324,9 @@ impl Run {
             error: None,
             pause_at_exit: false,
             handing: handoff
-                .filter(|_| keyframes == Keyframes::Take)
+                .filter(|_| keyframes == Keyframes::Take && network.is_none())
                 .map(Handing::new),
+            turns: Vec::new(),
         };
 
         // A run restored at its parent's keyframe begins its trace with
@@ -1265,8 +1342,21 @@ impl Run {
             TimeLimit::Late(limit) => machine.set_late_deadline(start, limit),
         }
 
-        let outcome = match keyframes {
-            Keyframes::Take => {
+        let mut peers = Vec::new();
+        let outcome = match (&network, keyframes) {
+            (Some(net), keyframes) => {
+                let store = match (keyframes, &mut store) {
+                    (Keyframes::Take, Some(s)) => Some(s),
+                    (Keyframes::Take, None) => Some(store.insert(Store::open(&home.store())?)),
+                    _ => None,
+                };
+                let (node, outcome, ran) =
+                    run_cluster(&manifest.spec, net, machine, &mut recorder, &dir, store)?;
+                machine = node;
+                peers = ran;
+                outcome
+            }
+            (None, Keyframes::Take) => {
                 let store = match &mut store {
                     Some(s) => s,
                     None => store.insert(Store::open(&home.store())?),
@@ -1368,13 +1458,13 @@ impl Run {
                 crate::keyframes::mark_taken(&dir)?;
                 outcome
             }
-            Keyframes::Skip => machine.run(None, &mut recorder)?,
+            (None, Keyframes::Skip) => machine.run(None, &mut recorder)?,
 
             // To the step where init reports the job's exit, a keyframe
             // there holding every page, or the run's hook there in its place,
             // and on to the end as the run would have gone. A run that stops
             // first takes none.
-            Keyframes::AtExit => {
+            (None, Keyframes::AtExit) => {
                 recorder.pause_at_exit = true;
                 match machine.run(None, &mut recorder)? {
                     Outcome::Paused => {
@@ -1435,6 +1525,12 @@ impl Run {
             trace.sync_all()?;
         }
 
+        // The turns of a run with a network, which a replay of the run
+        // gives back to the machine in place of its peers.
+        if network.is_some() {
+            crate::image::write_atomic(&dir.join(TURNS), &encode_turns(&recorder.turns)?)?;
+        }
+
         // How the machine stopped, with the thread a run computing in user
         // space stopped in, read from the VM's kernel while the machine is
         // here.
@@ -1455,7 +1551,14 @@ impl Run {
             &manifest.spec.job.outputs,
             &ours,
         );
+        let wall_ms = outcome.wall_ms;
         manifest.outcome = Some(outcome);
+
+        // The peers, each a run of its own beside this one, before this
+        // run is finished: a finished run has its peers.
+        for (i, peer) in peers.into_iter().enumerate() {
+            finish_peer(&manifest, i, peer, wall_ms)?;
+        }
 
         // The new trace replaces the recording, if it may.
         let trace_hash = crate::image::hash_file(new_trace.tmp())?;
@@ -1505,8 +1608,9 @@ impl Run {
             error: None,
             pause_at_exit: false,
             handing: None,
+            turns: Vec::new(),
         };
-        let mut machine = Machine::boot(&self.manifest.spec.config()?, DirtyLog::On)?;
+        let mut machine = self.boot()?;
         machine.run(self.replay_end(), &mut recorder)?;
         self.end_replay(&mut machine, &mut recorder);
         recorder.trace.finish()?;
@@ -1518,14 +1622,15 @@ impl Run {
     }
 
     /// The step a replay of the run stops at: the step its recording
-    /// stopped at when the wall-clock limit stopped it, since the guest
-    /// went on only in the replay and the recording has nothing past that
-    /// step to compare. None for a run whose guest stopped by itself.
+    /// stopped at when something outside the guest stopped it, its
+    /// wall-clock limit or the end of its network, since the guest went on
+    /// only in the replay and the recording has nothing past that step to
+    /// compare. None for a run whose guest stopped by itself.
     fn replay_end(&self) -> Option<u64> {
         self.manifest
             .outcome
             .as_ref()
-            .filter(|o| o.stop.timeout().is_some())
+            .filter(|o| o.stop.stopped_outside())
             .map(|o| o.step)
     }
 
@@ -1577,6 +1682,7 @@ impl Run {
         let manifest = Manifest {
             created: now(),
             recorded_by: crate::VERSION.to_string(),
+            peer_of: None,
             ..self.manifest.clone()
         };
         let how = Execution {
@@ -1676,6 +1782,15 @@ impl Run {
         Some(step)
     }
 
+    /// Boots the run's machine to replay the run from its start. A run
+    /// with a network also gets its NICs and the recorded turns of its
+    /// cluster (see [`replay_network`]).
+    pub fn boot(&self) -> Result<Machine> {
+        let mut machine = Machine::boot(&self.manifest.spec.config()?, DirtyLog::On)?;
+        replay_network(&mut machine, &self.dir, &self.manifest.spec)?;
+        Ok(machine)
+    }
+
     /// A machine at `step` of this run: the latest keyframe at or before
     /// it, restored, and run forward to the step. Events on the way go to
     /// `obs`, and a replay `obs` stops on the way gives the machine where
@@ -1704,13 +1819,17 @@ impl Run {
             Some(kf) => {
                 let store = Store::open(&home.store())?;
                 let chain = keyframes.chain(kf)?;
-                let machine = Machine::restore(
+                let mut machine = Machine::restore(
                     &config,
                     &chain,
                     &crate::keyframes::ReadPages(&store),
                     self.records()?,
                     DirtyLog::On,
                 )?;
+                // A keyframe holds the horizon of the turn it is in and the
+                // frames received in it, and the turns after it come from
+                // the recording.
+                replay_network(&mut machine, &self.dir, &self.manifest.spec)?;
                 let base = Base {
                     step: Some(kf),
                     memory: None,
@@ -1719,7 +1838,7 @@ impl Run {
                 (machine, base)
             }
             None => {
-                let machine = Machine::boot(&config, DirtyLog::On)?;
+                let machine = self.boot()?;
                 let base = Base {
                     step: None,
                     memory: Some(crate::keyframes::Memory::new(machine.ram_pages())),
@@ -1916,10 +2035,11 @@ impl Run {
             error: None,
             pause_at_exit: false,
             handing: None,
+            turns: Vec::new(),
         };
         let mut machine = match start {
             Some(kf) => self.machine_at(home, kf, Keep::Nothing, &mut recorder)?,
-            None => Machine::boot(&self.manifest.spec.config()?, DirtyLog::On)?,
+            None => self.boot()?,
         };
 
         // To each keyframe after the start, comparing the machine there,
@@ -2085,7 +2205,9 @@ impl Run {
     /// wins over ids that start with it, so a run named `a` is found even
     /// when another run's id starts with an `a`. `@` and names are
     /// answered from the home's index of runs (see [`crate::run_index`]),
-    /// so no manifest but the run's own is read.
+    /// so no manifest but the run's own is read. `<run>/peers/<i>` is peer
+    /// `i` of the run that `<run>` finds, in a run of more than one
+    /// machine.
     pub fn find(home: &Home, what: &str) -> Result<Run> {
         let path = Path::new(what);
         if path.join(MANIFEST).exists() {
@@ -2094,6 +2216,16 @@ impl Run {
         let dir = home.runs().join(what);
         let is_id = path.components().count() == 1 && dir.join(MANIFEST).exists();
         if is_id {
+            return Run::open(&dir);
+        }
+        if let Some((run, index)) = what.rsplit_once(&format!("/{PEERS}/"))
+            && let Ok(index) = index.parse::<usize>()
+        {
+            let run = Run::find(home, run)?;
+            let dir = peer_dir(&run.dir, index);
+            if !dir.join(MANIFEST).exists() {
+                bail!("run {} has no peer {index}", run.manifest.id);
+            }
             return Run::open(&dir);
         }
 
@@ -2409,6 +2541,264 @@ fn fork_base(steps: &[u64], through: u64, host_stopped_at: Option<u64>) -> Optio
         .rfind(|s| *s <= through && host_stopped_at.is_none_or(|end| *s < end))
 }
 
+/// A peer of a run with a network, as the run left it: its spec, its
+/// machine, how it stopped, and what it recorded into its directory.
+struct PeerRun<'a> {
+    spec: Spec,
+    machine: Machine,
+    /// None when the peer did not stop: the run stopped it.
+    stop: Option<Stop>,
+    recorder: Recorder<'a>,
+    trace: NewTrace,
+    dir: PathBuf,
+}
+
+/// The directory of peer `index` of the run in `run_dir`.
+pub fn peer_dir(run_dir: &Path, index: usize) -> PathBuf {
+    run_dir.join(PEERS).join(index.to_string())
+}
+
+/// Runs `machine` as node 0 of the cluster that `network` gives, with
+/// `recorder` as its observer, until it stops. The peers boot from the
+/// spec's peers and stop with the cluster. Each peer records its trace
+/// and turns into its directory under `dir`, as [`peer_dir`] gives it.
+/// With `store`, node 0 takes keyframes into `dir` between cluster turns,
+/// spaced by its work as a run with no network takes them. The peers take
+/// none. Gives back node 0's machine, how it stopped, and the peers: a
+/// cluster where no machine can run on stops node 0 as stalled.
+fn run_cluster<'r>(
+    spec: &Spec,
+    network: &Network,
+    mut machine: Machine,
+    recorder: &mut Recorder<'r>,
+    dir: &Path,
+    mut store: Option<&mut Store>,
+) -> Result<(Machine, Outcome, Vec<PeerRun<'r>>)> {
+    use rewind_vmm::Member;
+    use rewind_vmm::cluster::{Cluster, Switch};
+    use rewind_vmm::net::Nic;
+
+    // MACs as QEMU gives them in a NixOS test, from the number of each
+    // machine.
+    let mut switch = Switch::new(1 + network.peers.len(), network.latency_ns, 0, spec.seed)?;
+    machine.set_network(
+        network
+            .vlans
+            .iter()
+            .map(|&v| Nic::qemu(v, network.number()))
+            .collect(),
+    )?;
+    for &vlan in &network.vlans {
+        switch.connect(vlan, 0);
+    }
+    let mut machines = Vec::new();
+    let mut peers = Vec::new();
+    for (i, peer) in network.peers.iter().enumerate() {
+        let spec = spec.peer(i, peer, network);
+        let mut machine = Machine::boot(&spec.config()?, DirtyLog::Off)?;
+        machine.set_network(
+            peer.vlans
+                .iter()
+                .map(|&v| Nic::qemu(v, network.peer_number(i)))
+                .collect(),
+        )?;
+        for &vlan in &peer.vlans {
+            switch.connect(vlan, i + 1);
+        }
+        let dir = peer_dir(dir, i);
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let (trace, file) = NewTrace::create(&dir)?;
+        machines.push(machine);
+        peers.push((
+            spec,
+            Recorder {
+                init_marks: Default::default(),
+                trace: TraceWriter::new(file),
+                echo: Echo::Quiet,
+                progress: ProgressLine::new(Instant::now()),
+                status: None,
+                error: None,
+                pause_at_exit: false,
+                handing: None,
+                turns: Vec::new(),
+            },
+            trace,
+            dir,
+        ));
+    }
+
+    let mut taking = match store {
+        Some(_) => Some(crate::keyframes::Taking::new(
+            dir,
+            None,
+            crate::keyframes::Memory::new(machine.ram_pages()),
+        )?),
+        None => None,
+    };
+    let mut members = vec![Member::new(machine, Some(recorder))];
+    for (machine, (_, recorder, _, _)) in machines.into_iter().zip(&mut peers) {
+        members.push(Member::new(machine, Some(recorder)));
+    }
+    let mut cluster = Cluster::new(members, switch);
+    let stop = loop {
+        if let Some(stop) = cluster.nodes[0].stop {
+            break stop;
+        }
+        let from = crate::keyframes::Progress::of(&cluster.nodes[0].machine);
+        if cluster.step()?.is_none() {
+            break Stop::Stalled;
+        }
+
+        // Between turns, every frame in flight is in the switch, and node
+        // 0's keyframe holds the frames it received and has yet to read.
+        if let (Some(taking), Some(store)) = (&mut taking, &mut store) {
+            let node = &mut cluster.nodes[0];
+            taking
+                .spacing
+                .ran(from, crate::keyframes::Progress::of(&node.machine));
+            if node.stop.is_none()
+                && taking.spacing.due()
+                && taking.parent != Some(node.machine.step())
+            {
+                taking.take(&mut node.machine, dir, store)?;
+            }
+        }
+    };
+    if let (Some(mut taking), Some(store)) = (taking, store) {
+        taking.flush(store)?;
+        crate::keyframes::mark_taken(dir)?;
+    }
+    let mut nodes = std::mem::take(&mut cluster.nodes)
+        .into_iter()
+        .map(|n| (n.machine, n.stop));
+    let (node, _) = nodes.next().expect("node 0");
+    let stopped: Vec<_> = nodes.collect();
+    let peers = stopped
+        .into_iter()
+        .zip(peers)
+        .map(|((machine, stop), (spec, recorder, trace, dir))| PeerRun {
+            spec,
+            machine,
+            stop,
+            recorder,
+            trace,
+            dir,
+        })
+        .collect();
+    Ok((node, Outcome::Stopped(stop), peers))
+}
+
+/// Writes peer `index` of the run `run` describes as a run of its own,
+/// in the peer's directory: its trace, its turns, and a manifest that
+/// names the run in `peer_of`. A peer the run stopped ended where the run
+/// stopped, with the switches pending there written. The manifest is not
+/// in the index of runs: the peer is a part of the run.
+fn finish_peer(run: &Manifest, index: usize, peer: PeerRun<'_>, wall_ms: u64) -> Result<()> {
+    let PeerRun {
+        spec,
+        mut machine,
+        stop,
+        mut recorder,
+        trace,
+        dir,
+    } = peer;
+    let stop = match stop {
+        Some(stop) => stop_of(Outcome::Stopped(stop), &spec.kernel, || {
+            thread_on_cpu(&machine)
+        })?,
+        None => {
+            machine.finish_switches(&mut recorder);
+            rewind_trace::stop::Stop::Ended
+        }
+    };
+    if let Some(e) = recorder.error {
+        return Err(e.context(format!("writing the trace of peer {index}")));
+    }
+    recorder.trace.finish()?.sync_all()?;
+    crate::image::write_atomic(&dir.join(TURNS), &encode_turns(&recorder.turns)?)?;
+    let outcome = RunOutcome {
+        stop,
+        step: machine.step(),
+        virtual_ns: machine.now(),
+        status: recorder.status,
+        wall_ms,
+    };
+    let verdict = Verdict::judge(
+        &outcome.stop,
+        outcome.status,
+        &[],
+        &Trace::read(trace.tmp())?,
+    );
+    let trace_hash = crate::image::hash_file(trace.tmp())?;
+    trace.keep()?;
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        id: spec.id(),
+        name: format!("{}-peer{index}", run.name),
+        created: now(),
+        source: run.source.clone(),
+        spec,
+        parent: None,
+        shared_keyframes: None,
+        outcome: Some(outcome),
+        verdict,
+        trace_hash: Some(trace_hash),
+        first_difference: None,
+        recorded_by: crate::VERSION.to_string(),
+        peer_of: Some(PeerOf {
+            run: run.id.clone(),
+            index,
+        }),
+    };
+    crate::image::write_atomic(&dir.join(MANIFEST), &serde_json::to_vec_pretty(&manifest)?)
+}
+
+/// Adds `turn` to `turns`. A turn at the step of the last one replaces it:
+/// the last one ended at once, and this one is the turn that ran. Thus the
+/// steps increase, as a replay looks a turn up by its step.
+fn push_turn(turns: &mut Vec<rewind_vmm::TurnRecord>, turn: rewind_vmm::TurnRecord) {
+    if turns.last().is_some_and(|t| t.step == turn.step) {
+        turns.pop();
+    }
+    turns.push(turn);
+}
+
+/// The turns of a run with a network, as [`TURNS`] holds them.
+fn encode_turns(turns: &[rewind_vmm::TurnRecord]) -> Result<Vec<u8>> {
+    Ok(bincode::serialize(turns)?)
+}
+
+/// The turns a run with a network recorded, for a replay of its machine.
+/// None for a run with no network.
+fn read_turns(dir: &Path, spec: &Spec) -> Result<Option<Vec<rewind_vmm::TurnRecord>>> {
+    if spec.network.is_none() {
+        return Ok(None);
+    }
+    let path = dir.join(TURNS);
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(
+        bincode::deserialize(&bytes).with_context(|| format!("reading {}", path.display()))?,
+    ))
+}
+
+/// Gives `machine` its NICs and the recorded turns of a run with a network,
+/// so that it replays the run without its peers. Nothing for a run with no
+/// network.
+pub(crate) fn replay_network(machine: &mut Machine, dir: &Path, spec: &Spec) -> Result<()> {
+    use rewind_vmm::net::Nic;
+    let (Some(network), Some(turns)) = (&spec.network, read_turns(dir, spec)?) else {
+        return Ok(());
+    };
+    machine.set_network(
+        network
+            .vlans
+            .iter()
+            .map(|&v| Nic::qemu(v, network.number()))
+            .collect(),
+    )?;
+    machine.set_turns(turns)
+}
+
 /// A guest that went this long without an exit before its time limit was
 /// computing, not making system calls, and where it was is worth saying.
 const COMPUTING_AFTER: Duration = Duration::from_secs(1);
@@ -2621,7 +3011,6 @@ pub(crate) mod tests {
     // agree, which decides what a fork may share with its parent, and the
     // manifest fields the desktop app reads by name.
     use super::*;
-    use rewind_trace::schedule::StallMax;
 
     #[test]
     fn a_lock_given_up_is_taken_again_while_processes_are_spawned() {
@@ -3122,6 +3511,7 @@ pub(crate) mod tests {
             preemption: rewind_vmm::Preemption::AtExits,
             extras: rewind_vmm::Extras::Reserved,
             cmdline: BASE_CMDLINE.into(),
+            network: None,
             job: Job {
                 argv: vec!["true".into()],
                 program: None,
@@ -3251,6 +3641,112 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_spec_with_no_network_keeps_its_id() {
+        // A spec with no network writes no network field, so a run
+        // recorded before networks existed keeps its id. A spec with a
+        // network writes it, reads back as itself and has another id.
+        let plain = spec();
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("network").is_none());
+        let mut networked = spec();
+        networked.network = Some(Network {
+            vlans: vec![1],
+            peers: vec![Peer {
+                boot: "/nix/store/x-system/init".into(),
+                mem_mib: 512,
+                vlans: vec![1],
+                number: Some(3),
+            }],
+            number: Some(2),
+            latency_ns: Network::DEFAULT_LATENCY_NS,
+        });
+        let read: Spec = serde_json::from_value(serde_json::to_value(&networked).unwrap()).unwrap();
+        assert_eq!(read, networked);
+        assert_ne!(networked.id(), plain.id());
+    }
+
+    #[test]
+    fn a_peer_boots_its_own_program_with_its_own_seed() {
+        // A peer runs from the image and kernel of machine 0 but boots its
+        // own program as PID 1, with no job of its own. Its network is its
+        // own VLANs and number, with no peers. Its seed comes from the
+        // run's seed and its index, so two peers differ and the same peer
+        // is the same each time.
+        let mut run = spec();
+        run.seed = 7;
+        let peer = Peer {
+            boot: "/nix/store/x-system/init".into(),
+            mem_mib: 512,
+            vlans: vec![1],
+            number: None,
+        };
+        let network = Network {
+            vlans: vec![1],
+            peers: vec![peer.clone(), peer.clone()],
+            number: None,
+            latency_ns: Network::DEFAULT_LATENCY_NS,
+        };
+        let first = run.peer(0, &peer, &network);
+        assert_eq!(first.mem_mib, 512);
+        assert_eq!(first.kernel, run.kernel);
+        assert_eq!(first.job.boot.as_deref(), Some("/nix/store/x-system/init"));
+        assert!(first.job.argv.is_empty());
+        assert!(first.job.outputs.is_empty());
+        let own = first.network.as_ref().expect("a network");
+        assert_eq!(own.vlans, vec![1]);
+        assert_eq!(own.number(), 2);
+        assert!(own.peers.is_empty());
+        assert_eq!(run.peer(1, &peer, &network).network.unwrap().number(), 3);
+        assert_eq!(first.schedule, 0);
+        assert_eq!(first.seed, run.peer(0, &peer, &network).seed);
+        assert_ne!(first.seed, run.peer(1, &peer, &network).seed);
+        assert_ne!(first.seed, run.seed);
+    }
+
+    #[test]
+    fn a_turn_at_the_last_step_replaces_it_and_turns_round_trip() {
+        // A turn that ended at once is replaced by the turn after it at
+        // the same step, so the steps increase. The turns read back from
+        // their encoding as they were written.
+        let turn = |step, horizon: Option<u64>, frames: usize| rewind_vmm::TurnRecord {
+            step,
+            horizon,
+            frames: (0..frames)
+                .map(|seq| rewind_vmm::cluster::Frame {
+                    arrival: 1000 + seq as u64,
+                    sender: 1,
+                    seq: seq as u64,
+                    vlan: 1,
+                    data: vec![seq as u8; 60],
+                })
+                .collect(),
+        };
+        let mut turns = Vec::new();
+        push_turn(&mut turns, turn(10, Some(500), 0));
+        push_turn(&mut turns, turn(10, Some(900), 2));
+        push_turn(&mut turns, turn(20, None, 1));
+        assert_eq!(turns.len(), 2);
+        assert_eq!((turns[0].step, turns[0].horizon), (10, Some(900)));
+        assert_eq!(turns[0].frames.len(), 2);
+        assert_eq!(turns[1].step, 20);
+
+        let dir = std::env::temp_dir().join(format!("rewind-turns-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TURNS), encode_turns(&turns).unwrap()).unwrap();
+        assert!(read_turns(&dir, &spec()).unwrap().is_none());
+        let mut networked = spec();
+        networked.network = Some(Network {
+            vlans: vec![1],
+            number: None,
+            peers: Vec::new(),
+            latency_ns: Network::DEFAULT_LATENCY_NS,
+        });
+        let read = read_turns(&dir, &networked).unwrap().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read, turns);
+    }
+
+    #[test]
     fn a_spec_at_the_default_stall_max_writes_back_unchanged() {
         // A spec at the default longest stall, a fork's included, writes
         // its stall_max_ns like any other field, reads back as itself and
@@ -3331,6 +3827,7 @@ pub(crate) mod tests {
             trace_hash: None,
             first_difference: None,
             recorded_by: crate::VERSION.into(),
+            peer_of: None,
         }
     }
 
@@ -3571,6 +4068,40 @@ pub(crate) mod tests {
              8f01bbbbbbbbbbbb  other\n  \
              8f00aaaaaaaaaaaa  8f"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_peer_is_found_under_its_run() {
+        // find() of `<run>/peers/<i>`: the run is found as find() finds
+        // it alone, by `@`, name or id, and then its peer `i`. A peer the
+        // run does not have is an error that names the run. The manifest
+        // of the peer reads back with `peer_of`.
+        let root = runs_dir("peers");
+        let home = Home::at(root.clone()).unwrap();
+        let run = manifest("aaaa000000000000", "net", 1);
+        let dir = write_run(&home.runs(), &run, &[3], b"a");
+        let mut peer = manifest("bbbb000000000000", "net-peer0", 1);
+        peer.peer_of = Some(PeerOf {
+            run: run.id.clone(),
+            index: 0,
+        });
+        let peer_dir = peer_dir(&dir, 0);
+        fs::create_dir_all(&peer_dir).unwrap();
+        fs::write(peer_dir.join(MANIFEST), serde_json::to_vec(&peer).unwrap()).unwrap();
+        write_trace(&peer_dir, &[3], b"b");
+
+        for what in ["@/peers/0", "net/peers/0", "aaaa/peers/0"] {
+            let found = Run::find(&home, what).unwrap();
+            assert_eq!(found.manifest.id, peer.id, "{what}");
+            assert_eq!(found.manifest.peer_of, peer.peer_of, "{what}");
+            assert_eq!(found.dir, peer_dir, "{what}");
+        }
+        assert_eq!(
+            Run::find(&home, "@/peers/1").err().unwrap().to_string(),
+            "run aaaa000000000000 has no peer 1"
+        );
+        assert_eq!(Run::find(&home, "@").unwrap().manifest.id, run.id);
         fs::remove_dir_all(&root).unwrap();
     }
 
