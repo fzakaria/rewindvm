@@ -19,6 +19,11 @@ pub const MANIFEST: &str = "manifest.json";
 /// The trace inside a run directory.
 pub const TRACE: &str = "trace.bin";
 
+/// The turns of machine 0 of a run of more than one machine, which a
+/// replay gives the machine in place of its peers: `bincode` of a list of
+/// `rewind_vmm::TurnRecord`.
+pub const TURNS: &str = "turns.bin";
+
 /// The desktop app's bookmarks of a run, kept in the run's directory and
 /// carried in its exports. The engine never reads them.
 pub const BOOKMARKS: &str = "bookmarks.json";
@@ -223,6 +228,42 @@ pub struct Spec {
     pub extras: Extras,
     pub cmdline: String,
     pub job: Job,
+    /// The other machines of the run and the network between them, for a
+    /// run of more than one machine. The run records only this machine,
+    /// machine 0; the others run from the same image and are not
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+}
+
+/// The network of a run of more than one machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Network {
+    /// The VLANs of machine 0, one NIC on each.
+    pub vlans: Vec<usize>,
+    /// The other machines, machine 1 first.
+    pub peers: Vec<Peer>,
+    /// The virtual time a frame takes from its sender to its receivers,
+    /// in nanoseconds. It must not be 0.
+    pub latency_ns: u64,
+}
+
+impl Network {
+    /// The latency of a network that sets none: 100 us, the order of a
+    /// real LAN. A larger latency lets each machine run longer turns, but
+    /// makes each exchange of frames slower in virtual time.
+    pub const DEFAULT_LATENCY_NS: u64 = 100_000;
+}
+
+/// A machine of a run besides machine 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    /// The program the machine boots as PID 1, from the store image of
+    /// the run.
+    pub boot: String,
+    pub mem_mib: u64,
+    /// The VLANs of the machine, one NIC on each.
+    pub vlans: Vec<usize>,
 }
 
 /// One schedule seed over the steps `from..until`, and the longest stall

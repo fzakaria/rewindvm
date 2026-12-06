@@ -258,6 +258,7 @@ pub(crate) mod tests {
             preemption: rewind_vmm::Preemption::AtExits,
             extras: rewind_vmm::Extras::Reserved,
             cmdline: BASE_CMDLINE.into(),
+            network: None,
             job,
         }
     }

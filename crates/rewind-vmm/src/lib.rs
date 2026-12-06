@@ -317,6 +317,44 @@ pub trait Observer {
     fn turn(&mut self, _step: u64, _horizon: Option<u64>, _frames: &[cluster::Frame]) {}
 }
 
+impl<O: Observer + ?Sized> Observer for &mut O {
+    fn record(&mut self, step: u64, record: &[u8]) {
+        (**self).record(step, record)
+    }
+    fn serial(&mut self, step: u64, byte: u8) {
+        (**self).serial(step, byte)
+    }
+    fn stop(&self) -> bool {
+        (**self).stop()
+    }
+    fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
+        (**self).turn(step, horizon, frames)
+    }
+}
+
+/// No observer, or one: a cluster can give an observer to some of its
+/// machines only, and keep the type of its members the same.
+impl<O: Observer> Observer for Option<O> {
+    fn record(&mut self, step: u64, record: &[u8]) {
+        if let Some(o) = self {
+            o.record(step, record)
+        }
+    }
+    fn serial(&mut self, step: u64, byte: u8) {
+        if let Some(o) = self {
+            o.serial(step, byte)
+        }
+    }
+    fn stop(&self) -> bool {
+        self.as_ref().is_some_and(|o| o.stop())
+    }
+    fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
+        if let Some(o) = self {
+            o.turn(step, horizon, frames)
+        }
+    }
+}
+
 /// The start of one cluster turn of a machine, as the machine's run needs
 /// it to run the same without its peers: the step the turn starts on, the
 /// horizon the turn runs to, and the frames that wait for the machine.
@@ -334,6 +372,18 @@ pub struct TurnRecord {
 pub struct Member<O: Observer> {
     pub machine: Machine,
     pub observer: O,
+    /// Why the machine stopped, once it has.
+    pub stop: Option<Stop>,
+}
+
+impl<O: Observer> Member<O> {
+    pub fn new(machine: Machine, observer: O) -> Member<O> {
+        Member {
+            machine,
+            observer,
+            stop: None,
+        }
+    }
 }
 
 impl<O: Observer> cluster::Node for Member<O> {
@@ -371,7 +421,10 @@ impl<O: Observer> cluster::Node for Member<O> {
         }
         let outcome = outcome?;
         Ok(match outcome {
-            Outcome::Stopped(_) => cluster::Turn::Stopped,
+            Outcome::Stopped(stop) => {
+                self.stop = Some(stop);
+                cluster::Turn::Stopped
+            }
             Outcome::Paused if dev.parked => cluster::Turn::Idle {
                 deadline: dev.clock.deadline,
             },
@@ -2526,10 +2579,7 @@ mod machine_tests {
     fn members(config: &Config, count: usize) -> cluster::Cluster<Member<Ignore>> {
         let switch = switch(count);
         let nodes = (0..count)
-            .map(|_| Member {
-                machine: idle_guest(config),
-                observer: Ignore,
-            })
+            .map(|_| Member::new(idle_guest(config), Ignore))
             .collect();
         cluster::Cluster::new(nodes, switch)
     }
@@ -2594,10 +2644,7 @@ mod machine_tests {
                 )
                 .unwrap();
                 machine.set_network(nics(i)).unwrap();
-                Member {
-                    machine,
-                    observer: Ignore,
-                }
+                Member::new(machine, Ignore)
             })
             .collect::<Vec<_>>();
         assert!(!net(&nodes[0].machine));
@@ -2643,10 +2690,7 @@ mod machine_tests {
             .map(|i| {
                 let mut machine = idle_guest(&config);
                 machine.set_network(nics(i)).unwrap();
-                Member {
-                    machine,
-                    observer: Turns::default(),
-                }
+                Member::new(machine, Turns::default())
             })
             .collect();
         let mut recorded = cluster::Cluster::new(nodes, switch(2));

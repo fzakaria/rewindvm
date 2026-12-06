@@ -437,10 +437,10 @@ pub fn shell(
 fn fork_at(home: &Home, run: &Run, step: u64) -> Result<(Machine, u64)> {
     let exited_at = run.trace()?.job_exit().map(|exit| exit.step);
     let step = exited_at.map_or(step, |exited| step.min(exited));
-    Ok((
-        run.machine_at(home, step, Keep::Keyframe, &mut Ignore)?,
-        step,
-    ))
+    let mut machine = run.machine_at(home, step, Keep::Keyframe, &mut Ignore)?;
+    // From here the fork runs alone, as its input changes what it does.
+    machine.end_replay();
+    Ok((machine, step))
 }
 
 /// Runs the machine in chunks until the inspection's end mark arrives,

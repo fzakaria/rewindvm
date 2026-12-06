@@ -619,6 +619,7 @@ fn selftest_spec(guest: &Guest) -> Spec {
         preemption: rewind_vmm::Preemption::AtExits,
         extras: rewind_vmm::Extras::Absent,
         cmdline: BASE_CMDLINE.to_string(),
+        network: None,
         job: Job {
             program: None,
             argv: vec!["/init".into(), SELFTEST_ARG.into()],

@@ -373,6 +373,11 @@ impl<N: Node> Cluster<N> {
             .unwrap_or(u64::MAX)
     }
 
+    /// Whether machine `i` has stopped.
+    pub fn stopped(&self, i: usize) -> bool {
+        self.states[i] == State::Stopped
+    }
+
     /// Runs one turn. None when no machine can run.
     pub fn step(&mut self) -> Result<Option<usize>> {
         let Some(i) = self.next() else {
