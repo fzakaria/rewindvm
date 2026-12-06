@@ -806,6 +806,7 @@ name = "rewind-vmm"
 version = "0.20.0"
 dependencies = [
  "anyhow",
+ "bincode",
  "iced-x86",
  "kvm-bindings",
  "kvm-ioctls",

@@ -18,9 +18,10 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 /// One frame on the network, as a receiver gets it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame {
     /// When the frame arrives at the receiver.
     pub arrival: u64,
@@ -42,7 +43,10 @@ pub struct Frame {
 /// preemption. Frames from one sender to one receiver keep their order.
 /// The receive queues have no limit: a frame never drops, so no run
 /// depends on how full a queue was.
-#[derive(Clone, Debug, Default)]
+///
+/// Its state, the frames in flight with it, serializes with serde, for a
+/// cluster's keyframe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Switch {
     latency: u64,
     jitter: u64,
@@ -89,6 +93,16 @@ impl Switch {
 
     pub fn latency(&self) -> u64 {
         self.latency
+    }
+
+    /// Whether `other` has the same machines, segments, latency, jitter
+    /// and seed, whatever frames are in flight in each.
+    pub fn same_links(&self, other: &Switch) -> bool {
+        self.latency == other.latency
+            && self.jitter == other.jitter
+            && self.seed == other.seed
+            && self.vlans == other.vlans
+            && self.queues.len() == other.queues.len()
     }
 
     /// Sends a frame from `sender` at its time `now` on segment `vlan`.
@@ -234,7 +248,7 @@ pub trait Node {
     fn turn(&mut self, horizon: u64, port: &mut Port) -> Result<Turn>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum State {
     Busy,
     Idle { deadline: Option<u64> },
@@ -264,6 +278,16 @@ pub struct Cluster<N> {
     pub turns: u64,
 }
 
+/// A cluster between turns, without its machines: the switch with the
+/// frames in flight, how the cluster sees each machine, and the count of
+/// turns. Between turns, each frame that no guest has is in the switch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterState {
+    pub turns: u64,
+    pub switch: Switch,
+    states: Vec<State>,
+}
+
 impl<N: Node> Cluster<N> {
     pub fn new(nodes: Vec<N>, switch: Switch) -> Cluster<N> {
         let states = vec![State::Busy; nodes.len()];
@@ -273,6 +297,37 @@ impl<N: Node> Cluster<N> {
             states,
             turns: 0,
         }
+    }
+
+    /// The cluster's state without its machines. Call it between turns.
+    pub fn state(&self) -> ClusterState {
+        ClusterState {
+            turns: self.turns,
+            switch: self.switch.clone(),
+            states: self.states.clone(),
+        }
+    }
+
+    /// A cluster that continues from `state`, with `nodes` restored to
+    /// the same cut. `switch` is the switch as the run's configuration
+    /// makes it: its links must be those of the recorded switch.
+    pub fn resume(nodes: Vec<N>, switch: &Switch, state: ClusterState) -> Result<Cluster<N>> {
+        if nodes.len() != state.states.len() {
+            bail!(
+                "{} machines, but the cluster state has {}",
+                nodes.len(),
+                state.states.len()
+            );
+        }
+        if !switch.same_links(&state.switch) {
+            bail!("the network is not the one of the cluster state");
+        }
+        Ok(Cluster {
+            nodes,
+            switch: state.switch,
+            states: state.states,
+            turns: state.turns,
+        })
     }
 
     /// The earliest time machine `i` can send a frame: now when it runs,
@@ -377,7 +432,7 @@ mod tests {
     /// A machine that pings: at each of its `pings` it sends a frame and
     /// works for `work` ns. A frame it gets makes it work for `work` ns
     /// and send an answer, unless the frame is an answer.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct Fake {
         clock: Clock,
         pings: Vec<u64>,
@@ -616,5 +671,58 @@ mod tests {
         assert!(c.nodes[1].log.is_empty());
         assert_eq!(c.switch.rx_at(1), None);
         assert!(c.nodes[0].pings.is_empty());
+    }
+
+    fn three(seed: u64) -> Cluster<Fake> {
+        cluster(
+            vec![
+                Fake::new(&[1_000, 50_000, 51_000], 3000),
+                Fake::new(&[1_000, 2_000], 7000),
+                Fake::new(&[40_000], 1000),
+            ],
+            30_000,
+            seed,
+        )
+    }
+
+    #[test]
+    fn a_resumed_cluster_continues_as_the_recording_did() {
+        let mut whole = three(7);
+        assert_eq!(whole.run(Some(100_000)).unwrap(), Ending::Stalled);
+
+        // Stop at the first cut with frames in flight.
+        let mut cut = (1..whole.turns)
+            .map(|turns| {
+                let mut c = three(7);
+                assert_eq!(c.run(Some(turns)).unwrap(), Ending::Paused);
+                c
+            })
+            .find(|c| c.switch.queues.iter().any(|q| !q.is_empty()))
+            .expect("no cut has frames in flight");
+        let state = cut.state();
+        let bytes = bincode::serialize(&state).unwrap();
+        let read: ClusterState = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(read, state);
+
+        let fresh = three(7).switch;
+        let mut resumed = Cluster::resume(cut.nodes.clone(), &fresh, read).unwrap();
+        assert_eq!(resumed.run(Some(100_000)).unwrap(), Ending::Stalled);
+        assert_eq!(logs(&resumed), logs(&whole));
+        assert_eq!(resumed.turns, whole.turns);
+
+        // The cut itself continues the same way.
+        assert_eq!(cut.run(Some(100_000)).unwrap(), Ending::Stalled);
+        assert_eq!(logs(&cut), logs(&whole));
+    }
+
+    #[test]
+    fn resume_refuses_another_network_or_count() {
+        let c = three(7);
+        let state = c.state();
+        let other_seed = three(8).switch;
+        assert!(Cluster::resume(c.nodes.clone(), &other_seed, state.clone()).is_err());
+        let two = c.nodes[..2].to_vec();
+        assert!(Cluster::resume(two, &c.switch, state.clone()).is_err());
+        assert!(Cluster::resume(c.nodes.clone(), &c.switch, state).is_ok());
     }
 }
