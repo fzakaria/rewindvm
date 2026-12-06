@@ -196,6 +196,11 @@ pub trait Node {
     /// Runs the machine until its time reaches `horizon` or it stops.
     /// The machine takes its frames from the port as they arrive and
     /// sends its frames to it.
+    ///
+    /// The last step of a turn can end past `horizon`: a step is one guest
+    /// exit, and time moves in steps. A frame can thus arrive at a time
+    /// that the machine has passed. The machine takes it at its next step.
+    /// This is deterministic, and the delay is at most one step.
     fn turn(&mut self, horizon: u64, port: &mut Port) -> Result<Turn>;
 }
 
@@ -309,17 +314,6 @@ impl<N: Node> Cluster<N> {
         let now = self.nodes[i].now();
         if turn != Turn::Stopped && now < horizon && horizon != u64::MAX {
             bail!("machine {i} ended its turn at {now}, before its horizon {horizon}");
-        }
-        for (j, node) in self.nodes.iter().enumerate() {
-            if let Some(at) = self.switch.rx_at(j)
-                && self.states[j] != State::Stopped
-                && at < node.now()
-            {
-                bail!(
-                    "a frame for machine {j} arrives at {at}, before its time {}",
-                    node.now()
-                );
-            }
         }
         Ok(Some(i))
     }

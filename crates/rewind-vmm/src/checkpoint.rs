@@ -339,6 +339,14 @@ impl RetryPages {
     }
 }
 
+/// What a cluster set for the turn a machine is in. A device state does
+/// not hold it, and a retry in the middle of a turn needs it.
+struct TurnState {
+    rx_at: Option<u64>,
+    horizon: Option<u64>,
+    parked: bool,
+}
+
 /// The latest recording stop replaces the previous one in place.
 struct RetryPoint {
     ram: RetryPages,
@@ -347,6 +355,7 @@ struct RetryPoint {
     devices: DeviceState,
     io: Option<rewind_trace::io_records::Encoder>,
     switches: Option<rewind_trace::switches::Encoder>,
+    turn: TurnState,
 }
 
 /// An interactive resume can start between two instructions, after a
@@ -360,6 +369,7 @@ struct Resume {
     input_sent: bool,
     typed: std::collections::VecDeque<u8>,
     timer_armed_at: Option<u64>,
+    turn: TurnState,
 }
 
 /// A machine's checkpoints, and where its memory is relative to them.
@@ -460,7 +470,22 @@ impl Machine {
             input_sent: self.dev.input_sent,
             typed: self.dev.typed.clone(),
             timer_armed_at: self.dev.timer_armed_at,
+            turn: self.turn_state(),
         })
+    }
+
+    fn turn_state(&self) -> TurnState {
+        TurnState {
+            rx_at: self.dev.clock.rx_at,
+            horizon: self.dev.clock.horizon,
+            parked: self.dev.parked,
+        }
+    }
+
+    fn restore_turn(&mut self, turn: &TurnState) {
+        self.dev.clock.rx_at = turn.rx_at;
+        self.dev.clock.horizon = turn.horizon;
+        self.dev.parked = turn.parked;
     }
 
     fn restore_resume(&mut self, resume: &Resume) -> Result<()> {
@@ -487,6 +512,7 @@ impl Machine {
         }
 
         self.apply_state(&saved.cpu, &saved.irqchips, &saved.devices)?;
+        self.restore_turn(&resume.turn);
         self.dev.io = saved.io.clone();
         self.dev.switches = saved.switches.clone();
         self.dev.inspect = resume.inspect;
@@ -548,7 +574,11 @@ impl Machine {
                     Ok(Outcome::Debug(stop)) if catching_up => {
                         bail!("unexpected debugger stop {stop:?} while retrying step {delivered}");
                     }
-                    Ok(Outcome::Paused) if !obs.stop() && until.is_none_or(|n| self.step() < n) => {
+                    Ok(Outcome::Paused)
+                        if !obs.stop()
+                            && until.is_none_or(|n| self.step() < n)
+                            && !self.dev.clock.at_horizon() =>
+                    {
                         break;
                     }
                     other => return other,
@@ -637,6 +667,7 @@ impl Machine {
             devices,
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
+            turn: self.turn_state(),
         });
         Ok(())
     }
@@ -655,6 +686,7 @@ impl Machine {
         point.ram.restore(&mut self.dev.ram, &dirty)?;
 
         self.apply_state(&point.cpu, &point.irqchips, &point.devices)?;
+        self.restore_turn(&point.turn);
         self.dev.io = point.io.clone();
         self.dev.switches = point.switches.clone();
         self.checkpoints.retry = Some(point);
