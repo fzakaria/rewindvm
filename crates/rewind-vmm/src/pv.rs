@@ -6,6 +6,9 @@
 pub const PORT_EMIT: u16 = 0x5e0;
 /// inl: write the virtual clock into the shared page.
 pub const PORT_CLOCK: u16 = 0x5e4;
+/// outl: the guest wrote frames into its send buffer
+/// ([`SHARED_NET_TX`]).
+pub const PORT_NET: u16 = 0x5e8;
 /// outl: arm the timer this many nanoseconds from now; 0 disarms it.
 pub const PORT_TIMER: u16 = 0x5ec;
 /// outl: nothing in the guest is runnable.
@@ -216,6 +219,10 @@ pub const SHARED_TASKS: u64 = (SHARED_STALL_NS + 4).next_multiple_of(8);
 /// any other version is refused, and its runs are recorded again. Version
 /// 7 added to the switch record why the task that left the CPU left it,
 /// and the wake records in the read and write records' buffer.
+///
+/// The network buffers and [`PORT_NET`] do not change the version yet: no
+/// guest kernel has them, and the monitor uses them only for a machine
+/// with NICs.
 pub const INTERFACE_VERSION: u32 = 7;
 pub const SHARED_INTERFACE: u64 = SHARED_TASKS + 8 * TASK_LAYOUT_FIELDS as u64;
 
@@ -243,6 +250,37 @@ pub const SHARED_IO_LOST: u64 = SHARED_IO_HEAD + 4;
 /// The most the monitor reads from the buffer at one step: the guest
 /// kernel's buffer size.
 pub const IO_BUF_MAX: usize = 1 << 20;
+
+/// The network buffers, after the read and write records' fields and
+/// aligned to 8 bytes: the
+/// physical address of the guest's send buffer, its size and how far it
+/// is filled, then the same for its receive buffer. Each frame in a
+/// buffer is a [`NET_HEADER`]: its length as a u32, its NIC as a u16 and
+/// 2 bytes of padding, then the frame, padded to 4 bytes. The monitor
+/// takes the sent frames at a write to [`PORT_NET`] and sets the fill
+/// back to 0. It writes received frames only into an empty receive
+/// buffer, and raises [`PENDING_NET`]; the guest sets the fill back to 0
+/// when it has taken them.
+pub const PENDING_NET: u32 = 1 << 6;
+pub const SHARED_NET_TX: u64 = (SHARED_IO_LOST + 4).next_multiple_of(8);
+pub const SHARED_NET_TX_SIZE: u64 = SHARED_NET_TX + 8;
+pub const SHARED_NET_TX_HEAD: u64 = SHARED_NET_TX_SIZE + 4;
+pub const SHARED_NET_RX: u64 = SHARED_NET_TX_HEAD + 4;
+pub const SHARED_NET_RX_SIZE: u64 = SHARED_NET_RX + 8;
+pub const SHARED_NET_RX_HEAD: u64 = SHARED_NET_RX_SIZE + 4;
+/// The count of the guest's NICs, then the MAC address of each, in 8
+/// bytes with 2 of padding. The monitor writes them at setup; NIC `i` in
+/// a frame's header is entry `i`.
+pub const SHARED_NET_NICS: u64 = SHARED_NET_RX_HEAD + 4;
+pub const SHARED_NET_MACS: u64 = SHARED_NET_NICS + 4;
+/// The most NICs a guest can have.
+pub const NET_NICS_MAX: usize = 8;
+pub const NET_HEADER: usize = 8;
+/// The longest frame: an Ethernet frame of 1500 bytes of payload, without
+/// its check sequence.
+pub const NET_FRAME_MAX: usize = 1514;
+/// The most the monitor reads from or writes to a network buffer.
+pub const NET_BUF_MAX: usize = 1 << 16;
 
 /// Whether a guest kernel that names interface `version` is one this
 /// monitor runs: its own, and no other.
@@ -414,6 +452,20 @@ mod interface_tests {
         assert_eq!(SHARED_IO_SIZE, SHARED_IO_BUF + 8);
         assert_eq!(SHARED_IO_HEAD, SHARED_IO_SIZE + 4);
         assert_eq!(SHARED_IO_LOST, SHARED_IO_HEAD + 4);
+    }
+
+    /// The network buffers' fields follow the records' fields, as struct
+    /// rewind_shared lays them out, and each address is at 8 bytes.
+    #[test]
+    fn the_network_buffers_follow_the_record_buffer() {
+        assert_eq!(SHARED_NET_TX, SHARED_IO_LOST + 8);
+        assert_eq!(SHARED_NET_TX % 8, 0);
+        assert_eq!(SHARED_NET_RX, SHARED_NET_TX + 16);
+        assert_eq!(SHARED_NET_RX_HEAD, SHARED_NET_RX + 12);
+        assert_eq!(SHARED_NET_NICS, SHARED_NET_RX_HEAD + 4);
+        assert_eq!(SHARED_NET_MACS, SHARED_NET_NICS + 4);
+        const { assert!(NET_HEADER + NET_FRAME_MAX <= NET_BUF_MAX) };
+        const { assert!(SHARED_NET_MACS + 8 * NET_NICS_MAX as u64 <= 4096) };
     }
 }
 

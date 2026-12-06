@@ -20,6 +20,7 @@ pub mod interrupt;
 pub mod kvm;
 pub mod layout;
 pub mod memory;
+pub mod net;
 pub mod pmu;
 pub mod pv;
 pub mod snapshot;
@@ -329,10 +330,28 @@ impl<O: Observer> cluster::Node for Member<O> {
     fn turn(&mut self, horizon: u64, port: &mut cluster::Port) -> Result<cluster::Turn> {
         let dev = &mut self.machine.dev;
         dev.clock.horizon = (horizon != u64::MAX).then_some(horizon);
-        dev.clock.rx_at = port.rx_at();
         dev.parked = false;
-        let outcome = self.machine.run(None, &mut self.observer)?;
-        let dev = &self.machine.dev;
+        // The frames move into the machine for its turn: no peer runs
+        // during it, so none can change. A machine with no NIC gets none.
+        match &mut dev.net {
+            Some(net) => {
+                net.rx = port.take_queue().into();
+                dev.clock.rx_at = net.rx_at();
+            }
+            None => {
+                port.drop_queue();
+                dev.clock.rx_at = None;
+            }
+        }
+        let outcome = self.machine.run(None, &mut self.observer);
+        let dev = &mut self.machine.dev;
+        if let Some(net) = &mut dev.net {
+            port.requeue(std::mem::take(&mut net.rx));
+            for sent in std::mem::take(&mut net.tx) {
+                port.send(sent.vlan, sent.now, &sent.data);
+            }
+        }
+        let outcome = outcome?;
         Ok(match outcome {
             Outcome::Stopped(_) => cluster::Turn::Stopped,
             Outcome::Paused if dev.parked => cluster::Turn::Idle {
@@ -391,6 +410,8 @@ pub(crate) struct Devices {
     /// Input placed in the shared page whose interrupt the VM's APIC has
     /// not yet taken.
     pub input_sent: bool,
+    /// The machine's NICs, when it is on a network.
+    pub net: Option<net::Net>,
     /// The step of the exit that last armed the timer, since this machine
     /// was booted or restored: a schedule's late timer at a step changes
     /// the run only if that step armed one.
@@ -617,6 +638,7 @@ impl Machine {
                 input: None,
                 typed: std::collections::VecDeque::new(),
                 input_sent: false,
+                net: None,
                 timer_armed_at: None,
                 io: None,
                 switches: None,
@@ -1061,6 +1083,9 @@ impl Machine {
         if self.dev.input.is_some() && self.deliver_input()? {
             reasons |= pv::PENDING_INPUT;
         }
+        if self.dev.net.is_some() && self.dev.deliver_frames()? {
+            reasons |= pv::PENDING_NET;
+        }
         if reasons != 0 && self.inject(reasons)? {
             // A timer or a request counts as delivered once the APIC takes
             // it; until then it stays pending and goes again at the next
@@ -1070,6 +1095,9 @@ impl Machine {
             }
             self.dev.inspect = false;
             self.dev.input_sent = false;
+            if let Some(net) = &mut self.dev.net {
+                net.sent = false;
+            }
         }
         Ok(())
     }
@@ -1117,6 +1145,13 @@ impl Machine {
     /// Gives the VM console input from now on, typed through `input`.
     pub fn set_input(&mut self, input: Box<dyn Input>) {
         self.dev.input = Some(input);
+    }
+
+    /// Gives the machine the NICs `nics`. The guest kernel finds them at
+    /// setup.
+    pub fn set_network(&mut self, nics: Vec<net::Nic>) -> Result<()> {
+        self.dev.net = Some(net::Net::new(nics)?);
+        Ok(())
     }
 
     /// Moves typed bytes into the shared page when the VM has taken the
@@ -1361,12 +1396,14 @@ impl Devices {
                 // interrupt is sent before it runs again (stall_if_idle).
                 // A machine parked at its horizon is not idle for good:
                 // a peer can still send it a frame.
+                self.clock.rx_at = self.net_rx_at()?;
                 match self.clock.idle() {
                     pv::Idle::Never if !self.inspect => self.idle = true,
                     pv::Idle::Parked => self.parked = true,
                     _ => {}
                 }
             }
+            pv::PORT_NET => self.take_sent()?,
             pv::PORT_EXIT => {
                 self.stop = Some(Stop::Guest(GuestExit::from_port(value)));
             }
@@ -1376,6 +1413,10 @@ impl Devices {
                 self.ram
                     .write(shared + pv::SHARED_EPOCH, &self.epoch.to_le_bytes())?;
                 self.shared = Some(shared);
+                if let Some(net) = &self.net {
+                    self.ram
+                        .write(shared + pv::SHARED_NET_NICS, &net.setup_bytes())?;
+                }
                 self.io = Some(rewind_trace::io_records::Encoder::new());
                 self.switches = Some(rewind_trace::switches::Encoder::new());
             }
@@ -1495,6 +1536,102 @@ impl Devices {
 
     /// The interface the guest kernel named in its shared page at
     /// `shared`.
+    fn read_shared_u32(&self, shared: u64, at: u64) -> Result<u32> {
+        let mut bytes = [0u8; 4];
+        self.ram.read(shared + at, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_shared_u64(&self, shared: u64, at: u64) -> Result<u64> {
+        let mut bytes = [0u8; 8];
+        self.ram.read(shared + at, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Takes the frames in the guest's send buffer at a write to
+    /// [`pv::PORT_NET`], stamped with the clock, and sets the buffer's fill
+    /// back to 0.
+    fn take_sent(&mut self) -> Result<()> {
+        let Some(shared) = self.shared else {
+            bail!("a write to the network port before setup");
+        };
+        if self.net.is_none() {
+            bail!("a write to the network port, but the machine has no NIC");
+        }
+        let at = self.read_shared_u64(shared, pv::SHARED_NET_TX)?;
+        let size = self.read_shared_u32(shared, pv::SHARED_NET_TX_SIZE)?;
+        let head = self.read_shared_u32(shared, pv::SHARED_NET_TX_HEAD)?;
+        let mut buf = vec![0u8; (head.min(size) as usize).min(pv::NET_BUF_MAX)];
+        self.ram.read(at, &mut buf)?;
+        self.ram
+            .write(shared + pv::SHARED_NET_TX_HEAD, &0u32.to_le_bytes())?;
+        let now = self.clock.now;
+        self.net
+            .as_mut()
+            .unwrap_or_else(|| unreachable!())
+            .take_sent(&buf, now)
+    }
+
+    /// When the next frame can go into the guest's receive buffer: the
+    /// arrival of the next frame, but None while the guest still has
+    /// frames in the buffer, as only the guest can empty it. Thus an idle
+    /// guest wakes for a frame only when it can take it.
+    fn net_rx_at(&self) -> Result<Option<u64>> {
+        let (Some(shared), Some(net)) = (self.shared, &self.net) else {
+            return Ok(None);
+        };
+        if net.sent || self.read_shared_u32(shared, pv::SHARED_NET_RX_HEAD)? != 0 {
+            return Ok(None);
+        }
+        Ok(net.rx_at())
+    }
+
+    /// Moves the frames that have arrived into the guest's receive buffer
+    /// when the guest has taken the last ones, and sets the clock's next
+    /// arrival. True when there are frames whose interrupt is still to
+    /// send. A guest kernel with no receive buffer gets no frames: they
+    /// drop when they arrive.
+    fn deliver_frames(&mut self) -> Result<bool> {
+        let (Some(shared), Some(net)) = (self.shared, &self.net) else {
+            return Ok(false);
+        };
+        if net.sent {
+            return Ok(true);
+        }
+        let now = self.clock.now;
+        let rx = self.read_shared_u64(shared, pv::SHARED_NET_RX)?;
+        let head = self.read_shared_u32(shared, pv::SHARED_NET_RX_HEAD)?;
+        let size = self.read_shared_u32(shared, pv::SHARED_NET_RX_SIZE)? as usize;
+        let net = self.net.as_mut().unwrap_or_else(|| unreachable!());
+        if rx == 0 {
+            while net.rx_at().is_some_and(|at| at <= now) {
+                net.rx.pop_front();
+            }
+            self.clock.rx_at = net.rx_at();
+            return Ok(false);
+        }
+        if head != 0 {
+            self.clock.rx_at = None;
+            return Ok(false);
+        }
+        let buf = net.fill_rx(now, size);
+        if buf.is_empty() {
+            if net.rx_at().is_some_and(|at| at <= now) {
+                bail!("the guest's receive buffer of {size} bytes has no room for a frame");
+            }
+            self.clock.rx_at = net.rx_at();
+            return Ok(false);
+        }
+        net.sent = true;
+        self.clock.rx_at = None;
+        self.ram.write(rx, &buf)?;
+        self.ram.write(
+            shared + pv::SHARED_NET_RX_HEAD,
+            &(buf.len() as u32).to_le_bytes(),
+        )?;
+        Ok(true)
+    }
+
     pub(crate) fn guest_interface(&self, shared: u64) -> Result<u32> {
         let mut version = [0u8; 4];
         self.ram.read(shared + pv::SHARED_INTERFACE, &mut version)?;
@@ -1669,6 +1806,7 @@ mod tests {
             input: None,
             typed: std::collections::VecDeque::new(),
             input_sent: false,
+            net: None,
             timer_armed_at: None,
             io: Some(rewind_trace::io_records::Encoder::new()),
             switches: None,
