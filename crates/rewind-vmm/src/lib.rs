@@ -311,6 +311,39 @@ pub trait Observer {
     }
 }
 
+/// A machine in a cluster, with the observer of its run.
+#[derive(Debug)]
+pub struct Member<O: Observer> {
+    pub machine: Machine,
+    pub observer: O,
+}
+
+impl<O: Observer> cluster::Node for Member<O> {
+    fn now(&self) -> u64 {
+        self.machine.dev.clock.now
+    }
+
+    /// Runs the machine to its horizon. A machine with no live peer has
+    /// no horizon: it runs until it stops, and stops as stalled when it
+    /// idles with nothing to wake it.
+    fn turn(&mut self, horizon: u64, port: &mut cluster::Port) -> Result<cluster::Turn> {
+        let dev = &mut self.machine.dev;
+        dev.clock.horizon = (horizon != u64::MAX).then_some(horizon);
+        dev.clock.rx_at = port.rx_at();
+        dev.parked = false;
+        let outcome = self.machine.run(None, &mut self.observer)?;
+        let dev = &self.machine.dev;
+        Ok(match outcome {
+            Outcome::Stopped(_) => cluster::Turn::Stopped,
+            Outcome::Paused if dev.parked => cluster::Turn::Idle {
+                deadline: dev.clock.deadline,
+            },
+            Outcome::Paused => cluster::Turn::Busy,
+            other => bail!("machine {} ended its turn as {other:?}", port.index()),
+        })
+    }
+}
+
 /// An observer that ignores everything.
 #[derive(Debug)]
 pub struct Ignore;
@@ -348,6 +381,9 @@ pub(crate) struct Devices {
     /// on the way back into the guest, since a fork paused at the idle
     /// exit may still get a request.
     pub idle: bool,
+    /// The guest's last idle exit stopped at the machine's horizon, short
+    /// of its next event: it waits for its peers.
+    pub parked: bool,
     /// The console's input, when a person is typing into the VM.
     pub input: Option<Box<dyn Input>>,
     /// Typed bytes not yet given to the VM.
@@ -577,6 +613,7 @@ impl Machine {
                 stop: None,
                 inspect: false,
                 idle: false,
+                parked: false,
                 input: None,
                 typed: std::collections::VecDeque::new(),
                 input_sent: false,
@@ -808,7 +845,7 @@ impl Machine {
         if let Some(stop) = self.dev.stop {
             return Ok(Outcome::Stopped(stop));
         }
-        if until.is_some_and(|u| u <= self.dev.step) {
+        if until.is_some_and(|u| u <= self.dev.step) || self.dev.clock.at_horizon() {
             return Ok(Outcome::Paused);
         }
 
@@ -927,7 +964,9 @@ impl Machine {
                 if let Some(stop) = debug_stop {
                     return Ok(Outcome::Debug(stop));
                 }
-                if preempted && until.is_some_and(|u| self.dev.step >= u) {
+                if preempted
+                    && (until.is_some_and(|u| self.dev.step >= u) || self.dev.clock.at_horizon())
+                {
                     return Ok(Outcome::Paused);
                 }
                 // A signal pulled the vCPU out of the guest: an
@@ -959,7 +998,12 @@ impl Machine {
             self.after_step(Quantum::Add)?;
             self.dev.write_event(obs);
 
-            if until.is_some_and(|u| self.dev.step >= u) || obs.stop() {
+            // A machine in a cluster stops at its horizon, for its peers
+            // to catch up. The step that reached it may end past it.
+            if until.is_some_and(|u| self.dev.step >= u)
+                || obs.stop()
+                || self.dev.clock.at_horizon()
+            {
                 return Ok(Outcome::Paused);
             }
         }
@@ -1134,9 +1178,10 @@ impl Machine {
         Ok(())
     }
 
-    /// Before entering the guest: the branch count where the armed timer
-    /// falls due, and the overflow set a margin short of it, so a guest
-    /// computing without exits is still interrupted there.
+    /// Before entering the guest: the branch count where the next event
+    /// falls due, the armed timer, a frame arrival or the horizon, and the
+    /// overflow set a margin short of it, so a guest computing without
+    /// exits is still interrupted there.
     fn aim_preemption(&mut self) -> Result<()> {
         let Some(work) = self.work.as_mut() else {
             return Ok(());
@@ -1144,7 +1189,7 @@ impl Machine {
         if work.target.is_some() {
             return Ok(());
         }
-        let Some(deadline) = self.dev.clock.deadline else {
+        let Some(deadline) = self.dev.clock.next_event() else {
             return Ok(());
         };
         if deadline <= self.dev.clock.now {
@@ -1316,8 +1361,10 @@ impl Devices {
                 // interrupt is sent before it runs again (stall_if_idle).
                 // A machine parked at its horizon is not idle for good:
                 // a peer can still send it a frame.
-                if self.clock.idle() == pv::Idle::Never && !self.inspect {
-                    self.idle = true;
+                match self.clock.idle() {
+                    pv::Idle::Never if !self.inspect => self.idle = true,
+                    pv::Idle::Parked => self.parked = true,
+                    _ => {}
                 }
             }
             pv::PORT_EXIT => {
@@ -1618,6 +1665,7 @@ mod tests {
             stop: None,
             inspect: false,
             idle: false,
+            parked: false,
             input: None,
             typed: std::collections::VecDeque::new(),
             input_sent: false,
@@ -2187,6 +2235,58 @@ mod machine_tests {
         };
         m.vcpu.set_regs(&regs).unwrap();
         m
+    }
+
+    /// The link latency of the cluster tests, in the clock's units.
+    const LATENCY: u64 = 1_000_000;
+
+    fn members(config: &Config, count: usize) -> cluster::Cluster<Member<Ignore>> {
+        let mut switch = cluster::Switch::new(count, LATENCY, 0, 0).unwrap();
+        for i in 0..count {
+            switch.connect(0, i);
+        }
+        let nodes = (0..count)
+            .map(|_| Member {
+                machine: idle_guest(config),
+                observer: Ignore,
+            })
+            .collect();
+        cluster::Cluster::new(nodes, switch)
+    }
+
+    /// Two idle guests in a cluster do not stop as stalled: each one
+    /// waits at its horizon for a frame from its peer. No frame comes, so
+    /// the cluster stalls, with each machine at a horizon at or past the
+    /// link latency. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn idle_machines_in_a_cluster_wait_at_their_horizons() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut cluster = members(&config, 2);
+        assert_eq!(cluster.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+        for (i, member) in cluster.nodes.iter().enumerate() {
+            let now = member.machine.dev.clock.now;
+            assert!(now >= LATENCY, "machine {i} at {now}");
+            assert!(member.machine.dev.parked, "machine {i}");
+        }
+    }
+
+    /// An idle guest alone in a cluster has no peer to wait for, so it
+    /// stops as stalled, as it does out of a cluster. Needs /dev/kvm;
+    /// without one the test says so and passes.
+    #[test]
+    fn an_idle_machine_alone_in_a_cluster_stops() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut cluster = members(&config, 1);
+        assert_eq!(cluster.run(Some(100)).unwrap(), cluster::Ending::Stopped);
     }
 
     /// A machine paused right after an idle exit with no timer armed and
