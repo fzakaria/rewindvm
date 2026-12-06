@@ -218,12 +218,10 @@ pub const SHARED_TASKS: u64 = (SHARED_STALL_NS + 4).next_multiple_of(8);
 /// changed what a kernel records at an event, not the form: a kernel of
 /// any other version is refused, and its runs are recorded again. Version
 /// 7 added to the switch record why the task that left the CPU left it,
-/// and the wake records in the read and write records' buffer.
-///
-/// The network buffers and [`PORT_NET`] do not change the version yet: no
-/// guest kernel has them, and the monitor uses them only for a machine
-/// with NICs.
-pub const INTERFACE_VERSION: u32 = 7;
+/// and the wake records in the read and write records' buffer. Version 8
+/// added the network device: [`PORT_NET`], [`PENDING_NET`] and the
+/// network buffers at [`SHARED_NET_TX`].
+pub const INTERFACE_VERSION: u32 = 8;
 pub const SHARED_INTERFACE: u64 = SHARED_TASKS + 8 * TASK_LAYOUT_FIELDS as u64;
 
 /// Where a task off the CPU saved its user FS and GS bases, as offsets in
@@ -430,7 +428,7 @@ mod interface_tests {
     /// one of the interface before is told to record again.
     #[test]
     fn the_monitor_runs_only_its_own_interface() {
-        assert_eq!(INTERFACE_VERSION, 7);
+        assert_eq!(INTERFACE_VERSION, 8);
         check_interface(INTERFACE_VERSION).unwrap();
         let none = format!("{:#}", check_interface(0).unwrap_err());
         assert!(none.contains("before rewind 1.0"), "{none}");
