@@ -60,6 +60,7 @@
           <li><a href="#machine-settings">Machine settings</a></li>
           <li><a href="#runtime-identity">Runtime identity</a></li>
           <li><a href="#store-layers">Store layers</a></li>
+          <li><a href="#networks">Networks</a></li>
           <li><a href="#containers">Containers</a></li>
           <li><a href="#the-builder-wrapper">The builder wrapper</a></li>
           <li><a href="#the-external-builder">The external builder</a></li>
@@ -214,6 +215,38 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           by path, so every command that boots or restores the run hashes each layer first and
           refuses one that changed since the run was recorded. A derivation with no layers has no
           <code>rewindLayers</code> attribute.
+        </p>
+      </section>
+
+      <section class="step">
+        <h2 id="networks"><a class="anchor" href="#networks">Networks</a></h2>
+        <p>
+          A build can be one machine of a network, as a NixOS test with more than one node is.
+          <code>nodes</code> in the first argument lists the machines. Node 0 is the build itself
+          and gives only <code>vlans</code>. Each other node is a peer: it boots
+          <code>boot</code> as PID 1, with <code>mem</code> MiB of memory (default 1024) and one NIC
+          on each of its <code>vlans</code>. Machines with a VLAN in common are on one link:
+        </p>
+        <pre class="console source"><code>rewindLib.inRewind {
+  <span class="property">epoch</span> = <span class="number">1790985600</span>;
+  <span class="property">nodes</span> = [
+    { <span class="property">vlans</span> = [ <span class="number">1</span> ]; }
+    { <span class="property">boot</span> = <span class="string">"${server}/init"</span>; <span class="property">vlans</span> = [ <span class="number">1</span> ]; }
+  ];
+} client</code></pre>
+        <p>
+          Both functions put the nodes in <code>rewindNodes</code> as a JSON list. Each
+          <code>boot</code> must be a store path in an input of the derivation, so the hash of the
+          derivation covers each peer. A peer boots from the store image of the run, and its seed
+          comes from the seed of the run and the index of the peer. Each link adds a latency of 100
+          us, so that each machine can run that far ahead of the others before it waits for them.
+        </p>
+        <p>
+          Rewind records the turns of node 0 only: the steps at which a frame came in, and the
+          frames. A replay of the run runs node 0 alone and gives it the same frames at the same
+          steps, so the peers do not run again. A network run takes no keyframes, so each replay
+          starts from the boot. A derivation of one machine has no <code>rewindNodes</code>
+          attribute.
         </p>
       </section>
 
