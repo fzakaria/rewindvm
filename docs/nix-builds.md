@@ -102,7 +102,11 @@ A build can be one machine of a network, as a NixOS test with more than
 one node is. `nodes` in the first argument lists the machines. Node 0 is
 the build itself and gives only `vlans`. Each other node is a peer: it
 boots `boot` as PID 1, with `mem` MiB of memory (default 1024) and one NIC
-on each of its `vlans`. Machines with a VLAN in common are on one link:
+on each of its `vlans`. Machines with a VLAN in common are on one link.
+The MAC of each NIC is `52:54:00:12:<vlan>:<number>`, as QEMU gives it in
+a NixOS test. A node can give its `number`, for example the `nodeNumber`
+of a NixOS test node; node `i` has the number `i + 1` otherwise. Two
+nodes cannot have one number:
 
 ```nix
 rewindLib.inRewind {
