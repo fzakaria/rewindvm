@@ -125,10 +125,16 @@ run, and its seed comes from the seed of the run and the index of the
 peer. Each link adds a latency of 100 us, so that each machine can run
 that far ahead of the others before it waits for them.
 
-Rewind records the turns of node 0 only: the steps at which a frame came
-in, and the frames. A replay of the run runs node 0 alone and gives it
-the same frames at the same steps, so the peers do not run again. A
-network run takes no keyframes, so each replay starts from the boot.
+Rewind records each machine with its turns: the steps at which a frame
+came in, and the frames. Node 0 is the run. Peer `i` is a run of its own
+in `peers/<i>` in the directory of the run, and its manifest names the
+run in `peer_of`. `rewind` finds it as `<run>/peers/<i>`, for example
+`rewind replay @/peers/0`. A replay of a machine runs that machine alone
+and gives it the same frames at the same steps, so the other machines do
+not run again. A peer that did not stop when node 0 stopped ends there,
+with the stop `ended`. A network run takes no keyframes, so each replay
+starts from the boot. An export of the run holds node 0 only; export a
+peer as `<run>/peers/<i>`.
 A derivation of one machine has no `rewindNodes` attribute.
 
 ## Containers

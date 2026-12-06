@@ -25,7 +25,8 @@
 # can give the `number` in the last byte of its MACs, as a NixOS test
 # numbers its nodes; node `i` has the number `i + 1` otherwise. The
 # nodes go into `rewindNodes`, and the hash of the derivation covers each
-# `boot`. Rewind records the turns of node 0 only.
+# `boot`. Rewind records the turns of each node: node 0 in the run, and
+# each peer in `peers/<i>` of the run (docs/nix-builds.md).
 #
 #   inRewind {
 #     epoch = 1790985600;
