@@ -2702,6 +2702,7 @@ fn execute(
         cmdline: format!("{BASE_CMDLINE} {}", machine.kernel_args)
             .trim()
             .to_string(),
+        network: None,
         job: prepared.job.clone(),
     }
     .with_stall_max(machine.stall_max);

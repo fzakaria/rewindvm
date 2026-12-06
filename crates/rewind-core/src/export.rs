@@ -36,7 +36,7 @@ use rewind_store::{Hash, Store, ZERO_PAGE, hex};
 
 use crate::home::Home;
 use crate::keyframes;
-use crate::run::{BOOKMARKS, MANIFEST, Manifest, Run, SpecExt, TRACE};
+use crate::run::{BOOKMARKS, MANIFEST, Manifest, Run, SpecExt, TRACE, TURNS};
 use rewind_trace::answers::{ANSWERS, Packed};
 pub use rewind_trace::export::Contents;
 use rewind_trace::export::{
@@ -156,6 +156,12 @@ fn write_export(
         for (i, layer) in spec.layers.iter().enumerate() {
             tar.append_path_with_name(&layer.path, layer_name(i))
                 .with_context(|| format!("adding the layer {}", layer.path.display()))?;
+        }
+
+        // The turns a run with a network replays.
+        let turns = run.dir.join(TURNS);
+        if turns.exists() {
+            tar.append_path_with_name(&turns, TURNS)?;
         }
 
         // The keyframes the run's recording took or starts from, wherever
@@ -362,6 +368,7 @@ fn unpack_and_place(home: &Home, reader: impl Read, source: &str, staging: &Path
     // import. The manifest is then written again with the new inputs'
     // paths and nothing else changed.
     if let Some(mut local) = recorded {
+        take_turns(staging, &dir)?;
         take_keyframes(staging, &dir)?;
         take_bookmarks(staging, &dir)?;
         if staging.join(INPUTS_DIR).exists() && !has_inputs(&local.manifest) {
@@ -377,6 +384,7 @@ fn unpack_and_place(home: &Home, reader: impl Read, source: &str, staging: &Path
         place_inputs(home, staging, &mut manifest)?;
     }
     fs::rename(&staged_trace, dir.join(TRACE))?;
+    take_turns(staging, &dir)?;
     take_keyframes(staging, &dir)?;
     take_bookmarks(staging, &dir)?;
 
@@ -513,6 +521,17 @@ fn take_keyframes(staging: &Path, dir: &Path) -> Result<()> {
 
 /// Moves the bookmarks staged in `staging` into the run directory `dir`,
 /// unless the run has bookmarks already, which stay.
+/// Moves the staged turns into the run directory `dir`, when the export
+/// carries them and the run here has none.
+fn take_turns(staging: &Path, dir: &Path) -> Result<()> {
+    let staged = staging.join(TURNS);
+    let local = dir.join(TURNS);
+    if staged.exists() && !local.exists() {
+        fs::rename(&staged, &local)?;
+    }
+    Ok(())
+}
+
 fn take_bookmarks(staging: &Path, dir: &Path) -> Result<()> {
     let staged = staging.join(BOOKMARKS);
     let local = dir.join(BOOKMARKS);
