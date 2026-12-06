@@ -345,6 +345,7 @@ struct TurnState {
     rx_at: Option<u64>,
     horizon: Option<u64>,
     parked: bool,
+    net: Option<crate::net::Net>,
 }
 
 /// The latest recording stop replaces the previous one in place.
@@ -479,6 +480,7 @@ impl Machine {
             rx_at: self.dev.clock.rx_at,
             horizon: self.dev.clock.horizon,
             parked: self.dev.parked,
+            net: self.dev.net.clone(),
         }
     }
 
@@ -486,6 +488,7 @@ impl Machine {
         self.dev.clock.rx_at = turn.rx_at;
         self.dev.clock.horizon = turn.horizon;
         self.dev.parked = turn.parked;
+        self.dev.net.clone_from(&turn.net);
     }
 
     fn restore_resume(&mut self, resume: &Resume) -> Result<()> {

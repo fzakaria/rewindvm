@@ -135,6 +135,21 @@ impl Switch {
         Some(entry.remove())
     }
 
+    /// Takes all the frames queued for `machine`, in delivery order.
+    pub fn take_queue(&mut self, machine: usize) -> Vec<Frame> {
+        std::mem::take(&mut self.queues[machine])
+            .into_values()
+            .collect()
+    }
+
+    /// Puts back frames that [`Switch::take_queue`] took for `machine` and
+    /// that it did not deliver.
+    pub fn requeue(&mut self, machine: usize, frames: impl IntoIterator<Item = Frame>) {
+        for frame in frames {
+            self.queues[machine].insert((frame.arrival, frame.sender, frame.seq), frame);
+        }
+    }
+
     /// Drops the frames queued for `machine`, for a machine that stopped.
     pub fn drop_queue(&mut self, machine: usize) {
         self.queues[machine].clear();
@@ -173,6 +188,21 @@ impl Port<'_> {
 
     pub fn send(&mut self, vlan: usize, now: u64, data: &[u8]) {
         self.switch.send(self.index, vlan, now, data);
+    }
+
+    /// Takes all the frames queued for this machine.
+    pub fn take_queue(&mut self) -> Vec<Frame> {
+        self.switch.take_queue(self.index)
+    }
+
+    /// Puts back the frames that this machine did not take.
+    pub fn requeue(&mut self, frames: impl IntoIterator<Item = Frame>) {
+        self.switch.requeue(self.index, frames);
+    }
+
+    /// Drops the frames queued for this machine.
+    pub fn drop_queue(&mut self) {
+        self.switch.drop_queue(self.index);
     }
 }
 
