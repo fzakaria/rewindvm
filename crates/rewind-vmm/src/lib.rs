@@ -13,6 +13,7 @@
 
 pub mod boot;
 pub mod checkpoint;
+pub mod cluster;
 pub mod cpu;
 pub mod debug;
 pub mod interrupt;
