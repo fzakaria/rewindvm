@@ -3110,6 +3110,34 @@ mod machine_tests {
         assert!(m.dev.unlogged.is_empty());
     }
 
+    /// A write of a debugger through `write_virtual` is a write of the
+    /// monitor: the dirty log does not see it. The idle guest runs its
+    /// timer step, the scratch page is written and a checkpoint is taken.
+    /// The debugger then writes the page. A rewind to the checkpoint must
+    /// put the page back. Needs /dev/kvm; without one the test says so
+    /// and passes.
+    #[test]
+    fn a_rewind_puts_back_a_page_the_debugger_wrote() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut m, KEPT_BYTE);
+        let kept = m.checkpoint().unwrap();
+        m.write_virtual(SCRATCH_AT, &[LATER_BYTE]).unwrap();
+        let mut byte = [0u8];
+        m.dev.ram.read(SCRATCH_AT, &mut byte).unwrap();
+        assert_eq!(byte, [LATER_BYTE]);
+
+        m.rewind(kept, &NoPages).unwrap();
+        m.dev.ram.read(SCRATCH_AT, &mut byte).unwrap();
+        assert_eq!(byte, [KEPT_BYTE]);
+    }
+
     /// A rewind of a machine restored from a keyframe tells the pages the
     /// keyframe holds from the pages it had as zero: the first get the
     /// keyframe's contents back and the second are zeroed. The idle guest
