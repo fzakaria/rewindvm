@@ -234,17 +234,35 @@ impl Keyframe {
         }
 
         let v = &self.devices;
-        let devices: [(&str, u64); 6] = [
+        let devices: [(&str, u64); 9] = [
             ("monitor clock", v.now),
             ("monitor timer", v.deadline.unwrap_or(u64::MAX)),
             ("monitor shared page", v.shared.unwrap_or(u64::MAX)),
             ("monitor step", v.step),
             ("monitor branch count", v.branches),
             ("monitor idle", u64::from(v.idle)),
+            ("net sent", u64::from(v.net_sent)),
+            ("cluster horizon", v.horizon.unwrap_or(u64::MAX)),
+            ("net next arrival", v.rx_at.unwrap_or(u64::MAX)),
         ];
         for (name, value) in devices {
             fields.push((name.to_string(), value.to_le_bytes().to_vec()));
         }
+        // The frames that wait for the machine, with their arrival times.
+        let mut queue = Vec::new();
+        for frame in &v.net_rx {
+            for word in [
+                frame.arrival,
+                frame.sender as u64,
+                frame.seq,
+                frame.vlan as u64,
+                frame.data.len() as u64,
+            ] {
+                queue.extend_from_slice(&word.to_le_bytes());
+            }
+            queue.extend_from_slice(&frame.data);
+        }
+        fields.push(("net receive queue".into(), queue));
         Ok(fields)
     }
 }

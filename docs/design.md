@@ -1811,7 +1811,9 @@ trace.
   mapping, `splice` and io_uring are not recorded, and records that do not
   fit in the guest's 1 MiB buffer between two steps are lost. The trace
   says how many were lost at each step.
-- **No network**, other than loopback.
+- **No network to the outside.** A run of one machine has loopback only.
+  A run of more than one machine connects its machines through a switch,
+  which has no uplink.
 - **x86_64 Linux hosts with KVM only.**
 
 ### Counter time

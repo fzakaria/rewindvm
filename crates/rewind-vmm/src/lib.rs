@@ -13,12 +13,14 @@
 
 pub mod boot;
 pub mod checkpoint;
+pub mod cluster;
 pub mod cpu;
 pub mod debug;
 pub mod interrupt;
 pub mod kvm;
 pub mod layout;
 pub mod memory;
+pub mod net;
 pub mod pmu;
 pub mod pv;
 pub mod snapshot;
@@ -308,6 +310,167 @@ pub trait Observer {
     fn stop(&self) -> bool {
         false
     }
+    /// The start of a cluster turn at `step`: the horizon of the turn and
+    /// the frames that wait for the machine, as [`TurnRecord`] holds them.
+    /// A turn that ends at once, at the step it started on, is followed by
+    /// another turn at that step, and the later one is the one that ran.
+    fn turn(&mut self, _step: u64, _horizon: Option<u64>, _frames: &[cluster::Frame]) {}
+}
+
+impl<O: Observer + ?Sized> Observer for &mut O {
+    fn record(&mut self, step: u64, record: &[u8]) {
+        (**self).record(step, record)
+    }
+    fn serial(&mut self, step: u64, byte: u8) {
+        (**self).serial(step, byte)
+    }
+    fn stop(&self) -> bool {
+        (**self).stop()
+    }
+    fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
+        (**self).turn(step, horizon, frames)
+    }
+}
+
+/// No observer, or one: a cluster can give an observer to some of its
+/// machines only, and keep the type of its members the same.
+impl<O: Observer> Observer for Option<O> {
+    fn record(&mut self, step: u64, record: &[u8]) {
+        if let Some(o) = self {
+            o.record(step, record)
+        }
+    }
+    fn serial(&mut self, step: u64, byte: u8) {
+        if let Some(o) = self {
+            o.serial(step, byte)
+        }
+    }
+    fn stop(&self) -> bool {
+        self.as_ref().is_some_and(|o| o.stop())
+    }
+    fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
+        if let Some(o) = self {
+            o.turn(step, horizon, frames)
+        }
+    }
+}
+
+/// The start of one cluster turn of a machine, as the machine's run needs
+/// it to run the same without its peers: the step the turn starts on, the
+/// horizon the turn runs to, and the frames that wait for the machine.
+/// The horizon changes where a turn pauses, and thus the steps after it,
+/// as the counters pause between two turns.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnRecord {
+    pub step: u64,
+    pub horizon: Option<u64>,
+    pub frames: Vec<cluster::Frame>,
+}
+
+/// A machine in a cluster, with the observer of its run.
+#[derive(Debug)]
+pub struct Member<O: Observer> {
+    pub machine: Machine,
+    pub observer: O,
+    /// Why the machine stopped, once it has.
+    pub stop: Option<Stop>,
+}
+
+impl<O: Observer> Member<O> {
+    pub fn new(machine: Machine, observer: O) -> Member<O> {
+        Member {
+            machine,
+            observer,
+            stop: None,
+        }
+    }
+}
+
+impl<O: Observer> cluster::Node for Member<O> {
+    fn now(&self) -> u64 {
+        self.machine.dev.clock.now
+    }
+
+    /// Runs the machine to its horizon. A machine with no live peer has
+    /// no horizon: it runs until it stops, and stops as stalled when it
+    /// idles with nothing to wake it.
+    fn turn(&mut self, horizon: u64, port: &mut cluster::Port) -> Result<cluster::Turn> {
+        let dev = &mut self.machine.dev;
+        let horizon = (horizon != u64::MAX).then_some(horizon);
+        // The frames move into the machine for its turn: no peer runs
+        // during it, so none can change. A machine with no NIC gets none.
+        let frames = match &dev.net {
+            Some(_) => port.take_queue(),
+            None => {
+                port.drop_queue();
+                Vec::new()
+            }
+        };
+        self.observer.turn(dev.step, horizon, &frames);
+        dev.start_turn(horizon, frames);
+        if let Some(net) = &mut dev.net {
+            net.linked = true;
+        }
+        let outcome = self.machine.run(None, &mut self.observer);
+        let dev = &mut self.machine.dev;
+        if let Some(net) = &mut dev.net {
+            port.requeue(std::mem::take(&mut net.rx));
+            for sent in std::mem::take(&mut net.tx) {
+                port.send(sent.vlan, sent.now, &sent.data);
+            }
+        }
+        let outcome = outcome?;
+        Ok(match outcome {
+            Outcome::Stopped(stop) => {
+                self.stop = Some(stop);
+                cluster::Turn::Stopped
+            }
+            Outcome::Paused if dev.parked => cluster::Turn::Idle {
+                deadline: dev.clock.deadline,
+            },
+            Outcome::Paused => cluster::Turn::Busy,
+            other => bail!("machine {} ended its turn as {other:?}", port.index()),
+        })
+    }
+}
+
+/// A cluster between turns: the cluster's state and a keyframe of each
+/// machine, in the order of the cluster's machines.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClusterKeyframe {
+    pub cluster: cluster::ClusterState,
+    pub machines: Vec<snapshot::Keyframe>,
+}
+
+impl<O: Observer> cluster::Cluster<Member<O>> {
+    /// A keyframe of the cluster, between two turns. `parents` holds the
+    /// parent step of each machine's keyframe, as
+    /// [`Machine::keyframe`] takes it.
+    ///
+    /// To continue from it, restore each machine with [`Machine::restore`],
+    /// give it its NICs with [`Machine::set_network`], and give the
+    /// machines to [`cluster::Cluster::resume`] with the cluster state.
+    pub fn keyframe(
+        &mut self,
+        pages: &mut dyn snapshot::Pages,
+        parents: &[Option<u64>],
+    ) -> Result<ClusterKeyframe> {
+        if parents.len() != self.nodes.len() {
+            bail!(
+                "{} parents for a cluster of {} machines",
+                parents.len(),
+                self.nodes.len()
+            );
+        }
+        let mut machines = Vec::with_capacity(self.nodes.len());
+        for (member, parent) in self.nodes.iter_mut().zip(parents) {
+            machines.push(member.machine.keyframe(pages, *parent)?);
+        }
+        Ok(ClusterKeyframe {
+            cluster: self.state(),
+            machines,
+        })
+    }
 }
 
 /// An observer that ignores everything.
@@ -347,6 +510,9 @@ pub(crate) struct Devices {
     /// on the way back into the guest, since a fork paused at the idle
     /// exit may still get a request.
     pub idle: bool,
+    /// The guest's last idle exit stopped at the machine's horizon, short
+    /// of its next event: it waits for its peers.
+    pub parked: bool,
     /// The console's input, when a person is typing into the VM.
     pub input: Option<Box<dyn Input>>,
     /// Typed bytes not yet given to the VM.
@@ -354,6 +520,8 @@ pub(crate) struct Devices {
     /// Input placed in the shared page whose interrupt the VM's APIC has
     /// not yet taken.
     pub input_sent: bool,
+    /// The machine's NICs, when it is on a network.
+    pub net: Option<net::Net>,
     /// The step of the exit that last armed the timer, since this machine
     /// was booted or restored: a schedule's late timer at a step changes
     /// the run only if that step armed one.
@@ -426,6 +594,9 @@ pub struct Machine {
     /// The stub instructions the last single step ran unstepped
     /// (debug.rs).
     pub(crate) skipped: Vec<u64>,
+    /// The turns of a cluster run that this machine replays without its
+    /// peers, in the order of their steps; see [`Machine::set_turns`].
+    pub(crate) turns: Vec<TurnRecord>,
     /// What an [`Interrupter`] of this machine shares with it
     /// (interrupt.rs).
     pub(crate) interrupt: std::sync::Arc<interrupt::Shared>,
@@ -576,9 +747,11 @@ impl Machine {
                 stop: None,
                 inspect: false,
                 idle: false,
+                parked: false,
                 input: None,
                 typed: std::collections::VecDeque::new(),
                 input_sent: false,
+                net: None,
                 timer_armed_at: None,
                 io: None,
                 switches: None,
@@ -605,6 +778,7 @@ impl Machine {
             exception_trap: None,
             stepped_from: 0,
             skipped: Vec::new(),
+            turns: Vec::new(),
             interrupt: interrupt::Shared::new(immediate_exit),
         })
     }
@@ -749,15 +923,70 @@ impl Machine {
     /// thread's guest, whichever machine's that is, and a thread can run
     /// another machine between two calls, as `rewind gdb` runs the forks
     /// it inspects the process with before the fork it debugs goes on.
+    ///
+    /// A machine that replays the turns of a cluster run (see
+    /// [`Machine::set_turns`]) starts each turn at its step as the cluster
+    /// did: it pauses the counters at the end of the turn before, and
+    /// takes the horizon and the frames of the turn.
     pub fn run(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {
-        self.resume_counting()?;
-        self.interrupt.entered();
-        let outcome = self.run_counted(until, obs);
-        self.interrupt.left();
-        let paused = self.pause_counting();
-        let outcome = outcome?;
-        paused?;
-        Ok(outcome)
+        let mut started = None;
+        loop {
+            if started != Some(self.dev.step)
+                && let Some(turn) = self.turn_at(self.dev.step)
+            {
+                let turn = turn.clone();
+                self.dev.start_turn(turn.horizon, turn.frames);
+                started = Some(self.dev.step);
+            }
+            self.resume_counting()?;
+            self.interrupt.entered();
+            let outcome = self.run_counted(until, obs);
+            self.interrupt.left();
+            let paused = self.pause_counting();
+            let outcome = outcome?;
+            paused?;
+            // A turn that did not move the machine on ends the run: the
+            // turn after it would start at the same step.
+            let next_turn = matches!(outcome, Outcome::Paused)
+                && until.is_none_or(|until| self.dev.step < until)
+                && !obs.stop()
+                && started != Some(self.dev.step)
+                && self.turn_at(self.dev.step).is_some();
+            if !next_turn {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Gives the machine the turns of a cluster run to replay without its
+    /// peers, in the order of their steps: at the step of each turn, the
+    /// machine takes the turn's horizon and frames, as it did in the
+    /// cluster. The frames it sends go nowhere.
+    pub fn set_turns(&mut self, turns: Vec<TurnRecord>) -> Result<()> {
+        if let Some(pair) = turns.windows(2).find(|pair| pair[0].step >= pair[1].step) {
+            bail!(
+                "a turn at step {} after a turn at step {}",
+                pair[1].step,
+                pair[0].step
+            );
+        }
+        self.turns = turns;
+        Ok(())
+    }
+
+    /// Stops the replay of a cluster run's turns: the machine runs on
+    /// alone, with no horizon, as a fork of the run does.
+    pub fn end_replay(&mut self) {
+        self.turns.clear();
+        self.dev.clock.horizon = None;
+    }
+
+    /// The turn that starts at step `step`, if any.
+    fn turn_at(&self, step: u64) -> Option<&TurnRecord> {
+        self.turns
+            .binary_search_by_key(&step, |turn| turn.step)
+            .ok()
+            .map(|at| &self.turns[at])
     }
 
     /// A way for another thread to stop this machine's run between two
@@ -807,7 +1036,7 @@ impl Machine {
         if let Some(stop) = self.dev.stop {
             return Ok(Outcome::Stopped(stop));
         }
-        if until.is_some_and(|u| u <= self.dev.step) {
+        if until.is_some_and(|u| u <= self.dev.step) || self.dev.clock.at_horizon() {
             return Ok(Outcome::Paused);
         }
 
@@ -926,7 +1155,9 @@ impl Machine {
                 if let Some(stop) = debug_stop {
                     return Ok(Outcome::Debug(stop));
                 }
-                if preempted && until.is_some_and(|u| self.dev.step >= u) {
+                if preempted
+                    && (until.is_some_and(|u| self.dev.step >= u) || self.dev.clock.at_horizon())
+                {
                     return Ok(Outcome::Paused);
                 }
                 // A signal pulled the vCPU out of the guest: an
@@ -958,7 +1189,12 @@ impl Machine {
             self.after_step(Quantum::Add)?;
             self.dev.write_event(obs);
 
-            if until.is_some_and(|u| self.dev.step >= u) || obs.stop() {
+            // A machine in a cluster stops at its horizon, for its peers
+            // to catch up. The step that reached it may end past it.
+            if until.is_some_and(|u| self.dev.step >= u)
+                || obs.stop()
+                || self.dev.clock.at_horizon()
+            {
                 return Ok(Outcome::Paused);
             }
         }
@@ -1016,6 +1252,9 @@ impl Machine {
         if self.dev.input.is_some() && self.deliver_input()? {
             reasons |= pv::PENDING_INPUT;
         }
+        if self.dev.net.is_some() && self.dev.deliver_frames()? {
+            reasons |= pv::PENDING_NET;
+        }
         if reasons != 0 && self.inject(reasons)? {
             // A timer or a request counts as delivered once the APIC takes
             // it; until then it stays pending and goes again at the next
@@ -1025,6 +1264,9 @@ impl Machine {
             }
             self.dev.inspect = false;
             self.dev.input_sent = false;
+            if let Some(net) = &mut self.dev.net {
+                net.sent = false;
+            }
         }
         Ok(())
     }
@@ -1072,6 +1314,19 @@ impl Machine {
     /// Gives the VM console input from now on, typed through `input`.
     pub fn set_input(&mut self, input: Box<dyn Input>) {
         self.dev.input = Some(input);
+    }
+
+    /// Gives the machine the NICs `nics`. The guest kernel finds them at
+    /// setup. A restored machine keeps the sent flag and the waiting
+    /// frames of its keyframe.
+    pub fn set_network(&mut self, nics: Vec<net::Nic>) -> Result<()> {
+        let old = self.dev.net.take().unwrap_or_default();
+        self.dev.net = Some(net::Net {
+            sent: old.sent,
+            rx: old.rx,
+            ..net::Net::new(nics)?
+        });
+        Ok(())
     }
 
     /// Moves typed bytes into the shared page when the VM has taken the
@@ -1133,9 +1388,10 @@ impl Machine {
         Ok(())
     }
 
-    /// Before entering the guest: the branch count where the armed timer
-    /// falls due, and the overflow set a margin short of it, so a guest
-    /// computing without exits is still interrupted there.
+    /// Before entering the guest: the branch count where the next event
+    /// falls due, the armed timer, a frame arrival or the horizon, and the
+    /// overflow set a margin short of it, so a guest computing without
+    /// exits is still interrupted there.
     fn aim_preemption(&mut self) -> Result<()> {
         let Some(work) = self.work.as_mut() else {
             return Ok(());
@@ -1143,7 +1399,7 @@ impl Machine {
         if work.target.is_some() {
             return Ok(());
         }
-        let Some(deadline) = self.dev.clock.deadline else {
+        let Some(deadline) = self.dev.clock.next_event() else {
             return Ok(());
         };
         if deadline <= self.dev.clock.now {
@@ -1234,6 +1490,20 @@ impl Machine {
 }
 
 impl Devices {
+    /// Starts a cluster turn that runs to `horizon`, with `frames`
+    /// waiting for the machine. A machine with no NIC drops them.
+    fn start_turn(&mut self, horizon: Option<u64>, frames: Vec<cluster::Frame>) {
+        self.clock.horizon = horizon;
+        self.parked = false;
+        match &mut self.net {
+            Some(net) => {
+                net.rx = frames.into();
+                self.clock.rx_at = net.rx_at();
+            }
+            None => self.clock.rx_at = None,
+        }
+    }
+
     /// Stops the machine as stalled when the guest's last exit said
     /// nothing is runnable with no timer armed and nothing has been sent
     /// to wake it since: a request still waiting for the APIC goes again
@@ -1313,10 +1583,16 @@ impl Devices {
                 // A pending request wakes the VM like a timer would.
                 // With neither, the guest is idle for good unless an
                 // interrupt is sent before it runs again (stall_if_idle).
-                if !self.clock.idle() && !self.inspect {
-                    self.idle = true;
+                // A machine parked at its horizon is not idle for good:
+                // a peer can still send it a frame.
+                self.clock.rx_at = self.net_rx_at()?;
+                match self.clock.idle() {
+                    pv::Idle::Never if !self.inspect => self.idle = true,
+                    pv::Idle::Parked => self.parked = true,
+                    _ => {}
                 }
             }
+            pv::PORT_NET => self.take_sent()?,
             pv::PORT_EXIT => {
                 self.stop = Some(Stop::Guest(GuestExit::from_port(value)));
             }
@@ -1326,6 +1602,10 @@ impl Devices {
                 self.ram
                     .write(shared + pv::SHARED_EPOCH, &self.epoch.to_le_bytes())?;
                 self.shared = Some(shared);
+                if let Some(net) = &self.net {
+                    self.ram
+                        .write(shared + pv::SHARED_NET_NICS, &net.setup_bytes())?;
+                }
                 self.io = Some(rewind_trace::io_records::Encoder::new());
                 self.switches = Some(rewind_trace::switches::Encoder::new());
             }
@@ -1445,6 +1725,102 @@ impl Devices {
 
     /// The interface the guest kernel named in its shared page at
     /// `shared`.
+    fn read_shared_u32(&self, shared: u64, at: u64) -> Result<u32> {
+        let mut bytes = [0u8; 4];
+        self.ram.read(shared + at, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_shared_u64(&self, shared: u64, at: u64) -> Result<u64> {
+        let mut bytes = [0u8; 8];
+        self.ram.read(shared + at, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Takes the frames in the guest's send buffer at a write to
+    /// [`pv::PORT_NET`], stamped with the clock, and sets the buffer's fill
+    /// back to 0.
+    fn take_sent(&mut self) -> Result<()> {
+        let Some(shared) = self.shared else {
+            bail!("a write to the network port before setup");
+        };
+        if self.net.is_none() {
+            bail!("a write to the network port, but the machine has no NIC");
+        }
+        let at = self.read_shared_u64(shared, pv::SHARED_NET_TX)?;
+        let size = self.read_shared_u32(shared, pv::SHARED_NET_TX_SIZE)?;
+        let head = self.read_shared_u32(shared, pv::SHARED_NET_TX_HEAD)?;
+        let mut buf = vec![0u8; (head.min(size) as usize).min(pv::NET_BUF_MAX)];
+        self.ram.read(at, &mut buf)?;
+        self.ram
+            .write(shared + pv::SHARED_NET_TX_HEAD, &0u32.to_le_bytes())?;
+        let now = self.clock.now;
+        self.net
+            .as_mut()
+            .unwrap_or_else(|| unreachable!())
+            .take_sent(&buf, now)
+    }
+
+    /// When the next frame can go into the guest's receive buffer: the
+    /// arrival of the next frame, but None while the guest still has
+    /// frames in the buffer, as only the guest can empty it. Thus an idle
+    /// guest wakes for a frame only when it can take it.
+    fn net_rx_at(&self) -> Result<Option<u64>> {
+        let (Some(shared), Some(net)) = (self.shared, &self.net) else {
+            return Ok(None);
+        };
+        if net.sent || self.read_shared_u32(shared, pv::SHARED_NET_RX_HEAD)? != 0 {
+            return Ok(None);
+        }
+        Ok(net.rx_at())
+    }
+
+    /// Moves the frames that have arrived into the guest's receive buffer
+    /// when the guest has taken the last ones, and sets the clock's next
+    /// arrival. True when there are frames whose interrupt is still to
+    /// send. A guest kernel with no receive buffer gets no frames: they
+    /// drop when they arrive.
+    fn deliver_frames(&mut self) -> Result<bool> {
+        let (Some(shared), Some(net)) = (self.shared, &self.net) else {
+            return Ok(false);
+        };
+        if net.sent {
+            return Ok(true);
+        }
+        let now = self.clock.now;
+        let rx = self.read_shared_u64(shared, pv::SHARED_NET_RX)?;
+        let head = self.read_shared_u32(shared, pv::SHARED_NET_RX_HEAD)?;
+        let size = self.read_shared_u32(shared, pv::SHARED_NET_RX_SIZE)? as usize;
+        let net = self.net.as_mut().unwrap_or_else(|| unreachable!());
+        if rx == 0 {
+            while net.rx_at().is_some_and(|at| at <= now) {
+                net.rx.pop_front();
+            }
+            self.clock.rx_at = net.rx_at();
+            return Ok(false);
+        }
+        if head != 0 {
+            self.clock.rx_at = None;
+            return Ok(false);
+        }
+        let buf = net.fill_rx(now, size);
+        if buf.is_empty() {
+            if net.rx_at().is_some_and(|at| at <= now) {
+                bail!("the guest's receive buffer of {size} bytes has no room for a frame");
+            }
+            self.clock.rx_at = net.rx_at();
+            return Ok(false);
+        }
+        net.sent = true;
+        self.clock.rx_at = None;
+        self.ram.write(rx, &buf)?;
+        self.ram.write(
+            shared + pv::SHARED_NET_RX_HEAD,
+            &(buf.len() as u32).to_le_bytes(),
+        )?;
+        Ok(true)
+    }
+
     pub(crate) fn guest_interface(&self, shared: u64) -> Result<u32> {
         let mut version = [0u8; 4];
         self.ram.read(shared + pv::SHARED_INTERFACE, &mut version)?;
@@ -1615,9 +1991,11 @@ mod tests {
             stop: None,
             inspect: false,
             idle: false,
+            parked: false,
             input: None,
             typed: std::collections::VecDeque::new(),
             input_sent: false,
+            net: None,
             timer_armed_at: None,
             io: Some(rewind_trace::io_records::Encoder::new()),
             switches: None,
@@ -2184,6 +2562,187 @@ mod machine_tests {
         };
         m.vcpu.set_regs(&regs).unwrap();
         m
+    }
+
+    /// The link latency of the cluster tests, in the clock's units.
+    const LATENCY: u64 = 1_000_000;
+
+    /// A switch with `count` machines on segment 0.
+    fn switch(count: usize) -> cluster::Switch {
+        let mut switch = cluster::Switch::new(count, LATENCY, 0, 0).unwrap();
+        for i in 0..count {
+            switch.connect(0, i);
+        }
+        switch
+    }
+
+    fn members(config: &Config, count: usize) -> cluster::Cluster<Member<Ignore>> {
+        let switch = switch(count);
+        let nodes = (0..count)
+            .map(|_| Member::new(idle_guest(config), Ignore))
+            .collect();
+        cluster::Cluster::new(nodes, switch)
+    }
+
+    /// Two idle guests in a cluster do not stop as stalled: each one
+    /// waits at its horizon for a frame from its peer. No frame comes, so
+    /// the cluster stalls, with each machine at a horizon at or past the
+    /// link latency. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn idle_machines_in_a_cluster_wait_at_their_horizons() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut cluster = members(&config, 2);
+        assert_eq!(cluster.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+        for (i, member) in cluster.nodes.iter().enumerate() {
+            let now = member.machine.dev.clock.now;
+            assert!(now >= LATENCY, "machine {i} at {now}");
+            assert!(member.machine.dev.parked, "machine {i}");
+        }
+    }
+
+    /// A cluster restored from a cluster keyframe runs on as the cluster
+    /// that took the keyframe: each machine stops at the same time, after
+    /// the same count of turns. The keyframe also keeps the sent flag of
+    /// a network device, which [`Machine::set_network`] does not clear.
+    /// Needs /dev/kvm; without one the test says so and passes.
+    #[test]
+    fn a_restored_cluster_runs_on_as_the_recording_did() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let nics = |i| vec![net::Nic::qemu(0, i)];
+        let mut recorded = members(&config, 2);
+        for (i, member) in recorded.nodes.iter_mut().enumerate() {
+            member.machine.set_network(nics(i)).unwrap();
+        }
+        assert_eq!(recorded.run(Some(1)).unwrap(), cluster::Ending::Paused);
+        let net = |m: &Machine| m.dev.net.as_ref().unwrap().sent;
+        recorded.nodes[1].machine.dev.net.as_mut().unwrap().sent = true;
+        let mut pages = PagesInMemory::default();
+        let kf = recorded.keyframe(&mut pages, &[None, None]).unwrap();
+        let kf: ClusterKeyframe = bincode::deserialize(&bincode::serialize(&kf).unwrap()).unwrap();
+        assert_eq!(recorded.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+
+        let nodes = kf
+            .machines
+            .iter()
+            .enumerate()
+            .map(|(i, machine_kf)| {
+                let mut machine = Machine::restore(
+                    &config,
+                    std::slice::from_ref(machine_kf),
+                    &pages,
+                    &[],
+                    DirtyLog::On,
+                )
+                .unwrap();
+                machine.set_network(nics(i)).unwrap();
+                Member::new(machine, Ignore)
+            })
+            .collect::<Vec<_>>();
+        assert!(!net(&nodes[0].machine));
+        assert!(net(&nodes[1].machine));
+        let mut restored = cluster::Cluster::resume(nodes, &switch(2), kf.cluster).unwrap();
+        assert_eq!(restored.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+        assert!(recorded.turns > 1, "{} turns", recorded.turns);
+        assert_eq!(restored.turns, recorded.turns);
+        for (a, b) in recorded.nodes.iter().zip(&restored.nodes) {
+            assert_eq!(a.machine.dev.clock.now, b.machine.dev.clock.now);
+            assert_eq!(a.machine.dev.step, b.machine.dev.step);
+        }
+    }
+
+    /// An observer that keeps the turns of its machine.
+    #[derive(Default)]
+    struct Turns(Vec<TurnRecord>);
+
+    impl Observer for Turns {
+        fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
+            self.0.push(TurnRecord {
+                step,
+                horizon,
+                frames: frames.to_vec(),
+            });
+        }
+    }
+
+    /// A machine that replays the turns of a cluster run without its
+    /// peers runs as it did in the cluster: it stops at the same step and
+    /// time. The frames a turn gives the machine go into its receive
+    /// queue, and an unlinked machine sends nothing. Needs /dev/kvm;
+    /// without one the test says so and passes.
+    #[test]
+    fn a_machine_replays_its_turns_without_its_peers() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let nics = |i| vec![net::Nic::qemu(0, i)];
+        let nodes = (0..2)
+            .map(|i| {
+                let mut machine = idle_guest(&config);
+                machine.set_network(nics(i)).unwrap();
+                Member::new(machine, Turns::default())
+            })
+            .collect();
+        let mut recorded = cluster::Cluster::new(nodes, switch(2));
+        assert_eq!(recorded.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+        let turns = std::mem::take(&mut recorded.nodes[0].observer.0);
+        assert!(!turns.is_empty());
+        assert!(turns.iter().all(|turn| turn.horizon.is_some()));
+
+        let mut alone = idle_guest(&config);
+        alone.set_network(nics(0)).unwrap();
+        // Steps must increase: a step two times is refused.
+        let twice = vec![turns[0].clone(), turns[0].clone()];
+        assert!(alone.set_turns(twice).is_err());
+        alone.set_turns(turns.clone()).unwrap();
+        alone.run(None, &mut Ignore).unwrap();
+        let machine = &recorded.nodes[0].machine;
+        assert_eq!(alone.dev.step, machine.dev.step);
+        assert_eq!(alone.dev.clock.now, machine.dev.clock.now);
+        assert!(alone.dev.net.as_ref().unwrap().tx.is_empty());
+
+        // A turn's frames wait in the receive queue.
+        let frame = cluster::Frame {
+            arrival: u64::MAX - 1,
+            sender: 1,
+            seq: 0,
+            vlan: 0,
+            data: b"hi".to_vec(),
+        };
+        let mut alone = idle_guest(&config);
+        alone.set_network(nics(0)).unwrap();
+        let mut with_frame = turns;
+        with_frame[0].frames.push(frame.clone());
+        alone.set_turns(with_frame).unwrap();
+        alone.run(Some(1), &mut Ignore).unwrap();
+        assert_eq!(alone.dev.net.as_ref().unwrap().rx, [frame]);
+        assert_eq!(alone.dev.clock.rx_at, Some(u64::MAX - 1));
+        alone.end_replay();
+        assert_eq!(alone.dev.clock.horizon, None);
+    }
+
+    /// An idle guest alone in a cluster has no peer to wait for, so it
+    /// stops as stalled, as it does out of a cluster. Needs /dev/kvm;
+    /// without one the test says so and passes.
+    #[test]
+    fn an_idle_machine_alone_in_a_cluster_stops() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut cluster = members(&config, 1);
+        assert_eq!(cluster.run(Some(100)).unwrap(), cluster::Ending::Stopped);
     }
 
     /// A machine paused right after an idle exit with no timer armed and
