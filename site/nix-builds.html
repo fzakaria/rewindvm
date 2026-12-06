@@ -225,7 +225,11 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           <code>nodes</code> in the first argument lists the machines. Node 0 is the build itself
           and gives only <code>vlans</code>. Each other node is a peer: it boots
           <code>boot</code> as PID 1, with <code>mem</code> MiB of memory (default 1024) and one NIC
-          on each of its <code>vlans</code>. Machines with a VLAN in common are on one link:
+          on each of its <code>vlans</code>. Machines with a VLAN in common are on one link. The MAC
+          of each NIC is <code>52:54:00:12:&lt;vlan&gt;:&lt;number&gt;</code>, as QEMU gives it in a
+          NixOS test. A node can give its <code>number</code>, for example the
+          <code>nodeNumber</code> of a NixOS test node; node <code>i</code> has the number
+          <code>i + 1</code> otherwise. Two nodes cannot have one number:
         </p>
         <pre class="console source"><code>rewindLib.inRewind {
   <span class="property">epoch</span> = <span class="number">1790985600</span>;
@@ -242,11 +246,17 @@ rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">
           us, so that each machine can run that far ahead of the others before it waits for them.
         </p>
         <p>
-          Rewind records the turns of node 0 only: the steps at which a frame came in, and the
-          frames. A replay of the run runs node 0 alone and gives it the same frames at the same
-          steps, so the peers do not run again. A network run takes no keyframes, so each replay
-          starts from the boot. A derivation of one machine has no <code>rewindNodes</code>
-          attribute.
+          Rewind records each machine with its turns: the steps at which a frame came in, and the
+          frames. Node 0 is the run. Peer <code>i</code> is a run of its own in
+          <code>peers/&lt;i&gt;</code> in the directory of the run, and its manifest names the run
+          in <code>peer_of</code>. <code>rewind</code> finds it as
+          <code>&lt;run&gt;/peers/&lt;i&gt;</code>, for example
+          <code>rewind replay @/peers/0</code>. A replay of a machine runs that machine alone and
+          gives it the same frames at the same steps, so the other machines do not run again. A peer
+          that did not stop when node 0 stopped ends there, with the stop <code>ended</code>. A
+          network run takes no keyframes, so each replay starts from the boot. An export of the run
+          holds node 0 only; export a peer as <code>&lt;run&gt;/peers/&lt;i&gt;</code>. A derivation
+          of one machine has no <code>rewindNodes</code> attribute.
         </p>
       </section>
 
