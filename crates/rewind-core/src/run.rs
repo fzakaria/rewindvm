@@ -1175,14 +1175,17 @@ impl Run {
             bail!("a peer of a run executes only with its run");
         }
 
-        // A run with a network takes no keyframes and starts from no other
-        // run's: a keyframe or a restore holds only this machine, not its
-        // peers, and a pause to take a keyframe would end a cluster turn at
-        // a step where a replay of the turns does not pause.
+        // A run with a network starts from no other run's keyframes: a
+        // keyframe holds only node 0, not its peers, so a run started from
+        // one would have no peers to exchange frames with. Node 0 takes
+        // its keyframes between cluster turns, where it is paused already,
+        // so they add no pause to the turns. It takes none only at the
+        // job's exit: that pause would end a turn at a step where a replay
+        // of the turns does not pause.
         let network = manifest.spec.network.clone();
-        let keyframes = match network {
-            Some(_) => Keyframes::Skip,
-            None => keyframes,
+        let keyframes = match (&network, keyframes) {
+            (Some(_), Keyframes::AtExit) => Keyframes::Skip,
+            (_, keyframes) => keyframes,
         };
 
         // The machine is built before anything of the run is written: a
@@ -1321,7 +1324,7 @@ impl Run {
             error: None,
             pause_at_exit: false,
             handing: handoff
-                .filter(|_| keyframes == Keyframes::Take)
+                .filter(|_| keyframes == Keyframes::Take && network.is_none())
                 .map(Handing::new),
             turns: Vec::new(),
         };
@@ -1341,9 +1344,14 @@ impl Run {
 
         let mut peers = Vec::new();
         let outcome = match (&network, keyframes) {
-            (Some(net), _) => {
+            (Some(net), keyframes) => {
+                let store = match (keyframes, &mut store) {
+                    (Keyframes::Take, Some(s)) => Some(s),
+                    (Keyframes::Take, None) => Some(store.insert(Store::open(&home.store())?)),
+                    _ => None,
+                };
                 let (node, outcome, ran) =
-                    run_cluster(&manifest.spec, net, machine, &mut recorder, &dir)?;
+                    run_cluster(&manifest.spec, net, machine, &mut recorder, &dir, store)?;
                 machine = node;
                 peers = ran;
                 outcome
@@ -1774,6 +1782,15 @@ impl Run {
         Some(step)
     }
 
+    /// Boots the run's machine to replay the run from its start. A run
+    /// with a network also gets its NICs and the recorded turns of its
+    /// cluster (see [`replay_network`]).
+    pub fn boot(&self) -> Result<Machine> {
+        let mut machine = Machine::boot(&self.manifest.spec.config()?, DirtyLog::On)?;
+        replay_network(&mut machine, &self.dir, &self.manifest.spec)?;
+        Ok(machine)
+    }
+
     /// A machine at `step` of this run: the latest keyframe at or before
     /// it, restored, and run forward to the step. Events on the way go to
     /// `obs`, and a replay `obs` stops on the way gives the machine where
@@ -1785,15 +1802,6 @@ impl Run {
     /// the step when the last one is far enough back (see
     /// [`crate::keyframes::worth_keeping`]), so the next fork there
     /// restores it instead of replaying.
-    /// Boots the run's machine to replay the run from its start. A run
-    /// with a network also gets its NICs and the recorded turns of its
-    /// cluster (see [`replay_network`]).
-    pub fn boot(&self) -> Result<Machine> {
-        let mut machine = Machine::boot(&self.manifest.spec.config()?, DirtyLog::On)?;
-        replay_network(&mut machine, &self.dir, &self.manifest.spec)?;
-        Ok(machine)
-    }
-
     pub fn machine_at(
         &self,
         home: &Home,
@@ -1803,13 +1811,6 @@ impl Run {
     ) -> Result<Machine> {
         let config = self.manifest.spec.config()?;
         let keyframes = self.keyframes()?;
-        // A run with a network replays from boot only: the machine takes
-        // the turns of the cluster from boot, and a keyframe does not hold
-        // the horizon of the turn it is in.
-        let keep = match self.manifest.spec.network {
-            Some(_) => Keep::Nothing,
-            None => keep,
-        };
         let from = keyframes.steps().into_iter().rfind(|s| *s <= step);
 
         // The store stays open until a kept keyframe's pages are written
@@ -1818,13 +1819,17 @@ impl Run {
             Some(kf) => {
                 let store = Store::open(&home.store())?;
                 let chain = keyframes.chain(kf)?;
-                let machine = Machine::restore(
+                let mut machine = Machine::restore(
                     &config,
                     &chain,
                     &crate::keyframes::ReadPages(&store),
                     self.records()?,
                     DirtyLog::On,
                 )?;
+                // A keyframe holds the horizon of the turn it is in and the
+                // frames received in it, and the turns after it come from
+                // the recording.
+                replay_network(&mut machine, &self.dir, &self.manifest.spec)?;
                 let base = Base {
                     step: Some(kf),
                     memory: None,
@@ -2557,14 +2562,17 @@ pub fn peer_dir(run_dir: &Path, index: usize) -> PathBuf {
 /// `recorder` as its observer, until it stops. The peers boot from the
 /// spec's peers and stop with the cluster. Each peer records its trace
 /// and turns into its directory under `dir`, as [`peer_dir`] gives it.
-/// Gives back node 0's machine, how it stopped, and the peers: a cluster
-/// where no machine can run on stops node 0 as stalled.
+/// With `store`, node 0 takes keyframes into `dir` between cluster turns,
+/// spaced by its work as a run with no network takes them. The peers take
+/// none. Gives back node 0's machine, how it stopped, and the peers: a
+/// cluster where no machine can run on stops node 0 as stalled.
 fn run_cluster<'r>(
     spec: &Spec,
     network: &Network,
     mut machine: Machine,
     recorder: &mut Recorder<'r>,
     dir: &Path,
+    mut store: Option<&mut Store>,
 ) -> Result<(Machine, Outcome, Vec<PeerRun<'r>>)> {
     use rewind_vmm::Member;
     use rewind_vmm::cluster::{Cluster, Switch};
@@ -2619,6 +2627,14 @@ fn run_cluster<'r>(
         ));
     }
 
+    let mut taking = match store {
+        Some(_) => Some(crate::keyframes::Taking::new(
+            dir,
+            None,
+            crate::keyframes::Memory::new(machine.ram_pages()),
+        )?),
+        None => None,
+    };
     let mut members = vec![Member::new(machine, Some(recorder))];
     for (machine, (_, recorder, _, _)) in machines.into_iter().zip(&mut peers) {
         members.push(Member::new(machine, Some(recorder)));
@@ -2628,10 +2644,30 @@ fn run_cluster<'r>(
         if let Some(stop) = cluster.nodes[0].stop {
             break stop;
         }
+        let from = crate::keyframes::Progress::of(&cluster.nodes[0].machine);
         if cluster.step()?.is_none() {
             break Stop::Stalled;
         }
+
+        // Between turns, every frame in flight is in the switch, and node
+        // 0's keyframe holds the frames it received and has yet to read.
+        if let (Some(taking), Some(store)) = (&mut taking, &mut store) {
+            let node = &mut cluster.nodes[0];
+            taking
+                .spacing
+                .ran(from, crate::keyframes::Progress::of(&node.machine));
+            if node.stop.is_none()
+                && taking.spacing.due()
+                && taking.parent != Some(node.machine.step())
+            {
+                taking.take(&mut node.machine, dir, store)?;
+            }
+        }
     };
+    if let (Some(mut taking), Some(store)) = (taking, store) {
+        taking.flush(store)?;
+        crate::keyframes::mark_taken(dir)?;
+    }
     let mut nodes = std::mem::take(&mut cluster.nodes)
         .into_iter()
         .map(|n| (n.machine, n.stop));
