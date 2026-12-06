@@ -245,6 +245,13 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
         "mode=0755",
     )?;
 
+    if job.argv.is_empty() {
+        // A boot-only job, for example a machine of a cluster that is not
+        // recorded: the program is PID 1 and decides when the machine
+        // stops. There is no helper and no mark of the job.
+        return exec_init(program, &program_c);
+    }
+
     // The helper waits for the Helper mark: the host accepts init's marks
     // from the helper only after that mark, and no longer from PID 1. The
     // exec closes the write end, and the helper then reads the end of the
@@ -288,12 +295,9 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
             // SAFETY: a file descriptor of this process.
             unsafe { libc::close(read_end) };
             mark(&Mark::Helper { pid: helper as u32 });
-            let argv = [program_c.as_ptr(), std::ptr::null()];
-            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-            // SAFETY: null-terminated arrays of valid strings.
-            unsafe { libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
-            let error = std::io::Error::last_os_error();
-            eprintln!("rewind-init: executing {program}: {error}");
+            if let Err(e) = exec_init(program, &program_c) {
+                eprintln!("rewind-init: {e}");
+            }
             // The host no longer accepts marks from PID 1, so the helper
             // writes the Exit mark and powers off the VM.
             // SAFETY: a file descriptor of this process, and a child of it.
@@ -307,6 +311,20 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
             }
         }
     }
+}
+
+/// Executes `program` as PID 1, with no arguments and an empty
+/// environment, as the kernel executes an init. Returns only when the
+/// exec fails.
+fn exec_init(program: &str, program_c: &CString) -> Result<()> {
+    let argv = [program_c.as_ptr(), std::ptr::null()];
+    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+    // SAFETY: null-terminated arrays of valid strings.
+    unsafe { libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    Err(format!(
+        "executing {program}: {}",
+        std::io::Error::last_os_error()
+    ))
 }
 
 /// The persistent memory device of store layer `i`, counted from 1: the

@@ -17,3 +17,7 @@ libc = "0.2"
 rewind-trace = { path = "../rewind-trace" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# Serializes the cluster state in its tests, as keyframes are.
+bincode = "1"
