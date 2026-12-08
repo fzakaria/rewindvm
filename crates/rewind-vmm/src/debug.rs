@@ -484,8 +484,17 @@ fn exception_register(traps: &[Trap], at: u64, crossing: Option<usize>) -> Optio
 /// every #BP, so none reaches the guest unseen; and while the monitor
 /// steps toward a preemption point or an int3 is lifted, single steps
 /// with interrupts held, so each lands after its one instruction.
+///
+/// With `catch_steps`, KVM traps each #DB even when no party has a trap.
+/// A single step sets TF, and the guest can save a copy of RFLAGS with TF
+/// set (`syscall` into R11, `pushf`, an interrupt frame) and restore it
+/// after the steps stop. The #DB that follows is not for the guest: KVM
+/// must send it to `Machine::debug_exit`, which clears TF, and not
+/// inject it, where a user process gets it as SIGTRAP. The cost is that
+/// the guest's own hardware breakpoints and single steps do not work.
 fn guest_debug(
     debugging: Option<&Debugging>,
+    catch_steps: bool,
     monitor: Stepping,
     approach: Stepping,
     crossings: &[Crossing],
@@ -511,7 +520,7 @@ fn guest_debug(
             None => traps.push(trap),
         }
     }
-    if debugging.is_some() || !traps.is_empty() {
+    if debugging.is_some() || !traps.is_empty() || catch_steps {
         debug.control |= KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP;
         debug.arch.debugreg[DR7_INDEX] = dr7(&traps)?;
         for (i, trap) in traps.iter().enumerate() {
@@ -674,6 +683,7 @@ impl Machine {
         };
         let debug = guest_debug(
             self.debugging.as_ref(),
+            self.config.preemption == crate::Preemption::AtBranchCounts,
             monitor,
             self.approach_stepping(),
             &[self.crossing, self.exception_trap]
@@ -1734,6 +1744,7 @@ mod tests {
             });
             let debug = guest_debug(
                 Some(&debugging),
+                false,
                 Stepping::No,
                 Stepping::Yes,
                 &crossing.into_iter().collect::<Vec<_>>(),
@@ -2056,12 +2067,15 @@ mod tests {
         let mut lifted = written.clone();
         lifted.lifted = Some(0x5000);
         let control = |d: Option<&Debugging>, monitor, int3s| {
-            guest_debug(d, monitor, Stepping::No, &[], int3s)
+            guest_debug(d, false, monitor, Stepping::No, &[], int3s)
                 .unwrap()
                 .control
         };
 
         assert_eq!(control(None, Stepping::No, &none), 0);
+        let caught = guest_debug(None, true, Stepping::No, Stepping::No, &[], &none).unwrap();
+        assert_eq!(caught.control, ENABLE | HW_BP);
+        assert_eq!(caught.arch.debugreg[DR7_INDEX], 0);
         assert_eq!(
             control(None, Stepping::Yes, &none),
             ENABLE | SINGLESTEP | BLOCKIRQ
@@ -2083,13 +2097,21 @@ mod tests {
             ENABLE | HW_BP | SW_BP | SINGLESTEP | BLOCKIRQ
         );
         assert_eq!(
-            guest_debug(Some(&debugger), Stepping::No, Stepping::Yes, &[], &none)
-                .unwrap()
-                .control,
+            guest_debug(
+                Some(&debugger),
+                false,
+                Stepping::No,
+                Stepping::Yes,
+                &[],
+                &none
+            )
+            .unwrap()
+            .control,
             ENABLE | HW_BP | SINGLESTEP
         );
         let to_user = guest_debug(
             Some(&debugger),
+            false,
             Stepping::No,
             Stepping::Yes,
             &[Crossing {
@@ -2103,7 +2125,15 @@ mod tests {
         .unwrap();
         assert_eq!(to_user.arch.debugreg[1], 0x2000);
         assert_eq!(to_user.arch.debugreg[DR7_INDEX], 0b101);
-        let d = guest_debug(Some(&debugger), Stepping::Yes, Stepping::No, &[], &written).unwrap();
+        let d = guest_debug(
+            Some(&debugger),
+            false,
+            Stepping::Yes,
+            Stepping::No,
+            &[],
+            &written,
+        )
+        .unwrap();
         assert_eq!(d.arch.debugreg[0], 0x1000);
         assert_eq!(d.arch.debugreg[DR7_INDEX], 1);
     }

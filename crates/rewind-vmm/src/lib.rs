@@ -562,7 +562,7 @@ impl Machine {
         cpu::setup_capability_msrs(&kvm, &vcpu, cpuid.as_slice())?;
         let immediate_exit = std::ptr::addr_of_mut!(vcpu.get_kvm_run().immediate_exit);
 
-        Ok(Machine {
+        let mut machine = Machine {
             kvm,
             vm,
             vcpu,
@@ -606,7 +606,14 @@ impl Machine {
             stepped_from: 0,
             skipped: Vec::new(),
             interrupt: interrupt::Shared::new(immediate_exit),
-        })
+        };
+        // A step under `AtBranchCounts` can leave TF in a saved RFLAGS, so
+        // KVM traps #DB from the start, also in a machine restored from one
+        // that stepped. See `guest_debug`.
+        if config.preemption == Preemption::AtBranchCounts {
+            machine.apply_guest_debug()?;
+        }
+        Ok(machine)
     }
 
     /// A machine at step 0: the kernel loaded, the vCPU at its entry point.
