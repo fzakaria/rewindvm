@@ -1448,6 +1448,12 @@ impl Machine {
             // An interrupt the APIC holds wakes a guest that said it was
             // idle: it is taken right after the idle exit's port write.
             self.dev.idle = false;
+            // The same holds for a guest parked at its horizon. The exit
+            // that parks the guest can also take its timer, which clears
+            // the deadline. A parked machine with no deadline and no frame
+            // never runs again, thus the cluster stalls while the guest
+            // has an interrupt to take.
+            self.dev.parked = false;
         }
         Ok(taken)
     }
