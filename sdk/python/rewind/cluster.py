@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import json
 import os
+import re
 from typing import (
     Any,
     Awaitable,
@@ -38,6 +40,43 @@ from .types import (
 
 T = TypeVar("T")
 R = TypeVar("R")
+
+_DURATION_PART_RE = re.compile(r"(\d+)([smhdwSMHDW])")
+_DURATION_UNITS = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86_400,
+    "w": 7 * 86_400,
+}
+
+
+def _parse_duration_secs(value: Union[str, int, float, timedelta]) -> int:
+    if isinstance(value, timedelta):
+        secs = int(value.total_seconds())
+        if secs <= 0:
+            raise ValueError("older_than must be greater than zero")
+        return secs
+    if isinstance(value, bool):
+        raise ValueError("older_than must be a duration string, number of seconds, or timedelta")
+    if isinstance(value, (int, float)):
+        secs = int(value)
+        if secs <= 0:
+            raise ValueError("older_than must be greater than zero")
+        return secs
+    s = str(value).strip()
+    if not s:
+        raise ValueError("older_than duration cannot be empty")
+    pos = 0
+    total = 0
+    for match in _DURATION_PART_RE.finditer(s):
+        if match.start() != pos:
+            raise ValueError(f"invalid duration {value!r} (examples: '30m', '24h', '7d', '2w')")
+        total += int(match.group(1)) * _DURATION_UNITS[match.group(2).lower()]
+        pos = match.end()
+    if pos != len(s) or total <= 0:
+        raise ValueError(f"invalid duration {value!r} (examples: '30m', '24h', '7d', '2w')")
+    return total
 
 
 def _normalize_forward_spec(
@@ -1674,6 +1713,34 @@ class Cluster:
             )
         )
         return list(resp.removed)
+
+    async def prune(
+        self,
+        *,
+        older_than: Optional[Union[str, int, float, timedelta]] = None,
+        keep: Optional[int] = None,
+        name: Optional[str] = None,
+        verdict: Optional[str] = None,
+        invalid: bool = False,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Prune recorded cluster runs by age, count, name, verdict, or validation status."""
+        req = cluster_pb2.PruneClustersRequest(
+            invalid=bool(invalid),
+            dry_run=bool(dry_run),
+        )
+        if older_than is not None:
+            req.older_than_secs = _parse_duration_secs(older_than)
+        if keep is not None:
+            if keep < 0:
+                raise ValueError("keep must be non-negative")
+            req.keep = int(keep)
+        if name is not None:
+            req.name = str(name)
+        if verdict is not None:
+            req.verdict = str(verdict)
+        resp = await self._grpc.invoke(lambda s: s.PruneClusters(req))
+        return json.loads(resp.json)
 
     async def replay(
         self,

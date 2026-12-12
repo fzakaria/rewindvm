@@ -1096,6 +1096,14 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: legacy.consumed_signals,
             }
         }
+        v if v > SAVED_SNAP_VERSION => {
+            return Err(crate::cluster::NewerFormatVersionError {
+                kind: "cluster snapshot",
+                found: v,
+                max_supported: SAVED_SNAP_VERSION,
+            }
+            .into());
+        }
         _ => bail!(
             "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
         ),

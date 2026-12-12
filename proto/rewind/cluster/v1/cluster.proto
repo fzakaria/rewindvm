@@ -69,6 +69,7 @@ service ClusterService {
   rpc ListClusters(Empty) returns (JsonResponse);
   rpc ShowCluster(OptionalClusterRequest) returns (JsonResponse);
   rpc RemoveClusters(RemoveClustersRequest) returns (RemoveClustersResponse);
+  rpc PruneClusters(PruneClustersRequest) returns (JsonResponse);
   rpc Replay(ReplayRequest) returns (JsonResponse);
   rpc Fork(ForkRequest) returns (JsonResponse);
   rpc ExportPcap(ExportPcapRequest) returns (JsonResponse);
@@ -407,6 +408,15 @@ message RemoveClustersRequest {
 
 message RemoveClustersResponse {
   repeated string removed = 1;
+}
+
+message PruneClustersRequest {
+  optional uint64 older_than_secs = 1;
+  optional uint64 keep = 2;
+  optional string name = 3;
+  optional string verdict = 4;
+  bool invalid = 5;
+  bool dry_run = 6;
 }
 
 message ReplayRequest {

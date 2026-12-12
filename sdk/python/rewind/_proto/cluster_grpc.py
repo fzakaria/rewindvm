@@ -215,6 +215,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def PruneClusters(self, stream: 'grpclib.server.Stream[cluster_pb2.PruneClustersRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def Replay(self, stream: 'grpclib.server.Stream[cluster_pb2.ReplayRequest, cluster_pb2.JsonResponse]') -> None:
         pass
 
@@ -547,6 +551,12 @@ class ClusterServiceBase(abc.ABC):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 cluster_pb2.RemoveClustersRequest,
                 cluster_pb2.RemoveClustersResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/PruneClusters': grpclib.const.Handler(
+                self.PruneClusters,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.PruneClustersRequest,
+                cluster_pb2.JsonResponse,
             ),
             '/rewind.cluster.v1.ClusterService/Replay': grpclib.const.Handler(
                 self.Replay,
@@ -901,6 +911,12 @@ class ClusterServiceStub:
             '/rewind.cluster.v1.ClusterService/RemoveClusters',
             cluster_pb2.RemoveClustersRequest,
             cluster_pb2.RemoveClustersResponse,
+        )
+        self.PruneClusters = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/PruneClusters',
+            cluster_pb2.PruneClustersRequest,
+            cluster_pb2.JsonResponse,
         )
         self.Replay = grpclib.client.UnaryUnaryMethod(
             channel,

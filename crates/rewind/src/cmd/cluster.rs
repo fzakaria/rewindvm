@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rewind_core::cluster::{
-    ClusterRun, ClusterRunOptions, VideoExportOptions, format_net_event, node_index_map,
-    parse_spec_file, prepare_cluster,
+    ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, VideoExportOptions,
+    format_net_event, node_index_map, parse_prune_duration, parse_spec_file, prepare_cluster,
+    prune_clusters,
 };
 use rewind_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
 use rewind_core::explore::{ExploreSpecOptions, explore_cluster_spec};
@@ -62,6 +63,8 @@ pub(crate) enum ClusterAction {
     Inspect(ClusterInspectArgs),
     /// Remove recorded cluster runs.
     Remove(ClusterRemoveArgs),
+    /// Prune recorded cluster runs by age, count, name, verdict, or validation status.
+    Prune(ClusterPruneArgs),
     /// Internal per-node HVF worker process (spawned automatically on macOS).
     #[command(name = "_worker", hide = true)]
     Worker,
@@ -481,6 +484,49 @@ pub(crate) struct ClusterRemoveArgs {
     pub(crate) clusters: Vec<String>,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum VerdictArg {
+    Passed,
+    Failed,
+    Unfinished,
+}
+
+impl From<VerdictArg> for ClusterVerdictFilter {
+    fn from(v: VerdictArg) -> Self {
+        match v {
+            VerdictArg::Passed => Self::Passed,
+            VerdictArg::Failed => Self::Failed,
+            VerdictArg::Unfinished => Self::Unfinished,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterPruneArgs {
+    /// Remove clusters older than this duration (e.g. `30m`, `24h`, `7d`, `2w`).
+    #[arg(long = "older-than", value_name = "DURATION")]
+    pub(crate) older_than: Option<String>,
+    /// Keep the N newest matching valid clusters and remove older ones.
+    #[arg(long, value_name = "N")]
+    pub(crate) keep: Option<usize>,
+    /// Match only clusters with this exact name.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) name: Option<String>,
+    /// Match only clusters with this verdict.
+    #[arg(long, value_enum)]
+    pub(crate) verdict: Option<VerdictArg>,
+    /// Remove clusters that fail manifest or keyframe validation (excluding
+    /// clusters written by a newer build of rewind).
+    #[arg(long)]
+    pub(crate) invalid: bool,
+    /// Show what would be removed without deleting anything.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// Print the prune report as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 impl ClusterArgs {
     pub(crate) fn holds_home(&self) -> bool {
         matches!(
@@ -515,6 +561,7 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
         ClusterAction::Frames(a) => cmd_frames(home, a),
         ClusterAction::Inspect(a) => cmd_inspect(home, a),
         ClusterAction::Remove(a) => cmd_remove(home, a),
+        ClusterAction::Prune(a) => cmd_prune(home, a),
         ClusterAction::Worker => {
             rewind_vmm::cluster::run_process_worker_stdio()?;
             Ok(ExitCode::SUCCESS)
@@ -1678,11 +1725,90 @@ fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
 }
 
 fn cmd_remove(home: &Home, args: ClusterRemoveArgs) -> Result<ExitCode> {
+    let _in_use = home.in_use()?;
+    let mut resolved = Vec::with_capacity(args.clusters.len());
     for q in &args.clusters {
-        let run = ClusterRun::find(home, q)?;
-        let id = run.manifest.id.clone();
-        ClusterRun::remove(home, &id)?;
+        let id = ClusterRun::resolve_for_removal(home, q)?;
+        if !resolved.contains(&id) {
+            resolved.push(id);
+        }
+    }
+    for id in &resolved {
+        ClusterRun::remove_by_name(home, id)?;
         println!("removed cluster {id}");
+    }
+    if !resolved.is_empty() {
+        eprintln!(
+            "{} `rewind gc` removes the pages and images no run uses any more",
+            color::stderr().prefix()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_prune(home: &Home, args: ClusterPruneArgs) -> Result<ExitCode> {
+    let older_than = args
+        .older_than
+        .as_deref()
+        .map(parse_prune_duration)
+        .transpose()?;
+    let filter = ClusterPruneFilter {
+        older_than,
+        keep: args.keep,
+        name: args.name,
+        verdict: args.verdict.map(Into::into),
+        invalid: args.invalid,
+    };
+    let report = prune_clusters(home, &filter, args.dry_run)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let verb = if args.dry_run {
+        "would remove"
+    } else {
+        "removed"
+    };
+    for item in &report.removed {
+        let label = item
+            .name
+            .as_deref()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        println!(
+            "{verb} {}{} ({}): {}",
+            item.id,
+            label,
+            crate::show::size(item.bytes),
+            item.reason
+        );
+    }
+    for skipped in &report.skipped_newer {
+        eprintln!(
+            "{} skipped {} (newer format; upgrade rewind): {}",
+            color::stderr().prefix(),
+            skipped.id,
+            skipped.reason
+        );
+    }
+    if report.removed.is_empty() {
+        eprintln!(
+            "{} no recorded clusters matched prune criteria",
+            color::stderr().prefix()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let summary_verb = if args.dry_run { "would free" } else { "freed" };
+    println!(
+        "{summary_verb} {} across {} cluster(s)",
+        crate::show::size(report.bytes),
+        report.removed.len()
+    );
+    if !args.dry_run {
+        eprintln!(
+            "{} `rewind gc` removes the pages and images no run uses any more",
+            color::stderr().prefix()
+        );
     }
     Ok(ExitCode::SUCCESS)
 }

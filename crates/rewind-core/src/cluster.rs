@@ -84,6 +84,53 @@ const CKF_VERSION_V12: u32 = 12;
 /// versions 5 and 6 are rejected fail-closed.
 const CKF_VERSION: u32 = 13;
 
+/// Error returned when a persisted cluster manifest, keyframe, or saved
+/// snapshot carries a format version newer than this build supports.
+///
+/// Both `rewind gc` and `rewind cluster prune --invalid` check for this error
+/// so an older binary advises upgrading `rewind` instead of deleting artifacts
+/// created by a newer build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewerFormatVersionError {
+    pub kind: &'static str,
+    pub found: u32,
+    pub max_supported: u32,
+}
+
+impl std::fmt::Display for NewerFormatVersionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} version {} is newer than this build supports (max {}); upgrade rewind",
+            self.kind, self.found, self.max_supported
+        )
+    }
+}
+
+impl std::error::Error for NewerFormatVersionError {}
+
+/// Returns `true` when `err` (or any cause in its chain) indicates a format
+/// version newer than this build supports.
+pub(crate) fn is_newer_format_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<NewerFormatVersionError>().is_some())
+}
+
+pub(crate) fn check_cluster_manifest_version(version: u32) -> Result<()> {
+    if version > CLUSTER_MANIFEST_VERSION {
+        return Err(NewerFormatVersionError {
+            kind: "cluster manifest",
+            found: version,
+            max_supported: CLUSTER_MANIFEST_VERSION,
+        }
+        .into());
+    }
+    if version != CLUSTER_MANIFEST_VERSION {
+        bail!("cluster manifest format {version}; this build reads format {CLUSTER_MANIFEST_VERSION}");
+    }
+    Ok(())
+}
+
 /// Historical `.ckf` v9 / saved snapshot v9 extension carrying the 6-device
 /// [`rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1`] layout.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -558,6 +605,12 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             validate_v3_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::LegacyV3(Box::new(ckf)))
         }
+        v if v > CKF_VERSION => Err(NewerFormatVersionError {
+            kind: "cluster keyframe",
+            found: v,
+            max_supported: CKF_VERSION,
+        }
+        .into()),
         _ => bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})"),
     }
 }
@@ -921,9 +974,14 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
     }
     #[derive(serde::Deserialize)]
     struct MinManifest {
+        #[serde(default)]
+        version: Option<u32>,
         nodes: Vec<MinNode>,
     }
     let manifest: MinManifest = serde_json::from_slice(bytes)?;
+    if let Some(version) = manifest.version {
+        check_cluster_manifest_version(version)?;
+    }
     let mut images = Vec::new();
     for (idx, node) in manifest.nodes.into_iter().enumerate() {
         let label = node
@@ -1235,12 +1293,7 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
 pub(crate) fn validate_manifest_and_collect_images(
     manifest: &ClusterManifest,
 ) -> Result<Vec<PathBuf>> {
-    if manifest.version != CLUSTER_MANIFEST_VERSION {
-        bail!(
-            "cluster manifest format {}; this build reads format {CLUSTER_MANIFEST_VERSION}",
-            manifest.version
-        );
-    }
+    check_cluster_manifest_version(manifest.version)?;
     let _: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
         .context("decoding cluster network configuration from manifest")?;
     parse_stop_when(Some(&manifest.stop_when), false)?;
@@ -2417,12 +2470,7 @@ fn node_machine_config(
 
 /// Rebuilds a [`ClusterConfig`] from a persisted [`ClusterManifest`].
 pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<ClusterConfig> {
-    if manifest.version != CLUSTER_MANIFEST_VERSION {
-        bail!(
-            "cluster manifest format {}; this build reads format {CLUSTER_MANIFEST_VERSION}",
-            manifest.version
-        );
-    }
+    check_cluster_manifest_version(manifest.version)?;
     let network: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
         .context("decoding cluster network configuration from manifest")?;
     let stop_when = parse_stop_when(Some(&manifest.stop_when), false)?;
@@ -2541,12 +2589,7 @@ impl ClusterRun {
             .with_context(|| format!("reading {}", dir.join(CLUSTER_MANIFEST).display()))?;
         let manifest: ClusterManifest = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", dir.join(CLUSTER_MANIFEST).display()))?;
-        if manifest.version != CLUSTER_MANIFEST_VERSION {
-            bail!(
-                "cluster manifest format {}; this build reads format {CLUSTER_MANIFEST_VERSION}",
-                manifest.version
-            );
-        }
+        check_cluster_manifest_version(manifest.version)?;
         Ok(ClusterRun {
             dir: dir.to_path_buf(),
             manifest,
@@ -3598,14 +3641,396 @@ impl ClusterRun {
         ClusterRun::record(home, &prepared, keyframes, echo, None)
     }
 
+    /// Finds a cluster directory whose manifest cannot be opened (`cluster.json`
+    /// missing, corrupt, or unsupported) by exact directory name or unique prefix.
+    pub fn find_unreadable(home: &Home, query: &str) -> Option<String> {
+        if query.is_empty()
+            || query == ".staging"
+            || query.contains('/')
+            || query.contains('\\')
+            || query == "."
+            || query == ".."
+        {
+            return None;
+        }
+        let entries = fs::read_dir(home.clusters()).ok()?;
+        let mut matches = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".staging" || !name.starts_with(query) {
+                continue;
+            }
+            if ClusterRun::open(&entry.path()).is_err() {
+                matches.push(name);
+            }
+        }
+        if let Some(exact) = matches.iter().position(|n| n == query) {
+            return Some(matches.swap_remove(exact));
+        }
+        match matches.len() {
+            1 => matches.pop(),
+            _ => None,
+        }
+    }
+
+    /// Resolves a cluster selector (`id`, prefix, name, `@N`, path, or unreadable
+    /// directory id/prefix) to its cluster directory name inside `home.clusters()`.
+    pub fn resolve_for_removal(home: &Home, query: &str) -> Result<String> {
+        match ClusterRun::find(home, query) {
+            Ok(run) => Ok(run.manifest.id.as_str().to_string()),
+            Err(err) => ClusterRun::find_unreadable(home, query).ok_or(err),
+        }
+    }
+
     /// Removes a cluster run directory from `home`.
     pub fn remove(home: &Home, id: &RunId) -> Result<()> {
-        let dir = home.clusters().join(id.as_str());
+        ClusterRun::remove_by_name(home, id.as_str())
+    }
+
+    /// Removes a cluster directory named `dir_name` under `home.clusters()`.
+    /// Rejects `.staging` and any path-traversal component.
+    pub fn remove_by_name(home: &Home, dir_name: &str) -> Result<()> {
+        let mut comps = Path::new(dir_name).components();
+        let valid_single = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+            && comps.next().is_none()
+            && dir_name != ".staging";
+        if !valid_single {
+            bail!("invalid cluster directory name {dir_name:?}");
+        }
+        let dir = home.clusters().join(dir_name);
         if !dir.is_dir() {
-            bail!("cluster run {id} does not exist");
+            bail!("cluster run {dir_name} does not exist");
         }
         fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
     }
+}
+
+/// Verdict selector for [`ClusterPruneFilter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterVerdictFilter {
+    Passed,
+    Failed,
+    Unfinished,
+}
+
+impl ClusterVerdictFilter {
+    fn matches(self, verdict: &ClusterVerdict) -> bool {
+        matches!(
+            (self, verdict),
+            (Self::Passed, ClusterVerdict::Passed)
+                | (Self::Failed, ClusterVerdict::Failed { .. })
+                | (Self::Unfinished, ClusterVerdict::Unfinished)
+        )
+    }
+}
+
+/// Filter criteria for [`prune_clusters`].
+#[derive(Clone, Debug, Default)]
+pub struct ClusterPruneFilter {
+    /// Remove clusters older than this duration.
+    pub older_than: Option<Duration>,
+    /// Keep the `keep` newest matching valid clusters and remove older ones.
+    pub keep: Option<usize>,
+    /// Match only clusters with this exact name.
+    pub name: Option<String>,
+    /// Match only clusters with this verdict.
+    pub verdict: Option<ClusterVerdictFilter>,
+    /// Match clusters that fail authoritative manifest/keyframe validation
+    /// (excluding clusters written by a newer build of `rewind`).
+    pub invalid: bool,
+}
+
+/// One cluster removed (or planned for removal) by [`prune_clusters`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PrunedCluster {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub bytes: u64,
+    pub reason: String,
+}
+
+/// A cluster skipped by [`prune_clusters`] because it uses a newer format
+/// version than this build supports.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SkippedNewerCluster {
+    pub id: String,
+    pub reason: String,
+}
+
+/// Result of [`prune_clusters`].
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ClusterPruneReport {
+    pub dry_run: bool,
+    pub removed: Vec<PrunedCluster>,
+    pub skipped_newer: Vec<SkippedNewerCluster>,
+    pub bytes: u64,
+}
+
+/// Parses a human-friendly positive duration such as `30s`, `15m`, `24h`,
+/// `7d`, `2w`, or composite `1d12h`.
+pub fn parse_prune_duration(input: &str) -> Result<Duration> {
+    let s = input.trim();
+    if s.is_empty() {
+        bail!("duration cannot be empty (examples: 30m, 24h, 7d, 2w)");
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_secs: u64 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            bail!("invalid duration {input:?}: expected a number followed by s, m, h, d, or w");
+        }
+        let value: u64 = s[num_start..i]
+            .parse()
+            .with_context(|| format!("invalid number in duration {input:?}"))?;
+        if i >= bytes.len() {
+            bail!("invalid duration {input:?}: missing unit suffix (use s, m, h, d, or w)");
+        }
+        let unit = bytes[i] as char;
+        i += 1;
+        let mult: u64 = match unit {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3600,
+            'd' | 'D' => 86_400,
+            'w' | 'W' => 7 * 86_400,
+            _ => bail!(
+                "invalid duration unit {unit:?} in {input:?} (use s, m, h, d, or w)"
+            ),
+        };
+        let add = value
+            .checked_mul(mult)
+            .with_context(|| format!("duration {input:?} overflows"))?;
+        total_secs = total_secs
+            .checked_add(add)
+            .with_context(|| format!("duration {input:?} overflows"))?;
+    }
+    if total_secs == 0 {
+        bail!("duration {input:?} must be greater than zero");
+    }
+    Ok(Duration::from_secs(total_secs))
+}
+
+fn format_prune_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs.is_multiple_of(7 * 86_400) && secs >= 7 * 86_400 {
+        format!("{}w", secs / (7 * 86_400))
+    } else if secs.is_multiple_of(86_400) && secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs.is_multiple_of(3600) && secs >= 3600 {
+        format!("{}h", secs / 3600)
+    } else if secs.is_multiple_of(60) && secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn cluster_dir_created_secs(dir: &Path, manifest: Option<&ClusterManifest>) -> u64 {
+    if let Some(m) = manifest {
+        return m.created;
+    }
+    fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn validate_cluster_dir(dir: &Path) -> Result<ClusterRun> {
+    let run = ClusterRun::open(dir)?;
+    let _ = validate_manifest_and_collect_images(&run.manifest)?;
+    let _ = crate::gc::scan_cluster_dir_assets(dir)?;
+    Ok(run)
+}
+
+/// Plans and optionally removes recorded cluster runs matching `filter`.
+///
+/// Holds `home.in_use()` for the duration so `rewind gc` cannot race with
+/// cluster deletion. Clusters written by a newer build of `rewind` are never
+/// deleted by `filter.invalid`; they are reported in `skipped_newer`.
+pub fn prune_clusters(
+    home: &Home,
+    filter: &ClusterPruneFilter,
+    dry_run: bool,
+) -> Result<ClusterPruneReport> {
+    if filter.older_than.is_none()
+        && filter.keep.is_none()
+        && filter.name.is_none()
+        && filter.verdict.is_none()
+        && !filter.invalid
+    {
+        bail!(
+            "specify at least one prune filter (--older-than, --keep, --name, --verdict, or --invalid)"
+        );
+    }
+    if filter.invalid && filter.keep.is_some() {
+        bail!("--invalid cannot be combined with --keep");
+    }
+
+    let _in_use = home.in_use()?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let cutoff_secs = filter
+        .older_than
+        .map(|d| now_secs.saturating_sub(d.as_secs()));
+
+    let mut dirs = Vec::new();
+    match fs::read_dir(home.clusters()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name() == ".staging" {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    dirs.sort();
+
+    let mut removed = Vec::new();
+    let mut skipped_newer = Vec::new();
+
+    if filter.invalid {
+        for dir in dirs {
+            let id = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match validate_cluster_dir(&dir) {
+                Ok(_) => {}
+                Err(err) if is_newer_format_error(&err) => {
+                    skipped_newer.push(SkippedNewerCluster {
+                        id,
+                        reason: format!("{err:#}"),
+                    });
+                }
+                Err(err) => {
+                    let manifest = ClusterRun::open(&dir).ok().map(|r| r.manifest);
+                    if let Some(ref want_name) = filter.name
+                        && manifest.as_ref().map(|m| m.name.as_str()) != Some(want_name.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(want_verdict) = filter.verdict
+                        && !manifest
+                            .as_ref()
+                            .is_some_and(|m| want_verdict.matches(&m.verdict))
+                    {
+                        continue;
+                    }
+                    if let Some(cutoff) = cutoff_secs {
+                        let created = cluster_dir_created_secs(&dir, manifest.as_ref());
+                        if created > cutoff {
+                            continue;
+                        }
+                    }
+                    let bytes = crate::home::bytes_under(&dir);
+                    removed.push(PrunedCluster {
+                        id,
+                        name: manifest.map(|m| m.name),
+                        bytes,
+                        reason: format!("invalid: {err:#}"),
+                    });
+                }
+            }
+        }
+    } else {
+        let mut valid_runs = Vec::new();
+        for dir in dirs {
+            let id = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match ClusterRun::open(&dir) {
+                Ok(run) => {
+                    if let Some(ref want_name) = filter.name
+                        && run.manifest.name != *want_name
+                    {
+                        continue;
+                    }
+                    if let Some(want_verdict) = filter.verdict
+                        && !want_verdict.matches(&run.manifest.verdict)
+                    {
+                        continue;
+                    }
+                    valid_runs.push(run);
+                }
+                Err(err) if is_newer_format_error(&err) => {
+                    skipped_newer.push(SkippedNewerCluster {
+                        id,
+                        reason: format!("{err:#}"),
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        // Newest first, with deterministic tie-breaking by id descending.
+        valid_runs.sort_by(|a, b| {
+            b.manifest
+                .created
+                .cmp(&a.manifest.created)
+                .then_with(|| b.manifest.id.as_str().cmp(a.manifest.id.as_str()))
+        });
+        let keep_n = filter.keep.unwrap_or(0);
+        for (idx, run) in valid_runs.into_iter().enumerate() {
+            if idx < keep_n {
+                continue;
+            }
+            if let Some(cutoff) = cutoff_secs
+                && run.manifest.created > cutoff
+            {
+                continue;
+            }
+            let reason = match (filter.older_than, filter.keep) {
+                (Some(d), Some(k)) => {
+                    format!("older than {} and outside newest {k}", format_prune_duration(d))
+                }
+                (Some(d), None) => format!("older than {}", format_prune_duration(d)),
+                (None, Some(k)) => format!("outside newest {k}"),
+                (None, None) => "matched filter".to_string(),
+            };
+            let bytes = crate::home::bytes_under(&run.dir);
+            removed.push(PrunedCluster {
+                id: run.manifest.id.as_str().to_string(),
+                name: Some(run.manifest.name),
+                bytes,
+                reason,
+            });
+        }
+    }
+
+    let bytes: u64 = removed.iter().map(|r| r.bytes).sum();
+    if !dry_run {
+        for item in &removed {
+            ClusterRun::remove_by_name(home, &item.id)?;
+        }
+    }
+    Ok(ClusterPruneReport {
+        dry_run,
+        removed,
+        skipped_newer,
+        bytes,
+    })
 }
 
 /// Result of replaying a cluster run.
@@ -6521,6 +6946,294 @@ mod keyframe_file_tests {
             node_machine_config(&home, &x86_nested_nodes[0], None).expect("x86 nested config");
         assert!(x86_cfg.nested_kvm);
         assert_eq!(id_fast_exits, prepared.id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_prune_duration_parses_units_and_rejects_invalid() {
+        assert_eq!(parse_prune_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(
+            parse_prune_duration("15m").unwrap(),
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(
+            parse_prune_duration("24h").unwrap(),
+            Duration::from_secs(24 * 3600)
+        );
+        assert_eq!(
+            parse_prune_duration("7d").unwrap(),
+            Duration::from_secs(7 * 86_400)
+        );
+        assert_eq!(
+            parse_prune_duration("2w").unwrap(),
+            Duration::from_secs(14 * 86_400)
+        );
+        assert_eq!(
+            parse_prune_duration("1D12h").unwrap(),
+            Duration::from_secs(36 * 3600)
+        );
+        for bad in ["", "0s", "0d", "7", "7x", "-5d", "abc"] {
+            assert!(
+                parse_prune_duration(bad).is_err(),
+                "expected invalid duration for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_find_unreadable_and_remove_by_name_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-unreadable-cluster-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home = Home::at(dir.clone()).unwrap();
+
+        let no_manifest = home.clusters().join("deadbeef00000001");
+        let corrupt_manifest = home.clusters().join("deadcafe00000002");
+        let staging = home.clusters().join(".staging");
+        fs::create_dir_all(&no_manifest).unwrap();
+        fs::create_dir_all(&corrupt_manifest).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(corrupt_manifest.join(CLUSTER_MANIFEST), b"{corrupt").unwrap();
+
+        assert_eq!(
+            ClusterRun::find_unreadable(&home, "deadbeef").as_deref(),
+            Some("deadbeef00000001")
+        );
+        assert_eq!(
+            ClusterRun::find_unreadable(&home, "deadcafe00000002").as_deref(),
+            Some("deadcafe00000002")
+        );
+        // Ambiguous prefix returns None.
+        assert!(ClusterRun::find_unreadable(&home, "dead").is_none());
+        // Never matches .staging or traversal paths.
+        assert!(ClusterRun::find_unreadable(&home, ".staging").is_none());
+        assert!(ClusterRun::find_unreadable(&home, "..").is_none());
+        assert!(ClusterRun::find_unreadable(&home, "a/b").is_none());
+
+        assert!(ClusterRun::remove_by_name(&home, ".staging").is_err());
+        assert!(ClusterRun::remove_by_name(&home, "..").is_err());
+        assert!(ClusterRun::remove_by_name(&home, "a/b").is_err());
+
+        let resolved = ClusterRun::resolve_for_removal(&home, "deadbeef").unwrap();
+        assert_eq!(resolved, "deadbeef00000001");
+        ClusterRun::remove_by_name(&home, &resolved).unwrap();
+        assert!(!no_manifest.exists());
+        assert!(staging.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_clusters_filters_and_protects_newer_versions() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-cluster-prune-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home = Home::at(dir.clone()).unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let write_valid = |id: &str, name: &str, created: u64, verdict: ClusterVerdict| {
+            let cdir = home.clusters().join(id);
+            fs::create_dir_all(&cdir).unwrap();
+            let mut m = crate::cluster_session::test_cluster_manifest(&["n0"]);
+            m.id = RunId::parse(id).unwrap();
+            m.name = name.to_string();
+            m.created = created;
+            m.verdict = verdict;
+            fs::write(cdir.join(CLUSTER_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+            cdir
+        };
+
+        let recent_pass = write_valid("1000000000000001", "app", now - 60, ClusterVerdict::Passed);
+        let mid_fail = write_valid(
+            "1000000000000002",
+            "app",
+            now - 3 * 86_400,
+            ClusterVerdict::Failed {
+                reasons: vec!["boom".into()],
+            },
+        );
+        let old_pass = write_valid(
+            "1000000000000003",
+            "app",
+            now - 10 * 86_400,
+            ClusterVerdict::Passed,
+        );
+        let other_old = write_valid(
+            "1000000000000004",
+            "other",
+            now - 10 * 86_400,
+            ClusterVerdict::Passed,
+        );
+
+        // Missing manifest (invalid).
+        let no_manifest = home.clusters().join("2000000000000001");
+        fs::create_dir_all(&no_manifest).unwrap();
+        fs::write(no_manifest.join("network.bin"), b"partial").unwrap();
+
+        // Legacy v2 .ckf (invalid).
+        let legacy_v2 = write_valid(
+            "2000000000000002",
+            "legacy",
+            now - 20 * 86_400,
+            ClusterVerdict::Passed,
+        );
+        fs::create_dir_all(legacy_v2.join(CLUSTER_KEYFRAMES_DIR)).unwrap();
+        let mut v2 = b"rwckeyf\0".to_vec();
+        v2.extend_from_slice(&2u32.to_le_bytes());
+        v2.extend_from_slice(&[0u8; 8]);
+        fs::write(
+            legacy_v2
+                .join(CLUSTER_KEYFRAMES_DIR)
+                .join("0000000000000001.ckf"),
+            &v2,
+        )
+        .unwrap();
+
+        // Newer v99 .ckf (must NEVER be deleted by --invalid!).
+        let newer_ckf = write_valid(
+            "3000000000000001",
+            "future",
+            now - 30,
+            ClusterVerdict::Passed,
+        );
+        fs::create_dir_all(newer_ckf.join(CLUSTER_KEYFRAMES_DIR)).unwrap();
+        let mut v99 = b"rwckeyf\0".to_vec();
+        v99.extend_from_slice(&99u32.to_le_bytes());
+        v99.extend_from_slice(&[0u8; 8]);
+        fs::write(
+            newer_ckf
+                .join(CLUSTER_KEYFRAMES_DIR)
+                .join("0000000000000001.ckf"),
+            &v99,
+        )
+        .unwrap();
+
+        // Newer v99 cluster.json manifest (must NEVER be deleted by --invalid!).
+        let newer_manifest = home.clusters().join("3000000000000002");
+        fs::create_dir_all(&newer_manifest).unwrap();
+        let mut future_m = crate::cluster_session::test_cluster_manifest(&["n0"]);
+        future_m.id = RunId::parse("3000000000000002").unwrap();
+        future_m.version = 99;
+        fs::write(
+            newer_manifest.join(CLUSTER_MANIFEST),
+            serde_json::to_string(&future_m).unwrap(),
+        )
+        .unwrap();
+
+        // Empty filter is rejected.
+        assert!(prune_clusters(&home, &ClusterPruneFilter::default(), true).is_err());
+        // Combining --invalid and --keep is rejected.
+        assert!(
+            prune_clusters(
+                &home,
+                &ClusterPruneFilter {
+                    invalid: true,
+                    keep: Some(1),
+                    ..Default::default()
+                },
+                true,
+            )
+            .is_err()
+        );
+
+        // Dry-run --invalid finds no_manifest and legacy_v2, protects both v99 clusters.
+        let dry_inv = prune_clusters(
+            &home,
+            &ClusterPruneFilter {
+                invalid: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        let removed_ids: Vec<&str> = dry_inv.removed.iter().map(|r| r.id.as_str()).collect();
+        let skipped_ids: Vec<&str> = dry_inv.skipped_newer.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(removed_ids, vec!["2000000000000001", "2000000000000002"]);
+        assert_eq!(skipped_ids, vec!["3000000000000001", "3000000000000002"]);
+        assert!(no_manifest.exists());
+        assert!(legacy_v2.exists());
+
+        // Actual --invalid removes only invalid clusters, keeps valid & newer clusters intact.
+        let inv = prune_clusters(
+            &home,
+            &ClusterPruneFilter {
+                invalid: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(inv.removed.len(), 2);
+        assert!(!no_manifest.exists());
+        assert!(!legacy_v2.exists());
+        assert!(newer_ckf.exists());
+        assert!(newer_manifest.exists());
+        assert!(recent_pass.exists());
+
+        // Remove the newer fixtures manually so GC can run cleanly after retention pruning.
+        fs::remove_dir_all(&newer_ckf).unwrap();
+        fs::remove_dir_all(&newer_manifest).unwrap();
+
+        // Combined --name app --keep 2 --older-than 5d:
+        // app runs newest-first are [recent_pass (-60s), mid_fail (-3d), old_pass (-10d)].
+        // keep=2 protects recent_pass and mid_fail; old_pass is >5d old -> removed.
+        let pruned_app = prune_clusters(
+            &home,
+            &ClusterPruneFilter {
+                name: Some("app".into()),
+                keep: Some(2),
+                older_than: Some(Duration::from_secs(5 * 86_400)),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            pruned_app
+                .removed
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1000000000000003"]
+        );
+        assert!(recent_pass.exists());
+        assert!(mid_fail.exists());
+        assert!(!old_pass.exists());
+        assert!(other_old.exists());
+
+        // --verdict failed removes mid_fail only.
+        let pruned_failed = prune_clusters(
+            &home,
+            &ClusterPruneFilter {
+                verdict: Some(ClusterVerdictFilter::Failed),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            pruned_failed
+                .removed
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1000000000000002"]
+        );
+        assert!(!mid_fail.exists());
+        assert!(recent_pass.exists());
+        assert!(other_old.exists());
+
+        // After pruning invalid clusters, GC succeeds cleanly.
+        crate::gc::collect(&home, crate::gc::Act::Remove).unwrap();
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
