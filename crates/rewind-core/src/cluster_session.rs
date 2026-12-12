@@ -704,7 +704,7 @@ struct RawSavedSnapshot {
 
 fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSavedSnapshot> {
     let manifest: rewind_trace::cluster::ClusterManifest =
-        serde_json::from_str(&raw.manifest_json)
+        crate::cluster::parse_cluster_manifest(raw.manifest_json.as_bytes())
             .context("decoding cluster manifest from saved snapshot")?;
     let manifest_images = crate::cluster::validate_manifest_and_collect_images(&manifest)
         .context("validating cluster manifest from saved snapshot")?;
@@ -1095,6 +1095,14 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 signals: legacy.signals,
                 consumed_signals: legacy.consumed_signals,
             }
+        }
+        v if v > SAVED_SNAP_VERSION => {
+            return Err(crate::cluster::NewerFormatVersionError {
+                kind: "cluster snapshot",
+                found: v,
+                max_supported: SAVED_SNAP_VERSION,
+            }
+            .into());
         }
         _ => bail!(
             "unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})"
@@ -3401,6 +3409,43 @@ pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
+fn open_cluster_lock_file(home: &Home, id: &str) -> Result<(PathBuf, File)> {
+    let staging_root = cluster_staging_root(home);
+    fs::create_dir_all(&staging_root)?;
+    let lock_path = cluster_id_lock_path(home, id);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening cluster lock {}", lock_path.display()))?;
+    Ok((lock_path, file))
+}
+
+/// Acquires a blocking exclusive cross-process lease for cluster `id`, used by
+/// `ClusterRun::record` and `publish_staged_cluster_dir` to coordinate with
+/// readers (`lock_cluster_read`) and deletion/pruning.
+pub(crate) fn lock_cluster_exclusive(home: &Home, id: &str) -> Result<File> {
+    let (lock_path, file) = open_cluster_lock_file(home, id)?;
+    file.lock()
+        .with_context(|| format!("acquiring exclusive cluster lock {}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// Attempts to acquire a non-blocking exclusive cross-process lease for
+/// cluster `id`. Returns `Ok(None)` when another process is currently
+/// recording, publishing, or reading (`lock_cluster_read`) that cluster.
+pub(crate) fn try_lock_cluster_exclusive(home: &Home, id: &str) -> Result<Option<File>> {
+    let (lock_path, file) = open_cluster_lock_file(home, id)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e)
+            .with_context(|| format!("acquiring exclusive cluster lock {}", lock_path.display())),
+    }
+}
+
 fn keyframe_filenames(dir: &Path) -> Option<Vec<std::ffi::OsString>> {
     let kf_dir = dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
     let entries = match fs::read_dir(&kf_dir) {
@@ -3481,19 +3526,7 @@ fn publish_staged_cluster_dir(
     stage_dir: &Path,
     final_dir: &Path,
 ) -> Result<()> {
-    let staging_root = cluster_staging_root(home);
-    fs::create_dir_all(&staging_root)?;
-    let lock_path = cluster_id_lock_path(home, id);
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("opening cluster publish lock {}", lock_path.display()))?;
-    lock_file
-        .lock()
-        .with_context(|| format!("acquiring cluster publish lock {}", lock_path.display()))?;
+    let _lock_file = lock_cluster_exclusive(home, id)?;
 
     match fs::rename(stage_dir, final_dir) {
         Ok(()) => Ok(()),

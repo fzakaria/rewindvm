@@ -32,7 +32,10 @@ use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::cluster::{ClusterRun, ClusterRunOptions, parse_spec_file, prepare_cluster};
+use crate::cluster::{
+    ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, parse_spec_file,
+    prepare_cluster, prune_clusters,
+};
 use crate::cluster_session::{
     ClusterSession, LogStream, files_result_from_inspection,
 };
@@ -788,6 +791,7 @@ enum WorkerOp {
     ListClusters,
     ShowCluster(OptionalClusterRequest),
     RemoveClusters(RemoveClustersRequest),
+    PruneClusters(PruneClustersRequest),
     Replay(ReplayRequest),
     Fork(ForkRequest),
     ExportPcap(ExportPcapRequest),
@@ -1925,23 +1929,58 @@ fn handle_worker_op(
             if p.clusters.is_empty() {
                 bail!("RemoveClusters requires at least one cluster id");
             }
-            let runs: Vec<ClusterRun> = p
-                .clusters
-                .iter()
-                .map(|q| ClusterRun::find(&defaults.home, q))
-                .collect::<Result<_>>()?;
-            let mut removed = Vec::with_capacity(runs.len());
-            for run in runs {
-                let id = run.manifest.id.clone();
-                if last_finished_dir.as_deref() == Some(run.dir.as_path()) {
-                    *last_finished_dir = None;
-                }
-                ClusterRun::remove(&defaults.home, &id)?;
-                removed.push(id.as_str().to_string());
+            let removed = ClusterRun::remove_many(&defaults.home, &p.clusters)?;
+            if let Some(last_dir) = last_finished_dir.as_deref()
+                && removed
+                    .iter()
+                    .any(|id| defaults.home.clusters().join(id) == last_dir)
+            {
+                *last_finished_dir = None;
             }
             Ok(WorkerResp::RemoveClusters(RemoveClustersResponse {
                 removed,
             }))
+        }
+        WorkerOp::PruneClusters(p) => {
+            let older_than = match p.older_than_secs {
+                Some(0) => bail!("older_than_secs must be greater than zero"),
+                Some(secs) => Some(Duration::from_secs(secs)),
+                None => None,
+            };
+            let keep = p
+                .keep
+                .map(|k| usize::try_from(k).context("keep overflows usize"))
+                .transpose()?;
+            let verdict = p
+                .verdict
+                .as_deref()
+                .map(|v| match v.to_ascii_lowercase().as_str() {
+                    "passed" => Ok(ClusterVerdictFilter::Passed),
+                    "failed" => Ok(ClusterVerdictFilter::Failed),
+                    "unfinished" => Ok(ClusterVerdictFilter::Unfinished),
+                    other => bail!(
+                        "unknown verdict filter {other:?} (expected passed, failed, or unfinished)"
+                    ),
+                })
+                .transpose()?;
+            let filter = ClusterPruneFilter {
+                older_than,
+                keep,
+                name: p.name,
+                verdict,
+                invalid: p.invalid,
+            };
+            let report = prune_clusters(&defaults.home, &filter, p.dry_run)?;
+            if !p.dry_run
+                && let Some(last_dir) = last_finished_dir.as_deref()
+                && report
+                    .removed
+                    .iter()
+                    .any(|r| defaults.home.clusters().join(&r.id) == last_dir)
+            {
+                *last_finished_dir = None;
+            }
+            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
         WorkerOp::Replay(p) => {
             let compare = match p.machine.as_deref().unwrap_or("every") {
@@ -2676,6 +2715,14 @@ impl ClusterService for ClusterGrpcService {
             WorkerResp::RemoveClusters(r) => Ok(Response::new(r)),
             _ => Err(Status::internal("unexpected worker response variant")),
         }
+    }
+
+    async fn prune_clusters(
+        &self,
+        req: Request<PruneClustersRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::PruneClusters(req.into_inner()))
+            .await
     }
 
     async fn replay(

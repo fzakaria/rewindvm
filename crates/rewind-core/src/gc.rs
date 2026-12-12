@@ -171,17 +171,16 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     // then the images, the source caches and the leftovers, then the
     // debuginfod caches, each of which a session may be holding until the
     // moment it is locked.
-    let used_images = used_image_inodes(home)?;
-    let images = unused_images_with_used(home, &used_images)?;
+    let assets = scan_live_assets(home, true)?;
+    let images = unused_images_with_used(home, &assets.used_images)?;
     let source_caches = orphan_source_caches(home)?;
-    let leftovers = leftovers(home, &used_images)?;
-    let (live, unreadable_keyframes) = live_pages(home)?;
+    let leftovers = leftovers(home, &assets.used_images)?;
     let store_act = match act {
         Act::DryRun => rewind_store::Act::DryRun,
         Act::Remove => rewind_store::Act::Remove,
     };
     let pages = collector
-        .collect(&live, store_act)
+        .collect(&assets.live_pages, store_act)
         .context("collecting the page store")?;
     if act == Act::Remove {
         for image in &images {
@@ -206,7 +205,7 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     Ok(Garbage {
         images,
         pages,
-        unreadable_keyframes,
+        unreadable_keyframes: assets.unreadable_keyframes,
         source_caches,
         debuginfod_caches,
         leftovers,
@@ -236,57 +235,179 @@ fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
 }
 
 /// The images in the cache that no run's manifest names, by path. Reads
-/// only manifests, so it is cheap enough to say after each removal what
-/// collecting would free; it takes no lock, so the answer is as of now.
+/// manifests and recorded cluster keyframes to avoid missing disk base images;
+/// it takes no lock, so the answer is as of now.
 pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
-    let used = used_image_inodes(home)?;
-    unused_images_with_used(home, &used)
+    let assets = scan_live_assets(home, false)?;
+    unused_images_with_used(home, &assets.used_images)
 }
 
-fn used_image_inodes(home: &Home) -> Result<HashSet<(u64, u64)>> {
-    // Runs name images by path. Two paths are the same image when they are
-    // the same file, which also matches a home reached through a symlink.
+struct LiveAssets {
+    used_images: HashSet<(u64, u64)>,
+    live_pages: PageSet,
+    unreadable_keyframes: usize,
+}
+
+struct ScanIssue {
+    is_cluster: bool,
+    newer_format: bool,
+    message: String,
+}
+
+fn format_scan_issues(issues: Vec<ScanIssue>) -> anyhow::Error {
+    const MAX_LISTED: usize = 10;
+    let newer_count = issues.iter().filter(|i| i.newer_format).count();
+    let invalid_cluster_count = issues
+        .iter()
+        .filter(|i| i.is_cluster && !i.newer_format)
+        .count();
+
+    if issues.len() == 1 {
+        let issue = &issues[0];
+        let mut msg = issue.message.clone();
+        if issue.is_cluster && !issue.newer_format {
+            msg.push_str("\nhint: run `rewind cluster prune --invalid --dry-run` to inspect invalid clusters");
+        }
+        return anyhow::anyhow!("{msg}");
+    }
+
+    let mut out = format!(
+        "refusing to run gc: {} artifact(s) failed validation (no pages or files were removed):",
+        issues.len()
+    );
+    for issue in issues.iter().take(MAX_LISTED) {
+        out.push_str("\n  - ");
+        out.push_str(&issue.message);
+    }
+    if issues.len() > MAX_LISTED {
+        out.push_str(&format!("\n  ... and {} more", issues.len() - MAX_LISTED));
+    }
+    if newer_count > 0 {
+        out.push_str(&format!(
+            "\nhint: {newer_count} artifact(s) were written by a newer build of rewind; upgrade rewind before running gc"
+        ));
+    }
+    if invalid_cluster_count > 0 {
+        out.push_str(&format!(
+            "\nhint: {invalid_cluster_count} cluster(s) are corrupt or use an unsupported legacy format; run `rewind cluster prune --invalid --dry-run` to review and remove them"
+        ));
+    }
+    anyhow::anyhow!("{out}")
+}
+
+/// Scans every standalone run, recorded cluster, and registered exported
+/// snapshot in a single pass, collecting all live image inodes and (when
+/// `collect_pages` is true) live page hashes.
+///
+/// Always fails closed if any artifact is unreadable, corrupt, or from an
+/// unsupported version, aggregating all offending artifacts so the caller can
+/// see every blocker in one run.
+fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     let mut named: HashSet<PathBuf> = HashSet::new();
-    for dir in run_dirs(home)? {
-        if let Some(image) = named_image(&dir)? {
-            named.insert(image);
+    let mut live_pages = PageSet::default();
+    let mut issues: Vec<ScanIssue> = Vec::new();
+
+    // 1. Standalone runs.
+    let mut rdirs = run_dirs(home)?;
+    rdirs.sort();
+    for dir in rdirs {
+        match scan_standalone_run_dir(&dir, collect_pages) {
+            Ok((image, hashes)) => {
+                if let Some(img) = image {
+                    named.insert(img);
+                }
+                if collect_pages {
+                    live_pages.extend(hashes);
+                }
+            }
+            Err(err) => issues.push(ScanIssue {
+                is_cluster: false,
+                newer_format: crate::cluster::is_newer_format_error(&err),
+                message: format!("{err:#}"),
+            }),
         }
     }
-    for dir in cluster_dirs(home)? {
-        for image in cluster_named_images(&dir)? {
-            named.insert(image);
+
+    // 2. Recorded clusters.
+    let mut cdirs = cluster_dirs(home)?;
+    cdirs.sort();
+    for dir in cdirs {
+        match scan_cluster_dir_assets(&dir) {
+            Ok((hashes, images)) => {
+                named.extend(images);
+                if collect_pages {
+                    live_pages.extend(hashes);
+                }
+            }
+            Err(err) => issues.push(ScanIssue {
+                is_cluster: true,
+                newer_format: crate::cluster::is_newer_format_error(&err),
+                message: format!("{err:#}"),
+            }),
         }
     }
-    for snap_path in live_snapshot_root_paths(home)? {
+
+    // 3. Registered exported cluster snapshots.
+    for result in scan_snapshot_root_targets(home)? {
+        let snap_path = match result {
+            Ok(path) => path,
+            Err(err) => {
+                issues.push(ScanIssue {
+                    is_cluster: false,
+                    newer_format: crate::cluster::is_newer_format_error(&err),
+                    message: format!("{err:#}"),
+                });
+                continue;
+            }
+        };
         let bytes = match fs::read(&snap_path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
-                        snap_path.display()
-                    )
+                let err = anyhow::Error::from(e).context(format!(
+                    "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                    snap_path.display()
+                ));
+                issues.push(ScanIssue {
+                    is_cluster: false,
+                    newer_format: false,
+                    message: format!("{err:#}"),
                 });
+                continue;
             }
         };
-        let (_, images) = crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
-            .with_context(|| {
-                format!(
-                    "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
-                    snap_path.display()
-                )
-            })?;
-        named.extend(images);
+        match crate::cluster_session::decode_saved_snapshot_live_assets(&bytes).with_context(|| {
+            format!(
+                "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
+                snap_path.display()
+            )
+        }) {
+            Ok((hashes, images)) => {
+                named.extend(images);
+                if collect_pages {
+                    live_pages.extend(hashes);
+                }
+            }
+            Err(err) => issues.push(ScanIssue {
+                is_cluster: false,
+                newer_format: crate::cluster::is_newer_format_error(&err),
+                message: format!("{err:#}"),
+            }),
+        }
     }
+
+    if !issues.is_empty() {
+        return Err(format_scan_issues(issues));
+    }
+
     // Fail closed on permission or I/O errors while resolving referenced image
     // paths so inaccessible references never cause GC to delete a live cached
     // target (#1205).
-    let mut used = HashSet::new();
+    let mut used_images = HashSet::new();
     for path in &named {
         match fs::metadata(path) {
             Ok(meta) => {
-                used.insert((meta.dev(), meta.ino()));
+                used_images.insert((meta.dev(), meta.ino()));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -299,7 +420,66 @@ fn used_image_inodes(home: &Home) -> Result<HashSet<(u64, u64)>> {
             }
         }
     }
-    Ok(used)
+    Ok(LiveAssets {
+        used_images,
+        live_pages,
+        unreadable_keyframes: 0,
+    })
+}
+
+fn scan_standalone_run_dir(
+    dir: &Path,
+    collect_pages: bool,
+) -> Result<(Option<PathBuf>, Vec<[u8; 32]>)> {
+    let uses = read_uses(dir)?;
+    let image = uses.as_ref().and_then(|spec| spec.image.clone());
+    let mut hashes = Vec::new();
+    if collect_pages {
+        let recorded = dir.join(crate::keyframes::DIR);
+        let kept = recorded.join(crate::keyframes::KEPT);
+        for keyframes in [recorded, kept] {
+            let entries = match fs::read_dir(&keyframes) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("reading {}", keyframes.display()));
+                }
+            };
+            for entry in entries {
+                let path = entry?.path();
+                let is_keyframe = path
+                    .extension()
+                    .is_some_and(|e| e == crate::keyframes::EXTENSION);
+                if !is_keyframe {
+                    continue;
+                }
+                let bytes =
+                    fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                let kf = crate::keyframes::decode(&bytes).with_context(|| {
+                    format!(
+                        "decoding standalone keyframe {} (repair or remove corrupt keyframe before running gc)",
+                        path.display()
+                    )
+                })?;
+                if let Some(spec) = uses.as_ref() {
+                    crate::keyframes::validate_standalone_virtio(spec.virtio_devices, &kf)
+                        .with_context(|| {
+                            format!(
+                                "validating standalone keyframe {} against manifest (repair or remove corrupt keyframe before running gc)",
+                                path.display()
+                            )
+                        })?;
+                }
+                hashes.extend(
+                    kf.pages
+                        .into_iter()
+                        .map(|(_, hash)| hash)
+                        .filter(|hash| *hash != ZERO_PAGE),
+                );
+            }
+        }
+    }
+    Ok((image, hashes))
 }
 
 fn unused_images_with_used(home: &Home, used: &HashSet<(u64, u64)>) -> Result<Vec<Image>> {
@@ -553,8 +733,105 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).context("reading virtual disk spill directory"),
     }
+    // Interrupted cluster staging directories (`<id>.<pid>.<seq>`) left behind
+    // by dead processes, plus orphaned per-cluster publish/read lock files
+    // (`<id>.lock` whose cluster directory is gone and retired `.publish.lock`).
+    // GC holds `home.alone()`, and we additionally verify a non-blocking
+    // exclusive lock before claiming any lock file as a leftover.
+    let cluster_staging = home.clusters().join(".staging");
+    match fs::read_dir(&cluster_staging) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let ft = entry.file_type()?;
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if let Some(pid) = parse_cluster_stage_pid(name)
+                        && !alive(pid)
+                    {
+                        let bytes = crate::home::bytes_under(&path);
+                        found.push(Leftover { path, bytes });
+                    }
+                } else if ft.is_file() {
+                    let orphaned_lock = if name == ".publish.lock" {
+                        true
+                    } else if let Some(id) = name.strip_suffix(".lock") {
+                        !id.is_empty() && !id.starts_with('.') && !home.clusters().join(id).exists()
+                    } else {
+                        false
+                    };
+                    if orphaned_lock
+                        && let Ok(lock_file) = rewind_store::open_lock(&path)
+                        && lock_file.try_lock().is_ok()
+                    {
+                        let bytes = entry.metadata()?.len();
+                        found.push(Leftover { path, bytes });
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("reading cluster staging directory {}", cluster_staging.display()));
+        }
+    }
+
+    // Legacy cluster staging directories (`<home>/tmp/clusters-staging/<id>.<pid>.<seq>`)
+    // left by earlier builds before staging moved under `clusters/.staging`.
+    let legacy_cluster_staging = home.root().join("tmp").join("clusters-staging");
+    match fs::read_dir(&legacy_cluster_staging) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(pid) = parse_cluster_stage_pid(name)
+                    && !alive(pid)
+                {
+                    let bytes = crate::home::bytes_under(&path);
+                    found.push(Leftover { path, bytes });
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "reading legacy cluster staging directory {}",
+                    legacy_cluster_staging.display()
+                )
+            });
+        }
+    }
+
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// Parses the writer PID from a cluster staging directory name
+/// `<id>.<pid>.<seq>` created by `alloc_cluster_stage_dir`.
+fn parse_cluster_stage_pid(name: &str) -> Option<u32> {
+    let (prefix, seq_str) = name.rsplit_once('.')?;
+    let (id_str, pid_str) = prefix.rsplit_once('.')?;
+    if id_str.is_empty()
+        || pid_str.is_empty()
+        || seq_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    seq_str.parse::<u64>().ok()?;
+    pid_str.parse::<u32>().ok()
 }
 
 /// Returns true if `dir` (or any nested subdirectory) contains a file whose
@@ -617,88 +894,6 @@ fn cached_images(home: &Home) -> Result<Vec<PathBuf>> {
     Ok(images)
 }
 
-/// Every page a keyframe in the home names, and how many keyframe files
-/// do not read back. A fork reads keyframes from the directories of the
-/// runs it shares them with, so every run directory's keyframes count,
-/// the recorded ones and the kept ones, read one file at a time.
-fn live_pages(home: &Home) -> Result<(PageSet, usize)> {
-    let mut live = PageSet::default();
-    let unreadable = 0;
-    for dir in run_dirs(home)? {
-        let uses = read_uses(&dir)?;
-        let recorded = dir.join(crate::keyframes::DIR);
-        let kept = recorded.join(crate::keyframes::KEPT);
-        for keyframes in [recorded, kept] {
-            let entries = match fs::read_dir(&keyframes) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return Err(e).with_context(|| format!("reading {}", keyframes.display()));
-                }
-            };
-            for entry in entries {
-                let path = entry?.path();
-                let is_keyframe = path
-                    .extension()
-                    .is_some_and(|e| e == crate::keyframes::EXTENSION);
-                if !is_keyframe {
-                    continue;
-                }
-                let bytes =
-                    fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                let kf = crate::keyframes::decode(&bytes).with_context(|| {
-                    format!(
-                        "decoding standalone keyframe {} (repair or remove corrupt keyframe before running gc)",
-                        path.display()
-                    )
-                })?;
-                if let Some(spec) = uses.as_ref() {
-                    crate::keyframes::validate_standalone_virtio(spec.virtio_devices, &kf)
-                        .with_context(|| {
-                            format!(
-                                "validating standalone keyframe {} against manifest (repair or remove corrupt keyframe before running gc)",
-                                path.display()
-                            )
-                        })?;
-                }
-                live.extend(
-                    kf.pages
-                        .into_iter()
-                        .map(|(_, hash)| hash)
-                        .filter(|hash| *hash != ZERO_PAGE),
-                );
-            }
-        }
-    }
-    for dir in cluster_dirs(home)? {
-        let (hashes, _) = crate::cluster::scan_cluster_dir_keyframes(&dir)?;
-        live.extend(hashes);
-    }
-    for snap_path in live_snapshot_root_paths(home)? {
-        let bytes = match fs::read(&snap_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
-                        snap_path.display()
-                    )
-                });
-            }
-        };
-        let (hashes, _) = crate::cluster_session::decode_saved_snapshot_live_assets(&bytes)
-            .with_context(|| {
-                format!(
-                    "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
-                    snap_path.display()
-                )
-            })?;
-        live.extend(hashes);
-    }
-    Ok((live, unreadable))
-}
-
 fn read_snapshot_root_target(marker: &Path) -> Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -718,13 +913,14 @@ fn read_snapshot_root_target(marker: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
-fn live_snapshot_root_paths(home: &Home) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+fn scan_snapshot_root_targets(home: &Home) -> Result<Vec<Result<PathBuf>>> {
+    let mut results = Vec::new();
     let entries = match fs::read_dir(home.snapshot_roots()) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(results),
         Err(e) => return Err(e).context("reading exported snapshot roots"),
     };
+    let mut marker_paths = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -734,27 +930,35 @@ fn live_snapshot_root_paths(home: &Home) -> Result<Vec<PathBuf>> {
         if crate::image::temp_writer(&path).is_some() {
             continue;
         }
-        let target = read_snapshot_root_target(&path)?;
+        marker_paths.push(path);
+    }
+    marker_paths.sort();
+    for path in marker_paths {
+        let target = match read_snapshot_root_target(&path) {
+            Ok(target) => target,
+            Err(err) => {
+                results.push(Err(err));
+                continue;
+            }
+        };
         match fs::metadata(&target) {
-            Ok(meta) if meta.is_file() => paths.push(target),
+            Ok(meta) if meta.is_file() => results.push(Ok(target)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "checking registered cluster snapshot {} (fix permissions or remove the file before running gc)",
-                        target.display()
-                    )
-                });
+                results.push(Err(anyhow::Error::from(e).context(format!(
+                    "checking registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+                    target.display()
+                ))));
             }
             Ok(_) => {
-                anyhow::bail!(
+                results.push(Err(anyhow::anyhow!(
                     "registered cluster snapshot path {} is not a regular file",
                     target.display()
-                );
+                )));
             }
         }
     }
-    Ok(paths)
+    Ok(results)
 }
 
 fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
@@ -776,7 +980,9 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-fn cluster_named_images(dir: &Path) -> Result<Vec<PathBuf>> {
+/// Authoritative single-pass cluster live-asset scanner shared by `rewind gc`
+/// and `rewind cluster prune --invalid`.
+pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
     let nodes_dir = dir.join(rewind_trace::cluster::CLUSTER_NODES_DIR);
     let mut images = Vec::new();
     match fs::read_dir(&nodes_dir) {
@@ -813,9 +1019,9 @@ fn cluster_named_images(dir: &Path) -> Result<Vec<PathBuf>> {
     // Also mark any `disk.base_image` referenced directly inside recorded `.ckf`
     // keyframes so base images stay protected even if manifest JSON omitted them (#1012),
     // while validating the keyframe sequence's RAM chains against `cluster.json` (#1422).
-    let (_, ckf_images) = crate::cluster::scan_cluster_dir_keyframes(dir)?;
+    let (hashes, ckf_images) = crate::cluster::scan_cluster_dir_keyframes(dir)?;
     images.extend(ckf_images);
-    Ok(images)
+    Ok((hashes, images))
 }
 
 #[cfg(test)]
@@ -1735,6 +1941,151 @@ mod tests {
         assert!(removed.leftover_bytes() >= 3072);
         assert!(!cached.exists());
         assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(h.root());
+    }
+
+    #[test]
+    fn gc_aggregates_multiple_invalid_clusters_and_distinguishes_newer_versions() {
+        let h = home("gc-multi-issues");
+        let hashes = pages(&h, &[10, 20]);
+
+        // Valid cluster holding page hashes[0] in a minimal v3 keyframe.
+        let good_dir = h.clusters().join("1111111111111111");
+        fs::create_dir_all(&good_dir).unwrap();
+        let mut manifest = crate::cluster_session::test_cluster_manifest(&["n0"]);
+        manifest.id = rewind_trace::manifest::RunId::parse("1111111111111111").unwrap();
+        fs::write(
+            good_dir.join(rewind_trace::cluster::CLUSTER_MANIFEST),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Cluster with obsolete legacy v2 .ckf header.
+        let legacy_dir = h.clusters().join("2222222222222222");
+        fs::create_dir_all(legacy_dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR)).unwrap();
+        let mut legacy_m = manifest.clone();
+        legacy_m.id = rewind_trace::manifest::RunId::parse("2222222222222222").unwrap();
+        fs::write(
+            legacy_dir.join(rewind_trace::cluster::CLUSTER_MANIFEST),
+            serde_json::to_string(&legacy_m).unwrap(),
+        )
+        .unwrap();
+        let mut v2_bytes = b"rwckeyf\0".to_vec();
+        v2_bytes.extend_from_slice(&2u32.to_le_bytes());
+        v2_bytes.extend_from_slice(&[0u8; 16]);
+        fs::write(
+            legacy_dir
+                .join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR)
+                .join("0000000000000001.ckf"),
+            &v2_bytes,
+        )
+        .unwrap();
+
+        // Cluster with newer v99 .ckf header (simulates newer rewind build).
+        let newer_dir = h.clusters().join("3333333333333333");
+        fs::create_dir_all(newer_dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR)).unwrap();
+        let mut newer_m = manifest.clone();
+        newer_m.id = rewind_trace::manifest::RunId::parse("3333333333333333").unwrap();
+        fs::write(
+            newer_dir.join(rewind_trace::cluster::CLUSTER_MANIFEST),
+            serde_json::to_string(&newer_m).unwrap(),
+        )
+        .unwrap();
+        let mut v99_bytes = b"rwckeyf\0".to_vec();
+        v99_bytes.extend_from_slice(&99u32.to_le_bytes());
+        v99_bytes.extend_from_slice(&[0u8; 16]);
+        fs::write(
+            newer_dir
+                .join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR)
+                .join("0000000000000001.ckf"),
+            &v99_bytes,
+        )
+        .unwrap();
+
+        let err = collect(&h, Act::Remove).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("2 artifact(s) failed validation"), "got: {msg}");
+        assert!(msg.contains("2222222222222222"), "missing legacy cluster in: {msg}");
+        assert!(msg.contains("3333333333333333"), "missing newer cluster in: {msg}");
+        assert!(msg.contains("upgrade rewind"), "missing upgrade hint in: {msg}");
+        assert!(
+            msg.contains("rewind cluster prune --invalid --dry-run"),
+            "missing prune hint in: {msg}"
+        );
+
+        // Fail closed: even the unreferenced page hashes[1] must stay untouched.
+        {
+            let store = Store::open(&h.store()).unwrap();
+            assert!(store.contains(&hashes[0]));
+            assert!(store.contains(&hashes[1]));
+        }
+
+        // unused_images shares the exact same fail-closed validation.
+        assert!(unused_images(&h).is_err());
+
+        let _ = fs::remove_dir_all(h.root());
+    }
+
+    #[test]
+    fn gc_reclaims_cluster_staging_dirs_orphaned_locks_and_legacy_staging() {
+        let h = home("gc-cluster-staging");
+        let staging = h.clusters().join(".staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        // Live cluster directory whose lock must be preserved.
+        let alive_cluster = h.clusters().join("aaaa000000000001");
+        fs::create_dir_all(&alive_cluster).unwrap();
+        let alive_lock = staging.join("aaaa000000000001.lock");
+        fs::write(&alive_lock, b"").unwrap();
+
+        // Orphaned lock (cluster removed) -> must be reclaimed.
+        let orphan_lock = staging.join("bbbb000000000002.lock");
+        fs::write(&orphan_lock, b"").unwrap();
+
+        // Retired global lock -> must be reclaimed.
+        let retired_lock = staging.join(".publish.lock");
+        fs::write(&retired_lock, b"").unwrap();
+
+        // Dead-PID staging dir -> must be reclaimed.
+        let dead_stage = staging.join(format!("cccc000000000003.{NO_PROCESS}.0"));
+        fs::create_dir_all(&dead_stage).unwrap();
+        fs::write(dead_stage.join("partial.bin"), vec![0x11; 512]).unwrap();
+
+        // Live-PID staging dir -> must stay.
+        let live_stage = staging.join(format!("dddd000000000004.{}.0", std::process::id()));
+        fs::create_dir_all(&live_stage).unwrap();
+        fs::write(live_stage.join("active.bin"), vec![0x22; 256]).unwrap();
+
+        // Legacy tmp/clusters-staging dir from dead PID -> must be reclaimed,
+        // while non-matching directory names stay untouched.
+        let legacy_root = h.root().join("tmp").join("clusters-staging");
+        let legacy_dead = legacy_root.join(format!("eeee000000000005.{NO_PROCESS}.1"));
+        let legacy_other = legacy_root.join("user-notes");
+        fs::create_dir_all(&legacy_dead).unwrap();
+        fs::create_dir_all(&legacy_other).unwrap();
+        fs::write(legacy_dead.join("old.bin"), vec![0x33; 1024]).unwrap();
+        fs::write(legacy_other.join("keep.txt"), b"keep").unwrap();
+
+        let planned = collect(&h, Act::DryRun).unwrap();
+        let paths: HashSet<PathBuf> = planned.leftovers.iter().map(|l| l.path.clone()).collect();
+        assert!(paths.contains(&orphan_lock));
+        assert!(paths.contains(&retired_lock));
+        assert!(paths.contains(&dead_stage));
+        assert!(paths.contains(&legacy_dead));
+        assert!(!paths.contains(&alive_lock));
+        assert!(!paths.contains(&live_stage));
+        assert!(!paths.contains(&legacy_other));
+
+        let removed = collect(&h, Act::Remove).unwrap();
+        assert!(removed.leftover_bytes() >= 1536);
+        assert!(!orphan_lock.exists());
+        assert!(!retired_lock.exists());
+        assert!(!dead_stage.exists());
+        assert!(!legacy_dead.exists());
+        assert!(alive_lock.exists());
+        assert!(live_stage.exists());
+        assert!(legacy_other.exists());
+
         let _ = fs::remove_dir_all(h.root());
     }
 }
