@@ -144,6 +144,9 @@ $ rewind check --seeds 8 github:fzakaria/rewindvm#hash-order
 # any command in a root filesystem: a directory, an erofs image, or a docker export
 $ rewind run --root mylib.tar --cwd /src -- make check
 
+# a program from the Nix store, with its closure at /nix/store and no root to assemble
+$ rewind run --store-path "$(nix build nixpkgs#hello --no-link --print-out-paths)" -- hello
+
 # whether this machine can record runs, and what to fix where it cannot
 $ rewind doctor
 

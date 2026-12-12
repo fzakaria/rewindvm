@@ -304,13 +304,24 @@ pub fn input_closure(drv: &Derivation) -> Result<Vec<PathBuf>> {
         roots.extend(built.lines().map(|l| l.trim().to_string()));
     }
 
+    let roots: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+    closure(&roots)
+}
+
+/// The closure of the store paths `paths`, sorted: the paths and every
+/// path that one of them refers to, as this machine's store records the
+/// references.
+pub fn closure(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
     let mut args = vec!["path-info", "--recursive"];
-    args.extend(roots.iter().map(String::as_str));
-    let closure = nix(&args)?;
-    let mut paths: Vec<PathBuf> = closure.lines().map(|l| PathBuf::from(l.trim())).collect();
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
+    args.extend(names.iter().map(String::as_str));
+    let mut closure: Vec<PathBuf> = nix(&args)?
+        .lines()
+        .map(|l| PathBuf::from(l.trim()))
+        .collect();
+    closure.sort();
+    closure.dedup();
+    Ok(closure)
 }
 
 /// Refuses, before anything is built, a derivation a run cannot build as
@@ -1019,15 +1030,7 @@ pub fn packages(installables: &[String]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)>
         .map(|l| PathBuf::from(l.trim()))
         .collect();
 
-    let mut args = vec!["path-info", "--recursive"];
-    let names: Vec<String> = outputs.iter().map(|p| p.display().to_string()).collect();
-    args.extend(names.iter().map(String::as_str));
-    let mut closure: Vec<PathBuf> = nix(&args)?
-        .lines()
-        .map(|l| PathBuf::from(l.trim()))
-        .collect();
-    closure.sort();
-    closure.dedup();
+    let closure = closure(&outputs)?;
     Ok((outputs, closure))
 }
 

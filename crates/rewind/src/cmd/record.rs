@@ -264,10 +264,11 @@ pub(crate) struct CheckArgs {
 
 /// The options of `rewind check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 19] = [
+const RUN_FIXES: [&str; 20] = [
     "installable",
     "layers",
     "root",
+    "store_paths",
     "env",
     "cwd",
     "tty",
@@ -2251,6 +2252,18 @@ pub(crate) struct ImageArgs {
     /// such as `docker export` writes.
     #[arg(long)]
     root: Option<PathBuf>,
+    /// A Nix store path the command needs, in place of a root filesystem:
+    /// the path itself, a file inside it, or a link to it such as
+    /// `result`.
+    ///
+    /// The VM's root is then laid out as the Nix build sandbox is, with
+    /// the closure of the paths at /nix/store. The command runs as root,
+    /// and its PATH holds the `bin` directory of each path, in the order
+    /// given, unless --env sets one.
+    ///
+    /// Repeatable.
+    #[arg(long = "store-path", value_name = "PATH", conflicts_with = "root")]
+    store_paths: Vec<PathBuf>,
     /// Environment variables for the command, as KEY=VALUE.
     #[arg(long = "env", short = 'e')]
     env: Vec<String>,
@@ -2289,6 +2302,9 @@ pub(super) enum Workload {
 
 /// The VM's memory in MiB unless --mem says otherwise.
 pub(crate) const DEFAULT_MEM_MIB: u64 = 1024;
+
+/// The variable that names where a command's programs are looked up.
+pub(crate) const PATH_VAR: &str = "PATH";
 
 /// The PATH a command in a root filesystem gets unless --env sets one.
 pub(crate) const DEFAULT_PATH: &str =
@@ -2468,21 +2484,24 @@ fn prepare(
     })
 }
 
-/// A command in a root filesystem.
+/// A command in a root filesystem, or over store paths.
 fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Option<PathBuf>, Job)> {
-    let root = args
-        .root
-        .as_ref()
-        .context("give --root with the root filesystem to run in")?;
     if args.argv.is_empty() {
         bail!("give the command to run after --");
     }
+    if !args.store_paths.is_empty() {
+        return prepare_store_command(home, args);
+    }
+    let root = args.root.as_ref().context(
+        "give --root with the root filesystem to run in, or --store-path with the store paths \
+         the command needs",
+    )?;
     let image = root_image(home, root)?;
     let job = Job {
         program: None,
         boot: None,
         argv: args.argv.clone(),
-        env: parse_env(&args.env)?,
+        env: parse_env(DEFAULT_PATH, &args.env)?,
         cwd: args.cwd.clone(),
         uid: 0,
         gid: 0,
@@ -2503,6 +2522,80 @@ fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Optio
     };
     Ok((args.argv.join(" "), source, Some(image), job))
 }
+
+/// A command over store paths: the closure of the paths as the image, at
+/// /nix/store of a root laid out as the Nix build sandbox is.
+fn prepare_store_command(
+    home: &Home,
+    args: &ImageArgs,
+) -> Result<(String, Source, Option<PathBuf>, Job)> {
+    let store = Path::new(nix::STORE);
+    let paths = args
+        .store_paths
+        .iter()
+        .map(|given| named_store_path(store, given))
+        .collect::<Result<Vec<_>>>()?;
+    let closure = nix::closure(&paths)?;
+    let name = args.argv.join(" ");
+    let image = store_image(home, store, &closure, &name)?;
+
+    let job = Job {
+        program: None,
+        boot: None,
+        argv: args.argv.clone(),
+        env: parse_env(&store_bin_path(&paths), &args.env)?,
+        cwd: args.cwd.clone(),
+        uid: nix::ROOT_UID,
+        gid: nix::ROOT_GID,
+        hostname: "localhost".into(),
+        root: Root::Store,
+        files: Vec::new(),
+        outputs: Vec::new(),
+        output: if args.tty {
+            Output::Terminal
+        } else {
+            Output::Plain
+        },
+        sandbox: rewind_init::Sandbox::Shared,
+        layers: 0,
+    };
+    let source = Source::Store {
+        paths: paths.iter().map(|p| p.display().to_string()).collect(),
+    };
+    Ok((name, source, Some(image), job))
+}
+
+/// The store path an argument of --store-path names, as /nix/store/<name>:
+/// the argument itself when it is a path in the store or a file below one,
+/// else the store path that the argument links to. `store` is the directory
+/// this machine keeps the store in. A store path that is itself a link is
+/// kept as named, since following the link would leave the link out of the
+/// image.
+fn named_store_path(store: &Path, given: &Path) -> Result<PathBuf> {
+    if let Some(path) = store_path_of(store, given) {
+        return Ok(path);
+    }
+    let resolved = std::fs::canonicalize(given)
+        .with_context(|| format!("resolving the store path {}", given.display()))?;
+    store_path_of(store, &resolved)
+        .with_context(|| format!("{} is not in {}", given.display(), store.display()))
+}
+
+/// The PATH a command over store paths gets unless --env sets one: the
+/// `bin` directory of each path, in the order given.
+pub(crate) fn store_bin_path(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.join(BIN_DIR).display().to_string())
+        .collect::<Vec<_>>()
+        .join(PATH_SEPARATOR)
+}
+
+/// Where a store path keeps its programs.
+const BIN_DIR: &str = "bin";
+
+/// What separates the directories of a PATH.
+const PATH_SEPARATOR: &str = ":";
 
 /// A derivation's builder, with its input closure as the image.
 fn prepare_nix(
@@ -2576,11 +2669,22 @@ fn prepare_build(
         .cloned()
         .collect();
 
+    let image = store_image(home, store, &inputs, &build.name)?;
+
+    let mut job = build.job();
+    job.layers = u32::try_from(layers.len()).context("too many store layers")?;
+    Ok((build.name.clone(), source, Some(image), job))
+}
+
+/// Builds or reuses the image of the store paths `paths`, for the build
+/// or command named `name`. `store` is where this machine has the paths'
+/// files.
+fn store_image(home: &Home, store: &Path, paths: &[PathBuf], name: &str) -> Result<PathBuf> {
     // Images of store paths are named by the paths, which already name
     // their contents in one store. A store kept somewhere else may hold
     // other contents under a path's name, so its images are named by
     // where the store is as well.
-    let mut names: Vec<String> = inputs
+    let mut names: Vec<String> = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
@@ -2589,21 +2693,20 @@ fn prepare_build(
     }
     let key = blake3::hash(names.join("\n").as_bytes()).to_hex();
     let image = home.images().join(format!("store-{}.erofs", &key[..32]));
-    if !image.exists() {
-        eprintln!(
-            "{} packing {} store paths for {}",
-            color::stderr().prefix(),
-            inputs.len(),
-            build.name
-        );
-        let tmp = image::temp_beside(&image);
-        image::from_store_paths(store, &inputs, &tmp)?;
-        image::place(&tmp, &image)?;
+    if image.exists() {
+        return Ok(image);
     }
 
-    let mut job = build.job();
-    job.layers = u32::try_from(layers.len()).context("too many store layers")?;
-    Ok((build.name.clone(), source, Some(image), job))
+    eprintln!(
+        "{} packing {} store paths for {}",
+        color::stderr().prefix(),
+        paths.len(),
+        name
+    );
+    let tmp = image::temp_beside(&image);
+    image::from_store_paths(store, paths, &tmp)?;
+    image::place(&tmp, &image)?;
+    Ok(image)
 }
 
 /// The store layers a command line names, each by the absolute path of
@@ -3003,8 +3106,10 @@ fn root_image(home: &Home, root: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn parse_env(pairs: &[String]) -> Result<Vec<(String, String)>> {
-    let mut env = vec![("PATH".to_string(), DEFAULT_PATH.to_string())];
+/// A command's environment: a PATH of `default_path`, then each KEY=VALUE
+/// of `pairs` in order, a later one replacing an earlier one of its key.
+fn parse_env(default_path: &str, pairs: &[String]) -> Result<Vec<(String, String)>> {
+    let mut env = vec![(PATH_VAR.to_string(), default_path.to_string())];
     for pair in pairs {
         let (k, v) = pair
             .split_once('=')
@@ -3029,6 +3134,69 @@ pub(super) fn exit_status(run: &Run) -> ExitCode {
 mod tests {
     // How a run echoes, from its flags and where its output goes.
     use super::*;
+
+    #[test]
+    fn a_store_path_argument_names_the_path_that_holds_it() {
+        // A store kept in a temporary directory, asked for a path in it, a
+        // file below that path, a link to the path from outside the store
+        // as `result` is, a store path that is itself a link, and a file
+        // outside the store. Each of the first three names the one path;
+        // the link in the store names itself, not what it links to; the
+        // file outside is refused by its name.
+        let dir = std::env::temp_dir().join(format!("rewind-store-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("store");
+        std::fs::create_dir_all(store.join("a-hello/bin")).unwrap();
+        std::fs::write(store.join("a-hello/bin/hello"), b"").unwrap();
+        let store = std::fs::canonicalize(&store).unwrap();
+        std::os::unix::fs::symlink(store.join("a-hello"), dir.join("result")).unwrap();
+        std::os::unix::fs::symlink(store.join("a-hello"), store.join("b-link")).unwrap();
+        std::fs::write(dir.join("elsewhere"), b"").unwrap();
+
+        let hello = PathBuf::from("/nix/store/a-hello");
+        for given in [
+            store.join("a-hello"),
+            store.join("a-hello/bin/hello"),
+            dir.join("result"),
+        ] {
+            assert_eq!(
+                named_store_path(&store, &given).unwrap(),
+                hello,
+                "{given:?}"
+            );
+        }
+        assert_eq!(
+            named_store_path(&store, &store.join("b-link")).unwrap(),
+            PathBuf::from("/nix/store/b-link")
+        );
+        let refused = named_store_path(&store, &dir.join("elsewhere")).unwrap_err();
+        assert!(refused.to_string().contains("elsewhere"), "{refused}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_command_looks_programs_up_in_its_paths_first_given_first() {
+        // The PATH made from two store paths, and the environment a
+        // command over them gets: that PATH first, unless --env sets
+        // another, which then stands where --env put it.
+        let paths = [
+            PathBuf::from("/nix/store/a-hello"),
+            PathBuf::from("/nix/store/b-jq-bin"),
+        ];
+        let path = store_bin_path(&paths);
+        assert_eq!(path, "/nix/store/a-hello/bin:/nix/store/b-jq-bin/bin");
+
+        let env = parse_env(&path, &["LANG=C".to_string()]).unwrap();
+        assert_eq!(
+            env,
+            [
+                ("PATH".to_string(), path.clone()),
+                ("LANG".to_string(), "C".to_string())
+            ]
+        );
+        let replaced = parse_env(&path, &["PATH=/bin".to_string()]).unwrap();
+        assert_eq!(replaced, [("PATH".to_string(), "/bin".to_string())]);
+    }
 
     #[test]
     fn a_layer_is_named_by_the_file_it_resolves_to() {

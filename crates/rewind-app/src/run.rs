@@ -267,7 +267,7 @@ impl Run {
         match &m.source {
             Source::Nix { drv, .. } => drv.clone(),
             Source::Build { .. } => m.name.clone(),
-            Source::Image { .. } => m.spec.job.argv.join(" "),
+            Source::Image { .. } | Source::Store { .. } => m.spec.job.argv.join(" "),
         }
     }
 

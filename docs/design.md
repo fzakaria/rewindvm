@@ -819,6 +819,15 @@ working directory, user, and how the image becomes the root.
   writable tmpfs overlay and chroots into it. A root whose `/etc/hosts` is
   missing or empty, as `docker export` leaves it, gets `localhost` in the
   overlay, as a Nix build has.
+- **A command over store paths** (`rewind run --store-path`): the store
+  paths the command needs, each named by the path, a file inside it, or a
+  link to it such as `result`. `rewind` asks Nix for the closure of the
+  paths and packs it into an image, named by the paths it holds. The guest
+  mounts the image at `/nix/store` under a writable overlay, in a root laid
+  out as the Nix build sandbox is, as it does for a derivation. The command
+  runs as root, with a `PATH` of the `bin` directory of each path given, in
+  that order. A dynamically linked program finds its loader and libraries
+  where its build recorded them, so no root filesystem is assembled for it.
 - **A Nix derivation** (`rewind nix`, the Nix angle). `rewind` realises the
   derivation's inputs on the host and packs the input closure and the sandbox
   shell into an image. The guest mounts it at `/nix/store` under a writable

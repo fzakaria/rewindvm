@@ -669,6 +669,29 @@ mod tests {
     }
 
     #[test]
+    fn a_command_takes_store_paths_in_place_of_a_root() {
+        // run and check parsed with store paths, with a root, and with
+        // both: store paths make the root themselves, so a root beside
+        // them is refused.
+        let parses = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
+        assert!(parses(
+            "rewind run --store-path /nix/store/a-hello -- hello"
+        ));
+        assert!(parses(
+            "rewind run --store-path /nix/store/a-hello --store-path ./result -- hello"
+        ));
+        assert!(parses(
+            "rewind check --store-path /nix/store/a-hello -- hello"
+        ));
+        assert!(!parses(
+            "rewind run --root r --store-path /nix/store/a-hello -- hello"
+        ));
+        assert!(!parses(
+            "rewind check --run abc --store-path /nix/store/a-hello"
+        ));
+    }
+
+    #[test]
     fn commands_that_replay_to_a_step_say_how_far_they_got() {
         // --progress goes before or after the command, as REWIND_PROGRESS
         // would set it, and is auto without either. The commands that

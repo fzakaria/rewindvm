@@ -6,9 +6,39 @@
 //! out, the epoch above all: by default it is the start of the day the run
 //! was made, so the same command a day later makes another run.
 
+use std::path::PathBuf;
+
 use rewind_core::run::{BASE_CMDLINE, DEFAULT_CORES, DEFAULT_QUANTUM, Parent};
 use rewind_core::{Manifest, Source};
-use rewind_init::Output;
+use rewind_init::{Job, Output};
+
+/// The working directory a command gets unless --cwd names another.
+const DEFAULT_CWD: &str = "/";
+
+/// Adds the options that set a command's job to `args`: its working
+/// directory, its environment and its terminal, each only where the job
+/// differs from what a command line without the option gives. The job's
+/// environment starts with a PATH of `default_path` unless --env replaced
+/// it.
+fn job_flags(args: &mut Vec<String>, job: &Job, default_path: &str) {
+    if job.cwd != DEFAULT_CWD {
+        flag(args, "cwd", job.cwd.clone());
+    }
+    let default_path = (
+        crate::cmd::record::PATH_VAR.to_string(),
+        default_path.to_string(),
+    );
+    let env = match job.env.first() {
+        Some(first) if *first == default_path => &job.env[1..],
+        _ => &job.env[..],
+    };
+    for (key, value) in env {
+        flag(args, "env", format!("{key}={value}"));
+    }
+    if job.output == Output::Terminal {
+        args.push("--tty".into());
+    }
+}
 
 /// The arguments after `rewind` that make the run `m` describes again: a
 /// fork of its parent, or a run or Nix build from boot. Inputs no
@@ -58,25 +88,19 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
             return Ok(vec!["build".to_string(), description.clone()]);
         }
         Source::Image { root } => {
-            let job = &spec.job;
             flag(&mut args, "root", root.clone());
-            if job.cwd != "/" {
-                flag(&mut args, "cwd", job.cwd.clone());
+            job_flags(&mut args, &spec.job, crate::cmd::record::DEFAULT_PATH);
+            None
+        }
+        // A command over store paths starts with a PATH of the paths' own
+        // programs unless --env replaced it.
+        Source::Store { paths } => {
+            for path in paths {
+                flag(&mut args, "store-path", path.clone());
             }
-            let default_path = (
-                "PATH".to_string(),
-                crate::cmd::record::DEFAULT_PATH.to_string(),
-            );
-            let env = match job.env.first() {
-                Some(first) if *first == default_path => &job.env[1..],
-                _ => &job.env[..],
-            };
-            for (key, value) in env {
-                flag(&mut args, "env", format!("{key}={value}"));
-            }
-            if job.output == Output::Terminal {
-                args.push("--tty".into());
-            }
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let default_path = crate::cmd::record::store_bin_path(&paths);
+            job_flags(&mut args, &spec.job, &default_path);
             None
         }
     };
@@ -302,6 +326,37 @@ pub(crate) mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_command_over_store_paths_names_each_path() {
+        // A run over two store paths whose job has the PATH such a run
+        // starts with and one more variable: the command names both paths
+        // in order and the variable, and leaves the PATH to the paths. A
+        // PATH that --env replaced is spelled out.
+        let paths = ["/nix/store/a-hello", "/nix/store/b-jq-bin"];
+        let source = Source::Store {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        };
+        let default_path = "/nix/store/a-hello/bin:/nix/store/b-jq-bin/bin";
+        let mut j = job(&["hello"], &[("PATH", default_path), ("LANG", "C")], "/");
+        j.root = Root::Store;
+        let m = manifest("hello", source.clone(), spec(j));
+        assert_eq!(
+            command(&m).unwrap(),
+            words(
+                "run --store-path /nix/store/a-hello --store-path /nix/store/b-jq-bin \
+                 --env LANG=C --epoch 1791072000 --cpu v3 --clock exits --name hello -- hello"
+            )
+        );
+
+        let mut j = job(&["hello"], &[("PATH", "/bin")], "/");
+        j.root = Root::Store;
+        let args = command(&manifest("hello", source, spec(j))).unwrap();
+        assert!(
+            args.windows(2).any(|w| w == ["--env", "PATH=/bin"]),
+            "{args:?}"
+        );
     }
 
     #[test]

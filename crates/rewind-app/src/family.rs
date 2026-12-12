@@ -135,7 +135,7 @@ impl RunEntry {
         // of a description that went with the build.
         let drv = match &manifest.source {
             Source::Nix { drv, .. } => Some(drv.clone()),
-            Source::Image { .. } | Source::Build { .. } => None,
+            Source::Image { .. } | Source::Store { .. } | Source::Build { .. } => None,
         };
         let title = [
             Some(manifest.name.clone()),

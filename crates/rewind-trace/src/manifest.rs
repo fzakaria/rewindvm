@@ -43,10 +43,11 @@ pub fn executing(dir: &Path) -> bool {
 
 /// The version of the manifest format. Every manifest before rewind 1.0
 /// said 1, whatever its fields, so 1.0's was 2; 3 adds a fork's reseeds,
-/// 4 a schedule's longest stall, 5 the run's verdict, and 6 names every
+/// 4 a schedule's longest stall, 5 the run's verdict, 6 names every
 /// field of the spec and its job, the store layers, the longest stall,
-/// the job's sandbox and its boot program, also where they hold nothing.
-pub const MANIFEST_VERSION: u32 = 6;
+/// the job's sandbox and its boot program, also where they hold nothing,
+/// and 7 adds a command over store paths to what a run's source can be.
+pub const MANIFEST_VERSION: u32 = 7;
 
 /// The version every manifest before rewind 1.0 named.
 const BEFORE_1_0: u32 = 1;
@@ -242,6 +243,9 @@ pub struct ScheduleSegment {
 pub enum Source {
     /// A command in a root filesystem.
     Image { root: String },
+    /// A command over store paths: the paths `rewind run --store-path`
+    /// was given, whose closure the VM has at /nix/store.
+    Store { paths: Vec<String> },
     /// A Nix derivation.
     Nix { drv: String, outputs: Vec<String> },
     /// A build nix-daemon described, as its external-builders setting
