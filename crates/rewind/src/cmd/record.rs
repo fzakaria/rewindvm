@@ -37,6 +37,13 @@ use crate::{
 pub(crate) struct RunArgs {
     #[command(flatten)]
     pub(crate) image: ImageArgs,
+    /// A store layer for a command over --store-path, as `rewind nix
+    /// --layer` takes one: an image of store paths that the VM mounts
+    /// below the run's own image, which then leaves those paths out.
+    ///
+    /// Repeatable; the first layer given is the uppermost.
+    #[arg(long = "layer", value_name = "IMAGE", conflicts_with = "root")]
+    pub(crate) layers: Vec<PathBuf>,
     /// Print the run as one JSON object on standard output once it
     /// ends, for programs, instead of its output and summary: its id,
     /// name, directory, how it ended and the outputs its job hashed.
@@ -49,11 +56,15 @@ pub(crate) struct RunArgs {
 pub(crate) fn run_command(home: &Home, args: RunArgs) -> Result<ExitCode> {
     let RunArgs {
         image,
+        layers,
         json,
         machine,
     } = args;
     let guest = Guest::from_env()?;
-    let workload = Workload::Image(image);
+    let workload = Workload::Image {
+        args: image,
+        layers: resolved_layers(&layers)?,
+    };
     let run = run_workload(home, &guest, &workload, &machine, Report::of(json), None)?;
     if json {
         println!("{}", json::run(&run)?);
@@ -147,11 +158,12 @@ pub(crate) struct CheckArgs {
     pub(crate) installable: Option<String>,
     #[command(flatten)]
     pub(crate) image: ImageArgs,
-    /// A store layer for the installable, as `rewind nix --layer` takes
-    /// one: every run of the search mounts it below the run's own image.
+    /// A store layer for the installable or for a command over
+    /// --store-path, as `rewind nix --layer` takes one: every run of the
+    /// search mounts it below the run's own image.
     ///
     /// Repeatable; the first layer given is the uppermost.
-    #[arg(long = "layer", value_name = "IMAGE", requires = "installable")]
+    #[arg(long = "layer", value_name = "IMAGE", conflicts_with = "root")]
     pub(crate) layers: Vec<PathBuf>,
     /// Check a run recorded already instead of recording a job: each
     /// schedule is a fork of the run at --schedule-from, as `rewind
@@ -584,7 +596,10 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
                     installable,
                     layers: resolved_layers(&layers)?,
                 },
-                None => Workload::Image(image),
+                None => Workload::Image {
+                    args: image,
+                    layers: resolved_layers(&layers)?,
+                },
             };
             prepared = prepare(home, &guest, &workload, &mut machine)?;
             machine.schedule = 0;
@@ -2290,7 +2305,12 @@ pub(super) enum Workload {
         installable: String,
         layers: Vec<PathBuf>,
     },
-    Image(ImageArgs),
+    /// A command in a root filesystem or over store paths, and the store
+    /// layers a command over store paths mounts.
+    Image {
+        args: ImageArgs,
+        layers: Vec<PathBuf>,
+    },
     /// A build nix-daemon described, the file the description is in, and
     /// the store layers the build mounts.
     Described {
@@ -2456,10 +2476,12 @@ fn prepare(
             path,
             layers,
         } => prepare_described(home, description, path, layers, machine.cores)?,
-        Workload::Image(args) => prepare_image(home, args)?,
+        Workload::Image { args, layers } => prepare_image(home, args, layers)?,
     };
     let layers = match workload {
-        Workload::Nix { layers, .. } | Workload::Described { layers, .. } => layers
+        Workload::Nix { layers, .. }
+        | Workload::Described { layers, .. }
+        | Workload::Image { layers, .. } => layers
             .iter()
             .map(|path| {
                 Ok(Layer {
@@ -2468,7 +2490,6 @@ fn prepare(
                 })
             })
             .collect::<Result<Vec<_>>>()?,
-        Workload::Image(_) => Vec::new(),
     };
     let image_hash = match &image {
         Some(path) => Some(image::hash_file(path)?),
@@ -2485,12 +2506,25 @@ fn prepare(
 }
 
 /// A command in a root filesystem, or over store paths.
-fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Option<PathBuf>, Job)> {
+fn prepare_image(
+    home: &Home,
+    args: &ImageArgs,
+    layers: &[PathBuf],
+) -> Result<(String, Source, Option<PathBuf>, Job)> {
     if args.argv.is_empty() {
         bail!("give the command to run after --");
     }
     if !args.store_paths.is_empty() {
-        return prepare_store_command(home, args);
+        return prepare_store_command(home, args, layers);
+    }
+
+    // A root filesystem is one image, with no store for a layer to sit
+    // under.
+    if !layers.is_empty() {
+        bail!(
+            "--layer goes with --store-path or a derivation: give the store paths the command \
+             needs with --store-path"
+        );
     }
     let root = args.root.as_ref().context(
         "give --root with the root filesystem to run in, or --store-path with the store paths \
@@ -2524,10 +2558,12 @@ fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Optio
 }
 
 /// A command over store paths: the closure of the paths as the image, at
-/// /nix/store of a root laid out as the Nix build sandbox is.
+/// /nix/store of a root laid out as the Nix build sandbox is. The image
+/// leaves out the paths that the store layers `layers` hold.
 fn prepare_store_command(
     home: &Home,
     args: &ImageArgs,
+    layers: &[PathBuf],
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
     let store = Path::new(nix::STORE);
     let paths = args
@@ -2535,7 +2571,7 @@ fn prepare_store_command(
         .iter()
         .map(|given| named_store_path(store, given))
         .collect::<Result<Vec<_>>>()?;
-    let closure = nix::closure(&paths)?;
+    let closure = unlayered(store, &nix::closure(&paths)?, layers)?;
     let name = args.argv.join(" ");
     let image = store_image(home, store, &closure, &name)?;
 
@@ -2557,7 +2593,7 @@ fn prepare_store_command(
             Output::Plain
         },
         sandbox: rewind_init::Sandbox::Shared,
-        layers: 0,
+        layers: u32::try_from(layers.len()).context("too many store layers")?,
     };
     let source = Source::Store {
         paths: paths.iter().map(|p| p.display().to_string()).collect(),
@@ -2655,6 +2691,20 @@ fn prepare_build(
     source: Source,
     layers: &[PathBuf],
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
+    let inputs = unlayered(store, &build.inputs, layers)?;
+    let image = store_image(home, store, &inputs, &build.name)?;
+
+    let mut job = build.job();
+    job.layers = u32::try_from(layers.len()).context("too many store layers")?;
+    Ok((build.name.clone(), source, Some(image), job))
+}
+
+/// The store paths of `paths` that a run's own image packs beside the
+/// store layers `layers`, in the order given: the paths no layer holds.
+/// A layer file that is itself a store path is left out too, since the
+/// job does not read the file. `store` is where this machine has the
+/// store's files.
+fn unlayered(store: &Path, paths: &[PathBuf], layers: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut layered: HashSet<PathBuf> = HashSet::new();
     for layer in layers {
         layered.extend(image::store_paths_of(layer)?);
@@ -2662,18 +2712,11 @@ fn prepare_build(
             layered.insert(own);
         }
     }
-    let inputs: Vec<PathBuf> = build
-        .inputs
+    Ok(paths
         .iter()
-        .filter(|p| !layered.contains(*p))
+        .filter(|path| !layered.contains(*path))
         .cloned()
-        .collect();
-
-    let image = store_image(home, store, &inputs, &build.name)?;
-
-    let mut job = build.job();
-    job.layers = u32::try_from(layers.len()).context("too many store layers")?;
-    Ok((build.name.clone(), source, Some(image), job))
+        .collect())
 }
 
 /// Builds or reuses the image of the store paths `paths`, for the build
@@ -3249,6 +3292,34 @@ mod tests {
             None
         );
         assert_eq!(store_path_of(store, Path::new("/tmp/layer.erofs")), None);
+    }
+
+    #[test]
+    fn a_run_packs_only_the_paths_its_layers_lack() {
+        // A made-up store of two paths and a layer packed from the first:
+        // the paths left for a run's own image are the second alone.
+        // With no layer, both paths are left, in the order given.
+        let dir = std::env::temp_dir().join(format!("rewind-unlayered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("store");
+        let names = ["aaaa-base", "bbbb-tool"];
+        for name in names {
+            std::fs::create_dir_all(store.join(name)).unwrap();
+            std::fs::write(store.join(name).join("file"), name).unwrap();
+        }
+        let paths: Vec<PathBuf> = names
+            .iter()
+            .map(|name| Path::new(nix::STORE).join(name))
+            .collect();
+        let layer = dir.join("layer.erofs");
+        image::from_store_paths(&store, &paths[..1], &layer).unwrap();
+
+        assert_eq!(
+            unlayered(&store, &paths, &[layer]).unwrap(),
+            [paths[1].clone()]
+        );
+        assert_eq!(unlayered(&store, &paths, &[]).unwrap(), paths);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

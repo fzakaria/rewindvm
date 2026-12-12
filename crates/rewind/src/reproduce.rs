@@ -92,11 +92,15 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
             job_flags(&mut args, &spec.job, crate::cmd::record::DEFAULT_PATH);
             None
         }
-        // A command over store paths starts with a PATH of the paths' own
-        // programs unless --env replaced it.
+        // A command over store paths, with the store layers the run
+        // mounted, starts with a PATH of the paths' own programs unless
+        // --env replaced it.
         Source::Store { paths } => {
             for path in paths {
                 flag(&mut args, "store-path", path.clone());
+            }
+            for layer in &spec.layers {
+                flag(&mut args, "layer", layer.path.display().to_string());
             }
             let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
             let default_path = crate::cmd::record::store_bin_path(&paths);
@@ -356,6 +360,35 @@ pub(crate) mod tests {
         assert!(
             args.windows(2).any(|w| w == ["--env", "PATH=/bin"]),
             "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_over_store_paths_names_its_store_layers() {
+        // A run over one store path that mounted two store layers: the
+        // command names each layer after the path, the uppermost first,
+        // since the same command without them packs other paths and is
+        // another run.
+        let source = Source::Store {
+            paths: vec!["/nix/store/a-hello".to_string()],
+        };
+        let mut j = job(&["hello"], &[("PATH", "/nix/store/a-hello/bin")], "/");
+        j.root = Root::Store;
+        let mut spec = spec(j);
+        spec.layers = ["/layers/upper.erofs", "/layers/lower.erofs"]
+            .into_iter()
+            .map(|path| Layer {
+                path: path.into(),
+                hash: "cd".into(),
+            })
+            .collect();
+        assert_eq!(
+            command(&manifest("hello", source, spec)).unwrap(),
+            words(
+                "run --store-path /nix/store/a-hello \
+                 --layer /layers/upper.erofs --layer /layers/lower.erofs \
+                 --epoch 1791072000 --cpu v3 --clock exits --name hello -- hello"
+            )
         );
     }
 

@@ -828,6 +828,8 @@ working directory, user, and how the image becomes the root.
   runs as root, with a `PATH` of the `bin` directory of each path given, in
   that order. A dynamically linked program finds its loader and libraries
   where its build recorded them, so no root filesystem is assembled for it.
+  With `--layer`, the run mounts store layers as a derivation's run does,
+  and its image holds only the paths of the closure that no layer holds.
 - **A Nix derivation** (`rewind nix`, the Nix angle). `rewind` realises the
   derivation's inputs on the host and packs the input closure and the sandbox
   shell into an image. The guest mounts it at `/nix/store` under a writable
