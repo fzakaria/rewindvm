@@ -56,6 +56,10 @@ const LAYERS_ATTRIBUTE: &str = "rewindLayers";
 /// than one: a JSON list, with the build itself first.
 const NODES_ATTRIBUTE: &str = "rewindNodes";
 
+/// The attribute that gives the latency of the network of `rewindNodes`,
+/// in nanoseconds. Without it, the latency is the default.
+const LATENCY_ATTRIBUTE: &str = "rewindLatencyNs";
+
 /// The package pinned by the derivation, and the identity the Nix wrapper
 /// sets for the running package. The wrapper always replaces this value.
 const RUNTIME_ATTRIBUTE: &str = "rewindRuntime";
@@ -306,8 +310,21 @@ struct Node {
 /// `i + 1` otherwise.
 fn network_of(description: &Description) -> Result<Option<Network>> {
     let name = &description.build.name;
+    let latency = description.attribute(LATENCY_ATTRIBUTE);
     let Some(text) = description.attribute(NODES_ATTRIBUTE) else {
+        if latency.is_some() {
+            bail!("{name} gives {LATENCY_ATTRIBUTE} but no {NODES_ATTRIBUTE}");
+        }
         return Ok(None);
+    };
+    let latency_ns = match latency {
+        None => Network::DEFAULT_LATENCY_NS,
+        Some(text) => match text.trim().parse::<u64>() {
+            Ok(ns) if ns > 0 => ns,
+            _ => bail!(
+                "{name}'s {LATENCY_ATTRIBUTE}, {text:?}, is not a number of nanoseconds above 0"
+            ),
+        },
     };
     let nodes: Vec<Node> = serde_json::from_str(&text)
         .with_context(|| format!("{name}'s {NODES_ATTRIBUTE} is not a list of nodes"))?;
@@ -351,7 +368,7 @@ fn network_of(description: &Description) -> Result<Option<Network>> {
         vlans: first.vlans.clone(),
         number: first.number,
         peers,
-        latency_ns: Network::DEFAULT_LATENCY_NS,
+        latency_ns,
     };
     // Two machines with one number would have one MAC on a common VLAN.
     let numbers: Vec<usize> = std::iter::once(network.number())
@@ -734,6 +751,31 @@ mod tests {
         );
         refused("large", json!([{"number": 256}]), "not a list of nodes");
         refused("text", json!("server"), "not a list of nodes");
+    }
+
+    #[test]
+    fn a_derivation_gives_the_latency_of_its_network() {
+        // rewindLatencyNs sets the latency of the network. It must be a
+        // number above 0, and a derivation without rewindNodes has no
+        // network for it.
+        let network = |test: &str, nodes: Option<Value>, latency: &str| {
+            let mut env = json!({"name": "greet", LATENCY_ATTRIBUTE: latency});
+            if let Some(nodes) = nodes {
+                env[NODES_ATTRIBUTE] = json!(nodes.to_string());
+            }
+            network_of(&described_with(test, "x86_64-linux", env, &[]))
+        };
+        let one = || Some(json!([{"vlans": [1]}]));
+        let set = network("latency-set", one(), "1000000").unwrap().unwrap();
+        assert_eq!(set.latency_ns, 1_000_000);
+
+        let refused = |test: &str, nodes: Option<Value>, latency: &str, says: &str| {
+            let error = format!("{:#}", network(test, nodes, latency).unwrap_err());
+            assert!(error.contains(says), "{error}");
+        };
+        refused("latency-zero", one(), "0", "above 0");
+        refused("latency-text", one(), "1ms", "above 0");
+        refused("latency-alone", None, "1000000", "but no rewindNodes");
     }
 
     #[test]

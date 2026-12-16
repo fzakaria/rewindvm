@@ -122,8 +122,11 @@ Both functions put the nodes in `rewindNodes` as a JSON list. Each `boot`
 must be a store path in an input of the derivation, so the hash of the
 derivation covers each peer. A peer boots from the store image of the
 run, and its seed comes from the seed of the run and the index of the
-peer. Each link adds a latency of 100 us, so that each machine can run
-that far ahead of the others before it waits for them.
+peer. Each link adds a latency, so that each machine can run that far
+ahead of the others before it waits for them. The latency is 100 us, or
+the number of nanoseconds in the `rewindLatencyNs` attribute of the
+derivation. A higher latency makes fewer waits, thus a faster run, but
+a frame then arrives later in virtual time.
 
 Rewind records each machine with its turns: the steps at which a frame
 came in, and the frames. Node 0 is the run. Peer `i` is a run of its own
