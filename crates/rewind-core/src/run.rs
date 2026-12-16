@@ -298,6 +298,32 @@ pub trait AtExit: std::fmt::Debug + Sync {
     fn at_exit(&self, machine: &mut Machine, step: u64, status: i32);
 }
 
+/// Runs `hook` on `machine`, paused where init reports that the job
+/// exited with `status`, in place of a keyframe there. The machine is then
+/// put back as the job left it. Pages from before the run come from
+/// `store`. A forked child holds the job's pages, thus the checkpoint
+/// copies none of them and the run needs no memory for a second copy.
+/// A machine in a cluster runs the hook with no horizon, as no peer runs
+/// while it does.
+fn run_at_exit(machine: &mut Machine, hook: &dyn AtExit, store: &Store, status: i32) -> Result<()> {
+    let step = machine.step();
+    let (kept, held) = machine.checkpoint_forked()?;
+
+    // A copy takes as much memory again as the job wrote, which a
+    // builder may not have, so the build's log says when the run made
+    // one.
+    if let rewind_vmm::checkpoint::Held::Copied(why) = &held {
+        eprintln!(
+            "rewind: copying the job's pages at its exit, since no child process could hold \
+             them: {why:#}"
+        );
+    }
+    machine.end_replay();
+    hook.at_exit(machine, step, status);
+    machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
+    Ok(())
+}
+
 /// The runs whose directories executions made, rather than found already
 /// there: `rewind check` deletes the runs of a batch it drops, and only
 /// those it made. A run's id is the hash of its inputs, so a run the batch
@@ -648,6 +674,10 @@ struct Recorder<'a> {
     error: Option<anyhow::Error>,
     /// Whether the machine pauses once init reports the job's exit.
     pause_at_exit: bool,
+    /// The hook to run where a machine in a cluster pauses at the job's
+    /// exit, inside its turn, and the home with the store of the pages
+    /// from before the run.
+    exit_hook: Option<(&'a dyn AtExit, &'a Home)>,
     /// A handoff still to come, and what the recorder keeps for it.
     handing: Option<Handing<'a>>,
     /// The machine's cluster turns, in a run with a network: a replay
@@ -805,6 +835,23 @@ impl Observer for Recorder<'_> {
     fn stop(&self) -> bool {
         let last_step = self.handing.as_ref().map_or(0, |h| h.last_step);
         self.exit_due() || self.aim_due(last_step)
+    }
+
+    /// A machine in a cluster pauses at the job's exit inside its turn:
+    /// the hook runs there, and the turn goes on.
+    fn paused(&mut self, machine: &mut Machine) -> Result<()> {
+        if !self.exit_due() {
+            return Ok(());
+        }
+        self.pause_at_exit = false;
+        let Some((hook, home)) = self.exit_hook.take() else {
+            return Ok(());
+        };
+        let status = self
+            .status
+            .expect("an exit is due only once init reports it");
+        let store = Store::open(&home.store())?;
+        run_at_exit(machine, hook, &store, status)
     }
 
     fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[rewind_vmm::cluster::Frame]) {
@@ -1278,6 +1325,7 @@ impl Run {
         // peers, and a pause to take a keyframe would end a cluster turn at
         // a step where a replay of the turns does not pause.
         let network = manifest.spec.network.clone();
+        let cluster_hook = at_exit.filter(|_| network.is_some() && keyframes == Keyframes::AtExit);
         let keyframes = match network {
             Some(_) => Keyframes::Skip,
             None => keyframes,
@@ -1302,10 +1350,12 @@ impl Run {
         // that step.
         // A store a restore opened of its own stays open until this
         // execution knows whether it takes keyframes.
-        // Ask for the log when taking keyframes. Fixed preemption
-        // enables the log in the VMM even when skipping keyframes.
+        // Ask for the log when taking keyframes, or when a hook at the
+        // exit needs it to put the machine back. Fixed preemption enables
+        // the log in the VMM even when skipping keyframes.
         let dirty_log = match keyframes {
             Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
+            Keyframes::Skip if cluster_hook.is_some() => DirtyLog::On,
             Keyframes::Skip => DirtyLog::Off,
         };
         // A late overflow in the inherited prefix needs the same starting
@@ -1428,6 +1478,7 @@ impl Run {
             status: None,
             error: None,
             pause_at_exit: false,
+            exit_hook: None,
             handing: handoff
                 .filter(|_| keyframes == Keyframes::Take)
                 .map(Handing::new),
@@ -1445,6 +1496,13 @@ impl Run {
         let mut peers = Vec::new();
         let outcome = match (&network, keyframes) {
             (Some(net), _) => {
+                // The hook runs at the job's exit inside node 0's turn, as
+                // a pause there would end the turn where a replay of the
+                // turns does not.
+                if let Some(hook) = cluster_hook {
+                    recorder.pause_at_exit = true;
+                    recorder.exit_hook = Some((hook, home));
+                }
                 let (node, outcome, ran) =
                     run_cluster(&manifest.spec, net, machine, &mut recorder, &dir)?;
                 machine = node;
@@ -1576,29 +1634,10 @@ impl Run {
                             None => store.insert(Store::open(&home.store())?),
                         };
                         if let Some(hook) = at_exit {
-                            // The hook in place of the keyframe, on the
-                            // machine as the job left it, which is then put
-                            // back. Pages from before the run come from the
-                            // store. A forked child holds the job's pages,
-                            // thus the checkpoint copies none of them and
-                            // the run needs no memory for a second copy.
-                            let step = machine.step();
                             let status = recorder
                                 .status
                                 .expect("a run pauses at the exit only once init reports it");
-                            let (kept, held) = machine.checkpoint_forked()?;
-
-                            // A copy takes as much memory again as the
-                            // job wrote, which a builder may not have, so
-                            // the build's log says when the run made one.
-                            if let rewind_vmm::checkpoint::Held::Copied(why) = &held {
-                                eprintln!(
-                                    "rewind: copying the job's pages at its exit, since no \
-                                     child process could hold them: {why:#}"
-                                );
-                            }
-                            hook.at_exit(&mut machine, step, status);
-                            machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
+                            run_at_exit(&mut machine, hook, store, status)?;
                         } else {
                             let kf =
                                 machine.keyframe(&mut crate::keyframes::StorePages(store), None)?;
@@ -1709,6 +1748,7 @@ impl Run {
             status: None,
             error: None,
             pause_at_exit: false,
+            exit_hook: None,
             handing: None,
             turns: Vec::new(),
         };
@@ -2151,6 +2191,7 @@ impl Run {
             status: None,
             error: None,
             pause_at_exit: false,
+            exit_hook: None,
             handing: None,
             turns: Vec::new(),
         };
@@ -2738,6 +2779,7 @@ fn run_cluster<'r>(
                 status: None,
                 error: None,
                 pause_at_exit: false,
+                exit_hook: None,
                 handing: None,
                 turns: Vec::new(),
             },

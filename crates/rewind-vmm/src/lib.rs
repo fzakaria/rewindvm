@@ -299,6 +299,16 @@ pub trait Observer {
     /// A turn that ends at once, at the step it started on, is followed by
     /// another turn at that step, and the later one is the one that ran.
     fn turn(&mut self, _step: u64, _horizon: Option<u64>, _frames: &[cluster::Frame]) {}
+    /// A machine in a cluster paused inside its turn, since [`stop`]
+    /// asked for it. The observer can use the machine here, and then
+    /// must put it back as it was. The turn then goes on, if [`stop`]
+    /// no longer asks to stop. Thus the pause is not a part of the
+    /// turn, and a replay of the turns does not need it.
+    ///
+    /// [`stop`]: Observer::stop
+    fn paused(&mut self, _machine: &mut Machine) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<O: Observer + ?Sized> Observer for &mut O {
@@ -313,6 +323,9 @@ impl<O: Observer + ?Sized> Observer for &mut O {
     }
     fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
         (**self).turn(step, horizon, frames)
+    }
+    fn paused(&mut self, machine: &mut Machine) -> Result<()> {
+        (**self).paused(machine)
     }
 }
 
@@ -335,6 +348,12 @@ impl<O: Observer> Observer for Option<O> {
     fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
         if let Some(o) = self {
             o.turn(step, horizon, frames)
+        }
+    }
+    fn paused(&mut self, machine: &mut Machine) -> Result<()> {
+        match self {
+            Some(o) => o.paused(machine),
+            None => Ok(()),
         }
     }
 }
@@ -395,7 +414,30 @@ impl<O: Observer> cluster::Node for Member<O> {
         if let Some(net) = &mut dev.net {
             net.linked = true;
         }
-        let outcome = self.machine.run(None, &mut self.observer);
+        let mut outcome = self.machine.run(None, &mut self.observer);
+
+        // A pause the observer asked for, short of the horizon, is not
+        // the end of the turn: the observer uses the machine, and then
+        // the machine runs on. The frames sent while the observer used
+        // the machine are not sent to the peers.
+        while matches!(outcome, Ok(Outcome::Paused))
+            && !self.machine.dev.parked
+            && !self.machine.dev.clock.at_horizon()
+            && self.observer.stop()
+        {
+            let sent = self.machine.dev.net.as_ref().map_or(0, |net| net.tx.len());
+            self.observer.paused(&mut self.machine)?;
+            // A checkpoint does not hold these: the turn put them where
+            // they were at the pause.
+            self.machine.dev.parked = false;
+            if let Some(net) = &mut self.machine.dev.net {
+                net.tx.truncate(sent);
+            }
+            if self.observer.stop() {
+                break;
+            }
+            outcome = self.machine.run(None, &mut self.observer);
+        }
         let dev = &mut self.machine.dev;
         if let Some(net) = &mut dev.net {
             port.requeue(std::mem::take(&mut net.rx));
@@ -2754,6 +2796,71 @@ mod machine_tests {
         assert_eq!(alone.dev.clock.rx_at, Some(u64::MAX - 1));
         alone.end_replay();
         assert_eq!(alone.dev.clock.horizon, None);
+    }
+
+    /// An observer that keeps the turns of its machine, and stops once
+    /// in its first turn. While the machine is paused there, the observer
+    /// takes a checkpoint, runs the machine on out of its turn, and
+    /// rewinds it, as a hook at the exit of a run does.
+    #[derive(Default)]
+    struct PausesOnce {
+        turns: Turns,
+        paused: bool,
+    }
+
+    impl Observer for PausesOnce {
+        fn stop(&self) -> bool {
+            !self.paused && !self.turns.0.is_empty()
+        }
+        fn turn(&mut self, step: u64, horizon: Option<u64>, frames: &[cluster::Frame]) {
+            self.turns.turn(step, horizon, frames);
+        }
+        fn paused(&mut self, machine: &mut Machine) -> Result<()> {
+            self.paused = true;
+            let (kept, _held) = machine.checkpoint_forked()?;
+            machine.end_replay();
+            let step = machine.dev.step;
+            machine.run(Some(step + 3), &mut Ignore)?;
+            assert!(machine.dev.step > step);
+            machine.rewind(kept, &PagesInMemory::default())
+        }
+    }
+
+    /// A machine in a cluster that pauses in its turn, and is used and
+    /// put back while it is paused, runs on as it does with no pause:
+    /// each machine stops at the same step and time, after the same
+    /// turns. Needs /dev/kvm; without one the test says so and passes.
+    #[test]
+    fn a_pause_in_a_turn_does_not_change_the_cluster_run() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let nics = |i| vec![net::Nic::qemu(0, i)];
+        let machine = |i| {
+            let mut machine = idle_guest(&config);
+            machine.set_network(nics(i)).unwrap();
+            machine
+        };
+        let nodes = (0..2)
+            .map(|i| Member::new(machine(i), Turns::default()))
+            .collect();
+        let mut plain = cluster::Cluster::new(nodes, switch(2));
+        assert_eq!(plain.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+
+        let nodes = (0..2)
+            .map(|i| Member::new(machine(i), PausesOnce::default()))
+            .collect();
+        let mut paused = cluster::Cluster::new(nodes, switch(2));
+        assert_eq!(paused.run(Some(100)).unwrap(), cluster::Ending::Stalled);
+        assert!(paused.nodes.iter().all(|node| node.observer.paused));
+        assert_eq!(paused.turns, plain.turns);
+        for (a, b) in plain.nodes.iter().zip(&paused.nodes) {
+            assert_eq!(a.machine.dev.step, b.machine.dev.step);
+            assert_eq!(a.machine.dev.clock.now, b.machine.dev.clock.now);
+            assert_eq!(a.observer.0, b.observer.turns.0);
+        }
     }
 
     /// An idle guest alone in a cluster has no peer to wait for, so it
