@@ -755,6 +755,7 @@ dependencies = [
  "rewind-store",
  "rewind-trace",
  "rewind-vmm",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
