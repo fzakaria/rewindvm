@@ -18,6 +18,24 @@
 # the guest kernel (nix/kernel.nix). The derivation then pins a Rewind
 # package with that kernel in `rewindRuntime`.
 #
+# A `nodes` list in the first argument makes the build one machine of a
+# network. Node 0 is the build: it gives only `vlans`, the VLANs of its
+# NICs. Each other node is a peer that boots `boot` as PID 1, with `mem`
+# MiB of memory (default 1024) and a NIC on each of its `vlans`. Each node
+# can give the `number` in the last byte of its MACs, as a NixOS test
+# numbers its nodes; node `i` has the number `i + 1` otherwise. The
+# nodes go into `rewindNodes`, and the hash of the derivation covers each
+# `boot`. Rewind records the turns of each node: node 0 in the run, and
+# each peer in `peers/<i>` of the run (docs/nix-builds.md).
+#
+#   inRewind {
+#     epoch = 1790985600;
+#     nodes = [
+#       { vlans = [ 1 ]; }
+#       { boot = "${server}/init"; vlans = [ 1 ]; }
+#     ];
+#   } client
+#
 # Import the file with another `pkgs` to take bash, jq and closureInfo
 # from that nixpkgs instead of this flake's.
 { pkgs, rewind }:
@@ -102,19 +120,63 @@ let
     path = ./in-rewind.sh;
   };
 
-  # The machine, the layers and the Rewind package of a function's first
-  # argument.
+  # The machine, the layers, the nodes and the Rewind package of a
+  # function's first argument.
   split = args: {
     machine = machineOf (
       removeAttrs args [
         "layers"
         "kernelConfig"
+        "nodes"
       ]
     );
     layers = args.layers or [ ];
     rewind =
       if (args.kernelConfig or "") == "" then rewind else rewind.withKernelConfig args.kernelConfig;
+    nodes = args.nodes or [ ];
   };
+
+  # Node `index` of a `nodes` list as `rewind build` reads it. Node 0 is
+  # the build, which boots its own builder with the memory of the machine.
+  nodeOf =
+    index: node:
+    let
+      name = "rewind: node ${toString index}";
+      allowed =
+        if index == 0 then
+          [
+            "number"
+            "vlans"
+          ]
+        else
+          [
+            "boot"
+            "mem"
+            "number"
+            "vlans"
+          ];
+      unknown = lib.subtractLists allowed (lib.attrNames node);
+    in
+    assert lib.assertMsg (unknown == [ ]) (
+      "${name} gives ${lib.concatStringsSep ", " unknown}, but takes only ${lib.concatStringsSep ", " allowed}"
+      + lib.optionalString (index == 0) "; node 0 is the build itself"
+    );
+    assert lib.assertMsg (index == 0 || node ? boot) "${name} gives no boot";
+    assert lib.assertMsg (lib.all builtins.isInt (node.vlans or [ ])) "${name}: vlans are numbers";
+    assert lib.assertMsg (builtins.isInt (node.number or 1)) "${name}: number is a number";
+    node
+    # Interpolation keeps the context of `boot`, so its derivation is an
+    # input of the build.
+    // lib.optionalAttrs (node ? boot) { boot = "${node.boot}"; };
+
+  # The nodes as `rewind build` reads them, or no attribute at all, so a
+  # derivation of one machine keeps its hash.
+  nodesAttr =
+    nodes:
+    assert lib.assertMsg (builtins.isList nodes) "rewind: nodes is a list";
+    lib.optionalAttrs (nodes != [ ]) {
+      rewindNodes = builtins.toJSON (lib.imap0 nodeOf nodes);
+    };
 
   # The layers as `rewind build` reads them, or no attribute at all, so a
   # derivation with no layers keeps the hash it had before layers.
@@ -171,11 +233,17 @@ in
   inRewind =
     args: drv:
     let
-      inherit (split args) machine layers rewind;
+      inherit (split args)
+        machine
+        layers
+        nodes
+        rewind
+        ;
 
       # Every store path `drv` names, in one file, so the file's closure
-      # is the closure `drv`'s builder may read.
-      inputs = pkgs.writeText "${drv.name}-inputs" (builtins.toJSON drv.drvAttrs);
+      # is the closure `drv`'s builder may read. The paths that the peers
+      # boot are in that closure too.
+      inputs = pkgs.writeText "${drv.name}-inputs" (builtins.toJSON (drv.drvAttrs // nodesAttr nodes));
       closure = pkgs.closureInfo { rootPaths = [ inputs ]; };
     in
     assert lib.assertMsg (!(drv.drvAttrs ? outputHash)) ''
@@ -212,6 +280,7 @@ in
         rewindRuntime = toString rewind;
       }
       // layersAttr layers
+      // nodesAttr nodes
     );
 
   # The platform route: `onRewind machine drv` is `drv` asking for the
@@ -226,7 +295,12 @@ in
   onRewind =
     args: drv:
     let
-      inherit (split args) machine layers rewind;
+      inherit (split args)
+        machine
+        layers
+        nodes
+        rewind
+        ;
     in
     lib.overrideDerivation drv (
       _:
@@ -238,5 +312,6 @@ in
         ${if uidRangeAsked drv then "rewindSandbox" else null} = uidRange;
       }
       // layersAttr layers
+      // nodesAttr nodes
     );
 }

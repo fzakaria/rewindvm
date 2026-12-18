@@ -86,7 +86,9 @@ impl Verdict {
                 signal: signo,
                 core,
             }),
-            None if reasons.is_empty() => reasons.push(Reason::Crashed),
+            // A peer of a network runs no job, so no status is expected
+            // when its network stopped it.
+            None if reasons.is_empty() && *stop != Stop::Ended => reasons.push(Reason::Crashed),
             None => {}
         }
 

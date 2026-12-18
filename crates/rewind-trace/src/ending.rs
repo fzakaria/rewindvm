@@ -85,6 +85,9 @@ pub enum Ending {
     Job(ExitStatus),
     /// The machine stopped before init reported the job's end.
     NoStatus,
+    /// The machine was a peer in a network, and machine 0 of the network
+    /// stopped first.
+    Ended,
 }
 
 impl Ending {
@@ -94,6 +97,9 @@ impl Ending {
     pub fn of(stop: &Stop, status: Option<i32>, missing: &[String]) -> Ending {
         if stop.timeout().is_some() {
             return Ending::TimedOut;
+        }
+        if *stop == Stop::Ended && status.is_none() {
+            return Ending::Ended;
         }
         match status.map(ExitStatus::from_wait) {
             Some(exit) if exit.success() && !missing.is_empty() => Ending::MissingOutput,
@@ -132,6 +138,7 @@ impl fmt::Display for Ending {
             Ending::MissingOutput => write!(f, "missing-output"),
             Ending::Job(exit) => write!(f, "{exit}"),
             Ending::NoStatus => write!(f, "no-status"),
+            Ending::Ended => write!(f, "ended"),
         }
     }
 }

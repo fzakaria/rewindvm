@@ -188,7 +188,8 @@ impl Machine {
         if self.config.preemption == Preemption::AtExits {
             return Ok(None);
         }
-        let Some(deadline) = self.dev.clock.deadline else {
+        // The armed timer, a frame arrival or the horizon.
+        let Some(deadline) = self.dev.clock.next_event() else {
             return Ok(None);
         };
         if !self.can_preempt_step()? {

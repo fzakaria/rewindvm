@@ -25,6 +25,7 @@ use rewind_core::nix::{self, Description};
 use rewind_core::pmu::Vendor;
 use rewind_core::tree::Unpack;
 use rewind_core::{AtExit, Guest, Home, Run};
+use rewind_trace::manifest::{Network, Peer};
 use rewind_vmm::Machine;
 
 use super::record::{self, MachineArgs, Report, Workload};
@@ -50,6 +51,10 @@ const FLAGS_ATTRIBUTE: &str = "rewindFlags";
 
 /// The attribute that names the store layers a build mounts.
 const LAYERS_ATTRIBUTE: &str = "rewindLayers";
+
+/// The attribute that names the machines of a build that runs on more
+/// than one: a JSON list, with the build itself first.
+const NODES_ATTRIBUTE: &str = "rewindNodes";
 
 /// The package pinned by the derivation, and the identity the Nix wrapper
 /// sets for the running package. The wrapper always replaces this value.
@@ -156,6 +161,7 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
         description: Box::new(description.clone()),
         path,
         layers: layers_of(&description),
+        network: network_of(&description)?,
     };
     let machine = flags.machine.read_at_exit();
     let at_exit = CopyAtExit {
@@ -271,6 +277,94 @@ fn layers_of(description: &Description) -> Vec<PathBuf> {
             Err(_) => PathBuf::from(word),
         })
         .collect()
+}
+
+/// A machine in a derivation's `rewindNodes` attribute. The first machine
+/// is the build, which gives only its VLANs.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Node {
+    /// The program the machine boots as PID 1, a file in an input of the
+    /// derivation.
+    boot: Option<String>,
+    /// The memory of the machine in MiB.
+    mem: Option<u64>,
+    /// The VLANs of the machine, one NIC on each.
+    #[serde(default)]
+    vlans: Vec<usize>,
+    /// The number of the machine in the last byte of its MACs.
+    number: Option<u8>,
+}
+
+/// The network `description`'s derivation asks for, from its
+/// `rewindNodes` attribute; nothing when the derivation has none. The
+/// first node is the build: its program and memory come from the
+/// derivation, so the node gives only its VLANs. Each other node is a
+/// peer that boots its own program, which must be in an input of the
+/// derivation, so that the derivation's hash covers it. A node can give
+/// the number in the last byte of its MACs; node `i` has the number
+/// `i + 1` otherwise.
+fn network_of(description: &Description) -> Result<Option<Network>> {
+    let name = &description.build.name;
+    let Some(text) = description.attribute(NODES_ATTRIBUTE) else {
+        return Ok(None);
+    };
+    let nodes: Vec<Node> = serde_json::from_str(&text)
+        .with_context(|| format!("{name}'s {NODES_ATTRIBUTE} is not a list of nodes"))?;
+    let Some((first, others)) = nodes.split_first() else {
+        bail!("{name}'s {NODES_ATTRIBUTE} is empty; give no attribute for one machine");
+    };
+    if first.boot.is_some() || first.mem.is_some() {
+        bail!(
+            "{name}'s {NODES_ATTRIBUTE} gives a boot or mem for node 0, the build itself; \
+             the build boots its own builder, with the memory of {FLAGS_ATTRIBUTE}"
+        );
+    }
+    let peers = others
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let index = i + 1;
+            let Some(boot) = &node.boot else {
+                bail!("{name}'s {NODES_ATTRIBUTE} gives no boot for node {index}");
+            };
+            let in_input = description
+                .build
+                .inputs
+                .iter()
+                .any(|input| Path::new(boot).starts_with(input));
+            if !in_input {
+                bail!(
+                    "{name}'s {NODES_ATTRIBUTE} boots node {index} from {boot}, which is not \
+                     in an input of the derivation"
+                );
+            }
+            Ok(Peer {
+                boot: boot.clone(),
+                mem_mib: node.mem.unwrap_or(record::DEFAULT_MEM_MIB),
+                vlans: node.vlans.clone(),
+                number: node.number,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let network = Network {
+        vlans: first.vlans.clone(),
+        number: first.number,
+        peers,
+        latency_ns: Network::DEFAULT_LATENCY_NS,
+    };
+    // Two machines with one number would have one MAC on a common VLAN.
+    let numbers: Vec<usize> = std::iter::once(network.number())
+        .chain((0..network.peers.len()).map(|i| network.peer_number(i)))
+        .collect();
+    for (index, number) in numbers.iter().enumerate() {
+        if let Some(other) = numbers[..index].iter().position(|n| n == number) {
+            bail!(
+                "{name}'s {NODES_ATTRIBUTE} gives node {other} and node {index} the number {number}"
+            );
+        }
+    }
+    Ok(Some(network))
 }
 
 /// Refuses a build whose runtime differs from the package the Nix wrapper
@@ -428,7 +522,7 @@ pub(crate) fn layer(args: &LayerArgs) -> Result<ExitCode> {
 mod tests {
     // The machine a derivation names, read from descriptions written by
     // hand into a temporary directory, with no VM.
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -436,19 +530,25 @@ mod tests {
     /// its rewindFlags attribute when given, read from a build directory
     /// of the test's own.
     fn described(test: &str, system: &str, flags: Option<&str>) -> Description {
-        let dir = std::env::temp_dir().join(format!("rewind-build-{test}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("build")).unwrap();
         let mut env = json!({"name": "greet"});
         if let Some(flags) = flags {
             env[FLAGS_ATTRIBUTE] = json!(flags);
         }
+        described_with(test, system, env, &[])
+    }
+
+    /// A description of a build with the environment `env` and the input
+    /// paths `inputs`, read from a build directory of the test's own.
+    fn described_with(test: &str, system: &str, env: Value, inputs: &[&str]) -> Description {
+        let dir = std::env::temp_dir().join(format!("rewind-build-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
         let description = Description::parse(&json!({
             "version": 1,
             "builder": "/bin/sh",
             "args": [],
             "env": env,
-            "inputPaths": [],
+            "inputPaths": inputs,
             "outputs": {"out": "/nix/store/0000000000000000000000000000000b-greet"},
             "storeDir": "/nix/store",
             "realStoreDir": "/nix/store",
@@ -556,6 +656,84 @@ mod tests {
             "{unknown}"
         );
         assert!(!unknown.contains("Usage"), "{unknown}");
+    }
+
+    #[test]
+    fn a_derivation_names_the_nodes_of_its_network() {
+        // rewindNodes gives the VLANs of the build, node 0, and each
+        // peer's program, memory and VLANs. A peer without mem gets the
+        // default memory, and the latency is the default. A derivation
+        // without the attribute has no network.
+        const TOOLS: &str = "/nix/store/0000000000000000000000000000000c-tools";
+        let nodes = |test: &str, nodes: Value| {
+            let env = json!({"name": "greet", NODES_ATTRIBUTE: nodes.to_string()});
+            network_of(&described_with(test, "x86_64-linux", env, &[TOOLS]))
+        };
+        let network = nodes(
+            "nodes",
+            json!([
+                {"vlans": [1]},
+                {"boot": format!("{TOOLS}/bin/server"), "mem": 512, "vlans": [1, 2], "number": 5},
+                {"boot": format!("{TOOLS}/bin/client")},
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(network.vlans, vec![1]);
+        assert_eq!(network.number(), 1);
+        assert_eq!(network.peer_number(0), 5);
+        assert_eq!(network.peer_number(1), 3);
+        assert_eq!(network.latency_ns, Network::DEFAULT_LATENCY_NS);
+        assert_eq!(
+            network.peers,
+            vec![
+                Peer {
+                    boot: format!("{TOOLS}/bin/server"),
+                    mem_mib: 512,
+                    vlans: vec![1, 2],
+                    number: Some(5),
+                },
+                Peer {
+                    boot: format!("{TOOLS}/bin/client"),
+                    mem_mib: record::DEFAULT_MEM_MIB,
+                    vlans: vec![],
+                    number: None,
+                },
+            ]
+        );
+        assert!(
+            network_of(&described("no-nodes", "x86_64-linux", None))
+                .unwrap()
+                .is_none()
+        );
+
+        // Node 0 is the build, so it gives no program or memory. A peer
+        // must give a program in an input, so the derivation's hash
+        // covers it. An empty list, an unknown key and a list that is
+        // not JSON are refused too.
+        let refused = |test: &str, list: Value, says: &str| {
+            let error = nodes(test, list).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(says), "{error}");
+        };
+        let server = format!("{TOOLS}/bin/server");
+        refused("empty", json!([]), "is empty");
+        refused("boot0", json!([{"boot": server}]), "for node 0");
+        refused("mem0", json!([{"mem": 512}]), "for node 0");
+        refused("noboot", json!([{}, {"vlans": [1]}]), "no boot for node 1");
+        refused(
+            "outside",
+            json!([{}, {"boot": "/nix/store/0000000000000000000000000000000d-other/bin/x"}]),
+            "not in an input",
+        );
+        refused("unknown", json!([{"name": "a"}]), "not a list of nodes");
+        refused(
+            "same",
+            json!([{"number": 2}, {"boot": server}]),
+            "gives node 0 and node 1 the number 2",
+        );
+        refused("large", json!([{"number": 256}]), "not a list of nodes");
+        refused("text", json!("server"), "not a list of nodes");
     }
 
     #[test]

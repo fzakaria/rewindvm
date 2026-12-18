@@ -21,7 +21,7 @@ use rewind_core::{
 use rewind_init::{Job, Output, Root};
 use rewind_trace::compare::Comparison;
 use rewind_trace::located::Located;
-use rewind_trace::manifest::Layer;
+use rewind_trace::manifest::{Layer, Network};
 use rewind_trace::schedule::{Reseed, StallMax};
 use rewind_vmm::checkpoint::RetryPool;
 
@@ -2278,12 +2278,14 @@ pub(super) enum Workload {
         layers: Vec<PathBuf>,
     },
     Image(ImageArgs),
-    /// A build nix-daemon described, the file the description is in, and
-    /// the store layers the build mounts.
+    /// A build nix-daemon described, the file the description is in, the
+    /// store layers the build mounts, and the other machines it runs
+    /// with.
     Described {
         description: Box<nix::Description>,
         path: PathBuf,
         layers: Vec<PathBuf>,
+        network: Option<Network>,
     },
 }
 
@@ -2357,6 +2359,8 @@ struct Prepared {
     image_hash: Option<String>,
     /// The store layers below the image, each with its hash.
     layers: Vec<Layer>,
+    /// The other machines of the run, if any.
+    network: Option<Network>,
     job: Job,
 }
 
@@ -2439,6 +2443,7 @@ fn prepare(
             description,
             path,
             layers,
+            ..
         } => prepare_described(home, description, path, layers, machine.cores)?,
         Workload::Image(args) => prepare_image(home, args)?,
     };
@@ -2464,6 +2469,10 @@ fn prepare(
         image,
         image_hash,
         layers,
+        network: match workload {
+            Workload::Described { network, .. } => network.clone(),
+            Workload::Nix { .. } | Workload::Image(_) => None,
+        },
         job,
     })
 }
@@ -2702,6 +2711,7 @@ fn execute(
         cmdline: format!("{BASE_CMDLINE} {}", machine.kernel_args)
             .trim()
             .to_string(),
+        network: prepared.network.clone(),
         job: prepared.job.clone(),
     }
     .with_stall_max(machine.stall_max);

@@ -24,3 +24,7 @@ zstd = "0.13"
 # Locate the guest kernel's user return instructions and decode live user code.
 object = { version = "0.39", default-features = false, features = ["read_core", "elf", "std"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+[dev-dependencies]
+# Serializes the cluster state in its tests, as keyframes are.
+bincode = "1"
