@@ -146,39 +146,22 @@
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind run <span class="option">--root</span> ./root <span class="option">--cores</span> <span class="number">4</span> <span class="option">--clock</span> branches <span class="option">--preempt</span> -- /bin/job</span></code></pre>
         <p>
-          The interrupt arrives right after the conditional branch that takes the thread 10 million
-          branches past the timer's deadline. That branch follows from the run's inputs, so two
-          fresh recordings are still the same run, and the run replays, forks and exports like any
-          other.
+          The interrupt lands at the same point on every run, so two fresh recordings are still the
+          same run, and the run replays, forks and exports like any other.
         </p>
-        <p>Before you turn it on:</p>
-        <ul>
-          <li>
-            A job that already yields often gains nothing and runs slower. A BusyBox awk loop that
-            needed no preemption took 284 ms with the flag and 171 ms without.
-          </li>
-          <li>
-            A recording keeps a compressed copy of the memory the guest has touched, to retry an
-            interrupt that arrives late. Allow up to another copy of that memory.
-          </li>
-          <li>
-            <code>rewind gdb</code> has one hardware breakpoint, since the timer uses the other
-            three debug registers. Software breakpoints work. Reverse commands that need the
-            counter's interrupt are unavailable.
-          </li>
-          <li>
-            It covers 64-bit user code. A loop in the kernel, or one with no conditional branch,
-            still needs <code>--timeout</code>. Self-modifying code, or a program that debugs
-            itself, can stop the run.
-          </li>
-        </ul>
+        <p>
+          The flag makes a run slower and has it use more memory, so leave it off for a job that
+          finishes without it. It does not reach a loop inside the kernel, which still needs
+          <code>--timeout</code>, and it does not suit a program that rewrites or debugs its own
+          code.
+        </p>
         <p>
           Without an exact counter, run Go with <code>--env GOMAXPROCS=1</code>, or with
           <code>--env GOGC=off</code> if the heap fits in the VM.
           <a href="https://github.com/fzakaria/rewindvm/blob/main/docs/design.md#preemption"
             >Preemption</a
           >
-          in the design notes says how Rewind finds the branch and what a late interrupt costs.
+          in the design notes has the details.
         </p>
       </section>
 

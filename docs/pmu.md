@@ -72,30 +72,18 @@ garbage collector spins this way when `GOMAXPROCS` is above 1.
 $ rewind run --root ./root --cores 4 --clock branches --preempt -- /bin/job
 ```
 
-The interrupt arrives right after the conditional branch that takes the
-thread 10 million branches past the timer's deadline. That branch
-follows from the run's inputs, so two fresh recordings are still the
-same run, and the run replays, forks and exports like any other.
+The interrupt lands at the same point on every run, so two fresh
+recordings are still the same run, and the run replays, forks and
+exports like any other.
 
-Before you turn it on:
-
-- A job that already yields often gains nothing and runs slower. A
-  BusyBox awk loop that needed no preemption took 284 ms with the flag
-  and 171 ms without.
-- A recording keeps a compressed copy of the memory the guest has
-  touched, to retry an interrupt that arrives late. Allow up to another
-  copy of that memory.
-- `rewind gdb` has one hardware breakpoint, since the timer uses the
-  other three debug registers. Software breakpoints work. Reverse
-  commands that need the counter's interrupt are unavailable.
-- It covers 64-bit user code. A loop in the kernel, or one with no
-  conditional branch, still needs `--timeout`. Self-modifying code, or
-  a program that debugs itself, can stop the run.
+The flag makes a run slower and has it use more memory, so leave it off
+for a job that finishes without it. It does not reach a loop inside the
+kernel, which still needs `--timeout`, and it does not suit a program
+that rewrites or debugs its own code.
 
 Without an exact counter, run Go with `--env GOMAXPROCS=1`, or with
 `--env GOGC=off` if the heap fits in the VM.
-[Preemption](design.md#preemption) in the design notes says how Rewind
-finds the branch and what a late interrupt costs.
+[Preemption](design.md#preemption) in the design notes has the details.
 
 ## Why AMD needs a setting
 

@@ -1938,7 +1938,14 @@ Rewind compresses changed pages. Parallel workers can share identical
 pages in the same batch. If every page differs and compresses poorly,
 the recovery point takes up to another copy of the RAM each guest has
 touched plus the page index. Each branch left to walk also costs at
-least one trip from the guest to the monitor.
+least one trip from the guest to the monitor. A BusyBox awk loop that
+needed no preemption took 284 ms with the flag and 171 ms without.
+
+The flag covers 64-bit user code. A loop with no conditional branch
+has no position to interrupt at and needs `--timeout`, as a loop in the
+kernel does. Self-modifying code, or a program that debugs itself, can
+stop the run. In `rewind gdb`, reverse commands that need the counter's
+interrupt are unavailable.
 
 When you continue in `rewind gdb`, Rewind saves the live VM so a retry
 preserves your edits and breakpoints. The snapshot uses copy-on-write
