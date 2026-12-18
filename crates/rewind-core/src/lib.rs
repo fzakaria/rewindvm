@@ -45,13 +45,14 @@ pub mod tree;
 pub(crate) mod video_overlay;
 
 pub use home::{Guest, Home};
+pub use rewind_store::skip_syncs;
 
 /// This rewind, as `rewind --version` and run manifests name it: its
 /// version, and in parentheses the commit it was built from when the
 /// build knew it, as in `0.4.1 (5a6d5c6b072e)`.
 pub const VERSION: &str = env!("REWIND_VERSION");
 pub use run::{
-    Created, Echo, Execution, Keyframes, Manifest, Run, RunOutcome, Source, Spec, SpecExt,
+    AtExit, Created, Echo, Execution, Keyframes, Manifest, Run, RunOutcome, Source, Spec, SpecExt,
     TimeLimit,
 };
 

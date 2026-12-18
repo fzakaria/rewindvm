@@ -10090,6 +10090,7 @@ mod tests {
                 kernel: PathBuf::new(),
                 initrd: Vec::new(),
                 image: None,
+                layers: Vec::new(),
                 mem_bytes: 0,
                 cmdline: String::new(),
                 seed: [0u8; 32],

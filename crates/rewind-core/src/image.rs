@@ -177,6 +177,51 @@ fn pack_store_paths(store: &Path, paths: &[PathBuf], list: &Path, out: &Path) ->
     Ok(())
 }
 
+/// The store paths an image of store paths holds, as
+/// [`from_store_paths`] lays them out: each name in the image's root is a
+/// path under /nix/store. A run that mounts the image as a store layer
+/// leaves these paths out of its own image.
+pub fn store_paths_of(image: &Path) -> Result<Vec<PathBuf>> {
+    let out = Command::new("dump.erofs")
+        .args(["--ls", "--path=/"])
+        .arg(image)
+        .stderr(Stdio::inherit())
+        .output()
+        .context("running dump.erofs; is erofs-utils on PATH?")?;
+    if !out.status.success() {
+        bail!("dump.erofs could not list {}", image.display());
+    }
+    root_names(&String::from_utf8_lossy(&out.stdout))
+        .with_context(|| format!("reading the root of {}", image.display()))
+        .map(|names| {
+            names
+                .into_iter()
+                .map(|n| Path::new(crate::nix::STORE).join(n))
+                .collect()
+        })
+}
+
+/// The names in the table `dump.erofs --ls` prints, which follows a
+/// `NID TYPE FILENAME` header with one `<nid> <type> <name>` line for each
+/// entry, `.` and `..` included.
+fn root_names(listing: &str) -> Result<Vec<String>> {
+    let mut lines = listing.lines();
+    if !lines.any(|l| l.split_whitespace().eq(["NID", "TYPE", "FILENAME"])) {
+        bail!("dump.erofs printed no table of entries");
+    }
+    let mut names = Vec::new();
+    for line in lines {
+        // A store path's name has no white space.
+        if let [_nid, _kind, name] = line.split_whitespace().collect::<Vec<_>>()[..]
+            && name != "."
+            && name != ".."
+        {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
 /// A scratch file for building the image at `out`, named after all of
 /// `out`'s name. Replacing the extension instead would drop the writer's
 /// process id and count from a `temp_beside` name, and writers of one image
@@ -188,11 +233,13 @@ fn scratch_beside(out: &Path, kind: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The BLAKE3 hash of a file, in hex.
+/// The BLAKE3 hash of a file, in hex, hashed on every core: a machine
+/// built for a run hashes each of its store layers, which can be
+/// gigabytes, before every replay, fork and restore.
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher
-        .update_mmap(path)
+        .update_mmap_rayon(path)
         .with_context(|| format!("hashing {}", path.display()))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -342,12 +389,19 @@ pub fn temp_writer(name: &Path) -> Option<u32> {
 /// Puts the file written at `tmp` in place at `path`, durably: its bytes
 /// reach the disk before the rename, and the rename before this returns,
 /// so a crash never leaves a short image under its final name, where a
-/// later run would take it as whole.
+/// later run would take it as whole. A process that skips syncs (see
+/// [`rewind_store::skip_syncs`]) only renames.
 pub fn place(tmp: &Path, path: &Path) -> Result<()> {
-    fs::File::open(tmp)
-        .and_then(|f| f.sync_all())
-        .with_context(|| format!("syncing {}", tmp.display()))?;
+    let durable = rewind_store::durable();
+    if durable {
+        fs::File::open(tmp)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+    }
     fs::rename(tmp, path).with_context(|| format!("renaming {} into place", tmp.display()))?;
+    if !durable {
+        return Ok(());
+    }
 
     // The directory the name is in. A path of a file name alone has an
     // empty parent, which names the current directory.
@@ -369,12 +423,15 @@ const CURRENT_DIR: &str = ".";
 /// Writes `bytes` to `path` atomically, so a crash never leaves a half
 /// written image where a whole one is expected. Writers of the same path in
 /// other processes or threads each get their own temporary file, and the
-/// last rename wins.
+/// last rename wins. A process that skips syncs (see
+/// [`rewind_store::skip_syncs`]) writes and renames without syncing.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_beside(path);
     let mut f = fs::File::create(&tmp)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
+    if rewind_store::durable() {
+        f.sync_all()?;
+    }
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -384,6 +441,26 @@ mod tests {
     // Temporary names beside a file: two writers of the same file, in one
     // process or two, never share one.
     use super::*;
+
+    #[test]
+    fn root_names_reads_the_table_of_dump_erofs() {
+        // What `dump.erofs --ls --path=/` prints for an image of two store
+        // paths: the names are the table's rows after its header, without
+        // `.` and `..`. Output with no table is refused, so an image that
+        // could not be listed is never taken for an empty layer.
+        let listing = "\
+Path : /
+Size: 61  On-disk size: 61  directory
+
+       NID TYPE  FILENAME
+        36    2  .
+        36    2  ..
+        39    2  aaa-x
+        42    1  bbb-y
+";
+        assert_eq!(root_names(listing).unwrap(), ["aaa-x", "bbb-y"]);
+        assert!(root_names("Path : /\n").is_err());
+    }
 
     /// mkfs.erofs and tar read SOURCE_DATE_EPOCH ahead of the timestamps
     /// they are given, and a Nix development shell sets it, so the

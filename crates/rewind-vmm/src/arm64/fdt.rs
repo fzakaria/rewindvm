@@ -161,7 +161,7 @@ pub struct FdtConfig<'a> {
     pub initrd_start: u64,
     pub initrd_end: u64,
     pub seed: [u8; 32],
-    pub pmem: Option<(u64, u64)>,
+    pub pmem: &'a [(u64, u64)],
     pub extras: Option<(u64, u64)>,
     /// Optional `simple-framebuffer` node under `/chosen`:
     /// `(gpa, alloc_size, width, height, stride)`.
@@ -313,8 +313,9 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
     }
     fdt.end_node();
 
-    // Persistent memory regions exposed as /dev/pmem0 (and /dev/pmem1).
-    if let Some((base, len)) = cfg.pmem {
+    // Persistent memory regions exposed as /dev/pmem0..N (image, store layers,
+    // and optional extras slot).
+    for &(base, len) in cfg.pmem {
         fdt.begin_node(&format!("pmem@{base:x}"));
         fdt.prop_str("compatible", "pmem-region");
         fdt.prop_u64_pair("reg", base, len);
@@ -428,7 +429,7 @@ mod tests {
             initrd_start: 0x4800_0000,
             initrd_end: 0x4810_0000,
             seed: [7; 32],
-            pmem: Some((0x1_0000_0000, 4 << 20)),
+            pmem: &[(0x1_0000_0000, 4 << 20)],
             extras: None,
             framebuffer: Some((0x4fc0_0000, 4 << 20, 1280, 720, 1280 * 4)),
             gic: None,
@@ -488,7 +489,7 @@ mod tests {
             initrd_start: 0x4800_0000,
             initrd_end: 0x4810_0000,
             seed: [7; 32],
-            pmem: None,
+            pmem: &[],
             extras: None,
             framebuffer: Some((0x4fc0_0000, 4 << 20, 1280, 720, 1280 * 4)),
             gic: Some((0x0800_0000, 0x1_0000, 0x0a00_0000, 0x2_0000)),

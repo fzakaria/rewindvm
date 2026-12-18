@@ -87,6 +87,7 @@ fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
         kernel_debug: None,
         image: None,
         image_hash: None,
+        layers: Vec::new(),
         mem_mib: 256,
         cores: DEFAULT_CORES,
         seed,
@@ -123,6 +124,8 @@ fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: Sandbox::Shared,
+            layers: 0,
+            boot: None,
             net: None,
             disk_mount: None,
         },
@@ -184,6 +187,7 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
                 store: RestoreStore::Own,
                 handoff: None,
                 created: None,
+                at_exit: None,
             },
         )
         .expect("execute standalone virtio run");
@@ -397,6 +401,7 @@ fn determinism_counter_traps_sysgenid_and_getrandom() {
                 store: RestoreStore::Own,
                 handoff: None,
                 created: None,
+                at_exit: None,
             },
         )
         .expect("execute determinism_probe");
@@ -488,6 +493,7 @@ fn determinism_counter_traps_sysgenid_and_getrandom() {
             store: RestoreStore::Own,
             handoff: None,
             created: None,
+            at_exit: None,
         },
     )
     .expect("execute reseeded fork of determinism_probe");

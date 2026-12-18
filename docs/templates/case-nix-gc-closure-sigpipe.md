@@ -1,6 +1,6 @@
 # Case study: a SIGPIPE in Nix's gc-closure test
 
-<!-- let epoch = 1793318400 -->
+<!-- let epoch = 1793664000 -->
 <!-- let flake = github:fzakaria/rewindvm?dir=examples/case-studies -->
 
 Nix's functional test `gc-closure.sh` can fail with exit status 141. Rewind VM
@@ -105,13 +105,13 @@ counts each process's writes:
 $ for step in {{before}} {{printed}} {{sigpipe}}; do echo "step $step"; rewind cat {{run|short}} $step /proc/{{writer}}/io | grep -E '^(wchar|syscw)' | sed 's/^/  {{writer}} /'; rewind cat {{run|short}} $step /proc/{{head}}/io | grep -E '^(wchar|syscw)' | sed 's/^/  {{head}} /'; done
 ```
 
-<!-- assert: test "$(grep -A4 '^step {{before}}$' {{out:writes}} | grep syscw | tr -s ' ' | cut -d' ' -f4 | tr '\n' ' ')" = '0 1 ' -->
+<!-- assert: test "$(grep -A4 '^step {{before}}$' {{out:writes}} | grep syscw | tr -s ' ' | cut -d' ' -f4 | tr '\n' ' ')" = '1 1 ' -->
 <!-- assert: test "$(grep -A4 '^step {{printed}}$' {{out:writes}} | grep syscw | tr -s ' ' | cut -d' ' -f4 | tr '\n' ' ')" = '2 1 ' -->
 <!-- assert: grep -A3 '^step {{sigpipe}}$' {{out:writes}} | grep -q '  {{writer}} syscw: 3' && grep -A3 '^step {{sigpipe}}$' {{out:writes}} | grep -q '  {{writer}} wchar: {{wchar_after}}' && grep -q 'rewind: /proc/{{head}}/io: no such file at this step' {{out:writes}} -->
 
-The first write of each is its `bash -x` trace line. At {{before}} only
-`head`'s has been made; `printf` has written nothing yet. By {{printed}}
-`printf` has made its trace line and written the first store path. In the
+The first write of each is its `bash -x` trace line. At {{before}} both
+have made theirs, and `printf` has written no store path yet. By
+{{printed}} `printf` has written the first store path. In the
 next step, {{head_exit}}, `head` echoes that store path, the
 {{first_line}} bytes `input2_out` holds with its newline, and exits, so no
 step shows its count after the echo. At {{sigpipe}} `printf`'s third write
@@ -156,8 +156,8 @@ $ rewind threads {{run|short}} --from {{threads_from}} --to {{threads_to}}
 <!-- assert: test {{printf_writes}} -eq $(( {{head_blocks}} + 1 )) && test {{head_runs}} -gt {{printf_writes}} && test {{head_exit}} -lt {{printf_back}} && test {{printf_back}} -eq $(( {{sigpipe}} - 1 )) -->
 <!-- assert: test $(awk '$3 == "{{writer}}/{{writer}}"' {{out:threads}} | wc -l) -eq 2 -->
 
-`head` blocks in `read` by {{head_blocks}}. `printf` writes its trace line
-and the first store path at {{printf_writes}}, which wakes `head`. `head` runs at {{head_runs}} and exits,
+`head` blocks in `read` by {{head_blocks}}. `printf` writes the first store
+path at {{printf_writes}}, which wakes `head`. `head` runs at {{head_runs}} and exits,
 and `printf` only gets the CPU back at {{printf_back}}; its next write, at
 {{sigpipe}}, raises the SIGPIPE.
 
@@ -176,18 +176,18 @@ $ rewind check --epoch {{epoch}} --all --schedules 256 '{{flake}}#nix-git-gc-clo
 
 {{fails_said}}; the other {{npass}} pass, the unperturbed one among them.
 
-```console run name=fork keep=^schedule\s+(0|1|2|64):|^schedule\s+\d+:\sexited:1\s|^run\s
-$ rewind check --run {{run|short}} --schedule-from {{fork_writer}} --schedules 64 --all --no-narrow
+```console run name=fork keep=^schedule\s+(0|1|2|1024):|^schedule\s+\d+:\sexited:1\s|^run\s
+$ rewind check --run {{run|short}} --schedule-from {{fork_writer}} --schedules 1024 --all --no-narrow
 ```
 
-<!-- capture fork_left: failed; (\d+) of 64 other schedules ended differently -->
+<!-- capture fork_left: failed; (\d+) of 1024 other schedules ended differently -->
 <!-- set fork_fails: grep -E '^schedule +[0-9]+: exited:1 ' {{out:fork}} | awk '{print $2}' | tr -d : | grep -vx 0 | head -1 -->
 <!-- set fork_fail_run: grep -E '^schedule +{{fork_fails}}: exited:1 ' {{out:fork}} | awk '{print $NF}' -->
 <!-- set fork_fail_pid: rewind events {{fork_fail_run}} | grep -m1 SIGPIPE | awk '{print $2}' | cut -d/ -f1 -->
 <!-- assert: test {{fork_left}} -gt 0 && test -n "{{fork_fail_pid}}" -->
 
 Perturbing only from step {{fork_writer}}, where the pipeline forks `printf`,
-moves {{fork_left}} of 64 schedules off the failing order. Schedule
+moves {{fork_left}} of 1024 schedules off the failing order. Schedule
 {{fork_fails}} fails the same way: `head` exits between `printf`'s two
 writes, and `printf`, process {{fork_fail_pid}}, dies of SIGPIPE.
 

@@ -135,6 +135,7 @@ CONFIG_ETHERNET=y
 CONFIG_VETH=y
 CONFIG_BRIDGE=y
 CONFIG_TUN=y
+CONFIG_DUMMY=y
 CONFIG_NETFILTER=y
 CONFIG_NETFILTER_ADVANCED=y
 CONFIG_NF_TABLES=y
@@ -154,8 +155,14 @@ CONFIG_NFT_FIB_IPV6=y
 CONFIG_CMDLINE="sysctl.vm.compaction_proactiveness=0 sysctl.vm.overcommit_memory=1"
 CONFIG_CMDLINE_EXTEND=y
 
-# Everything built in, no PMU/ACPI/PCI/watchdogs.
+# Everything built in, no PMU/ACPI/PCI/watchdogs, and no kexec (a derivation
+# with rewindBoot runs its builder as root and must not replace the guest
+# kernel).
 # CONFIG_MODULES is not set
+# CONFIG_KEXEC is not set
+# CONFIG_KEXEC_FILE is not set
+# CONFIG_DEVPORT is not set
+# CONFIG_DEVMEM is not set
 # CONFIG_ACPI is not set
 # CONFIG_PCI is not set
 # CONFIG_ARM_PMU is not set

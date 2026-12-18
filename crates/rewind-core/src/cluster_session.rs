@@ -147,6 +147,7 @@ struct SessionRecorder {
     node_records: Vec<Vec<(u64, Vec<u8>)>>,
     net_events: Vec<NetEvent>,
     statuses: Vec<Option<i32>>,
+    init_marks: Vec<rewind_trace::InitMarks>,
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
@@ -161,11 +162,29 @@ impl SessionRecorder {
             node_records: vec![Vec::new(); n],
             net_events: Vec::new(),
             statuses: vec![None; n],
+            init_marks: vec![rewind_trace::InitMarks::default(); n],
             buffers: vec![NodeBuffers::default(); n],
             signals: Vec::new(),
             consumed_signals: BTreeSet::new(),
             echo,
         }
+    }
+
+    fn rebuild_init_marks(
+        node_records: &[Vec<(u64, Vec<u8>)>],
+    ) -> Vec<rewind_trace::InitMarks> {
+        node_records
+            .iter()
+            .map(|recs| {
+                let mut marks = rewind_trace::InitMarks::default();
+                for (step, raw) in recs {
+                    if let Ok(event) = Event::decode(*step, raw) {
+                        let _ = marks.mark(&event);
+                    }
+                }
+                marks
+            })
+            .collect()
     }
 
     fn record_event(&mut self, node: usize, step: u64, record: &[u8]) {
@@ -189,7 +208,9 @@ impl SessionRecorder {
             }
             EventKind::Mark { text } => {
                 self.buffers[node].push_mark(text);
-                if let Some(rewind_init::Mark::Exit { status }) = event.init_mark() {
+                if let Some(rewind_init::Mark::Exit { status }) =
+                    self.init_marks[node].mark(&event)
+                {
                     self.statuses[node] = Some(status);
                 }
             }
@@ -202,6 +223,11 @@ impl SessionRecorder {
     }
 
     fn record_net(&mut self, event: &NetEvent) {
+        if let NetEvent::NodeRestart { node, .. } = event
+            && let Some(marks) = self.init_marks.get_mut(*node)
+        {
+            *marks = rewind_trace::InitMarks::default();
+        }
         self.net_events.push(event.clone());
     }
 
@@ -1497,11 +1523,13 @@ impl ClusterSession {
             .enumerate()
             .map(|(i, n)| (n.clone(), i))
             .collect();
+        let init_marks = SessionRecorder::rebuild_init_marks(&saved.node_records);
         let recorder = SessionRecorder {
             node_names: node_names.clone(),
             node_records: saved.node_records,
             net_events,
             statuses: saved.statuses,
+            init_marks,
             buffers: saved.buffers,
             signals: saved.signals,
             consumed_signals: saved.consumed_signals,
@@ -2657,6 +2685,7 @@ impl ClusterSession {
     }
 
     fn apply_branch_state(&mut self, branch: SessionBranchState) {
+        self.recorder.init_marks = SessionRecorder::rebuild_init_marks(&branch.node_records);
         self.recorder.node_records = branch.node_records;
         self.recorder.net_events = branch.net_events;
         self.recorder.statuses = branch.statuses;
@@ -3592,6 +3621,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
                 kernel_debug: None,
                 image: None,
                 image_hash: None,
+                layers: Vec::new(),
                 mem_mib: 64,
                 cores: 1,
                 seed: (idx as u64) + 1,
@@ -3622,6 +3652,8 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
                     outputs: Vec::new(),
                     output: Output::Plain,
                     sandbox: Sandbox::Shared,
+                    layers: 0,
+                    boot: None,
                     net: None,
                     disk_mount: None,
                 },

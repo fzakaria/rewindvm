@@ -70,6 +70,10 @@ pub fn kinds_of_core() -> Result<Vec<KindOfCore>> {
     Ok(Vec::new())
 }
 
+pub fn hidden_hybrid() -> Option<String> {
+    None
+}
+
 #[derive(Debug)]
 pub struct Pinned;
 

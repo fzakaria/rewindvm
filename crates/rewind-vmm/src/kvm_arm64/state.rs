@@ -182,6 +182,7 @@ impl Keyframe {
             ("monitor shared page", d.shared.unwrap_or(u64::MAX)),
             ("monitor step", d.step),
             ("monitor branch count", d.branches),
+            ("monitor idle", u64::from(d.idle)),
         ] {
             fields.push((name.to_string(), val.to_le_bytes().to_vec()));
         }

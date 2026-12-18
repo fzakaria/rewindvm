@@ -51,25 +51,27 @@ const DUMP_EROFS_CAT: &str = "--cat";
 const DUMP_EROFS_SIZE: &str = "Size:";
 const DUMP_EROFS_REGULAR: &str = "regular file";
 
-/// A run's input image and where the VM mounted it, which says what file
-/// in the image a path in the VM is.
-#[derive(Clone, Copy, Debug)]
+/// A run's input image and its store layers, and where the VM mounted
+/// them, which says what file in an image a path in the VM is.
+#[derive(Clone, Debug)]
 pub struct ImageMount<'a> {
-    pub image: &'a Path,
+    /// The image, then its layers. A file is read from the first that
+    /// has it.
+    pub images: Vec<&'a Path>,
     pub at: &'a str,
 }
 
 impl<'a> ImageMount<'a> {
-    /// Where a run with `root` mounted its input image `image`: a Nix
+    /// Where a run with `root` mounted its input images `images`: a Nix
     /// run's at its store, and a root filesystem's at the job's root. A
     /// run in the initramfs has no image.
-    pub fn of(image: &'a Path, root: Root) -> Option<ImageMount<'a>> {
+    pub fn of(images: Vec<&'a Path>, root: Root) -> Option<ImageMount<'a>> {
         let at = match root {
             Root::Store => STORE_MOUNT,
             Root::Image => IMAGE_ROOT,
             Root::Initramfs => return None,
         };
-        Some(ImageMount { image, at })
+        Some(ImageMount { images, at })
     }
 
     /// The path inside the image of the file the VM had at `path`, when
@@ -247,11 +249,15 @@ impl Running {
                 .min(copies.len())
                 .max(1);
             let share = copies.len().div_ceil(threads).max(1);
+            let images = &mount.images;
             std::thread::scope(|scope| {
                 for part in copies.chunks(share) {
                     scope.spawn(move || {
                         for (inside, to) in part {
-                            if extract_elf(mount.image, inside, to).is_err() {
+                            let found = images
+                                .iter()
+                                .any(|image| extract_elf(image, inside, to).is_ok());
+                            if !found {
                                 let _ = std::fs::remove_file(to);
                             }
                         }
@@ -893,7 +899,7 @@ mod tests {
         let dir = root.join("session");
 
         let running = Running::parse(&answer(&[])).unwrap();
-        let mount = ImageMount::of(&image, Root::Store);
+        let mount = ImageMount::of(vec![&image], Root::Store);
         let files = running.symbol_files(&dir, mount).unwrap();
         assert!(files.contains(&SymbolFile {
             path: dir.join("nix/store/aaa-bash-5.3/bin/bash"),
@@ -931,7 +937,7 @@ mod tests {
 ";
         let running = Running::parse(&answer_with(maps, &[])).unwrap();
         let files = running
-            .symbol_files(&dir, ImageMount::of(&image, Root::Image))
+            .symbol_files(&dir, ImageMount::of(vec![&image], Root::Image))
             .unwrap();
         assert_eq!(
             files,

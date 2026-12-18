@@ -93,6 +93,24 @@ in
       nix.settings.extra-system-features = [ (feature cfg.systemFeature) ];
     })
 
+    # Rewind finds the PMUs of the host, and on a hybrid Intel CPU the core
+    # kind of each CPU, in sysfs (EVENT_SOURCES in
+    # crates/rewind-vmm/src/pmu.rs). A Nix build has no /sys, so these go
+    # into the sandbox. The entries in /sys/bus/event_source/devices are
+    # symlinks to /sys/devices/<pmu>, so the targets go in too. Without
+    # them, Rewind refuses a hybrid host and names these paths. The `?`
+    # skips a path that this host does not have: a PMU of another kind of
+    # core, or all of them on a kernel without perf events, so that the
+    # paths do not stop the machine's other builds.
+    (lib.mkIf cfg.enable {
+      nix.settings.extra-sandbox-paths = [
+        "/sys/bus/event_source?"
+        "/sys/devices/cpu?"
+        "/sys/devices/cpu_core?"
+        "/sys/devices/cpu_atom?"
+        "/sys/devices/cpu_lowpower?"
+      ];
+    })
     # A oneshot at boot, since the MSR bit resets with the CPU. It runs once
     # the msr module is loaded, and has modprobe for a switch that has not
     # loaded it yet. A Nix build cannot read the MSRs, so the directory of
@@ -101,7 +119,6 @@ in
     # finds it; the `?` lets builds run before the oneshot has made it.
     (lib.mkIf (cfg.enable && cfg.amdBranchCounterWorkaround) {
       boot.kernelModules = [ "msr" ];
-      nix.settings.extra-sandbox-paths = [ "/run/rewind?" ];
       systemd.services.rewind-pmu = {
         description = "Make the AMD branch counter exact for Rewind VM";
         wantedBy = [ "multi-user.target" ];
@@ -111,6 +128,30 @@ in
           Type = "oneshot";
           RemainAfterExit = true;
           ExecStart = "${lib.getExe cfg.package} pmu enable";
+        };
+      };
+    })
+
+    # The directory of the marker and of the verdict of the self-test, for
+    # Nix builds (see above and below).
+    (lib.mkIf (cfg.enable && (cfg.amdBranchCounterWorkaround || cfg.systemFeature != null)) {
+      nix.settings.extra-sandbox-paths = [ "/run/rewind?" ];
+    })
+
+    # A machine that builds with Rewind runs the self-test of the counter
+    # one time at boot, after the workaround, and keeps the verdict in
+    # /run/rewind (HOST_SELFTEST in crates/rewind-core/src/pmu.rs). Each
+    # Nix build has a new home, so without it, each build runs the
+    # self-test again. A build that finds no verdict runs the self-test.
+    (lib.mkIf (cfg.enable && cfg.systemFeature != null) {
+      systemd.services.rewind-pmu-selftest = {
+        description = "Test the branch counter for Rewind VM";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "rewind-pmu.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${lib.getExe cfg.package} pmu selftest";
         };
       };
     })

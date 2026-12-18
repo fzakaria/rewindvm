@@ -37,6 +37,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "cc6623ae34de33668913a899404ffed1464c435b2160a1888cb6ec18e7083637",
     ),
     (
+        "keyframe-4.kf",
+        "2134603807aef7328b8433dbd675aabd4b485cab8aebcca16846bd26c9de157e",
+    ),
+    (
         "manifest-2.json",
         "1760004634e87ae88359afd7e683f4b59f31070f3a4e2bdad7cafbf076eb29d2",
     ),
@@ -51,6 +55,10 @@ const SAMPLES: &[(&str, &str)] = &[
     (
         "manifest-5.json",
         "daac67689a299adb07f5f1b0d3dd3895dfe2069cf3a5c1cf8ac50a99b1b37489",
+    ),
+    (
+        "manifest-6.json",
+        "d648c14b51a099cd61b895da1d08a54c30b9ae21cd2c14fccc505ce2046ec8ac",
     ),
     (
         "store-1/format",
@@ -111,14 +119,16 @@ fn store_sample() -> PathBuf {
 const STORE_FILES: [&str; 3] = ["format", "index", "packs/00000000.pack"];
 
 /// The keyframe the keyframe sample holds: every field its default but the
-/// step, the parent, a few pages, and VirtIO v1 + v2 devices so v3 encodes
-/// the full 9-device VirtIO extension trailer while v2 encodes 6-device v1
-/// VirtIO state and v1 encodes the standalone base format.
+/// step, the parent, a few pages, the monitor idle flag, and VirtIO v1 + v2
+/// devices so v4 encodes the idle flag alongside the full 9-device VirtIO
+/// extension trailer while v3 encodes 9-device VirtIO state, v2 encodes
+/// 6-device v1 VirtIO state, and v1 encodes the standalone base format.
 fn sample_keyframe() -> Keyframe {
     let mut kf = Keyframe::default();
     kf.step = 4096;
     kf.parent = Some(2048);
     kf.pages = vec![(0, [1; 32]), (7, [2; 32])];
+    kf.set_monitor_idle(true);
     kf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
         fs: Some(rewind_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
         blk: Some(rewind_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
@@ -265,7 +275,19 @@ fn the_keyframe_sample_reads_and_writes_back() {
     );
     assert!(v2_kf.virtio_state().fs.is_some());
     assert!(!v2_kf.virtio_state().has_v2_devices());
+    assert!(!v2_kf.monitor_idle());
     assert_eq!(keyframes::encode(&v2_kf).unwrap(), v2_bytes);
+
+    // 9-device VirtIO v3 keyframe sample decodes cleanly and re-encodes back as v3.
+    let v3_bytes = fs::read(samples().join("keyframe-3.kf")).expect("v3 keyframe sample");
+    let v3_kf = keyframes::decode(&v3_bytes).unwrap();
+    assert_eq!(
+        (v3_kf.step, v3_kf.parent, &v3_kf.pages),
+        (want.step, want.parent, &want.pages)
+    );
+    assert!(v3_kf.virtio_state().has_v2_devices());
+    assert!(!v3_kf.monitor_idle());
+    assert_eq!(keyframes::encode(&v3_kf).unwrap(), v3_bytes);
 }
 
 /// A copy of the store sample opens, and gives back every page it holds.

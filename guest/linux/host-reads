@@ -1,0 +1,117 @@
+# The functions of the guest kernel that hold an instruction that reads
+# the host: RDTSC, RDTSCP, RDRAND, RDSEED, RDPMC or RDPRU. KVM gives the
+# monitor no exit for these in the kernel, and CR4.TSD faults RDTSC in
+# user space only, so the kernel must never execute one in a run.
+# checks.kernel-host-reads disassembles vmlinux and fails when the
+# functions it finds are not the ones listed here.
+#
+# Each line is a function, the instruction, how many times the function
+# holds it, the class of the reason the instruction does not read the
+# host in a Rewind guest, and the reason. A function GCC cloned
+# (.constprop.0, .isra.0, .part.0, .cold) is listed under its own name
+# with the clones' instructions added up.
+#
+# Before a line is added or a count raised, show that the new instruction
+# is in one of these classes, with a job whose run replays where one can
+# reach it:
+#
+#   static-key    behind a static key that only code past the CPUID test
+#                 turns on
+#   cpuid         behind a test of the instruction's CPUID bit, which the
+#                 monitor hides
+#   unregistered  in a driver, clocksource or PMU that the guest never
+#                 registers
+#   boot          run only at boot, before the first job, with a result
+#                 that nothing keeps
+#   patched       given the guest's clock by guest/linux/rewind-guest.patch
+#   alternative   another form of an instruction counted on its own line
+#
+# An instruction in none of them needs a change to the patch or to
+# guest/linux/config first, as trace_clock_x86_tsc did.
+
+# rdtsc_ordered() is `rdtsc` with two alternatives, `lfence; rdtsc` and
+# `rdtscp`, which the kernel patches over the site at boot by the CPU's
+# features. The site is counted in its function below.
+.altinstr_replacement rdtsc 26 alternative: the `lfence; rdtsc` form of each rdtsc_ordered() site
+.altinstr_replacement rdtscp 26 alternative: the `rdtscp` form of each rdtsc_ordered() site
+
+# Timekeeping reads the clocksource through tk_clock_read(), which reads
+# the TSC inline while the static key clocksource_read_inlined is on.
+# The key is on only while the current clocksource sets
+# CLOCK_SOURCE_CAN_INLINE_READ, which the TSC's alone does.
+__timekeeping_advance rdtsc 1 static-key: clocksource_read_inlined
+get_device_system_crosststamp rdtsc 1 static-key: clocksource_read_inlined
+ktime_get rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_mono_fast_ns rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_raw rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_raw_fast_ns rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_raw_ts64 rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_real_fast_ns rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_real_ts64 rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_real_ts64_mg rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_ts64 rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_update_offsets_now rdtsc 1 static-key: clocksource_read_inlined
+ktime_get_with_offset rdtsc 1 static-key: clocksource_read_inlined
+timekeeping_forward_now rdtsc 1 static-key: clocksource_read_inlined
+timekeeping_resume rdtsc 1 static-key: clocksource_read_inlined
+timekeeping_suspend rdtsc 1 static-key: clocksource_read_inlined
+tk_setup_internals rdtsc 1 static-key: clocksource_read_inlined
+
+# The scheduler's clock. tsc_enable_sched_clock() turns __use_tsc on, and
+# tsc_early_init() and tsc_init() return before it without the TSC's
+# CPUID bit. Past the key, the patch returns the guest's clock.
+native_sched_clock rdtsc 1 static-key: __use_tsc
+
+# The TSC's clocksource, its calibration and the delay loop that counts
+# TSC cycles. tsc_early_init(), tsc_init(), init_tsc_clocksource() and
+# recalibrate_cpu_khz() each test the TSC's CPUID bit before any of
+# these, and the delay loop stays the counted one of lpj=.
+read_tsc rdtsc 1 unregistered: the TSC clocksource, which tsc_init() registers past the CPUID test
+quick_pit_calibrate rdtsc 4 cpuid: TSC calibration, whose callers test the TSC bit
+pit_hpet_ptimer_calibrate_cpu rdtsc 2 cpuid: TSC calibration, whose callers test the TSC bit
+tsc_read_refs rdtsc 2 cpuid: TSC calibration, whose callers test the TSC bit
+tsc_enable_sched_clock rdtsc 1 cpuid: called by tsc_early_init() and tsc_init() past the TSC bit
+delay_tsc rdtsc 2 cpuid: the delay function only after use_tsc_delay(), which tsc_init() calls past the TSC bit
+read_current_timer rdtsc 1 cpuid: reads the TSC only while delay_tsc is the delay function
+delay_halt rdtsc 2 cpuid: the delay function only with WAITPKG or MWAITX in CPUID
+
+# get_cycles() returns 0 without the TSC's CPUID bit.
+ext4_mb_generate_buddy rdtsc 2 cpuid: get_cycles()
+vmclock_get_crosststamp rdtsc 2 cpuid: get_cycles(), and the guest has no vmclock device
+
+# Entropy. arch_get_random_longs() and arch_get_random_seed_longs() test
+# the RDRAND and RDSEED bits. rewind_get_entropy() is the patch's
+# random_get_entropy(): a fixed sequence once the platform is detected,
+# and before that the TSC only with the TSC's CPUID bit.
+extract_entropy rdrand 1 cpuid: arch_get_random_longs()
+extract_entropy rdseed 1 cpuid: arch_get_random_seed_longs()
+random_init_early rdrand 1 cpuid: arch_get_random_longs()
+random_init_early rdseed 1 cpuid: arch_get_random_seed_longs()
+x86_init_rdrand rdrand 1 cpuid: returns without the RDRAND bit
+rewind_get_entropy rdtsc 1 cpuid: before the platform is detected, and only with the TSC bit
+
+# The local APIC's timer, which the command line turns off with
+# nolapic_timer, and the timer checks of the boot.
+lapic_next_deadline rdtsc 1 unregistered: the APIC timer's clock event device, in TSC deadline mode
+lapic_cal_handler rdtsc 1 cpuid: APIC timer calibration reads the TSC only with the TSC bit
+setup_boot_APIC_clock rdtsc 2 cpuid: APIC timer calibration reads the TSC only with the TSC bit
+timer_irq_works rdtsc 2 cpuid: delay_with_tsc(), taken only with the TSC bit
+hpet_enable rdtsc 2 boot: returns first without an HPET address, which only ACPI gives
+
+# perf. The msr PMU is not registered without the TSC's CPUID bit. No
+# hardware PMU is registered either: the monitor turns KVM's counters off
+# and hides TOPOEXT, so the core PMU fails its check of the counters and
+# the uncore PMU returns at once. KVM faults RDPMC in a VM without
+# counters besides.
+msr_event_add rdtsc 1 unregistered: the msr PMU, which msr_init() registers past the CPUID test
+msr_event_start rdtsc 1 unregistered: the msr PMU, which msr_init() registers past the CPUID test
+msr_event_update rdtsc 1 unregistered: the msr PMU, which msr_init() registers past the CPUID test
+x86_perf_event_update rdpmc 1 unregistered: no hardware PMU
+intel_pmu_save_and_restart_reload rdpmc 1 unregistered: no hardware PMU
+icl_update_topdown_event rdpmc 2 unregistered: no hardware PMU
+amd_uncore_read rdpmc 1 unregistered: no uncore PMU without TOPOEXT
+
+# The x86-tsc trace clock, which the patch has return the guest's clock.
+# The instruction stays for a kernel booted on another platform.
+# checks.guest-trace-clock replays a run that selects the clock.
+trace_clock_x86_tsc rdtsc 1 patched: returns rewind_sched_clock() in a Rewind guest

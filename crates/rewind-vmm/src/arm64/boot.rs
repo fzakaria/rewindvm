@@ -7,7 +7,7 @@
 use anyhow::{Result, bail};
 
 use crate::arm64::fdt::{self, FdtConfig};
-use crate::arm64::layout::{EXTRAS_START, HOST_PAGE_SIZE, RAM_BASE, pmem_start};
+use crate::arm64::layout::{EXTRAS_START, HOST_PAGE_SIZE, RAM_BASE};
 use crate::memory::{Mapping, WriteTarget};
 
 /// Magic at offset 0x38 of an ARM64 Linux `Image` ("ARM\x64" little-endian).
@@ -28,7 +28,7 @@ pub struct BootSpec<'a> {
     pub initrd: &'a [u8],
     pub cmdline: &'a str,
     pub seed: [u8; 32],
-    pub pmem_len: u64,
+    pub pmem: &'a [(u64, u64)],
     pub extras_len: u64,
     pub fb: Option<crate::FramebufferConfig>,
     /// Whether the coverage region is reserved below the framebuffer.
@@ -139,7 +139,6 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
     let initrd_start = RAM_BASE + initrd_offset;
     let initrd_end = initrd_start + initrd_len;
 
-    let pmem = (spec.pmem_len > 0).then(|| (pmem_start(ram_len), spec.pmem_len));
     let extras = (spec.extras_len > 0).then_some((EXTRAS_START, spec.extras_len));
 
     let dtb = fdt::build(&FdtConfig {
@@ -149,7 +148,7 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         initrd_start,
         initrd_end,
         seed: spec.seed,
-        pmem,
+        pmem: spec.pmem,
         extras,
         framebuffer,
         gic: spec.gic,

@@ -59,6 +59,7 @@
         <ol>
           <li><a href="#machine-settings">Machine settings</a></li>
           <li><a href="#runtime-identity">Runtime identity</a></li>
+          <li><a href="#store-layers">Store layers</a></li>
           <li><a href="#containers">Containers</a></li>
           <li><a href="#the-builder-wrapper">The builder wrapper</a></li>
           <li><a href="#the-external-builder">The external builder</a></li>
@@ -140,8 +141,22 @@
           <code>programs.rewind.amdBranchCounterWorkaround = true</code> enables the counter and
           makes its marker available in Nix's sandbox. On another distribution, run
           <code>sudo rewind pmu enable</code> and add
-          <code>extra-sandbox-paths = /run/rewind?</code> to <code>nix.conf</code>.
+          <code>extra-sandbox-paths = /run/rewind?</code> to <code>nix.conf</code>. Rewind reads the
+          PMUs of the host in sysfs. With <code>programs.rewind.enable = true</code>, the NixOS
+          module puts them in the sandbox. On another distribution, add
+          <code>/sys/bus/event_source?</code>, <code>/sys/devices/cpu?</code>,
+          <code>/sys/devices/cpu_core?</code>, <code>/sys/devices/cpu_atom?</code> and
+          <code>/sys/devices/cpu_lowpower?</code> to <code>extra-sandbox-paths</code>. Without them,
+          Rewind refuses a hybrid Intel host and names these paths.
           <a href="counter-time.html">Time inside the VM</a> explains the clock models.
+        </p>
+        <p>
+          Each build has a new home, so each build runs the self-test of the counter, which takes
+          about one second. With <code>programs.rewind.systemFeature</code> set, the NixOS module
+          runs <code>rewind pmu selftest</code> one time at boot. That command keeps the verdict in
+          <code>/run/rewind/pmu-selftest</code>, which builds read in place of their own self-test.
+          On another distribution, run <code>sudo rewind pmu selftest</code> after each boot, after
+          <code>rewind pmu enable</code>.
         </p>
         <p>
           The machine settings are stored in <code>rewindFlags</code>, with defaults written out.
@@ -170,6 +185,39 @@
       </section>
 
       <section class="step">
+        <h2 id="store-layers"><a class="anchor" href="#store-layers">Store layers</a></h2>
+        <p>
+          Each build packs its input closure into an image. Builds that share most of a closure,
+          such as checks of one project, can share it as a store layer.
+          <code>storeLayer name rootPaths</code> packs the closure of <code>rootPaths</code> into an
+          image with <code>rewind layer</code>, which packs it as <code>rewind</code> packs a run's
+          own image. The layer is packed by a builder, a remote one included, and never fetched from
+          a binary cache, which would download a second copy of a closure the builds have already:
+        </p>
+        <pre class="console source"><code><span class="keyword">let</span>
+  <span class="property">base</span> = rewindLib.storeLayer <span class="string">"base"</span> [ pkgs.python3 pkgs.coreutils ];
+<span class="keyword">in</span>
+rewindLib.inRewind { <span class="property">epoch</span> = <span class="number">1790985600</span>; <span class="property">layers</span> = [ base ]; } drv</code></pre>
+        <p>
+          Both functions put the layers in <code>rewindLayers</code>, separated by spaces. The
+          layers are not machine settings, so they are not in <code>rewindFlags</code>.
+          <code>rewind build</code> mounts each layer below the build's own image, and the build's
+          image then holds only the paths that no layer holds. The first layer is the uppermost.
+          <code>rewind nix --layer IMAGE</code> does the same for a <code>rewind nix</code> run, and
+          <code>rewind check --layer IMAGE</code> for each run of its search. The builder sees every
+          path of its layers in <code>/nix/store</code>, also the paths its derivation does not
+          name.
+        </p>
+        <p>
+          A layer is part of the run: the run's identity includes the hash of each layer, and
+          <code>rewind export</code> packs the layers with the run's image. A run names its layers
+          by path, so every command that boots or restores the run hashes each layer first and
+          refuses one that changed since the run was recorded. A derivation with no layers has no
+          <code>rewindLayers</code> attribute.
+        </p>
+      </section>
+
+      <section class="step">
         <h2 id="containers"><a class="anchor" href="#containers">Containers</a></h2>
         <p>
           A derivation that names <code>uid-range</code> in <code>requiredSystemFeatures</code> gets
@@ -183,12 +231,31 @@
           has no cgroup hierarchy mounted.
         </p>
         <p>
-          The guest kernel has user namespaces, veth, bridge and TUN devices, and nf_tables. Thus a
-          builder can start containers with <code>systemd-nspawn</code>, for example a NixOS test
-          that defines <code>containers</code> but no <code>nodes</code>. The NixOS firewall works
-          in such a container with <code>iptables-nft</code> or with
-          <code>networking.nftables</code>. The kernel also keeps x86_64_defconfig's legacy iptables
-          filter table.
+          The guest kernel has user namespaces, veth, bridge, dummy and TUN devices, and nf_tables.
+          Init gives /dev/net/tun the mode 0666, as udev does on a host, so root of the build's user
+          namespace can open it. Thus a builder can start containers with
+          <code>systemd-nspawn</code>, for example a NixOS test that defines
+          <code>containers</code> but no <code>nodes</code>. The NixOS firewall works in such a
+          container with <code>iptables-nft</code> or with <code>networking.nftables</code>. The
+          kernel also keeps x86_64_defconfig's legacy iptables filter table.
+        </p>
+        <p>
+          A build that needs more of the kernel gives a Kconfig fragment in
+          <code>kernelConfig</code>, next to the machine:
+        </p>
+        <pre class="console source"><code>inRewind {
+  <span class="property">epoch</span> = <span class="number">1790985600</span>;
+  <span class="property">kernelConfig</span> = <span class="string">''</span>
+<span class="string">    CONFIG_WIREGUARD=y</span>
+<span class="string">  ''</span>;
+} drv</code></pre>
+        <p>
+          The fragment has the form of the kernel's <code>.config</code> and is merged over Rewind's
+          own config, which it cannot change: the guest keeps one CPU and no modules, so a driver
+          must be built in (<code>=y</code>). The kernel build fails if a line does not take. Rewind
+          tests only its own config, so the author of a fragment tests that the guest stays
+          deterministic with it. For <code>onRewind</code>, configure the external builder with
+          <code>rewind.packages.x86_64-linux.rewind.withKernelConfig</code> of the same fragment.
         </p>
         <p>
           <code>inRewind</code> and <code>onRewind</code> take <code>uid-range</code> out of the
@@ -196,6 +263,43 @@
           <code>rewindSandbox</code> attribute, since the VM gives the sandbox whatever the host's
           Nix can do. The host needs neither auto-allocate-uids nor <code>uid-range</code> in its
           <code>system-features</code>.
+        </p>
+        <p>
+          A derivation can name a program in the <code>rewindBoot</code> attribute, for example the
+          <code>init</code> of a NixOS system. The path must be absolute. Init then executes that
+          program as PID 1 of the VM, and the builder runs as root next to it, so that the builder
+          can control the services of that system. Before init executes the program, it forks a
+          helper that waits for the builder, writes its exit status, and powers off the VM. Init
+          names the helper in a mark, so the host accepts the marks of the helper as those of init.
+        </p>
+        <p>
+          After that mark, the host does not accept marks from PID 1, because the program that runs
+          as PID 1 comes from the derivation. But a derivation with <code>rewindBoot</code> has
+          fewer guarantees: the builder is root of the VM, so it can write marks as the helper, for
+          example with ptrace. The host then reports what the job writes: its exit status, the
+          hashes of its outputs and the answers of <code>rewind files</code> and
+          <code>rewind cat</code>. Root of the VM can also open Rewind's devices. The guest kernel
+          offers no port access and no kexec, so root cannot write the monitor's ports or replace
+          the kernel, and the images and layers are read-only to the guest. The kernel has no msr
+          device and no <code>/dev/mem</code> either, through which root would read the host's time
+          from KVM. Without <code>rewindBoot</code>, the builder is not root of the VM and these
+          guarantees stay. A derivation with <code>rewindBoot</code> cannot also ask for the
+          uid-range sandbox.
+        </p>
+        <p>
+          The run ends when the builder does. A system that shuts down or reboots itself, as
+          <code>machine.shutdown()</code> in a NixOS test does, stops every process, the helper
+          among them, and the run ends without the builder's exit status.
+        </p>
+        <p>
+          A NixOS system boots this way from stage 2, since Rewind's initramfs takes the place of
+          the system's. Import the flake's <code>nixosModules.rewindBoot</code> into the system and
+          give the derivation
+          <code>rewindBoot = "${system.config.system.build.toplevel}/init"</code>. The module turns
+          off the system's initramfs, so that stage 2 activates the system and sets up
+          <code>/etc</code>: without this, systemd finds no <code>default.target</code>. It also
+          keeps the store writable, so that the builder can write its outputs, and turns off the
+          boot loader.
         </p>
       </section>
 

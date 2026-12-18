@@ -220,6 +220,42 @@ pub fn tree(
     sink: &mut dyn TreeSink,
 ) -> Result<Sent> {
     let (mut machine, step) = fork_at(home, run, step)?;
+    send_tree(&mut machine, step, pid, path, sink)
+}
+
+/// What [`tree`] sends, read on `machine`, already at `step` of a run,
+/// instead of on a fork of its own: the machine is kept as it is, the
+/// inspection runs on it, and the machine is put back, as for
+/// [`running_on`]. A caller can therefore send several trees from one
+/// machine, as a build with several outputs does, and go on with the
+/// machine after. Pages the machine was restored with come from `home`'s
+/// page store.
+pub fn tree_on(
+    home: &Home,
+    machine: &mut Machine,
+    step: u64,
+    pid: Option<u32>,
+    path: &str,
+    sink: &mut dyn TreeSink,
+) -> Result<Sent> {
+    let kept = machine.checkpoint()?;
+    let sent = send_tree(machine, step, pid, path, sink);
+    let pages = crate::debug::StorePages(rewind_store::Store::open(&home.store())?);
+    machine.rewind(kept, &pages)?;
+    sent
+}
+
+/// Asks `machine`, at `step` of a run, for the tree at `path` and hands
+/// the tree to `sink`. The inspection leaves the machine where the
+/// inspection ended, with the inspecting process still in the VM, so the
+/// machine takes no second inspection until a caller has put it back.
+fn send_tree(
+    machine: &mut Machine,
+    step: u64,
+    pid: Option<u32>,
+    path: &str,
+    sink: &mut dyn TreeSink,
+) -> Result<Sent> {
     let path = path.to_string();
     machine.request_inspection(&InspectRequest::Tree { pid, path }.args())?;
 
@@ -231,7 +267,7 @@ pub fn tree(
         }),
         ..Answer::default()
     };
-    let status = finish(&mut machine, step, &mut answer, "the tree could be read")?;
+    let status = finish(machine, step, &mut answer, "the tree could be read")?;
     let message = String::from_utf8_lossy(&answer.stderr).trim().to_string();
     match status {
         InspectStatus::NotFound => return Ok(Sent::NotFound(message)),

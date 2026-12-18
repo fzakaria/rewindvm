@@ -98,14 +98,14 @@
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1790985600</span> <span class="option">--seeds</span> <span class="number">8</span> <span class="option">--schedules</span> <span class="number">0</span> <span class="option">--all</span> <span class="option">--no-narrow</span> github:fzakaria/rewindvm#tiles</span>
 <span class="ansi-dim">rewind:</span> packing 75 store paths for tiles-0.2.0
 <span class="ansi-dim">rewind:</span> 8 random seeds, each run under schedule 0 and 0 other schedules: 8 runs
-seed  0 schedule   0: <span class="ansi-green">exited:0</span>             4072 steps  7a066a169d8f  run 448758c01af7c1af
-seed  1 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">b4501793e383</span>  run f77b1efa2bce2047
-seed  2 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">d20b5efd388d</span>  run 514293c600da1c7a
-seed  3 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">24f18f09c329</span>  run 6aa5f3cf2aac775d
-seed  4 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">24f18f09c329</span>  run 47de3cbfe6bd7324
-seed  5 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  7a066a169d8f  run a728d71ba640ccec
-seed  6 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">5e1f0a457cbe</span>  run d84626f105468114
-seed  7 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  7a066a169d8f  run b9d2dbbd9b1c9618
+seed  0 schedule   0: <span class="ansi-green">exited:0</span>             4072 steps  7a066a169d8f  run 0d621bf7dac0e16f
+seed  1 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  7a066a169d8f  run 86440833e89df5bb
+seed  2 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">d20b5efd388d</span>  run 481c8e67abe46054
+seed  3 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">24f18f09c329</span>  run 6b80a507c4eeb074
+seed  4 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">24f18f09c329</span>  run ef806fda734f13d5
+seed  5 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  7a066a169d8f  run 8a0d6f40398f85fd
+seed  6 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">5e1f0a457cbe</span>  run 985b567ff1eea707
+seed  7 schedule   0: <span class="ansi-green">exited:0</span>             4070 steps  <span class="ansi-red">b4501793e383</span>  run 3883532e063aed4d
 <span class="ansi-red">5 of 7 other runs ended differently</span></code></pre>
         <p>
           The third column from the end is the start of the output's hash, and the last is the run
@@ -115,15 +115,15 @@ seed  7 schedule   0: <span class="ansi-green">exited:0</span>             4070 
 
       <section class="step">
         <h2 id="what-differs"><a class="anchor" href="#what-differs">What differs</a></h2>
-        <p>Compare seed 0's run with seed 1's:</p>
+        <p>Compare seed 0's run with seed 2's, the first seed whose output differs:</p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind diff <span class="option">--outputs</span> 448758c0 f77b1efa</span>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind diff <span class="option">--outputs</span> 0d621bf7 481c8e67</span>
 <span class="ansi-red">2 of the 5 files the runs left behind differ</span>:
-  /build/tiles/tiles.pc: 22 of 227 bytes differ, first at byte 178
-  /nix/store/...-tiles-0.2.0/lib/pkgconfig/tiles.pc: 22 of 227 bytes differ, first at byte 178
+  /build/tiles/tiles.pc: 15 of 227 bytes differ, first at byte 178
+  /nix/store/...-tiles-0.2.0/lib/pkgconfig/tiles.pc: 15 of 227 bytes differ, first at byte 178
 
-<span class="cmd"><span class="prompt">$</span> rewind diff <span class="option">--file</span> /build/tiles/tiles.pc 448758c0 f77b1efa</span>
+<span class="cmd"><span class="prompt">$</span> rewind diff <span class="option">--file</span> /build/tiles/tiles.pc 0d621bf7 481c8e67</span>
 <span class="ansi-red">tiles.pc differs, first at line 7.</span>
 Only in the left run: 1 line.
 Only in the right run: 1 line.
@@ -133,7 +133,7 @@ Lines marked <span class="ansi-yellow">-</span> are only in the left run. Lines 
   Description: Tile a large image into small ones
   Version: 0.2.0
 <span class="ansi-yellow">- Requires.private: libpng, pixman-1, zlib</span>
-<span class="ansi-blue">+ Requires.private: zlib, pixman-1, libpng</span>
+<span class="ansi-blue">+ Requires.private: pixman-1, libpng, zlib</span>
   Libs: -L${libdir} -ltiles</code></pre>
         <p>
           <code>--outputs</code> lists the files the runs left behind whose bytes differ: the
@@ -150,17 +150,17 @@ Lines marked <span class="ansi-yellow">-</span> are only in the left run. Lines 
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind blame 448758c0 f77b1efa /nix/store/ihhhzc5qphjjz5vgss7swki10dwkicsb-tiles-<span class="number">0</span>.<span class="number">2</span>.<span class="number">0</span>/lib/pkgconfig/tiles.pc</span>
-tiles.pc <span class="ansi-red">differs at byte 178</span>. python3 (pid 112) wrote that byte at step 3,083 in run <span class="ansi-yellow">448758c0</span> and at step 3,081 in run <span class="ansi-blue">f77b1efa</span>.
+        ><code><span class="cmd"><span class="prompt">$</span> rewind blame 0d621bf7 481c8e67 /nix/store/ihhhzc5qphjjz5vgss7swki10dwkicsb-tiles-<span class="number">0</span>.<span class="number">2</span>.<span class="number">0</span>/lib/pkgconfig/tiles.pc</span>
+tiles.pc <span class="ansi-red">differs at byte 178</span>. python3 (pid 112) wrote that byte at step 3,083 in run <span class="ansi-yellow">0d621bf7</span> and at step 3,081 in run <span class="ansi-blue">481c8e67</span>.
 
-22 of 227 bytes differ. The bytes from byte 178:
-  <span class="ansi-yellow">448758c0</span>  6c 69 62 70 6e 67 2c 20 70 69 78 6d 61 6e 2d 31  |libpng, pixman-1|
-  <span class="ansi-blue">f77b1efa</span>  7a 6c 69 62 2c 20 70 69 78 6d 61 6e 2d 31 2c 20  |zlib, pixman-1, |
+15 of 227 bytes differ. The bytes from byte 178:
+  <span class="ansi-yellow">0d621bf7</span>  6c 69 62 70 6e 67 2c 20 70 69 78 6d 61 6e 2d 31  |libpng, pixman-1|
+  <span class="ansi-blue">481c8e67</span>  70 69 78 6d 61 6e 2d 31 2c 20 6c 69 62 70 6e 67  |pixman-1, libpng|
 
-Who wrote the file in run 448758c0, from the last writer back:
+Who wrote the file in run 0d621bf7, from the last writer back:
   install (pid 122) copied it from /build/tiles/tiles.pc, starting at step 3,294. Its source already differs, so the copy did not cause the difference.
   bash (pid 112) wrote /build/tiles/tiles.pc, starting at step 2,999. It is the first writer, and the file already differs when it is done.
-Run f77b1efa made the file the same way, with the same programs.
+Run 481c8e67 made the file the same way, with the same programs.
 
 In both runs, one write of 227 bytes, from byte 0, set byte 178.
 
@@ -270,7 +270,7 @@ Likely cause: something inside python3 (pid 112), such as randomness or the orde
         <p>Open the two runs side by side:</p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind open 448758c0 <span class="option">--compare</span> f77b1efa</span></code></pre>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind open 0d621bf7 <span class="option">--compare</span> 481c8e67</span></code></pre>
         <p>The Compare tab's Files that differ link lists what <code>diff --outputs</code> does:</p>
         <figure class="shot">
           <picture>
@@ -280,11 +280,11 @@ Likely cause: something inside python3 (pid 112), such as randomness or the orde
               width="1440"
               height="900"
               loading="lazy"
-              alt="The app on seed 0&#x27;s tiles run, compared with seed 1&#x27;s, with the Files that differ tab listing both copies of tiles.pc"
+              alt="The app on seed 0&#x27;s tiles run, compared with seed 2&#x27;s, with the Files that differ tab listing both copies of tiles.pc"
             />
           </picture>
           <figcaption>
-            The app on seed 0&#x27;s tiles run, compared with seed 1&#x27;s, with the Files that
+            The app on seed 0&#x27;s tiles run, compared with seed 2&#x27;s, with the Files that
             differ tab listing both copies of tiles.pc
           </figcaption>
         </figure>
@@ -356,15 +356,15 @@ Likely cause: something inside python3 (pid 112), such as randomness or the orde
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1790985600</span> <span class="option">--seeds</span> <span class="number">1</span> <span class="option">--schedules</span> <span class="number">0</span> <span class="option">--all</span> <span class="option">--no-narrow</span> <span class="option">--dirents</span> <span class="number">3</span> .#plugins</span>
-dirents  0 schedule   0: <span class="ansi-green">exited:0</span>             3961 steps  a5d91ff8b8b0  run 6d35c60c07245ccf
-dirents  1 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  <span class="ansi-red">3d555b541296</span>  run ce072d6e82ef898c
-dirents  2 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  <span class="ansi-red">925dde4ef23a</span>  run 6c379e932d8d637c
-dirents  3 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  <span class="ansi-red">abd7877043a8</span>  run ebacfdee651871de
+dirents  0 schedule   0: <span class="ansi-green">exited:0</span>             3961 steps  a5d91ff8b8b0  run 6dbd0e1a6b2159f4
+dirents  1 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  <span class="ansi-red">3d555b541296</span>  run 593402c9f392c793
+dirents  2 schedule   0: <span class="ansi-green">exited:0</span>             3960 steps  <span class="ansi-red">925dde4ef23a</span>  run 7cf5d6c9b08e8a77
+dirents  3 schedule   0: <span class="ansi-green">exited:0</span>             3960 steps  <span class="ansi-red">abd7877043a8</span>  run 56eb3083062a0b1e
 <span class="ansi-red">3 of 3 other runs ended differently</span></code></pre>
         <p>Each key builds another output. The index is the file that changed:</p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind diff <span class="option">--file</span> /build/plugins/plugins.txt ce072d6e 6c379e93</span>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind diff <span class="option">--file</span> /build/plugins/plugins.txt 593402c9 7cf5d6c9</span>
 <span class="ansi-red">plugins.txt differs, first at line 3.</span>
 Only in the left run: 2 lines.
 Only in the right run: 2 lines.
@@ -611,10 +611,10 @@ Lines marked <span class="ansi-yellow">-</span> are only in the left run. Lines 
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1790985600</span> <span class="option">--seeds</span> <span class="number">1</span> <span class="option">--schedules</span> <span class="number">0</span> <span class="option">--all</span> <span class="option">--no-narrow</span> <span class="option">--dirents</span> <span class="number">3</span> .#plugins</span>
 ...
-dirents  0 schedule   0: <span class="ansi-green">exited:0</span>             3961 steps  164f7a685a08  run e356abf1945e29d3
-dirents  1 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  164f7a685a08  run fc561b46643427bf
-dirents  2 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  164f7a685a08  run 12e2927da4f8ca25
-dirents  3 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  164f7a685a08  run 990ec6ad225b3386
+dirents  0 schedule   0: <span class="ansi-green">exited:0</span>             3961 steps  164f7a685a08  run ff7c21d975514d3a
+dirents  1 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  164f7a685a08  run 9567d5f137943401
+dirents  2 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  164f7a685a08  run 1a8ac528905e1524
+dirents  3 schedule   0: <span class="ansi-green">exited:0</span>             3959 steps  164f7a685a08  run f44ba97712ca2cf5
 <span class="ansi-green">0 of 3 other runs ended differently</span>
 <span class="ansi-green">same result under all 4 runs</span></code></pre>
         <p>Every key now builds the same output, <code>164f7a685a08</code>.</p>

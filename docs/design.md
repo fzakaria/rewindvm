@@ -37,8 +37,10 @@ the monitor controls.
 | Interrupts            | A timer or device interrupts the guest whenever the host gets to it | Only one interrupt exists, and the monitor sends it only while the vCPU is stopped at an exit the guest made                         |
 | Time                  | TSC, kvmclock, HPET and the PIT read host time                      | The monitor's virtual clock, read through a port. No PIT or HPET, TSC and kvmclock hidden                                            |
 | Idle                  | `HLT` waits for the next interrupt                                  | The idle routine writes a port; the monitor jumps virtual time to the armed timer                                                    |
-| `RDTSC` in the kernel | Read directly                                                       | `random_get_entropy()` and `get_cycles()` in a Rewind kernel respect the missing CPUID bit                                           |
+| `RDTSC` in the kernel | Read directly                                                       | Never executed: Linux asks CPUID first, and the patch covers entropy, the scheduler's clock and the `x86-tsc` trace clock            |
 | `RDTSC` in user space | Read directly                                                       | CR4.TSD is set for every task, and the kernel emulates the instruction with virtual time                                             |
+| MSRs                  | Root reads the TSC's and turns kvmclock on with `/dev/cpu/*/msr`    | The guest kernel has no msr device, so only the kernel reads and writes MSRs                                                         |
+| Local APIC timer      | Runs on host time, and root can arm it through `/dev/mem`           | The guest kernel never arms the timer and has no `/dev/mem`                                                                          |
 | Randomness            | `RDRAND`, `RDSEED`, interrupt timing                                | Hidden in CPUID. The kernel's RNG is seeded from a 32-byte seed the monitor passes at boot                                           |
 | KASLR                 | Picks addresses from `RDRAND` and the TSC                           | Built without it                                                                                                                     |
 | Performance counters  | `perf_event_open` and `RDPMC` count the host's cycles               | Turned off with `KVM_CAP_PMU_CAPABILITY` before the vCPU exists, whatever CPUID says. The guest's perf has software events only      |
@@ -227,6 +229,22 @@ platforms. The platform is detected by the CPUID signature `RewindRewind`.
   `kernel/sched/syscalls.c`, and `rewind_rng_reseed` in
   `drivers/char/random.c`, which mixes bytes into the input pool and rekeys
   the crng at once, are the patch's only changes outside `arch/x86`.
+- It keeps the kernel from executing `RDTSC`. CR4.TSD faults the
+  instruction in user space only, and KVM gives the monitor neither an exit
+  for it nor a way to stop the counter, which the monitor starts at 0 and
+  which then runs with the host's. In the kernel the instruction would read
+  host time. With the TSC hidden in CPUID, Linux registers no TSC
+  clocksource, calibrates nothing against it and takes `get_cycles()` as 0.
+  The patch covers the places that do not ask CPUID: entropy collection
+  gets a fixed sequence, and the scheduler's clock and the `x86-tsc` trace
+  clock read the virtual clock from the shared page. A tool that selects
+  `x86-tsc` in tracefs gets time stamps in nanoseconds of the guest's
+  clock, the counter `RDTSC` reads in user space, and
+  `checks.guest-trace-clock` replays such a run.
+  `guest/linux/host-reads` lists every function of vmlinux that holds
+  `RDTSC`, `RDRAND`, `RDSEED` or `RDPMC`, each with the reason no run
+  executes the instruction, and `checks.kernel-host-reads` fails when a
+  kernel's functions are not the ones listed.
 
 An inspection is how `rewind cat`, `rewind files` and `rewind shell` look
 inside a run at a step. Rewind forks the run at the step and writes a request, a list of
@@ -766,6 +784,15 @@ when that RAM goes past 3 GiB, and described to the kernel as legacy
 persistent memory, so the guest sees `/dev/pmem0` and mounts it without any
 disk emulation. The image never enters a keyframe; it is an input, named by
 its hash.
+
+A run can also mount store layers, which are images of store paths that
+many runs share. Each layer is a region of persistent memory of its own
+after the input image, `/dev/pmem1` and on, and a lower layer of the store's
+overlay under the image. A layer is an input like the image: the run's id
+holds each layer's hash, and an export carries the layers. The image lives
+in the home under its hash, and a layer stays where its user put it, so a
+machine built for a run hashes each layer again and refuses one that
+changed. The device of the extras slot follows the layers.
 
 The job travels as a second cpio archive appended to the initramfs, which the
 kernel unpacks over the first. It holds `/rewind/job.json`: argv, environment,
@@ -1521,8 +1548,7 @@ length.
 
 The maximum is part of the schedule: the spec records it as `stall_max_ns`
 for the run's own window and for each inherited one, so a replay and a fork
-stall the same way. The field is left out at the default, so a run made
-without the flag has the spec and the id it always had. A
+stall the same way. A
 fork's own window takes the default unless `fork` or `check --run` is given
 `--stall-max`, as its seed takes its own value, while the windows it
 inherits keep their maxima. One seed under two maxima stalls at the same

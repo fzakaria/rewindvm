@@ -29,6 +29,11 @@ pub const KERNEL: &str = "inputs/kernel";
 pub const INITRD: &str = "inputs/initrd";
 pub const IMAGE: &str = "inputs/image.erofs";
 
+/// Where an export keeps the run's store layer `i`, counted from 0.
+pub fn layer_name(i: usize) -> String {
+    format!("inputs/layer-{i}.erofs")
+}
+
 /// The directories only a replayable export has.
 pub const REPLAY_DIRS: [&str; 3] = [KEYFRAMES_DIR, PAGES_DIR, INPUTS_DIR];
 

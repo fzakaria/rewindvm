@@ -111,7 +111,7 @@ DEVENV_FIGURE = """<div class="tour tour-article">
             width="1440"
             height="900"
             loading="lazy"
-            alt="The Rewind desktop app on the failing devenv run at step 1,583, compared with the passing run 16f1f17c: the build log stops at running 1 test, SIGCHLD has reached thread 41, and the runs are the same until step 1,580. Opens the full-size image."
+            alt="The Rewind desktop app on the failing devenv run at step 1,583, compared with the passing run 0beee39d: the build log stops at running 1 test, SIGCHLD has reached thread 41, and the runs are the same until step 1,580. Opens the full-size image."
           />
         </picture>
       </a>
@@ -121,7 +121,7 @@ DEVENV_FIGURE = """<div class="tour tour-article">
       <button type="button" class="pin pin-4" style="left: 97.2%; top: 44.6%" aria-label="4: where the runs part">4</button>
     </div>
     <figcaption>
-      The app on the failing run 8660a9f4 at step 1,583, compared with the passing run 16f1f17c.
+      The app on the failing run 4393b20e at step 1,583, compared with the passing run 0beee39d.
     </figcaption>
   </figure>
   <ol class="tour-cards">

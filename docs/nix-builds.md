@@ -30,7 +30,20 @@ Counter time requires an exact branch counter. On AMD, the NixOS option
 `programs.rewind.amdBranchCounterWorkaround = true` enables the counter
 and makes its marker available in Nix's sandbox. On another distribution,
 run `sudo rewind pmu enable` and add `extra-sandbox-paths = /run/rewind?`
-to `nix.conf`. [Time inside the VM](pmu.md) explains the clock models.
+to `nix.conf`. Rewind reads the PMUs of the host in sysfs. With
+`programs.rewind.enable = true`, the NixOS module puts them in the
+sandbox. On another distribution, add `/sys/bus/event_source?`,
+`/sys/devices/cpu?`, `/sys/devices/cpu_core?`, `/sys/devices/cpu_atom?`
+and `/sys/devices/cpu_lowpower?` to `extra-sandbox-paths`. Without them,
+Rewind refuses a hybrid Intel host and names these paths.
+[Time inside the VM](pmu.md) explains the clock models.
+
+Each build has a new home, so each build runs the self-test of the
+counter, which takes about one second. With `programs.rewind.systemFeature`
+set, the NixOS module runs `rewind pmu selftest` one time at boot. That
+command keeps the verdict in `/run/rewind/pmu-selftest`, which builds read
+in place of their own self-test. On another distribution, run
+`sudo rewind pmu selftest` after each boot, after `rewind pmu enable`.
 
 The machine settings are stored in `rewindFlags`, with defaults written
 out. `rewind build` refuses a missing epoch, an automatic clock, a host
@@ -50,6 +63,39 @@ so `REWIND_KERNEL` and `REWIND_INITRD` overrides cannot change a pinned
 build. Those overrides still work for interactive commands such as
 `rewind run`.
 
+## Store layers
+
+Each build packs its input closure into an image. Builds that share most
+of a closure, such as checks of one project, can share it as a store
+layer. `storeLayer name rootPaths` packs the closure of `rootPaths` into
+an image with `rewind layer`, which packs it as `rewind` packs a run's own
+image. The layer is packed by a builder, a remote one included, and never
+fetched from a binary cache, which would download a second copy of a
+closure the builds have already:
+
+```nix
+let
+  base = rewindLib.storeLayer "base" [ pkgs.python3 pkgs.coreutils ];
+in
+rewindLib.inRewind { epoch = 1790985600; layers = [ base ]; } drv
+```
+
+Both functions put the layers in `rewindLayers`, separated by spaces. The
+layers are not machine settings, so they are not in `rewindFlags`.
+`rewind build` mounts each layer below the build's own image, and the
+build's image then holds only the paths that no layer holds. The first
+layer is the uppermost. `rewind nix --layer IMAGE` does the same for a
+`rewind nix` run, and `rewind check --layer IMAGE` for each run of its
+search. The builder sees every path of its layers in
+`/nix/store`, also the paths its derivation does not name.
+
+A layer is part of the run: the run's identity includes the hash of each
+layer, and `rewind export` packs the layers with the run's image. A run
+names its layers by path, so every command that boots or restores the run
+hashes each layer first and refuses one that changed since the run was
+recorded.
+A derivation with no layers has no `rewindLayers` attribute.
+
 ## Containers
 
 A derivation that names `uid-range` in `requiredSystemFeatures` gets the
@@ -63,17 +109,77 @@ namespaces: it cannot remount the guest's store, write the guest's
 sysctls or open Rewind's devices. Other builds run as the build user in
 init's namespaces, and their guest has no cgroup hierarchy mounted.
 
-The guest kernel has user namespaces, veth, bridge and TUN devices, and
-nf_tables. Thus a builder can start containers with `systemd-nspawn`, for
-example a NixOS test that defines `containers` but no `nodes`. The NixOS
-firewall works in such a container with `iptables-nft` or with
+The guest kernel has user namespaces, veth, bridge, dummy and TUN
+devices, and nf_tables. Init gives /dev/net/tun the mode 0666, as udev
+does on a host, so root of the build's user namespace can open it. Thus
+a builder can start containers with `systemd-nspawn`, for example a
+NixOS test that defines `containers` but no `nodes`. The NixOS firewall
+works in such a container with `iptables-nft` or with
 `networking.nftables`. The kernel also keeps x86_64_defconfig's legacy
 iptables filter table.
+
+A build that needs more of the kernel gives a Kconfig fragment in
+`kernelConfig`, next to the machine:
+
+```nix
+inRewind {
+  epoch = 1790985600;
+  kernelConfig = ''
+    CONFIG_WIREGUARD=y
+  '';
+} drv
+```
+
+The fragment has the form of the kernel's `.config` and is merged over
+Rewind's own config, which it cannot change: the guest keeps one CPU and
+no modules, so a driver must be built in (`=y`). The kernel build fails
+if a line does not take. Rewind tests only its own config, so the author
+of a fragment tests that the guest stays deterministic with it. For
+`onRewind`, configure the external builder with
+`rewind.packages.x86_64-linux.rewind.withKernelConfig` of the same
+fragment.
 
 `inRewind` and `onRewind` take `uid-range` out of the features the host
 must have and name the sandbox in the `rewindSandbox` attribute, since
 the VM gives the sandbox whatever the host's Nix can do. The host needs
 neither auto-allocate-uids nor `uid-range` in its `system-features`.
+
+A derivation can name a program in the `rewindBoot` attribute, for
+example the `init` of a NixOS system. The path must be absolute. Init
+then executes that program as PID 1 of the VM, and the builder runs as
+root next to it, so that the builder can control the services of that
+system. Before init executes the program, it forks a helper that waits
+for the builder, writes its exit status, and powers off the VM. Init
+names the helper in a mark, so the host accepts the marks of the helper
+as those of init.
+
+After that mark, the host does not accept marks from PID 1, because the
+program that runs as PID 1 comes from the derivation. But a derivation
+with `rewindBoot` has fewer guarantees: the builder is root of the VM, so
+it can write marks as the helper, for example with ptrace. The host then
+reports what the job writes: its exit status, the hashes of its outputs
+and the answers of `rewind files` and `rewind cat`. Root of the VM can
+also open Rewind's devices. The guest kernel offers no port access and no
+kexec, so root cannot write the monitor's ports or replace the kernel,
+and the images and layers are read-only to the guest. The kernel has no
+msr device and no `/dev/mem` either, through which root would read the
+host's time from KVM. Without `rewindBoot`, the builder is not root of
+the VM and these guarantees stay. A derivation with `rewindBoot` cannot
+also ask for the uid-range sandbox.
+
+The run ends when the builder does. A system that shuts down or reboots
+itself, as `machine.shutdown()` in a NixOS test does, stops every
+process, the helper among them, and the run ends without the builder's
+exit status.
+
+A NixOS system boots this way from stage 2, since Rewind's initramfs
+takes the place of the system's. Import the flake's
+`nixosModules.rewindBoot` into the system and give the derivation
+`rewindBoot = "${system.config.system.build.toplevel}/init"`. The module
+turns off the system's initramfs, so that stage 2 activates the system
+and sets up `/etc`: without this, systemd finds no `default.target`. It
+also keeps the store writable, so that the builder can write its
+outputs, and turns off the boot loader.
 
 ## The builder wrapper
 

@@ -16,7 +16,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rewind_init::{Job, Mark, Probe, Root, SELFTEST_ARG};
@@ -222,7 +222,9 @@ pub fn perf_event_paranoid() -> Option<i32> {
 /// Otherwise the self-test's verdict, cached in the home under the boot and
 /// whether the workaround is known, so setting it later tests again. A
 /// self-test that could not run on every kind of core is not cached, since
-/// a later process may run where this one could not.
+/// a later process may run where this one could not. A home with no
+/// verdict takes the one `rewind pmu selftest` kept for the host, where
+/// this process may open the counter.
 pub fn counter_usable_this_boot(
     home: &crate::Home,
     guest: &Guest,
@@ -234,12 +236,17 @@ pub fn counter_usable_this_boot(
         return Ok(false);
     }
 
-    let cache = home.root().join(SELFTEST_CACHE);
-    if let Some(verdict) = fs::read_to_string(&cache)
-        .ok()
-        .and_then(|text| text.strip_prefix(&cache_key(known)).map(str::to_string))
-    {
-        return Ok(counter_usable(needs, known, verdict.trim() == EXACT));
+    // The home's verdict, else the one `rewind pmu selftest` kept for the
+    // host this boot. A build's home is new each time, so a build sees
+    // only the host's.
+    let cached = cached_verdict(
+        &cache_key(known),
+        &home.root().join(SELFTEST_CACHE),
+        Path::new(HOST_SELFTEST),
+        || may_count(vendor),
+    );
+    if let Some(exact) = cached {
+        return Ok(counter_usable(needs, known, exact));
     }
     let (exact, cacheable) = match selftest(guest) {
         Ok(t) => (t.exact, t.covers_every_kind()),
@@ -249,6 +256,15 @@ pub fn counter_usable_this_boot(
         remember(home, known, exact)?;
     }
     Ok(counter_usable(needs, known, exact))
+}
+
+/// Whether this process may open this vendor's branch counter, as a run
+/// with counter time must. A user other than root may not where
+/// perf_event_paranoid or a system call filter forbids the counter.
+fn may_count(vendor: &Vendor) -> bool {
+    vendor
+        .event()
+        .is_some_and(|event| Counter::open(event, Modes::UserOnly).is_ok())
 }
 
 /// The file in the home that caches the self-test's verdict, and the words
@@ -264,13 +280,68 @@ fn cache_key(workaround_known: bool) -> String {
     format!("{}{workaround} ", boot_id())
 }
 
+/// The self-test verdict a cache file holds under `key`, as whether the
+/// counter was exact. None when the file is missing, or holds the verdict
+/// of another boot or of another state of the workaround.
+fn verdict_in(file: &Path, key: &str) -> Option<bool> {
+    let text = fs::read_to_string(file).ok()?;
+    let verdict = text.strip_prefix(key)?;
+    Some(verdict.trim() == EXACT)
+}
+
+/// The self-test verdict cached under `key`: the one in the home's file,
+/// else the one in the host's file. The home's verdict is this user's
+/// own. The host's verdict is root's, who may always open the counter, so
+/// the host's verdict holds for this process only where `may_count` finds
+/// that this process may open the counter too.
+fn cached_verdict(
+    key: &str,
+    home_file: &Path,
+    host_file: &Path,
+    may_count: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if let Some(exact) = verdict_in(home_file, key) {
+        return Some(exact);
+    }
+    let exact = verdict_in(host_file, key)?;
+
+    // A process that may not open the counter gets no verdict here and
+    // goes on to its own self-test, which fails as the run would.
+    if !may_count() {
+        return None;
+    }
+    Some(exact)
+}
+
+/// Where `rewind pmu selftest` keeps its verdict for every user of the
+/// host. /run is cleared at boot and anyone can read it; the NixOS module
+/// puts /run/rewind in the Nix sandbox.
+pub const HOST_SELFTEST: &str = "/run/rewind/pmu-selftest";
+
+/// A self-test verdict for this boot, as the cache files hold it.
+fn verdict_line(workaround_known: bool, exact: bool) -> String {
+    let verdict = if exact { EXACT } else { INEXACT };
+    format!("{}{verdict}\n", cache_key(workaround_known))
+}
+
 /// Caches a self-test verdict for this boot.
 pub fn remember(home: &crate::Home, workaround_known: bool, exact: bool) -> Result<()> {
-    let verdict = if exact { EXACT } else { INEXACT };
     fs::write(
         home.root().join(SELFTEST_CACHE),
-        format!("{}{verdict}\n", cache_key(workaround_known)),
+        verdict_line(workaround_known, exact),
     )?;
+    Ok(())
+}
+
+/// Keeps a self-test verdict for this boot for every user of the host,
+/// in [`HOST_SELFTEST`]. Needs root.
+pub fn remember_for_host(workaround_known: bool, exact: bool) -> Result<()> {
+    let path = PathBuf::from(HOST_SELFTEST);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    fs::write(&path, verdict_line(workaround_known, exact))
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -285,6 +356,12 @@ fn inexact_reason(vendor: &Vendor) -> &'static str {
 
 /// The warning a run made with exit time prints, and the app shows.
 pub fn exit_time_warning(vendor: &Vendor) -> String {
+    exit_time_warning_for(vendor, rewind_vmm::pmu::hidden_hybrid())
+}
+
+/// [`exit_time_warning`], with `hidden` the reason from
+/// [`rewind_vmm::pmu::hidden_hybrid`].
+fn exit_time_warning_for(vendor: &Vendor, hidden: Option<String>) -> String {
     if vendor.event().is_none() {
         return format!(
             "recording with exit time on {vendor}: hardware branch-counter time is not available \
@@ -292,21 +369,45 @@ pub fn exit_time_warning(vendor: &Vendor) -> String {
              long computation fires late. Why: {DOCS_URL}"
         );
     }
-    let why = inexact_reason(vendor);
+    let fix = "`sudo rewind pmu enable` (until reboot), then `rewind pmu status`, gives runs \
+               counter time";
+    let (why, fix) = match &hidden {
+        Some(hidden) => (hidden.as_str(), "the paths give runs counter time"),
+        None => (inexact_reason(vendor), fix),
+    };
     format!(
         "recording with exit time: {why}. Computation will not move the VM's clock, so a \
-         timer set during a long computation fires late. `sudo rewind pmu enable` (until \
-         reboot), then `rewind pmu status`, gives runs counter time, which makes the clock \
+         timer set during a long computation fires late. {}{fix}, which makes the clock \
          follow computation; with either clock a thread that computes without system calls \
-         keeps the CPU. Why: {DOCS_URL}"
+         keeps the CPU. Why: {DOCS_URL}",
+        if hidden.is_some() {
+            "In a Nix build, "
+        } else {
+            ""
+        }
     )
 }
 
 /// The error `--clock branches` gives where the counter is not exact: a run
 /// counted on it would neither replay nor match the same inputs on another
 /// host. On AMD Zen a Nix build sees the workaround only through its marker,
-/// which the sandbox lacks unless the build machine adds it.
+/// which the sandbox lacks unless the build machine adds it. On a hybrid
+/// Intel host a Nix build sees the counter of each kind of core only
+/// through the PMUs in sysfs, which the sandbox lacks unless the build
+/// machine adds them; the error then names those and not the workaround.
 pub fn branch_clock_refusal(vendor: &Vendor) -> String {
+    branch_clock_refusal_for(vendor, rewind_vmm::pmu::hidden_hybrid())
+}
+
+/// [`branch_clock_refusal`], with `hidden` the reason from
+/// [`rewind_vmm::pmu::hidden_hybrid`].
+fn branch_clock_refusal_for(vendor: &Vendor, hidden: Option<String>) -> String {
+    if let Some(hidden) = hidden {
+        return format!(
+            "--clock branches needs an exact branch counter, and {hidden}. Or record with \
+             --clock exits. Why: {DOCS_URL}"
+        );
+    }
     let why = inexact_reason(vendor);
     let sandbox = if vendor.needs_workaround() {
         format!(
@@ -522,6 +623,7 @@ fn selftest_spec(guest: &Guest) -> Spec {
         kernel_debug: None,
         image: None,
         image_hash: None,
+        layers: Vec::new(),
         mem_mib: 256,
         cores: DEFAULT_CORES,
         seed: 0,
@@ -552,6 +654,8 @@ fn selftest_spec(guest: &Guest) -> Spec {
             outputs: Vec::new(),
             output: rewind_init::Output::Plain,
             sandbox: rewind_init::Sandbox::Shared,
+            layers: 0,
+            boot: None,
             net: None,
             disk_mount: None,
         },
@@ -584,6 +688,120 @@ mod tests {
         assert_eq!(selftest_spec(&guest).cpu, rewind_vmm::CpuModel::Host);
     }
 
+    /// A directory of the test's own for cache files, empty.
+    fn cache_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rewind-pmu-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_run_with_no_verdict_in_its_home_takes_the_hosts() {
+        // A Nix build's home is new, so the build has only the verdict
+        // `rewind pmu selftest` kept for the host. Writes the host's file
+        // as that command does, with each verdict, and no home file.
+        let dir = cache_dir("host-verdict");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let key = cache_key(true);
+        assert_eq!(cached_verdict(&key, &home_file, &host_file, || true), None);
+
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(true)
+        );
+
+        fs::write(&host_file, verdict_line(true, false)).unwrap();
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(false)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_homes_verdict_comes_before_the_hosts() {
+        // `rewind pmu status` tests again and caches in the home, so the
+        // home's verdict is the newer one for its user. Writes verdicts
+        // that disagree, each way round.
+        let dir = cache_dir("home-first");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let key = cache_key(true);
+        fs::write(&home_file, verdict_line(true, false)).unwrap();
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(false)
+        );
+
+        fs::write(&home_file, verdict_line(true, true)).unwrap();
+        fs::write(&host_file, verdict_line(true, false)).unwrap();
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, || true),
+            Some(true)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_verdict_of_another_boot_or_workaround_state_is_passed_over() {
+        // A verdict holds for the boot and the workaround state the test
+        // ran under. Writes the host's file under another boot's id, and
+        // under this boot with the other workaround state, and a home
+        // file of another boot in front of a host file of this one.
+        let dir = cache_dir("other-key");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let other_boot = format!("00000000-0000-0000-0000-000000000000+workaround {EXACT}\n");
+        fs::write(&host_file, &other_boot).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(true), &home_file, &host_file, || true),
+            None
+        );
+
+        fs::write(&host_file, verdict_line(false, true)).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(true), &home_file, &host_file, || true),
+            None
+        );
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(false), &home_file, &host_file, || true),
+            None
+        );
+
+        fs::write(&home_file, &other_boot).unwrap();
+        assert_eq!(
+            cached_verdict(&cache_key(true), &home_file, &host_file, || true),
+            Some(true)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_hosts_verdict_is_not_taken_where_this_process_may_not_count() {
+        // Root's self-test passes on a host whose other users may not
+        // open the counter, as with perf_event_paranoid at 3. A run there
+        // must go on to its own self-test, which fails and gives the run
+        // exit time, where taking root's verdict would fail the run when
+        // the run opens the counter. Writes the host's file as exact and
+        // looks it up as a process that may not count, then writes the
+        // home's own verdict, which needs no such question.
+        let dir = cache_dir("may-not-count");
+        let (home_file, host_file) = (dir.join("home"), dir.join("host"));
+        let key = cache_key(true);
+        fs::write(&host_file, verdict_line(true, true)).unwrap();
+        assert_eq!(cached_verdict(&key, &home_file, &host_file, || false), None);
+
+        fs::write(&home_file, verdict_line(true, false)).unwrap();
+        let unasked = || -> bool { panic!("the home's verdict needs no counter") };
+        assert_eq!(
+            cached_verdict(&key, &home_file, &host_file, unasked),
+            Some(false)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn intel_needs_only_the_self_test() {
         // No workaround exists, so the self-test decides.
@@ -597,7 +815,7 @@ mod tests {
         // clock follow computation; it does not preempt a thread that
         // computes without system calls, so the warning must not offer
         // the command as a fix for that. Builds the message for AMD.
-        let warning = exit_time_warning(&Vendor::Amd { family: 25 });
+        let warning = exit_time_warning_for(&Vendor::Amd { family: 25 }, None);
         assert!(warning.contains("sudo rewind pmu enable"), "{warning}");
         assert!(warning.contains("counter time"), "{warning}");
         assert!(!warning.contains("not preempted"), "{warning}");
@@ -609,19 +827,40 @@ mod tests {
         // On AMD Zen the refusal names the workaround and where a Nix build
         // must find its marker; on Intel only the counter. Both offer the
         // fix and exit time. Builds the messages for each vendor.
-        let amd = branch_clock_refusal(&Vendor::Amd { family: 25 });
+        let amd = branch_clock_refusal_for(&Vendor::Amd { family: 25 }, None);
         assert!(amd.contains("until rr's workaround is set"), "{amd}");
         assert!(amd.contains(WORKAROUND_MARKER), "{amd}");
         assert!(amd.contains("sudo rewind pmu enable"), "{amd}");
         assert!(amd.contains("--clock exits"), "{amd}");
 
-        let intel = branch_clock_refusal(&Vendor::Intel);
+        let intel = branch_clock_refusal_for(&Vendor::Intel, None);
         assert!(
             intel.contains("this CPU's branch counter is not exact"),
             "{intel}"
         );
         assert!(!intel.contains(WORKAROUND_MARKER), "{intel}");
         assert!(intel.contains("--clock exits"), "{intel}");
+    }
+
+    #[test]
+    fn a_hidden_hybrid_host_is_told_of_the_paths_and_not_the_workaround() {
+        // In a Nix build without the PMUs in the sandbox, a hybrid Intel
+        // host's self-test fails and the counter looks inexact. The refusal
+        // and the warning give the reason that names the paths, and do not
+        // offer `sudo rewind pmu enable`, which does not help there. The
+        // reason is a stand-in for the one `hidden_hybrid` gives.
+        let hidden =
+            || Some("this CPU has more than one kind of core (extra-sandbox-paths)".into());
+        let refusal = branch_clock_refusal_for(&Vendor::Intel, hidden());
+        assert!(refusal.contains("extra-sandbox-paths"), "{refusal}");
+        assert!(!refusal.contains("not exact"), "{refusal}");
+        assert!(!refusal.contains("sudo rewind pmu enable"), "{refusal}");
+        assert!(refusal.contains("--clock exits"), "{refusal}");
+
+        let warning = exit_time_warning_for(&Vendor::Intel, hidden());
+        assert!(warning.contains("extra-sandbox-paths"), "{warning}");
+        assert!(!warning.contains("not exact"), "{warning}");
+        assert!(!warning.contains("sudo rewind pmu enable"), "{warning}");
     }
 
     /// The counter's value at each probe mark of a run whose counter counts

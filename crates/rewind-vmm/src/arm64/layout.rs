@@ -141,12 +141,28 @@ pub const EXTRAS_LEN: u64 = 16 << 30;
 /// Minimum IPA width needed to reach the end of the extras slot (`32 + 16 = 48 GiB < 64 GiB`).
 pub const EXTRAS_ADDRESS_BITS: u32 = 36;
 
+/// Unmapped space between two persistent memory regions.
+pub const PMEM_GAP: u64 = 2 << 20;
+
 /// Guest physical address where the input image (`pmem0`) starts, 2 MiB aligned
 /// above RAM.
 pub const fn pmem_start(ram_len: u64) -> u64 {
     let align = 2 << 20;
     let end = RAM_BASE + ram_len;
     (end + align - 1) & !(align - 1)
+}
+
+/// Guest physical start addresses for the input image and each store layer,
+/// placed sequentially above RAM with a [`PMEM_GAP`] between regions.
+pub fn pmem_starts(ram_len: u64, lens: &[u64]) -> Vec<u64> {
+    let mut at = pmem_start(ram_len);
+    lens.iter()
+        .map(|len| {
+            let start = at;
+            at = (start + len).next_multiple_of(PMEM_GAP) + PMEM_GAP;
+            start
+        })
+        .collect()
 }
 
 /// Length of the RAM backing mapping for `mem_bytes` of guest RAM.

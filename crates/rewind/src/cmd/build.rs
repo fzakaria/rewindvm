@@ -14,16 +14,18 @@
 //! covers the compiler.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rewind_core::inspect::{self, Sent};
-use rewind_core::nix::Description;
+use rewind_core::nix::{self, Description};
 use rewind_core::pmu::Vendor;
 use rewind_core::tree::Unpack;
-use rewind_core::{Guest, Home, Run};
+use rewind_core::{AtExit, Guest, Home, Run};
+use rewind_vmm::Machine;
 
 use super::record::{self, MachineArgs, Report, Workload};
 
@@ -45,6 +47,9 @@ pub(crate) struct BuildArgs {
 /// The derivation attribute that holds the machine: the options `rewind
 /// run` takes for one, and --vendor, separated by spaces.
 const FLAGS_ATTRIBUTE: &str = "rewindFlags";
+
+/// The attribute that names the store layers a build mounts.
+const LAYERS_ATTRIBUTE: &str = "rewindLayers";
 
 /// The package pinned by the derivation, and the identity the Nix wrapper
 /// sets for the running package. The wrapper always replaces this value.
@@ -150,16 +155,69 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
     let workload = Workload::Described {
         description: Box::new(description.clone()),
         path,
+        layers: layers_of(&description),
     };
     let machine = flags.machine.read_at_exit();
-    let run = record::run_workload(&home, &guest, &workload, &machine, Report::Text)?;
+    let at_exit = CopyAtExit {
+        home: &home,
+        description: &description,
+        copied: OnceLock::new(),
+    };
+    let run = record::run_workload(
+        &home,
+        &guest,
+        &workload,
+        &machine,
+        Report::Text,
+        Some(&at_exit),
+    )?;
     let status = run.manifest.outcome.as_ref().and_then(|o| o.status);
     if status != Some(0) {
         return Ok(record::exit_status(&run));
     }
 
-    copy_outputs(&home, &run, &description)?;
+    // The outputs: copied while the run was paused at the builder's exit,
+    // or else from a fork of the run there. A copy at the exit that
+    // failed fails the build, since a fork would read the same VM again.
+    match at_exit.copied.into_inner() {
+        Some(copied) => copied?,
+        None => copy_outputs(&home, &run, &description)?,
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Copies the outputs out of the VM while it is paused at the builder's
+/// exit, when the run takes no keyframe there. This saves the keyframe
+/// and the fork that `copy_outputs` reads from.
+#[derive(Debug)]
+struct CopyAtExit<'a> {
+    /// The home the run is kept in.
+    home: &'a Home,
+    description: &'a Description,
+    /// How the copy went, once the run has paused at the exit of a
+    /// builder that exited 0. The run is recorded to its end whatever
+    /// the copy found, and `rewind build` reports a failed copy after.
+    copied: OnceLock<Result<()>>,
+}
+
+impl AtExit for CopyAtExit<'_> {
+    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32) {
+        // A builder that failed has no outputs to copy.
+        if status != 0 {
+            return;
+        }
+
+        // Each output is an inspection of its own, and `tree_on` puts
+        // the machine back to the builder's exit after each one. The VM
+        // starts no second inspection while the first one's process is
+        // still there.
+        let copied = each_output(self.description, |in_vm, unpack| {
+            inspect::tree_on(self.home, machine, step, None, in_vm, unpack)
+        });
+
+        // A run pauses at one exit, so no earlier copy is kept here.
+        let _ = self.copied.set(copied);
+    }
 }
 
 /// The machine `description`'s derivation asks for, from its
@@ -194,6 +252,25 @@ fn machine_flags(description: &Description) -> Result<MachineFlags> {
         );
     }
     Ok(flags)
+}
+
+/// The store layers `description`'s derivation mounts, from its
+/// `rewindLayers` attribute: image paths separated by white space. The
+/// images must be inputs of the derivation, so that its hash covers them.
+/// The attribute names each image by its store path, and the image's
+/// file is in the directory this machine keeps the store in, which
+/// `nix build --store` moves away from /nix/store.
+fn layers_of(description: &Description) -> Vec<PathBuf> {
+    let Some(words) = description.attribute(LAYERS_ATTRIBUTE) else {
+        return Vec::new();
+    };
+    words
+        .split_whitespace()
+        .map(|word| match Path::new(word).strip_prefix(nix::STORE) {
+            Ok(in_store) => description.real_store.join(in_store),
+            Err(_) => PathBuf::from(word),
+        })
+        .collect()
 }
 
 /// Refuses a build whose runtime differs from the package the Nix wrapper
@@ -275,6 +352,12 @@ fn home_for(description: &Description) -> Result<Home> {
     if std::env::var_os(rewind_core::home::ENV_HOME).is_some() {
         return Home::open();
     }
+    // Nix usually throws the scratch away after the build, so a crash
+    // loses the whole home and no file in it needs to reach the disk in
+    // order. With `--keep-failed`, or when you run `rewind build` by hand,
+    // the scratch stays, and a power loss can leave its home damaged. Set
+    // `REWIND_HOME` to keep a home that must stay correct.
+    rewind_core::skip_syncs();
     Home::at(description.scratch.join(SCRATCH_HOME))
 }
 
@@ -283,13 +366,24 @@ fn home_for(description: &Description) -> Result<Home> {
 /// the run, so reading the outputs is no part of the build.
 fn copy_outputs(home: &Home, run: &Run, description: &Description) -> Result<()> {
     let end = run.last_step()?;
+    each_output(description, |in_vm, unpack| {
+        inspect::tree(home, run, end, None, in_vm, unpack)
+    })
+}
+
+/// Copies each output of `description` into the store on this machine,
+/// with `send` sending the tree at a path in the VM.
+fn each_output(
+    description: &Description,
+    mut send: impl FnMut(&str, &mut Unpack) -> Result<Sent>,
+) -> Result<()> {
     for (name, path) in &description.build.outputs {
         let file_name = path
             .file_name()
             .with_context(|| format!("output {name} has no name: {}", path.display()))?;
         let mut unpack = Unpack::new(description.real_store.join(file_name));
         let in_vm = path.to_string_lossy();
-        match inspect::tree(home, run, end, None, &in_vm, &mut unpack)
+        match send(&in_vm, &mut unpack)
             .with_context(|| format!("copying output {name} out of the VM"))?
         {
             Sent::Whole => unpack.finish()?,
@@ -300,6 +394,34 @@ fn copy_outputs(home: &Home, run: &Run, description: &Description) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// The arguments of `rewind layer`.
+#[derive(clap::Args)]
+pub(crate) struct LayerArgs {
+    /// The image to write.
+    pub(crate) out: PathBuf,
+    /// The store paths to pack. The layer holds only these paths, not
+    /// their closure: give the closure to have it all.
+    pub(crate) paths: Vec<PathBuf>,
+    /// A file that names more store paths, one on each line, as the
+    /// `store-paths` file of Nix's `closureInfo` does.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) paths_from: Option<PathBuf>,
+}
+
+pub(crate) fn layer(args: &LayerArgs) -> Result<ExitCode> {
+    let mut paths = args.paths.clone();
+    if let Some(file) = &args.paths_from {
+        let text =
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        paths.extend(text.lines().filter(|l| !l.is_empty()).map(PathBuf::from));
+    }
+    if paths.is_empty() {
+        bail!("a layer needs at least one store path");
+    }
+    rewind_core::image::from_store_paths(Path::new(nix::STORE), &paths, &args.out)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -372,6 +494,39 @@ mod tests {
         assert!(message.contains(PINNED), "{message}");
         assert!(message.contains(OTHER), "{message}");
         assert!(message.contains("configure external-builders"), "{message}");
+    }
+
+    #[test]
+    fn a_derivation_names_its_layers_where_the_store_is_kept() {
+        // A derivation's rewindLayers names the layers by their store
+        // paths. With the store kept in another directory, as with
+        // `nix build --store`, each layer is read from there, whether the
+        // layer is a store path or a file inside one. A derivation
+        // without the attribute has no layers.
+        const ELSEWHERE: &str = "/elsewhere/nix/store";
+        let mut description = described("layers", "x86_64-linux", None);
+        assert!(layers_of(&description).is_empty());
+
+        description.build.env.insert(
+            LAYERS_ATTRIBUTE.to_string(),
+            "/nix/store/aaa-base /nix/store/bbb-tools/layer.erofs".to_string(),
+        );
+        assert_eq!(
+            layers_of(&description),
+            [
+                PathBuf::from("/nix/store/aaa-base"),
+                PathBuf::from("/nix/store/bbb-tools/layer.erofs"),
+            ]
+        );
+
+        description.real_store = PathBuf::from(ELSEWHERE);
+        assert_eq!(
+            layers_of(&description),
+            [
+                PathBuf::from("/elsewhere/nix/store/aaa-base"),
+                PathBuf::from("/elsewhere/nix/store/bbb-tools/layer.erofs"),
+            ]
+        );
     }
 
     #[test]
