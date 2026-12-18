@@ -9,14 +9,16 @@
 //! over the timestamp they are given, and a Nix development shell sets it,
 //! so the commands that build images run without it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 
@@ -141,31 +143,36 @@ fn pack_store_paths(store: &Path, paths: &[PathBuf], list: &Path, out: &Path) ->
     // it reads from the pipe into a buffer past the end of the image file
     // before it lays the data out, so the build needs disk for about twice
     // the closure.
-    let mut tar = tar_command()
-        .args(["--create", "--file", "-", "--directory"])
-        .arg(store)
-        .args([
-            "--sort=name",
-            "--owner=0",
-            "--group=0",
-            "--numeric-owner",
-            "--mtime=@1",
-            "--format=gnu",
-            "--files-from",
-        ])
-        .arg(list)
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("running tar")?;
-    let stream = tar.stdout.take().context("taking the stdout of tar")?;
-    let mkfs = mkfs_erofs()
-        .arg("--tar=f")
-        .arg(out)
-        .stdin(stream)
-        .status()
-        .context("running mkfs.erofs; is erofs-utils on PATH?");
-    // Wait for tar also when mkfs.erofs fails, so that no zombie stays.
-    let tarred = tar.wait().context("waiting for tar");
+    let (mkfs, tarred) = thread::scope(|scope| {
+        let ahead = ReadAhead::start(scope, names.iter().map(|n| store.join(n)).collect());
+        let mut tar = tar_command()
+            .args(["--create", "--file", "-", "--directory"])
+            .arg(store)
+            .args([
+                "--sort=name",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+                "--mtime=@1",
+                "--format=gnu",
+                "--files-from",
+            ])
+            .arg(list)
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("running tar")?;
+        let stream = tar.stdout.take().context("taking the stdout of tar")?;
+        let mkfs = mkfs_erofs()
+            .arg("--tar=f")
+            .arg(out)
+            .stdin(stream)
+            .status()
+            .context("running mkfs.erofs; is erofs-utils on PATH?");
+        // Wait for tar also when mkfs.erofs fails, so that no zombie stays.
+        let tarred = tar.wait().context("waiting for tar");
+        drop(ahead);
+        anyhow::Ok((mkfs, tarred))
+    })?;
 
     // A failed mkfs.erofs stops tar with `SIGPIPE`, so tell its failure first.
     if !mkfs?.success() {
@@ -175,6 +182,122 @@ fn pack_store_paths(store: &Path, paths: &[PathBuf], list: &Path, out: &Path) ->
         bail!("tar failed on the store paths");
     }
     Ok(())
+}
+
+/// The number of files [`ReadAhead`] reads at the same time.
+const READERS: usize = 32;
+
+/// Reads files into the page cache on [`READERS`] threads, ahead of the
+/// tar that packs them. tar reads one file at a time, and a closure has
+/// thousands of small files. On a rotating disk, each file that is not in
+/// the page cache costs tar one or more seeks. With many reads in its
+/// queue, the disk puts them in a good order.
+///
+/// The contents go nowhere, and a file that cannot be read is left to tar,
+/// which reports it. Thus this changes the time of a pack, and not its
+/// image. The threads stop when this is dropped.
+struct ReadAhead {
+    queue: Arc<ReadQueue>,
+}
+
+#[derive(Default)]
+struct ReadQueue {
+    state: Mutex<ReadState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ReadState {
+    /// Files and directories to read, the next one first.
+    paths: VecDeque<PathBuf>,
+    /// The readers that hold a path, and can add more paths.
+    busy: usize,
+    stopped: bool,
+}
+
+impl ReadAhead {
+    fn start<'scope>(scope: &'scope thread::Scope<'scope, '_>, paths: VecDeque<PathBuf>) -> Self {
+        let queue = Arc::new(ReadQueue::default());
+        queue.lock().paths = paths;
+        for _ in 0..READERS {
+            let queue = Arc::clone(&queue);
+            // A pack with fewer readers, or with none, is only slower.
+            if thread::Builder::new()
+                .spawn_scoped(scope, move || queue.read())
+                .is_err()
+            {
+                break;
+            }
+        }
+        Self { queue }
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        self.queue.lock().stopped = true;
+        self.queue.changed.notify_all();
+    }
+}
+
+impl ReadQueue {
+    fn lock(&self) -> MutexGuard<'_, ReadState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads paths until none are left or the read-ahead stops.
+    fn read(&self) {
+        let mut buffer = vec![0; 256 * 1024];
+        let mut state = self.lock();
+        loop {
+            if state.stopped {
+                return;
+            }
+            let Some(path) = state.paths.pop_front() else {
+                if state.busy == 0 {
+                    return;
+                }
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            state.busy += 1;
+            drop(state);
+            let entries = self.read_path(&path, &mut buffer);
+            state = self.lock();
+            state.busy -= 1;
+            // The entries go first and in order, which is the order in
+            // which tar gets to them.
+            for entry in entries.into_iter().rev() {
+                state.paths.push_front(entry);
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    /// Reads a regular file and drops its contents, or gives the entries
+    /// of a directory.
+    fn read_path(&self, path: &Path, buffer: &mut [u8]) -> Vec<PathBuf> {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Vec::new();
+        };
+        if meta.is_dir() {
+            let Ok(entries) = fs::read_dir(path) else {
+                return Vec::new();
+            };
+            let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            return entries;
+        }
+        if meta.is_file()
+            && let Ok(mut file) = fs::File::open(path)
+        {
+            while !self.lock().stopped && matches!(file.read(buffer), Ok(n) if n > 0) {}
+        }
+        Vec::new()
+    }
 }
 
 /// The store paths an image of store paths holds, as
@@ -462,6 +585,36 @@ Size: 61  On-disk size: 61  directory
         assert!(root_names("Path : /\n").is_err());
     }
 
+    /// The read-ahead gets to each file below a path and then ends by
+    /// itself. A symlink to a directory above it is not followed, and a
+    /// path that does not exist is left out.
+    #[test]
+    fn the_read_ahead_ends_after_each_path() {
+        let dir = std::env::temp_dir().join(format!("rewind-read-ahead-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("a/b/file"), "x").unwrap();
+        std::os::unix::fs::symlink("..", dir.join("a/b/up")).unwrap();
+
+        let queue = ReadQueue::default();
+        let found = queue.read_path(&dir.join("a/b"), &mut [0; 16]);
+        assert_eq!(found, [dir.join("a/b/file"), dir.join("a/b/up")]);
+        assert!(queue.read_path(&found[1], &mut [0; 16]).is_empty());
+
+        let queue = thread::scope(|scope| {
+            let paths = VecDeque::from([dir.join("a"), dir.join("absent")]);
+            let ahead = ReadAhead::start(scope, paths);
+            let queue = Arc::clone(&ahead.queue);
+            // Not dropped, so that only an empty queue ends the threads.
+            std::mem::forget(ahead);
+            queue
+        });
+        let state = queue.lock();
+        assert!(state.paths.is_empty() && state.busy == 0 && !state.stopped);
+        drop(state);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// mkfs.erofs and tar read SOURCE_DATE_EPOCH ahead of the timestamps
     /// they are given, and a Nix development shell sets it, so the
     /// commands that build images take it out of their environment.
@@ -658,7 +811,7 @@ Size: 61  On-disk size: 61  directory
         let first = dir.join("first");
         let second = dir.join("second");
         key_tree(&first, &["file", "exe", "link", "empty"]);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        thread::sleep(std::time::Duration::from_millis(1100));
         key_tree(&second, &["empty", "link", "exe", "file"]);
 
         assert_eq!(dir_key(&first).unwrap(), dir_key(&second).unwrap());
