@@ -935,33 +935,34 @@ fn keeps_recording(previous: Option<&RunOutcome>) -> bool {
     previous.is_some_and(|p| p.stop.timeout().is_none())
 }
 
-/// How long taking a run's executing lock waits out a hold before refusing.
-/// A process spawned while the lock is held keeps a copy of it until it
-/// starts its program, a moment after the holder gave it up; an execution
-/// holds it far longer, and is still refused.
-const LOCK_PATIENCE: Duration = Duration::from_millis(250);
-const LOCK_RETRY: Duration = Duration::from_millis(1);
+/// A run's executing lock, held until this is dropped.
+#[derive(Debug)]
+pub(crate) struct ExecutingLock(fs::File);
 
-/// Takes `dir`'s executing lock, held until the file is dropped. Refused
-/// while another execution of the same run holds it.
-pub(crate) fn lock_executing(dir: &Path) -> Result<fs::File> {
+impl Drop for ExecutingLock {
+    /// Gives up the lock explicitly. A process that another thread spawns
+    /// keeps a copy of the open file until it starts its program, so closing
+    /// the file here would leave the lock held until then. An unlock applies
+    /// to all the copies.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Takes `dir`'s executing lock. Refused while another execution of the same
+/// run holds it.
+pub(crate) fn lock_executing(dir: &Path) -> Result<ExecutingLock> {
     let path = dir.join(EXECUTING_LOCK);
     let file =
         rewind_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))?;
-    let start = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_PATIENCE => {
-                std::thread::sleep(LOCK_RETRY);
-            }
-            Err(fs::TryLockError::WouldBlock) => bail!(
-                "run {} is executing in another process",
-                dir.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            Err(fs::TryLockError::Error(e)) => {
-                return Err(e).with_context(|| format!("locking {}", path.display()));
-            }
+    match file.try_lock() {
+        Ok(()) => Ok(ExecutingLock(file)),
+        Err(fs::TryLockError::WouldBlock) => bail!(
+            "run {} is executing in another process",
+            dir.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Err(fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", path.display()))
         }
     }
 }
@@ -2754,10 +2755,10 @@ pub(crate) mod tests {
     #[test]
     fn a_lock_given_up_is_taken_again_while_processes_are_spawned() {
         // A process another thread spawns holds a copy of every open file
-        // until it starts its program, a held executing lock among them, so
-        // the lock outlasts its File by a moment. Taking it again right
-        // after giving it up waits that out rather than refusing, the way
-        // an import of a run already here takes it twice.
+        // until it starts its program, a held executing lock among them.
+        // Giving up the lock releases it for the copies too, so it can be
+        // taken again immediately, the way an import of a run already here
+        // takes it twice.
         let dir = std::env::temp_dir().join(format!("rewind-relock-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
