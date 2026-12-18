@@ -91,7 +91,6 @@ Before you turn it on:
 - It covers 64-bit user code. A loop in the kernel, or one with no
   conditional branch, still needs `--timeout`. Self-modifying code, or
   a program that debugs itself, can stop the run.
-- It has run on AMD Zen 3 and Zen 4. Intel is unverified.
 
 Without an exact counter, run Go with `--env GOMAXPROCS=1`, or with
 `--env GOGC=off` if the heap fits in the VM.
