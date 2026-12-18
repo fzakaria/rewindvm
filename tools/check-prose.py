@@ -149,7 +149,9 @@ def offenders(path):
         if EM_DASH in line:
             found.append((n, "em dash", line.strip()))
 
-        lowered = line.lower()
+        # Skip Rust's file lock method but still check the rest of the line.
+        text = line.replace(".unlock()", " ") if path.suffix == ".rs" else line
+        lowered = text.lower()
         for phrase in BANNED_PHRASES:
             if phrase in lowered:
                 found.append((n, f"phrase {phrase!r}", line.strip()))

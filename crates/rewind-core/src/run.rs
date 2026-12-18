@@ -940,10 +940,9 @@ fn keeps_recording(previous: Option<&RunOutcome>) -> bool {
 pub(crate) struct ExecutingLock(fs::File);
 
 impl Drop for ExecutingLock {
-    /// Gives up the lock explicitly. A process that another thread spawns
-    /// keeps a copy of the open file until it starts its program, so closing
-    /// the file here would leave the lock held until then. An unlock applies
-    /// to all the copies.
+    /// A child spawned by another thread can hold a copy of the open
+    /// file until exec. Release the lock for all copies before closing
+    /// the guard's file.
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
