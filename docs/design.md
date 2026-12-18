@@ -810,6 +810,14 @@ in the home under its hash, and a layer stays where its user put it, so a
 machine built for a run hashes each layer again and refuses one that
 changed. The device of the extras slot follows the layers.
 
+`rewind layer` packs a layer as `rewind` packs a run's own image, and the
+flake's `storeLayer` runs it in a derivation. A builder packs the layer, a
+remote one included, and no binary cache serves it, since a cache would
+download a second copy of a closure the builds have already. `inRewind`
+and `onRewind` put the layers in `rewindLayers`, separated by spaces, and
+not in `rewindFlags`, because the layers are not machine settings. The
+first layer is the uppermost.
+
 The job travels as a second cpio archive appended to the initramfs, which the
 kernel unpacks over the first. It holds `/rewind/job.json`: argv, environment,
 working directory, user, and how the image becomes the root.
@@ -865,6 +873,54 @@ The guest's wall clock starts at midnight UTC of the day the run was made.
 Configure scripts compare the clock with the timestamps in source tarballs, so
 1970 does not work, and the value is an input like any other, so a replay uses
 it again.
+
+### Root in a build
+
+A build runs as the build user in init's namespaces, with no cgroup
+hierarchy mounted, unless its derivation asks for one of two things.
+
+A derivation that names `uid-range` in `requiredSystemFeatures` gets the
+sandbox nix-daemon gives such a build. Its builder runs in user, mount,
+network, cgroup and PID namespaces of its own, as PID 1 of the PID
+namespace, in a root it owns. The user namespace maps 65536 ids,
+starting at 872415232 outside, as nix-daemon's auto-allocate-uids does,
+and the builder is uid 0 and gid 0 inside it. The builder owns a cgroup
+and sees it at `/sys/fs/cgroup`. It is root only over its own
+namespaces: it cannot remount the guest's store, write the guest's
+sysctls or open Rewind's devices. `inRewind` and `onRewind` take
+`uid-range` out of the features the host must have and name the sandbox
+in the `rewindSandbox` attribute, since the VM gives the sandbox whatever
+the host's Nix can do.
+
+The guest kernel has user namespaces, veth, bridge, dummy and TUN
+devices, and nf_tables, and keeps x86_64_defconfig's legacy iptables
+filter table. Init gives /dev/net/tun the mode 0666, as udev does on a
+host, so root of the build's user namespace can open it.
+
+A derivation that names a program in `rewindBoot` has init execute that
+program as PID 1 of the VM, with the builder as root next to it. Before
+init executes the program, it forks a helper that waits for the builder,
+writes its exit status, and powers off the VM. Init names the helper in a
+mark, so the host accepts the marks of the helper as those of init. After
+that mark, the host does not accept marks from PID 1, because the program
+that runs as PID 1 comes from the derivation.
+
+A derivation with `rewindBoot` has fewer guarantees. The builder is root
+of the VM, so it can write marks as the helper, for example with ptrace.
+The host then reports what the job writes: its exit status, the hashes of
+its outputs and the answers of `rewind files` and `rewind cat`. Root of
+the VM can also open Rewind's devices. The guest kernel offers no port
+access and no kexec, so root cannot write the monitor's ports or replace
+the kernel, and the images and layers are read-only to the guest. The
+kernel has no msr device and no `/dev/mem` either, through which root
+would read the host's time from KVM.
+
+A NixOS system boots this way from stage 2, since Rewind's initramfs
+takes the place of the system's. The flake's `nixosModules.rewindBoot`
+turns off the system's initramfs, so that stage 2 activates the system
+and sets up `/etc`: without this, systemd finds no `default.target`. The
+module also keeps the store writable, so that the builder can write its
+outputs, and turns off the boot loader.
 
 ### Directory order
 
