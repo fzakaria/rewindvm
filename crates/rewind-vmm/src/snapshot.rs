@@ -103,6 +103,9 @@ pub(crate) struct DeviceState {
     /// timer armed. A keyframe taken right at that exit restores a machine
     /// that stops there as stalled, as the recording did.
     pub(crate) idle: bool,
+    /// Whether frames are in the guest's receive buffer and the VM's APIC
+    /// has not taken their interrupt yet.
+    pub(crate) net_sent: bool,
 }
 
 /// XSTATE_BV, the XSAVE header's bitmap of the parts the area holds: the
@@ -295,6 +298,7 @@ impl Machine {
             step: self.dev.step,
             branches: self.branches(),
             idle: self.dev.idle,
+            net_sent: self.dev.net.as_ref().is_some_and(|net| net.sent),
         };
         Ok((self.cpu_state()?, irqchips, devices))
     }
@@ -451,6 +455,10 @@ impl Machine {
             now: d.now,
             deadline: d.deadline,
             quantum: self.config.quantum,
+            // A cluster sets these again from its own state before the
+            // machine runs.
+            rx_at: None,
+            horizon: None,
         };
         self.dev.shared = d.shared;
         // A keyframe taken after setup restores the interface the guest
@@ -463,6 +471,18 @@ impl Machine {
         self.dev.stop = None;
         self.dev.inspect = false;
         self.dev.idle = d.idle;
+        // The caller gives a restored machine its NICs after this, and
+        // `set_network` keeps the flag.
+        match &mut self.dev.net {
+            Some(net) => net.sent = d.net_sent,
+            None if d.net_sent => {
+                self.dev.net = Some(crate::net::Net {
+                    sent: true,
+                    ..Default::default()
+                });
+            }
+            None => {}
+        }
         self.dev.input_sent = false;
         self.dev.timer_armed_at = None;
         self.work = None;

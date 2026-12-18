@@ -73,6 +73,9 @@ let
     # present and enabled lists, so every proc and sysfs a job mounts
     # says N, in any user namespace
     ../guest/linux/rewind-cpus.patch
+    # a network device for each NIC the monitor gives the machine, on
+    # the paravirtual network of a run with more than one machine
+    ../guest/linux/rewind-net.patch
   ];
 in
 pkgs.stdenv.mkDerivation {
