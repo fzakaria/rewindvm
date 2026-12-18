@@ -1907,6 +1907,48 @@ replay in one saved RFLAGS, which the keyframe check reports. No replay of
 mylib or GNU hello across kinds of core has shown it. If one does, keeping
 each run on one kind of core, chosen per run and recorded with it, removes it.
 
+### Preemption
+
+[pmu.md](pmu.md#preempting-a-computing-thread) is the user's side of
+`--preempt`. On a long stretch without exits, the interrupt comes
+immediately after the conditional branch that takes the thread 10
+million user branches past its timer deadline. A guest exit before that
+point handles the timer normally. The run spec calls the policy
+`fixed_v1`. Fresh runs compute the same position from the same inputs,
+including the guest image, CPU model, seed, epoch and schedule, and a
+fork keeps the policy.
+
+The CPU's overflow interrupt can arrive late. Rewind measures how late
+in the same stretch of code, then asks for another interrupt early.
+Hardware breakpoints and the instructions in guest memory tell Rewind
+where the target branch went, which needs the Rewind kernel's symbols.
+If the counter has already reached the target, Rewind retries that step
+with more lead time. A miss at the maximum margin stops the run, and so
+does an unsupported transfer or an unexpected count. The guest deadline
+stays fixed.
+
+While recording, Rewind keeps one recovery point in memory and updates
+it at keyframe intervals, even with `--no-keyframes`. A late interrupt
+repeats the work since the last point. Before the first point, a retry
+starts at boot or the inherited keyframe. Once the VM catches up,
+Rewind saves the start of the missed step. Another late interrupt can
+then retry from there.
+
+Rewind compresses changed pages. Parallel workers can share identical
+pages in the same batch. If every page differs and compresses poorly,
+the recovery point takes up to another copy of the RAM each guest has
+touched plus the page index. Each branch left to walk also costs at
+least one trip from the guest to the monitor.
+
+When you continue in `rewind gdb`, Rewind saves the live VM so a retry
+preserves your edits and breakpoints. The snapshot uses copy-on-write
+where available. If the host cannot create a snapshot process, Rewind
+copies the pages the guest has written.
+
+The Go 1.26.10 HTTP/2 test that stalled without the flag and a
+four-worker allocation loop both completed with GC enabled on Ryzen and
+EPYC.
+
 ## Why not QEMU, and why not bhyve
 
 The first prototype used QEMU's record and replay, with a small TCG plugin
