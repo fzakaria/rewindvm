@@ -96,6 +96,39 @@ on the Ryzen after removing the old flag. Two fresh stores produced
 byte-identical traces with 35 collections, 23,045 steps and 1,913
 context switches. Both replays matched all five keyframes.
 
+## Hybrid Intel cores
+
+On 2026-12-18 I ran Rewind 0.20.0 (`4294438c9a05`) on a Core Ultra X9
+388H with Linux 7.3.4 and APICv enabled. Linux exposes two PMUs,
+`cpu_core` on CPUs 0 through 3 and `cpu_atom` on CPUs 4 through 15.
+The last four CPUs have a separate L2 and report no L3. Both PMUs
+counted 58,072,998 branches on each self-test boot and agreed at
+every step.
+
+I ran all 11 [KVM probes](../../tests/fixed-preempt.sh) on CPU 1, CPU 5,
+CPU 13 and with unrestricted affinity. All 44 timer positions matched
+across placements by step, branch count and instruction address. Within
+each placement, changing the margin preserved the records and machine
+state at every timer. A zero margin forced 176 late interrupts across
+the four placements. All recovered.
+
+The Go HTTP/2 test passed on all four placements. Its exit-only control
+stayed at step 1,403 for another 100 million branches. With preemption,
+the timer fired at branch 14,110,441, PC `0x4200dc` on Intel. The same
+image on the Ryzen stopped at branch 14,105,441, PC `0x420093`.
+The [CPU vendor is part of the input](../design.md#limits).
+
+For the CLI I used `--clock branches --preempt --cpu v3-compat --seed 42
+--epoch 1700000000` and a fresh store per run. I ran the spin and Go
+allocation tests three times each on CPU 0, 6 and 12, with unrestricted
+affinity and while cycling affinity through those CPUs. Each job produced
+15 byte-identical traces. All 30 replays matched every keyframe.
+
+I repeated the spin test with 96 handoffs. Pinning the process to CPU 0
+and moving it between CPUs 0, 6 and 12 produced identical traces.
+Replaying the pinned recording with a 5 ms sleep between affinity changes
+matched the whole machine at all seven keyframes.
+
 ## Faulting in an instruction page
 
 The store probe covered first writes to data pages. A separate
