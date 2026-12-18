@@ -69,6 +69,14 @@ const MILESTONES = [
     label: "v0.18.0",
     html: `Images hold their file data compressed with lz4 (${commit("d362be1a")}): a hello run holds 314 MB against 416 MB, the images take 234 MB against 413 MB, and a first hello build spends 2.3 s more CPU packing its closure. A directory root is packed once until it changes (${commit("6b5f1554")}), where every run packed it again, so echo takes 0.37 s against 0.17.0's quiet rounds' 0.42 s, and a first run, which packs and compresses the root, 1.85 s against 1.71 s.`,
   },
+  {
+    label: "v0.19.0",
+    html: `The machine changed here, not Rewind. leviathan came back from a reboot on 2026-12-14 with two NUMA nodes and 503 GiB of memory, where it had eight nodes and 251 GiB, and 0.19.0 was measured again on 2026-12-18 beside 0.20.0, on the 32 CPUs that were node 7. Its record of 2026-12-01 had a short run at 0.38 s, check of a short program at 1.37 s and the late seek at 0.42 s, where this one has 0.32 s, 1.08 s and 0.35 s. Computation takes the same time on both.`,
+  },
+  {
+    label: "v0.20.0",
+    html: `A run hashes its kernel, initramfs and image on every core (${commit("b2c52be5")}), as it does a store layer of gigabytes. A short run spends 0.41 s of CPU against 0.28 s and check of a short program 4.26 s against 3.57 s, each in the same wall time: with one hashing thread, 0.20.0 spends 0.30 s and 3.63 s. The hello builds peak at 22 to 27 MiB less memory once their image is packed. No workload's wall time changed by more than 3 percent.`,
+  },
 ];
 
 // What each metric reads from a sample.
