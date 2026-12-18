@@ -16,9 +16,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
+use rustix::fs::{Advice, fadvise};
 
 /// A fixed UUID, so the superblock does not change between builds.
 const UUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -162,8 +164,14 @@ fn pack_store_paths(store: &Path, paths: &[PathBuf], list: &Path, out: &Path) ->
         .arg("--tar=f")
         .arg(out)
         .stdin(stream)
-        .status()
+        .spawn()
         .context("running mkfs.erofs; is erofs-utils on PATH?");
+    // The read-ahead opens files, so it starts after the programs that the
+    // pack cannot do without.
+    let mkfs = mkfs.and_then(|mut mkfs| {
+        let paths: Vec<PathBuf> = names.iter().map(|n| store.join(n)).collect();
+        read_ahead(&paths, || mkfs.wait()).context("waiting for mkfs.erofs")
+    });
     // Wait for tar also when mkfs.erofs fails, so that no zombie stays.
     let tarred = tar.wait().context("waiting for tar");
 
@@ -175,6 +183,75 @@ fn pack_store_paths(store: &Path, paths: &[PathBuf], list: &Path, out: &Path) ->
         bail!("tar failed on the store paths");
     }
     Ok(())
+}
+
+/// The number of threads of [`read_ahead`]. The kernel reads the contents
+/// of a file in the background, but a thread waits for the directories and
+/// inodes it looks up, so more than one thread keeps the disk busy.
+const READ_AHEAD_THREADS: usize = 4;
+
+/// Runs `during`, and tells the kernel at the same time to read the files
+/// of `paths` into the page cache, ahead of the tar that packs them. tar
+/// reads one file at a time, and a closure has thousands of small files. On
+/// a rotating disk, each file that is not in the page cache costs tar one or
+/// more seeks. With many reads in its queue, the disk puts them in a good
+/// order.
+///
+/// This is only advice: a path that cannot be read is left to tar, which
+/// reports it. Thus it changes the time of a pack, and not its image. The
+/// threads stop when `during` returns.
+fn read_ahead<T>(paths: &[PathBuf], during: impl FnOnce() -> T) -> T {
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..READ_AHEAD_THREADS.min(paths.len()) {
+            let walk = || {
+                while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Ok(meta) = fs::symlink_metadata(path) {
+                        advise(path, meta.file_type(), &stopped);
+                    }
+                }
+            };
+            // With fewer threads, or with none, a pack is only slower.
+            if thread::Builder::new().spawn_scoped(scope, walk).is_err() {
+                break;
+            }
+        }
+        let result = during();
+        stopped.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+/// Tells the kernel to read `path`, or each regular file below it in the
+/// order of tar, until `stopped`. Gives the number of files it told the
+/// kernel about. Symlinks are not followed.
+fn advise(path: &Path, kind: fs::FileType, stopped: &AtomicBool) -> usize {
+    if stopped.load(Ordering::Relaxed) {
+        return 0;
+    }
+    if kind.is_file() {
+        let advised = fs::File::open(path)
+            .is_ok_and(|file| fadvise(&file, 0, None, Advice::WillNeed).is_ok());
+        return usize::from(advised);
+    }
+    if !kind.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    // The whole directory is read first, so that no directory stays open
+    // while the walk is below it.
+    let mut entries: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| Some((e.path(), e.file_type().ok()?)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .iter()
+        .map(|(path, kind)| advise(path, *kind, stopped))
+        .sum()
 }
 
 /// The store paths an image of store paths holds, as
@@ -462,6 +539,33 @@ Size: 61  On-disk size: 61  directory
         assert!(root_names("Path : /\n").is_err());
     }
 
+    /// The read-ahead gets to each regular file below a path. A symlink to
+    /// a directory above it is not followed, and a stopped walk opens
+    /// nothing.
+    #[test]
+    fn the_read_ahead_gets_to_regular_files_only() {
+        let dir = std::env::temp_dir().join(format!("rewind-read-ahead-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("a/b/file"), "x").unwrap();
+        fs::write(dir.join("a/other"), "x").unwrap();
+        std::os::unix::fs::symlink("..", dir.join("a/b/up")).unwrap();
+        std::os::unix::fs::symlink("file", dir.join("a/b/link")).unwrap();
+
+        let kind = fs::symlink_metadata(dir.join("a")).unwrap().file_type();
+        assert_eq!(advise(&dir.join("a"), kind, &AtomicBool::new(false)), 2);
+        assert_eq!(advise(&dir.join("a"), kind, &AtomicBool::new(true)), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The read-ahead gives the result of the work it runs beside, also when
+    /// a path does not exist or there are no paths.
+    #[test]
+    fn the_read_ahead_gives_the_result_of_its_work() {
+        assert_eq!(read_ahead(&[PathBuf::from("/nonexistent/path")], || 7), 7);
+        assert_eq!(read_ahead(&[], || 7), 7);
+    }
+
     /// mkfs.erofs and tar read SOURCE_DATE_EPOCH ahead of the timestamps
     /// they are given, and a Nix development shell sets it, so the
     /// commands that build images take it out of their environment.
@@ -658,7 +762,7 @@ Size: 61  On-disk size: 61  directory
         let first = dir.join("first");
         let second = dir.join("second");
         key_tree(&first, &["file", "exe", "link", "empty"]);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        thread::sleep(std::time::Duration::from_millis(1100));
         key_tree(&second, &["empty", "link", "exe", "file"]);
 
         assert_eq!(dir_key(&first).unwrap(), dir_key(&second).unwrap());

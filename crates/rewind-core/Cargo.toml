@@ -22,6 +22,8 @@ zstd = "0.13"
 # so the static release binary needs nothing from the host.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 anyhow = "1"
+# Advice to the kernel to read the files of a pack ahead of tar.
+rustix = { version = "1", features = ["fs"] }
 # Content hashes of images and run inputs.
 blake3 = { version = "1", features = ["mmap", "rayon"] }
 serde = { version = "1", features = ["derive"] }
