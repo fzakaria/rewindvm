@@ -6,6 +6,9 @@
 pub const PORT_EMIT: u16 = 0x5e0;
 /// inl: write the virtual clock into the shared page.
 pub const PORT_CLOCK: u16 = 0x5e4;
+/// outl: the guest wrote frames into its send buffer
+/// ([`SHARED_NET_TX`]).
+pub const PORT_NET: u16 = 0x5e8;
 /// outl: arm the timer this many nanoseconds from now; 0 disarms it.
 pub const PORT_TIMER: u16 = 0x5ec;
 /// outl: nothing in the guest is runnable.
@@ -49,13 +52,17 @@ impl GuestExit {
     }
 }
 
-/// The virtual clock and its one timer.
+/// The virtual clock, its one timer, and the earliest frame arrival.
 ///
 /// Time moves in two ways only. Every exit advances it by a fixed quantum,
 /// so a guest that keeps exiting (reading the clock in a loop, writing
-/// output) sees time pass. An idle exit jumps it to the armed deadline, the
-/// way a halted CPU wakes at its next timer. Neither depends on how long the
-/// host took, so the guest sees the same times on every run.
+/// output) sees time pass. An idle exit jumps it to the next event, the
+/// way a halted CPU wakes at its next interrupt. Neither depends on how
+/// long the host took, so the guest sees the same times on every run.
+///
+/// In a cluster of machines, a machine may not run past its horizon: the
+/// earliest time at which a peer can still send it a frame. An idle jump
+/// stops there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Clock {
     /// Nanoseconds since boot.
@@ -64,6 +71,24 @@ pub struct Clock {
     pub deadline: Option<u64>,
     /// How far one exit moves time.
     pub quantum: u64,
+    /// When the earliest frame in the receive queue arrives, if one is
+    /// queued.
+    pub rx_at: Option<u64>,
+    /// The time the machine may not run past, if it is in a cluster.
+    pub horizon: Option<u64>,
+}
+
+/// What an idle jump did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Idle {
+    /// Time is at the timer or at a frame arrival: the guest wakes.
+    Woken,
+    /// Time is at the horizon, before the next event: the machine waits
+    /// for its peers, and a frame from them can still wake it.
+    Parked,
+    /// Nothing is armed, nothing is queued and no peer limits the jump:
+    /// the guest will never wake.
+    Never,
 }
 
 impl Clock {
@@ -72,6 +97,8 @@ impl Clock {
             now: 0,
             deadline: None,
             quantum,
+            rx_at: None,
+            horizon: None,
         }
     }
 
@@ -87,20 +114,53 @@ impl Clock {
         };
     }
 
-    /// Jumps to the armed deadline. False when nothing is armed: the guest
-    /// has nothing runnable and nothing scheduled, and will never wake.
-    pub fn idle(&mut self) -> bool {
-        match self.deadline {
-            Some(deadline) => {
-                self.now = self.now.max(deadline);
-                true
+    /// The time of the earliest wake event: the timer or a frame arrival.
+    pub fn wake_at(&self) -> Option<u64> {
+        min_some(self.deadline, self.rx_at)
+    }
+
+    /// The time the machine must stop at next to look again: the earliest
+    /// of the wake events and the horizon.
+    pub fn next_event(&self) -> Option<u64> {
+        min_some(self.wake_at(), self.horizon)
+    }
+
+    /// Jumps to the next wake event, but not past the horizon.
+    pub fn idle(&mut self) -> Idle {
+        if let Some(at) = self.wake_at()
+            && self.horizon.is_none_or(|h| at <= h)
+        {
+            self.now = self.now.max(at);
+            return Idle::Woken;
+        }
+        match self.horizon {
+            Some(horizon) => {
+                self.now = self.now.max(horizon);
+                Idle::Parked
             }
-            None => false,
+            None => Idle::Never,
         }
     }
 
     pub fn due(&self) -> bool {
         self.deadline.is_some_and(|d| self.now >= d)
+    }
+
+    /// True when the earliest queued frame has arrived.
+    pub fn rx_due(&self) -> bool {
+        self.rx_at.is_some_and(|at| self.now >= at)
+    }
+
+    /// True when the machine is at or past its horizon.
+    pub fn at_horizon(&self) -> bool {
+        self.horizon.is_some_and(|h| self.now >= h)
+    }
+}
+
+fn min_some(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -158,8 +218,10 @@ pub const SHARED_TASKS: u64 = (SHARED_STALL_NS + 4).next_multiple_of(8);
 /// changed what a kernel records at an event, not the form: a kernel of
 /// any other version is refused, and its runs are recorded again. Version
 /// 7 added to the switch record why the task that left the CPU left it,
-/// and the wake records in the read and write records' buffer.
-pub const INTERFACE_VERSION: u32 = 7;
+/// and the wake records in the read and write records' buffer. Version 8
+/// added the network device: [`PORT_NET`], [`PENDING_NET`] and the
+/// network buffers at [`SHARED_NET_TX`].
+pub const INTERFACE_VERSION: u32 = 8;
 pub const SHARED_INTERFACE: u64 = SHARED_TASKS + 8 * TASK_LAYOUT_FIELDS as u64;
 
 /// Where a task off the CPU saved its user FS and GS bases, as offsets in
@@ -186,6 +248,37 @@ pub const SHARED_IO_LOST: u64 = SHARED_IO_HEAD + 4;
 /// The most the monitor reads from the buffer at one step: the guest
 /// kernel's buffer size.
 pub const IO_BUF_MAX: usize = 1 << 20;
+
+/// The network buffers, after the read and write records' fields and
+/// aligned to 8 bytes: the
+/// physical address of the guest's send buffer, its size and how far it
+/// is filled, then the same for its receive buffer. Each frame in a
+/// buffer is a [`NET_HEADER`]: its length as a u32, its NIC as a u16 and
+/// 2 bytes of padding, then the frame, padded to 4 bytes. The monitor
+/// takes the sent frames at a write to [`PORT_NET`] and sets the fill
+/// back to 0. It writes received frames only into an empty receive
+/// buffer, and raises [`PENDING_NET`]; the guest sets the fill back to 0
+/// when it has taken them.
+pub const PENDING_NET: u32 = 1 << 6;
+pub const SHARED_NET_TX: u64 = (SHARED_IO_LOST + 4).next_multiple_of(8);
+pub const SHARED_NET_TX_SIZE: u64 = SHARED_NET_TX + 8;
+pub const SHARED_NET_TX_HEAD: u64 = SHARED_NET_TX_SIZE + 4;
+pub const SHARED_NET_RX: u64 = SHARED_NET_TX_HEAD + 4;
+pub const SHARED_NET_RX_SIZE: u64 = SHARED_NET_RX + 8;
+pub const SHARED_NET_RX_HEAD: u64 = SHARED_NET_RX_SIZE + 4;
+/// The count of the guest's NICs, then the MAC address of each, in 8
+/// bytes with 2 of padding. The monitor writes them at setup; NIC `i` in
+/// a frame's header is entry `i`.
+pub const SHARED_NET_NICS: u64 = SHARED_NET_RX_HEAD + 4;
+pub const SHARED_NET_MACS: u64 = SHARED_NET_NICS + 4;
+/// The most NICs a guest can have.
+pub const NET_NICS_MAX: usize = 8;
+pub const NET_HEADER: usize = 8;
+/// The longest frame: an Ethernet frame of 1500 bytes of payload, without
+/// its check sequence.
+pub const NET_FRAME_MAX: usize = 1514;
+/// The most the monitor reads from or writes to a network buffer.
+pub const NET_BUF_MAX: usize = 1 << 16;
 
 /// Whether a guest kernel that names interface `version` is one this
 /// monitor runs: its own, and no other.
@@ -335,7 +428,7 @@ mod interface_tests {
     /// one of the interface before is told to record again.
     #[test]
     fn the_monitor_runs_only_its_own_interface() {
-        assert_eq!(INTERFACE_VERSION, 7);
+        assert_eq!(INTERFACE_VERSION, 8);
         check_interface(INTERFACE_VERSION).unwrap();
         let none = format!("{:#}", check_interface(0).unwrap_err());
         assert!(none.contains("before rewind 1.0"), "{none}");
@@ -357,6 +450,20 @@ mod interface_tests {
         assert_eq!(SHARED_IO_SIZE, SHARED_IO_BUF + 8);
         assert_eq!(SHARED_IO_HEAD, SHARED_IO_SIZE + 4);
         assert_eq!(SHARED_IO_LOST, SHARED_IO_HEAD + 4);
+    }
+
+    /// The network buffers' fields follow the records' fields, as struct
+    /// rewind_shared lays them out, and each address is at 8 bytes.
+    #[test]
+    fn the_network_buffers_follow_the_record_buffer() {
+        assert_eq!(SHARED_NET_TX, SHARED_IO_LOST + 8);
+        assert_eq!(SHARED_NET_TX % 8, 0);
+        assert_eq!(SHARED_NET_RX, SHARED_NET_TX + 16);
+        assert_eq!(SHARED_NET_RX_HEAD, SHARED_NET_RX + 12);
+        assert_eq!(SHARED_NET_NICS, SHARED_NET_RX_HEAD + 4);
+        assert_eq!(SHARED_NET_MACS, SHARED_NET_NICS + 4);
+        const { assert!(NET_HEADER + NET_FRAME_MAX <= NET_BUF_MAX) };
+        const { assert!(SHARED_NET_MACS + 8 * NET_NICS_MAX as u64 <= 4096) };
     }
 }
 
@@ -380,7 +487,7 @@ mod tests {
     fn idle_jumps_to_deadline() {
         let mut clock = Clock::new(1000);
         clock.arm(1_000_000);
-        assert!(clock.idle());
+        assert_eq!(clock.idle(), Idle::Woken);
         assert_eq!(clock.now, 1_000_000);
         assert!(clock.due());
     }
@@ -388,9 +495,69 @@ mod tests {
     #[test]
     fn idle_without_a_timer_never_wakes() {
         let mut clock = Clock::new(1000);
-        assert!(!clock.idle());
+        assert_eq!(clock.idle(), Idle::Never);
         clock.arm(10);
         clock.arm(0);
-        assert!(!clock.idle());
+        assert_eq!(clock.idle(), Idle::Never);
+        assert_eq!(clock.now, 0);
+    }
+
+    #[test]
+    fn idle_wakes_at_the_earlier_of_timer_and_arrival() {
+        let mut clock = Clock::new(1000);
+        clock.arm(5000);
+        clock.rx_at = Some(3000);
+        assert_eq!(clock.next_event(), Some(3000));
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert_eq!(clock.now, 3000);
+        assert!(clock.rx_due());
+        assert!(!clock.due());
+
+        let mut clock = Clock::new(1000);
+        clock.rx_at = Some(7000);
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert_eq!(clock.now, 7000);
+        assert!(clock.rx_due());
+    }
+
+    #[test]
+    fn idle_parks_at_the_horizon() {
+        // An event past the horizon: the jump stops at the horizon, and
+        // the event is not due yet.
+        let mut clock = Clock::new(1000);
+        clock.arm(9000);
+        clock.horizon = Some(4000);
+        assert_eq!(clock.next_event(), Some(4000));
+        assert_eq!(clock.idle(), Idle::Parked);
+        assert_eq!(clock.now, 4000);
+        assert!(clock.at_horizon());
+        assert!(!clock.due());
+
+        // No event at all: a peer can still send a frame, so the machine
+        // parks, it does not stall.
+        let mut clock = Clock::new(1000);
+        clock.horizon = Some(4000);
+        assert_eq!(clock.idle(), Idle::Parked);
+        assert_eq!(clock.now, 4000);
+
+        // An event at the horizon itself wakes the guest.
+        let mut clock = Clock::new(1000);
+        clock.rx_at = Some(4000);
+        clock.horizon = Some(4000);
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert!(clock.rx_due());
+    }
+
+    #[test]
+    fn idle_never_moves_time_back() {
+        let mut clock = Clock::new(1000);
+        clock.now = 6000;
+        clock.rx_at = Some(2000);
+        assert_eq!(clock.idle(), Idle::Woken);
+        assert_eq!(clock.now, 6000);
+        clock.rx_at = None;
+        clock.horizon = Some(5000);
+        assert_eq!(clock.idle(), Idle::Parked);
+        assert_eq!(clock.now, 6000);
     }
 }
