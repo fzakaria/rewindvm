@@ -81,5 +81,22 @@ class NodeChoice(unittest.TestCase):
             bench.pick_nodes(self.NODES, "6,9")
 
 
+class CpuChoice(unittest.TestCase):
+    # --cpus keeps the benchmark on a list of CPUs that is no NUMA node of
+    # the machine, by handing given_cpus the list and the machine's nodes.
+    NODES = [(0, "0-63,128-191"), (1, "64-127,192-255")]
+    QUARTER = "112-127,240-255"
+
+    def test_a_cpu_list_is_the_one_place_to_measure(self):
+        # The list stands where a node would, under the name GIVEN_CPUS.
+        kept = bench.given_cpus(self.QUARTER, self.NODES)
+        self.assertEqual(kept, [(bench.GIVEN_CPUS, self.QUARTER)])
+
+    def test_a_cpu_the_machine_lacks_is_refused(self):
+        # taskset would fail on every command, long after the run started.
+        with self.assertRaises(SystemExit):
+            bench.given_cpus("250-260", self.NODES)
+
+
 if __name__ == "__main__":
     unittest.main()

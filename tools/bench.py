@@ -52,6 +52,12 @@ newest record of the same host, unless --new-clock says the change is
 meant. Pin the clock on the nodes the benchmark uses by writing 0 to
 each of their CPUs' /sys/devices/system/cpu/cpufreq/policyN/boost, and
 keep the benchmark there with --nodes.
+
+A machine's NUMA nodes can change too. leviathan's records up to 0.19.0
+were taken on node 7 of eight, CPUs 112-127 and 240-255, and a reboot
+left it with two nodes of 128 CPUs each. --cpus pins every task to a CPU
+list in place of a node, so a later record is taken on the CPUs the
+earlier ones were.
 """
 
 import argparse
@@ -467,6 +473,23 @@ def pick_nodes(nodes, wanted):
     return [(node, cpus) for node, cpus in nodes if node in numbers]
 
 
+# The name a --cpus list goes by where a NUMA node's number would stand.
+GIVEN_CPUS = "cpus"
+
+
+def given_cpus(cpulist, nodes):
+    """The one place to measure that --cpus names: a CPU list in the form
+    of a node's, kept under GIVEN_CPUS as a node is under its number. A
+    CPU that no node of the machine has is refused."""
+    known = {cpu for _, cpus in nodes for cpu in expand_cpulist(cpus)}
+    missing = sorted(set(expand_cpulist(cpulist)) - known)
+    if missing:
+        sys.exit(
+            f"--cpus {cpulist}: this machine has no CPU {', '.join(map(str, missing))}"
+        )
+    return [(GIVEN_CPUS, cpulist)]
+
+
 def busy_clock(cpu):
     """The clock one CPU runs at while busy, in MHz, read from cpufreq
     while a loop spins on it; None on a machine without cpufreq."""
@@ -535,18 +558,24 @@ class Nodes:
     last second, among those no other task holds and those --nodes
     names. The machine may be shared, and a node another job has moved
     onto would slow whichever build ran there; picking at each task's
-    start follows the idle nodes as they move."""
+    start follows the idle nodes as they move. With --cpus, the CPU list
+    it names is the only place, and every task is pinned to it."""
 
-    def __init__(self, count, wanted):
+    def __init__(self, count, wanted, cpus):
         every = numa_nodes()
-        self.nodes = pick_nodes(every, wanted)
-        # A machine of one node, or none, has nothing to pin to.
-        self.pinned = len(every) > 1
+        if cpus is not None:
+            self.nodes = given_cpus(cpus, every)
+        else:
+            self.nodes = pick_nodes(every, wanted)
+        # A machine of one node, or none, has nothing to pin to, unless
+        # --cpus names the CPUs.
+        self.pinned = len(every) > 1 or cpus is not None
         self.held = set()
         self.lock = threading.Lock()
         if self.pinned and count > len(self.nodes):
             sys.exit(
-                f"--workers {count}: the benchmark has {len(self.nodes)} NUMA nodes"
+                f"--workers {count}: the benchmark has {len(self.nodes)} places to "
+                "measure on, NUMA nodes or the one --cpus list"
             )
 
     def take(self):
@@ -893,7 +922,7 @@ def cmd_run(args):
 
     history = load_history(args.history)
     log = args.history + ".log"
-    nodes = Nodes(args.workers, args.nodes)
+    nodes = Nodes(args.workers, args.nodes, args.cpus)
     host = machine(measure_clock(nodes.nodes))
     clock = f"{host['clock_mhz']} MHz" if host["clock_mhz"] else "an unknown clock"
     print(
@@ -1127,9 +1156,15 @@ def main():
         default=DEFAULT_WORKERS,
         help="NUMA nodes to measure on at once",
     )
-    run.add_argument(
+    # The two say where to measure, so only one of them is given.
+    place = run.add_mutually_exclusive_group()
+    place.add_argument(
         "--nodes",
         help="comma-separated NUMA nodes to measure on, such as those whose clock is pinned",
+    )
+    place.add_argument(
+        "--cpus",
+        help="a CPU list to measure on in place of a NUMA node, such as 112-127,240-255",
     )
     run.add_argument(
         "--new-clock",
