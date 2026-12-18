@@ -31,14 +31,14 @@ schedule only:
 $ rewind check --epoch 1790985600 --seeds 8 --schedules 0 --all --no-narrow github:fzakaria/rewindvm#tiles
 rewind: packing 75 store paths for tiles-0.2.0
 rewind: 8 random seeds, each run under schedule 0 and 0 other schedules: 8 runs
-seed  0 schedule   0: exited:0             4072 steps  7a066a169d8f  run 0d621bf7dac0e16f
-seed  1 schedule   0: exited:0             4070 steps  7a066a169d8f  run 86440833e89df5bb
-seed  2 schedule   0: exited:0             4070 steps  d20b5efd388d  run 481c8e67abe46054
-seed  3 schedule   0: exited:0             4070 steps  24f18f09c329  run 6b80a507c4eeb074
-seed  4 schedule   0: exited:0             4070 steps  24f18f09c329  run ef806fda734f13d5
-seed  5 schedule   0: exited:0             4070 steps  7a066a169d8f  run 8a0d6f40398f85fd
-seed  6 schedule   0: exited:0             4070 steps  5e1f0a457cbe  run 985b567ff1eea707
-seed  7 schedule   0: exited:0             4070 steps  b4501793e383  run 3883532e063aed4d
+seed  0 schedule   0: exited:0             4065 steps  7a066a169d8f  run 3ef136f036855b54
+seed  1 schedule   0: exited:0             4063 steps  7a066a169d8f  run 13d906a3bd3b2385
+seed  2 schedule   0: exited:0             4063 steps  d20b5efd388d  run cec7bad1e6f65e78
+seed  3 schedule   0: exited:0             4062 steps  24f18f09c329  run 68ac49bc0cdd0d93
+seed  4 schedule   0: exited:0             4063 steps  24f18f09c329  run 2e89cb3c4872b252
+seed  5 schedule   0: exited:0             4063 steps  7a066a169d8f  run b429023ff484ff79
+seed  6 schedule   0: exited:0             4062 steps  5e1f0a457cbe  run 452cf0027e924709
+seed  7 schedule   0: exited:0             4063 steps  b4501793e383  run 68ca2ad927e2bf9c
 5 of 7 other runs ended differently
 ```
 
@@ -52,12 +52,12 @@ Compare seed 0's run with seed 2's, the first seed whose output
 differs:
 
 ```console
-$ rewind diff --outputs 0d621bf7 481c8e67
+$ rewind diff --outputs 3ef136f0 cec7bad1
 2 of the 5 files the runs left behind differ:
   /build/tiles/tiles.pc: 15 of 227 bytes differ, first at byte 178
   /nix/store/...-tiles-0.2.0/lib/pkgconfig/tiles.pc: 15 of 227 bytes differ, first at byte 178
 
-$ rewind diff --file /build/tiles/tiles.pc 0d621bf7 481c8e67
+$ rewind diff --file /build/tiles/tiles.pc 3ef136f0 cec7bad1
 tiles.pc differs, first at line 7.
 Only in the left run: 1 line.
 Only in the right run: 1 line.
@@ -81,17 +81,17 @@ from. `--file` shows the lines: the same three packages in another order.
 the first byte that differs:
 
 ```console
-$ rewind blame 0d621bf7 481c8e67 /nix/store/ihhhzc5qphjjz5vgss7swki10dwkicsb-tiles-0.2.0/lib/pkgconfig/tiles.pc
-tiles.pc differs at byte 178. python3 (pid 112) wrote that byte at step 3,083 in run 0d621bf7 and at step 3,081 in run 481c8e67.
+$ rewind blame 3ef136f0 cec7bad1 /nix/store/ihhhzc5qphjjz5vgss7swki10dwkicsb-tiles-0.2.0/lib/pkgconfig/tiles.pc
+tiles.pc differs at byte 178. python3 (pid 112) wrote that byte at step 3,076 in run 3ef136f0 and at step 3,074 in run cec7bad1.
 
 15 of 227 bytes differ. The bytes from byte 178:
-  0d621bf7  6c 69 62 70 6e 67 2c 20 70 69 78 6d 61 6e 2d 31  |libpng, pixman-1|
-  481c8e67  70 69 78 6d 61 6e 2d 31 2c 20 6c 69 62 70 6e 67  |pixman-1, libpng|
+  3ef136f0  6c 69 62 70 6e 67 2c 20 70 69 78 6d 61 6e 2d 31  |libpng, pixman-1|
+  cec7bad1  70 69 78 6d 61 6e 2d 31 2c 20 6c 69 62 70 6e 67  |pixman-1, libpng|
 
-Who wrote the file in run 0d621bf7, from the last writer back:
-  install (pid 122) copied it from /build/tiles/tiles.pc, starting at step 3,294. Its source already differs, so the copy did not cause the difference.
-  bash (pid 112) wrote /build/tiles/tiles.pc, starting at step 2,999. It is the first writer, and the file already differs when it is done.
-Run 481c8e67 made the file the same way, with the same programs.
+Who wrote the file in run 3ef136f0, from the last writer back:
+  install (pid 122) copied it from /build/tiles/tiles.pc, starting at step 3,287. Its source already differs, so the copy did not cause the difference.
+  bash (pid 112) wrote /build/tiles/tiles.pc, starting at step 2,992. It is the first writer, and the file already differs when it is done.
+Run cec7bad1 made the file the same way, with the same programs.
 
 In both runs, one write of 227 bytes, from byte 0, set byte 178.
 
@@ -105,7 +105,7 @@ Likely cause: something inside python3 (pid 112), such as randomness or the orde
 ```
 
 The first line is the answer: python3, pid 112, wrote that byte at
-step 3,083. The lines after it show how blame got there. `install`
+step 3,076. The lines after it show how blame got there. `install`
 only copied a file that already differed. Before that, pid 112 opened
 `/build/tiles/tiles.pc` while it was still `bash`, for the `>` redirect,
 then became python3. python3 had the same command line and read the same
@@ -121,7 +121,7 @@ without replaying either run.
 Open the two runs side by side:
 
 ```console
-$ rewind open 0d621bf7 --compare 481c8e67
+$ rewind open 3ef136f0 --compare cec7bad1
 ```
 
 The Compare tab's Files that differ link lists what `diff --outputs` does:
@@ -132,9 +132,9 @@ A click on a file opens it from both runs. One under the other puts each
 run's copy of a changed line together, this run's in amber and the other's
 in blue. Go to the write moves the playhead to the step whose write set the
 first byte that differs. For `/build/tiles/tiles.pc` that is step
-3,083, with `python3 gen-pc.py` in the process tree:
+3,076, with `python3 gen-pc.py` in the process tree:
 
-![The app at step 3,083, where python3 writes tiles.pc, with the file from both runs one under the other and the Requires.private line in amber and blue](../site/img/app-repro-write.png)
+![The app at step 3,076, where python3 writes tiles.pc, with the file from both runs one under the other and the Requires.private line in amber and blue](../site/img/app-repro-write.png)
 
 ## Fix it
 
@@ -182,17 +182,17 @@ build with the stock order, dirents 0:
 
 ```console
 $ rewind check --epoch 1790985600 --seeds 1 --schedules 0 --all --no-narrow --dirents 3 .#plugins
-dirents  0 schedule   0: exited:0             3961 steps  a5d91ff8b8b0  run 6dbd0e1a6b2159f4
-dirents  1 schedule   0: exited:0             3959 steps  3d555b541296  run 593402c9f392c793
-dirents  2 schedule   0: exited:0             3960 steps  925dde4ef23a  run 7cf5d6c9b08e8a77
-dirents  3 schedule   0: exited:0             3960 steps  abd7877043a8  run 56eb3083062a0b1e
+dirents  0 schedule   0: exited:0             3953 steps  a5d91ff8b8b0  run 47af16816d0470be
+dirents  1 schedule   0: exited:0             3951 steps  3d555b541296  run 4957d0c6684b1d87
+dirents  2 schedule   0: exited:0             3950 steps  925dde4ef23a  run dafd283b7bddf945
+dirents  3 schedule   0: exited:0             3950 steps  abd7877043a8  run bb1e06ef041791ee
 3 of 3 other runs ended differently
 ```
 
 Each key builds another output. The index is the file that changed:
 
 ```console
-$ rewind diff --file /build/plugins/plugins.txt 593402c9 7cf5d6c9
+$ rewind diff --file /build/plugins/plugins.txt 4957d0c6 dafd283b
 plugins.txt differs, first at line 3.
 Only in the left run: 2 lines.
 Only in the right run: 2 lines.
@@ -229,10 +229,10 @@ Sort the names in `gen-index.py`:
 ```console
 $ rewind check --epoch 1790985600 --seeds 1 --schedules 0 --all --no-narrow --dirents 3 .#plugins
 ...
-dirents  0 schedule   0: exited:0             3961 steps  164f7a685a08  run ff7c21d975514d3a
-dirents  1 schedule   0: exited:0             3959 steps  164f7a685a08  run 9567d5f137943401
-dirents  2 schedule   0: exited:0             3959 steps  164f7a685a08  run 1a8ac528905e1524
-dirents  3 schedule   0: exited:0             3959 steps  164f7a685a08  run f44ba97712ca2cf5
+dirents  0 schedule   0: exited:0             3952 steps  164f7a685a08  run e53617582f72edb9
+dirents  1 schedule   0: exited:0             3950 steps  164f7a685a08  run 21aff9b21bafbb13
+dirents  2 schedule   0: exited:0             3950 steps  164f7a685a08  run 832d26e1b5b52308
+dirents  3 schedule   0: exited:0             3950 steps  164f7a685a08  run a2b7da952d5a4694
 0 of 3 other runs ended differently
 same result under all 4 runs
 ```

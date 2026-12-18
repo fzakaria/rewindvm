@@ -114,7 +114,8 @@ $ rewind check --epoch {{epoch}} {{flake}}
 <!-- capture held_job: \n  both +{{deciding}} +\d+/\d+ +write\(1, "worker picked job (\d+) -->
 <!-- capture report_job: \n  failing +{{first_diff}} +\d+/{{check_crash_tid}} +write\(1, "job (\d+) done -->
 <!-- assert: test {{held_tid}} != {{check_crash_tid}} -->
-<!-- assert: grep -m1 '^  passing' {{out:check}} | grep -qE ' {{first_diff}} +[0-9]+/{{check_crash_tid}} +thread exit\(.*\) exited:0' -->
+<!-- capture passing_exit: \n  passing +(\d+) +\d+/{{check_crash_tid}} +thread exit\(.*\) exited:0 -->
+<!-- assert: grep -m1 '^  passing' {{out:check}} | grep -qE ' {{passing_exit}} +[0-9]+/{{check_crash_tid}} +thread exit\(.*\) exited:0' -->
 <!-- assert: grep '^  failing' {{out:check}} | sed -n 2p | grep -qE ' {{check_crash}} +[0-9]+/{{check_crash_tid}} +SIGSEGV code=1 addr=0x108' -->
 
 {{failed_said}}. `check` narrows schedule {{narrowed}}'s failure to one step,
@@ -131,7 +132,7 @@ the test sees half the jobs done and shuts the pool down. The thread reports
 job {{report_job}} at step {{first_diff}}, and its next event is its SIGSEGV
 at step {{check_crash}}, when it counts the job through the queue the shutdown
 freed. In the passing run the test shuts the pool down first, and thread
-{{check_crash_tid}} sees it stopping and exits at step {{first_diff}} without
+{{check_crash_tid}} sees it stopping and exits at step {{passing_exit}} without
 counting its job.
 
 `--all` tries every schedule, which measures how flaky a build is:

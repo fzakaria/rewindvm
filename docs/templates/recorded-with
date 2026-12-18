@@ -1,4 +1,4 @@
 # The guest the tutorials were recorded with, by tools/record-tutorials.py.
 # The release workflow refuses a tag whose guest is another.
-initrd /nix/store/kd4gr35lxpdxc2gf4g1dxcm97xk6d3yh-rewind-initrd
-kernel /nix/store/ipixmggxnqcmyq5rzipkrz4rqx9a3v1n-rewind-guest-kernel-7.2.8
+initrd /nix/store/w4wwqx6nhj61nila702vkjp8ggzikrfy-rewind-initrd
+kernel /nix/store/zn1pyyz4f6lck97x3y4fhsknih92y011-rewind-guest-kernel-7.2.8

@@ -83,10 +83,11 @@ $ rewind threads {{failing|short}} --from {{from}} --to {{to}}
 
 <!-- set cut_thread: sed -n 1p {{out:threads}} | awk '{print $3}' -->
 <!-- set cut_step: sed -n 1p {{out:threads}} | awk '{print $1}' -->
-<!-- set other_thread: awk -v cut={{cut_thread}} 'NR > 1 && $3 != cut && $4 == "counter" {print $3; exit}' {{out:threads}} -->
+<!-- set other_thread: awk -v cut={{cut_thread}} 'NR > 1 && $3 != cut && $4 == "counter" {split($3, ids, "/"); if (ids[1] != ids[2]) {print $3; exit}}' {{out:threads}} -->
 <!-- set switch_step: awk -v t={{other_thread}} '$3 == t {print $1; exit}' {{out:threads}} -->
 <!-- assert: sed -n 1p {{out:threads}} | awk -v d={{deciding}} '{exit !($4 == "counter" && $2 == d + 1)}' -->
 <!-- assert: test -n "{{other_thread}}" && test {{switch_step}} -gt {{cut_step}} -->
+<!-- assert: rewind where {{failing}} $(( {{deciding}} + 1 )) --tid $(echo {{cut_thread}} | cut -d/ -f2) 2>/dev/null | grep -q 'rewind_point' -->
 <!-- assert: rewind events {{failing}} | grep -E 'thread exit\(counter\)' | head -1 | grep -q ' {{other_thread}} ' -->
 
 ```console run name=threads_passing
@@ -98,11 +99,11 @@ $ rewind threads {{passing|short}} --from {{from}} --to {{to}}
 
 In the passing run thread {{cut_thread}} takes the CPU at step {{cut_step}}
 and keeps it until it has counted its hits and exits. In the failing run the
-switch at step {{deciding}} gives it one step, to its first point: it has
-read the count and not stored it. Thread {{other_thread}} then takes the CPU
-at step {{switch_step}} and counts every one of its hits, and when thread
-{{cut_thread}} gets the CPU back it stores the count it read, over all of
-them. Open the failing run beside the passing one, at the point, with the
+switch at step {{deciding}} takes the CPU from it one step later, at a point:
+it has read the count and not stored it. Thread {{other_thread}} then takes
+the CPU at step {{switch_step}} and counts every one of its hits, and when
+thread {{cut_thread}} gets the CPU back it stores the count it read plus
+one, over all of them. Open the failing run beside the passing one, at the point, with the
 thread lanes shown and zoomed in on the window around it:
 
 ```console

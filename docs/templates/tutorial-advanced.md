@@ -219,14 +219,15 @@ $ rewind check --where --epoch {{epoch}} {{flake}} 2>/dev/null | sed -n '/^where
 <!-- assert: test {{cpu_tid}} = {{held_tid}} && test {{diff_tid}} = {{crash_tid}} -->
 <!-- assert: test {{blame_step}} -gt {{deciding}} && test {{blame_step}} -lt {{diff_step}} && test {{diff_step}} -lt {{crash_step}} -->
 <!-- assert: rewind events {{failing}} --from {{diff_step}} --to {{diff_step}} | grep -qE '{{pid}}/{{crash_tid}} +write\(1, "job {{crash_job}} done' -->
-<!-- assert: rewind events {{passing}} --from {{diff_step}} --to {{diff_step}} | grep -qE '{{pid}}/{{crash_tid}} +thread exit' -->
+<!-- set passing_exit: rewind events {{passing}} --from $(( {{deciding}} + 1 )) | head -1 | awk '{print $1}' -->
+<!-- assert: rewind events {{passing}} --from {{passing_exit}} --to {{passing_exit}} | grep -qE '{{pid}}/{{crash_tid}} +thread exit' -->
 
 The first line is worker {{held_tid}} on line 66, where the CPU was taken from
 it. The second is worker {{crash_tid}} on line 75 at step {{diff_step}}, after
 the main thread set the queue to NULL at step {{blame_step}}, as blame showed.
-There the failing run's worker writes its report of job {{crash_job}}, and the
-passing run's same worker, which saw `p->stopping` set, leaves the pool. The
-fault on line 77 follows at step {{crash_step}}.
+There the failing run's worker writes its report of job {{crash_job}}. The
+passing run's same worker saw `p->stopping` set and left the pool at step
+{{passing_exit}}. The fault on line 77 follows at step {{crash_step}}.
 
 In the app, the deciding step is a dashed blue mark on the timeline, before
 the solid one where the runs' events first differ. Zoomed in around the crash:

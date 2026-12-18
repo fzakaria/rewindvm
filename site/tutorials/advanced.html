@@ -101,14 +101,14 @@
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1790985600</span> github:fzakaria/rewindvm#mylib <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'ends differently|limited to|decides it|passing:|failing:|same run until|open both'</span></span>
 rewind: packing 62 store paths for mylib-0.3.0
-schedule 4 ends differently from schedule 0; finding the step that decides it
-schedule 4 limited to steps 4400..4774 still ends differently
-step 4773 decides it: a request to switch threads there makes the run fail
-passing: run 481445eee794e477, schedule 4 over steps 4400..4773
-failing: run e1c5127e046044df, schedule 4 over steps 4400..4774
-the two are the same run until step 4773
-open both in the desktop app: rewind open e1c5127e046044df 4782 --compare 481445eee794e477</code></pre>
-        <p>The failing run crashes at step 4785.</p>
+schedule 17 ends differently from schedule 0; finding the step that decides it
+schedule 17 limited to steps 3475..4532 still ends differently
+step 4531 decides it: a request to switch threads there makes the run fail
+passing: run 54096e23801f931e, schedule 17 over steps 3475..4531
+failing: run 3e0ec5cb8d173da5, schedule 17 over steps 3475..4532
+the two are the same run until step 4531
+open both in the desktop app: rewind open 3e0ec5cb8d173da5 4540 --compare 54096e23801f931e</code></pre>
+        <p>The failing run crashes at step 4543.</p>
       </section>
 
       <section class="step">
@@ -118,20 +118,20 @@ open both in the desktop app: rewind open e1c5127e046044df 4782 --compare 481445
         <p>
           <code>rewind where</code> names the line of the program's own code a thread was on at a
           step, skipping the C library and, in Rust, the standard library and dependencies. By
-          default it picks the thread of the step's event; at 4785 that is the worker that
+          default it picks the thread of the step's event; at 4543 that is the worker that
           segfaulted:
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind where e1c5127e <span class="number">4785</span></span>
-<span class="ansi-dim">rewind:</span> process 166 at step 4785; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind where 3e0ec5cb <span class="number">4543</span></span>
+<span class="ansi-dim">rewind:</span> process 166 at step 4543; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> fetched 3 source files from the VM
-<span class="ansi-dim">rewind:</span> walking thread 172's stack in gdb
+<span class="ansi-dim">rewind:</span> walking thread 167's stack in gdb
 <span class="ansi-dim">rewind:</span> downloading debug info for libc.so.6; first time only
 <span class="ansi-dim">rewind:</span> downloading debug info for libpthread.so.0; first time only
 <span class="ansi-dim">rewind:</span> downloading debug info for ld-linux-x86-64.so.2; first time only
 <span class="ansi-dim">rewind:</span> downloading source files of libc.so.6; each one only once
-process 166 (test_pool_shutdown), thread 172, at step 4785
+process 166 (test_pool_shutdown), thread 167, at step 4543
 #0 worker (src/pool.c:77)
       75  			printf("job %d done: %ld\n", job, result &amp; 0xffff);
       76  			fflush(stdout);
@@ -153,17 +153,17 @@ called from #2 __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S:78)</co
           reported job 15.
         </p>
         <p>
-          <code>--tid</code> picks another thread, on the CPU or not. At step 4785, where the worker
+          <code>--tid</code> picks another thread, on the CPU or not. At step 4543, where the worker
           faults, the main thread is waiting to join the workers:
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind where e1c5127e <span class="number">4785</span> <span class="option">--tid</span> <span class="number">166</span></span>
-<span class="ansi-dim">rewind:</span> process 166 at step 4785; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind where 3e0ec5cb <span class="number">4543</span> <span class="option">--tid</span> <span class="number">166</span></span>
+<span class="ansi-dim">rewind:</span> process 166 at step 4543; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
 <span class="ansi-dim">rewind:</span> walking thread 166's stack in gdb
 <span class="ansi-dim">rewind:</span> downloading source files of libc.so.6; each one only once
-process 166 (test_pool_shutdown), thread 166, at step 4785
+process 166 (test_pool_shutdown), thread 166, at step 4543
 #7 pool_shutdown (src/pool.c:128)
      126
      127  	for (int i = 0; i &lt; POOL_WORKERS; i++)
@@ -183,17 +183,17 @@ called from #9 __libc_start_call_main (../sysdeps/nptl/libc_start_call_main.h:59
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb e1c5127e <span class="number">4785</span> <span class="option">--pid</span> <span class="number">166</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'thread apply all bt'</span> <span class="number">2</span><span class="operator">&gt;</span>/dev/null <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'^Thread|src/|tests/'</span></span>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb 3e0ec5cb <span class="number">4543</span> <span class="option">--pid</span> <span class="number">166</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'thread apply all bt'</span> <span class="number">2</span><span class="operator">&gt;</span>/dev/null <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'^Thread|src/|tests/'</span></span>
 #0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
-Thread 4 (Thread 1.172 (test_pool_shutd, on the CPU)):
-#0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
-Thread 3 (Thread 1.171 (test_pool_shutd)):
+Thread 4 (Thread 1.168 (test_pool_shutd)):
 #5  0x000056419dcc23a9 in run_job (job=17) at src/pool.c:45
 #6  worker (arg=0x5641c70ff010) at src/pool.c:73
+Thread 3 (Thread 1.167 (test_pool_shutd, on the CPU)):
+#0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
 Thread 2 (Thread 1.166 (test_pool_shutd)):
 #7  0x000056419dcc25b3 in pool_shutdown (p=p@entry=0x5641c70ff010) at src/pool.c:128
 #8  0x000056419dcc2272 in main () at tests/test_pool_shutdown.c:24
-Thread 1 (Thread 1.4194305 (the CPU, in test_pool_shutd 172)):</code></pre>
+Thread 1 (Thread 1.4194305 (the CPU, in test_pool_shutd 167)):</code></pre>
         <p>
           <code>rewind gdb</code> starts in the thread <code>rewind where</code> looks at, in its
           innermost frame. <code>--tid</code> and <code>--frame</code> start it elsewhere, with
@@ -202,10 +202,10 @@ Thread 1 (Thread 1.4194305 (the CPU, in test_pool_shutd 172)):</code></pre>
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb e1c5127e <span class="number">4785</span> <span class="option">--tid</span> <span class="number">166</span> <span class="option">--frame</span> <span class="number">7</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'p p-&gt;queue'</span></span>
-<span class="ansi-dim">rewind:</span> process 166 at step 4785; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb 3e0ec5cb <span class="number">4543</span> <span class="option">--tid</span> <span class="number">166</span> <span class="option">--frame</span> <span class="number">7</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'p p-&gt;queue'</span></span>
+<span class="ansi-dim">rewind:</span> process 166 at step 4543; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
-<span class="ansi-dim">rewind:</span> gdb at step 4785 of e1c5127e046044df
+<span class="ansi-dim">rewind:</span> gdb at step 4543 of 3e0ec5cb8d173da5
 arch_local_irq_restore (flags=6) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags &amp; X86_EFLAGS_IF);
 [Switching to thread 2 (Thread 1.166)]
@@ -233,11 +233,11 @@ $1 = (struct queue *) 0x0
               width="1440"
               height="900"
               loading="lazy"
-              alt="The app&#x27;s source panel at step 4785 of the failing run: worker at src/pool.c:77 with p-&gt;queue-&gt;completed++ marked and the values that can be blamed underlined, the worker&#x27;s arguments and locals, and the frames worker, start_thread and clone3 below"
+              alt="The app&#x27;s source panel at step 4543 of the failing run: worker at src/pool.c:77 with p-&gt;queue-&gt;completed++ marked and the values that can be blamed underlined, the worker&#x27;s arguments and locals, and the frames worker, start_thread and clone3 below"
             />
           </picture>
           <figcaption>
-            The app&#x27;s source panel at step 4785 of the failing run: worker at src/pool.c:77
+            The app&#x27;s source panel at step 4543 of the failing run: worker at src/pool.c:77
             with p-&gt;queue-&gt;completed++ marked and the values that can be blamed underlined,
             the worker&#x27;s arguments and locals, and the frames worker, start_thread and clone3
             below
@@ -259,44 +259,44 @@ $1 = (struct queue *) 0x0
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind blame e1c5127e <span class="option">--at</span> <span class="number">4785</span> <span class="string">'p-&gt;queue'</span></span>
-<span class="ansi-dim">rewind:</span> process 166 at step 4785; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind blame 3e0ec5cb <span class="option">--at</span> <span class="number">4543</span> <span class="string">'p-&gt;queue'</span></span>
+<span class="ansi-dim">rewind:</span> process 166 at step 4543; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
-<span class="ansi-dim">rewind:</span> walking thread 172's stack in gdb
-p-&gt;queue = 0x0   8 bytes at 0x5641c70ff068, thread 172, pool.c:77
+<span class="ansi-dim">rewind:</span> walking thread 167's stack in gdb
+p-&gt;queue = 0x0   8 bytes at 0x5641c70ff068, thread 167, pool.c:77
 
-last written at step 4780 by thread 166 (test_pool_shutd)
+last written at step 4538 by thread 166 (test_pool_shutd)
   pool.c:125  pool_shutdown  p-&gt;queue = NULL;
   was 0x5641c70ff090
 
-other threads just after the write, in step 4780:
-  thread 171  pool.c:45  run_job  __syscall_cancel_arch
-  thread 172  pool.c:75  worker  futex_wait
+other threads just after the write, in step 4538:
+  thread 167  pool.c:75  worker  futex_wait
+  thread 168  pool.c:45  run_job  __syscall_cancel_arch
 
-searched back to step 4070, 1 keyframe window, 1 write, 0.6s</code></pre>
+searched back to step 4303, 1 keyframe window, 1 write, 0.6s</code></pre>
         <p>
           The main thread set <code>p-&gt;queue</code> to NULL on line 125, in
-          <code>pool_shutdown</code>. It did so at step 4780, 5 steps before the crash. blame also
+          <code>pool_shutdown</code>. It did so at step 4538, 5 steps before the crash. blame also
           prints the value before the write.
         </p>
         <p>
-          The last part shows where the other threads were just after the write. Thread 172 is the
+          The last part shows where the other threads were just after the write. Thread 167 is the
           worker that crashes later. It was on line 75, printing. It had already passed the check of
           <code>p-&gt;stopping</code> on line 74.
         </p>
         <p>
           A step runs from one exit of the VM to the next, so a step can cover many lines of the
-          program. At the start of step 4780, the main thread had not yet called
+          program. At the start of step 4538, the main thread had not yet called
           <code>pool_shutdown</code>. <code>rewind where --after-write</code> looks just after the
           write itself, with the address and size blame printed:
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind where e1c5127e <span class="number">4780</span> <span class="option">--tid</span> <span class="number">166</span> <span class="option">--after-write</span> 0x5641c70ff068 <span class="option">--size</span> <span class="number">8</span></span>
-<span class="ansi-dim">rewind:</span> process 166 at step 4780; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind where 3e0ec5cb <span class="number">4538</span> <span class="option">--tid</span> <span class="number">166</span> <span class="option">--after-write</span> 0x5641c70ff068 <span class="option">--size</span> <span class="number">8</span></span>
+<span class="ansi-dim">rewind:</span> process 166 at step 4538; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
 <span class="ansi-dim">rewind:</span> walking thread 166's stack in gdb
-process 166 (test_pool_shutdown), thread 166, at step 4780, just after its write of the 8 bytes at 0x5641c70ff068
+process 166 (test_pool_shutdown), thread 166, at step 4538, just after its write of the 8 bytes at 0x5641c70ff068
 #0 pool_shutdown (src/pool.c:125)
      123  	/* The bug: the queue goes before the workers are joined. */
      124  	free(p-&gt;queue);
@@ -326,32 +326,31 @@ called from #2 __libc_start_call_main (../sysdeps/nptl/libc_start_call_main.h:59
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind blame e1c5127e <span class="option">--at</span> <span class="number">4785</span> <span class="string">'p-&gt;stopping'</span> <span class="string">'p-&gt;queue'</span> <span class="option">--reads</span> <span class="option">--since</span> <span class="number">4745</span></span>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind blame 3e0ec5cb <span class="option">--at</span> <span class="number">4543</span> <span class="string">'p-&gt;stopping'</span> <span class="string">'p-&gt;queue'</span> <span class="option">--reads</span> <span class="option">--since</span> <span class="number">4503</span></span>
 ...
   step  thread           access  value               where
+  4507  167 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
+  4508  167 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
 ...
-  4750  172 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
-  4751  172 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
+  4515  168 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
+  4516  168 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
 ...
-  4758  171 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
-  4759  171 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
+  4529  168 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
+  4530  168 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
 ...
-  4771  171 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
-  4772  171 test_pool_shutd read    0x5641c70ff090      pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
+  4532  167 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
 ...
-  4774  172 test_pool_shutd read    0                   pool.c:74  worker  if (!p-&gt;stopping) {  p-&gt;stopping
+  4538  166 test_pool_shutd write   1                   pool.c:119  pool_shutdown  p-&gt;stopping = 1;  p-&gt;stopping
 ...
-  4780  166 test_pool_shutd write   1                   pool.c:119  pool_shutdown  p-&gt;stopping = 1;  p-&gt;stopping
+  4538  166 test_pool_shutd write   0x0                 pool.c:125  pool_shutdown  p-&gt;queue = NULL;  p-&gt;queue
+  4540  167 test_pool_shutd read    0x0                 pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
 ...
-  4780  166 test_pool_shutd write   0x0                 pool.c:125  pool_shutdown  p-&gt;queue = NULL;  p-&gt;queue
-  4782  172 test_pool_shutd read    0x0                 pool.c:77  worker  p-&gt;queue-&gt;completed++;  p-&gt;queue
-...
-searched back to step 4745, 2 keyframe windows, 2 writes, 17 reads, 0.6s</code></pre>
+searched back to step 4503, 1 keyframe window, 2 writes, 16 reads, 0.6s</code></pre>
         <p>Read in order, the rows show the race:</p>
         <p>
-          1. Thread 172 reads <code>p-&gt;stopping</code> as 0 on line 74. So it goes on to count
+          1. Thread 167 reads <code>p-&gt;stopping</code> as 0 on line 74. So it goes on to count
           its job. 2. The main thread sets <code>p-&gt;stopping</code> to 1, then sets
-          <code>p-&gt;queue</code> to NULL. 3. Thread 172 reads <code>p-&gt;queue</code> on line 77
+          <code>p-&gt;queue</code> to NULL. 3. Thread 167 reads <code>p-&gt;queue</code> on line 77
           and gets NULL.
         </p>
         <p>
@@ -379,12 +378,12 @@ searched back to step 4745, 2 keyframe windows, 2 writes, 17 reads, 0.6s</code><
               width="1440"
               height="900"
               loading="lazy"
-              alt="The app&#x27;s source panel at step 4785 with the answer for p-&gt;queue: it became 0x0 at step 4780, written by the main thread in pool_shutdown at pool.c:125, p-&gt;queue = NULL, with the value before it, buttons to go to the write, show the reads and blame the earlier value, and where the other threads were"
+              alt="The app&#x27;s source panel at step 4543 with the answer for p-&gt;queue: it became 0x0 at step 4538, written by the main thread in pool_shutdown at pool.c:125, p-&gt;queue = NULL, with the value before it, buttons to go to the write, show the reads and blame the earlier value, and where the other threads were"
             />
           </picture>
           <figcaption>
-            The app&#x27;s source panel at step 4785 with the answer for p-&gt;queue: it became 0x0
-            at step 4780, written by the main thread in pool_shutdown at pool.c:125, p-&gt;queue =
+            The app&#x27;s source panel at step 4543 with the answer for p-&gt;queue: it became 0x0
+            at step 4538, written by the main thread in pool_shutdown at pool.c:125, p-&gt;queue =
             NULL, with the value before it, buttons to go to the write, show the reads and blame the
             earlier value, and where the other threads were
           </figcaption>
@@ -396,19 +395,19 @@ searched back to step 4745, 2 keyframe windows, 2 writes, 17 reads, 0.6s</code><
           <a class="anchor" href="#find-the-step-that-decides-it">Find the step that decides it</a>
         </h2>
         <p>
-          <code>check</code> names step 4773 as the one that decides it. Its passing run is the same
-          schedule without that step, so the two runs are the same machine until 4773, where only
+          <code>check</code> names step 4531 as the one that decides it. Its passing run is the same
+          schedule without that step, so the two runs are the same machine until 4531, where only
           the failing run gets a request to switch threads, and everything they do differently
           follows from it. <code>rewind where</code> names the thread that was on the CPU there:
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind where e1c5127e <span class="number">4773</span></span>
-<span class="ansi-dim">rewind:</span> process 166 at step 4773; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind where 3e0ec5cb <span class="number">4531</span></span>
+<span class="ansi-dim">rewind:</span> process 166 at step 4531; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
-<span class="ansi-dim">rewind:</span> walking thread 171's stack in gdb
+<span class="ansi-dim">rewind:</span> walking thread 168's stack in gdb
 <span class="ansi-dim">rewind:</span> downloading source files of libc.so.6; each one only once
-process 166 (test_pool_shutdown), thread 171, at step 4773
+process 166 (test_pool_shutdown), thread 168, at step 4531
 #14 worker (src/pool.c:66)
       64  		q-&gt;head = (q-&gt;head + 1) % POOL_QUEUE_CAPACITY;
       65  		q-&gt;count--;
@@ -427,14 +426,14 @@ called from #16 __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S:78)</c
         <p>
           A worker checks <code>p-&gt;stopping</code> without the lock, prints its job, and then
           counts it through <code>p-&gt;queue</code>, which <code>pool_shutdown</code> frees. At
-          step 4773 worker 171 has taken job 17 from the queue and is printing it on line 66,
+          step 4531 worker 168 has taken job 17 from the queue and is printing it on line 66,
           holding stdout's lock. Only the failing run gets a request to switch threads there, which
-          gives the CPU to worker 172, done with job 15. That worker finds
+          gives the CPU to worker 167, done with job 15. That worker finds
           <code>p-&gt;stopping</code> still 0 on line 74 and waits on line 75 for stdout's lock. The
           test's main thread runs meanwhile, sees half the jobs done, and shuts the pool down,
-          setting the queue to NULL. Worker 172 then prints its job and faults on the queue 12 steps
+          setting the queue to NULL. Worker 167 then prints its job and faults on the queue 12 steps
           after the deciding step. Without that step's perturbation, the main thread sets
-          <code>p-&gt;stopping</code> before worker 172 checks it, and the worker leaves without
+          <code>p-&gt;stopping</code> before worker 167 checks it, and the worker leaves without
           counting its job.
         </p>
         <p>
@@ -446,14 +445,14 @@ called from #16 __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S:78)</c
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--where</span> <span class="option">--epoch</span> <span class="number">1790985600</span> github:fzakaria/rewindvm#mylib <span class="number">2</span><span class="operator">&gt;</span>/dev/null <span class="operator">|</span> sed <span class="option">-n</span> <span class="string">'/^where the threads were/,/first event that differs$/p'</span></span>
 where the threads were:
-        4773   166/171   worker (src/pool.c:66), on the CPU at the deciding step
-        4782   166/172   worker (src/pool.c:75), at the first event that differs</code></pre>
+        4531   166/168   worker (src/pool.c:66), on the CPU at the deciding step
+        4540   166/167   worker (src/pool.c:75), at the first event that differs</code></pre>
         <p>
-          The first line is worker 171 on line 66, where the CPU was taken from it. The second is
-          worker 172 on line 75 at step 4782, after the main thread set the queue to NULL at step
-          4780, as blame showed. There the failing run's worker writes its report of job 15, and the
-          passing run's same worker, which saw <code>p-&gt;stopping</code> set, leaves the pool. The
-          fault on line 77 follows at step 4785.
+          The first line is worker 168 on line 66, where the CPU was taken from it. The second is
+          worker 167 on line 75 at step 4540, after the main thread set the queue to NULL at step
+          4538, as blame showed. There the failing run's worker writes its report of job 15. The
+          passing run's same worker saw <code>p-&gt;stopping</code> set and left the pool at step
+          4539. The fault on line 77 follows at step 4543.
         </p>
         <p>
           In the app, the deciding step is a dashed blue mark on the timeline, before the solid one
@@ -467,13 +466,13 @@ where the threads were:
               width="1440"
               height="900"
               loading="lazy"
-              alt="The app zoomed in around the crash: a dashed blue mark at step 4773 on the timeline, a solid one at step 4782, where the events first differ, the crash after it, and the divergence card saying the two runs are identical until step 4773, where only this run gets a request to switch threads"
+              alt="The app zoomed in around the crash: a dashed blue mark at step 4531 on the timeline, a solid one at step 4540, where the events first differ, the crash after it, and the divergence card saying the two runs are identical until step 4531, where only this run gets a request to switch threads"
             />
           </picture>
           <figcaption>
-            The app zoomed in around the crash: a dashed blue mark at step 4773 on the timeline, a
-            solid one at step 4782, where the events first differ, the crash after it, and the
-            divergence card saying the two runs are identical until step 4773, where only this run
+            The app zoomed in around the crash: a dashed blue mark at step 4531 on the timeline, a
+            solid one at step 4540, where the events first differ, the crash after it, and the
+            divergence card saying the two runs are identical until step 4531, where only this run
             gets a request to switch threads
           </figcaption>
         </figure>
@@ -490,27 +489,28 @@ where the threads were:
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind threads e1c5127e <span class="option">--from</span> <span class="number">4764</span> <span class="option">--to</span> <span class="number">4785</span></span>
-      4764       4769          idle  swapper/0
-      4770       4770       166/166  test_pool_shutd
-      4771       4773       166/171  test_pool_shutd
-      4774       4774       166/172  test_pool_shutd
-      4775       4779       166/171  test_pool_shutd
-      4780       4780       166/166  test_pool_shutd
-      4781       4785       166/172  test_pool_shutd</code></pre>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind threads 3e0ec5cb <span class="option">--from</span> <span class="number">4522</span> <span class="option">--to</span> <span class="number">4543</span></span>
+      4522       4527          idle  swapper/0
+      4528       4528       166/166  test_pool_shutd
+      4529       4531       166/168  test_pool_shutd
+      4532       4532       166/167  test_pool_shutd
+      4533       4537       166/168  test_pool_shutd
+      4538       4538       166/166  test_pool_shutd
+      4539       4543       166/167  test_pool_shutd</code></pre>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind threads 481445ee <span class="option">--from</span> <span class="number">4764</span> <span class="option">--to</span> <span class="number">4785</span></span>
-      4764       4769          idle  swapper/0
-      4770       4770       166/166  test_pool_shutd
-      4771       4777       166/171  test_pool_shutd
-      4778       4779       166/166  test_pool_shutd
-      4780       4782       166/172  test_pool_shutd
-      4783       4783     kernel 11  ksoftirqd/0
-      4784       4785          idle  swapper/0</code></pre>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind threads 54096e23 <span class="option">--from</span> <span class="number">4522</span> <span class="option">--to</span> <span class="number">4543</span></span>
+      4522       4527          idle  swapper/0
+      4528       4528       166/166  test_pool_shutd
+      4529       4535       166/168  test_pool_shutd
+      4536       4536       166/166  test_pool_shutd
+      4537       4539       166/167  test_pool_shutd
+      4540       4540     kernel 11  ksoftirqd/0
+      4541       4541       166/166  test_pool_shutd
+      4542       4543          idle  swapper/0</code></pre>
         <p>
-          The lines match up to step 4773. From there the threads take the CPU in another order, and
-          in the failing run thread 172 holds it at the crash. Every switch is a step, so no stretch
+          The lines match up to step 4531. From there the threads take the CPU in another order, and
+          in the failing run thread 167 holds it at the crash. Every switch is a step, so no stretch
           is too short to appear.
         </p>
         <p>
@@ -550,17 +550,17 @@ where the threads were:
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb e1c5127e <span class="number">4735</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'break src/pool.c:74'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'watch -l p-&gt;queue'</span> <span class="option">-ex</span> <span class="string">'delete 1'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'bt 2'</span> <span class="option">-ex</span> <span class="string">'break src/pool.c:77 if p-&gt;queue == 0'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'bt 1'</span></span>
-<span class="ansi-dim">rewind:</span> step 4735 ran in process 166; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb 3e0ec5cb <span class="number">4508</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'break src/pool.c:74'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'watch -l p-&gt;queue'</span> <span class="option">-ex</span> <span class="string">'delete 1'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'bt 2'</span> <span class="option">-ex</span> <span class="string">'break src/pool.c:77 if p-&gt;queue == 0'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'bt 1'</span></span>
+<span class="ansi-dim">rewind:</span> step 4508 ran in process 166; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
-<span class="ansi-dim">rewind:</span> gdb at step 4735 of e1c5127e046044df
+<span class="ansi-dim">rewind:</span> gdb at step 4508 of 3e0ec5cb8d173da5
 arch_local_irq_restore (flags=518) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags &amp; X86_EFLAGS_IF);
-[Switching to thread 3 (Thread 1.171)]
+[Switching to thread 3 (Thread 1.167)]
 #0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
 56		ret
 Breakpoint 1 at 0x56419dcc23a9: file src/pool.c, line 74.
-[Switching to Thread 1.172]
+[Switching to Thread 1.168]
 
 Thread 4 hit Breakpoint 1, worker (arg=0x5641c70ff010) at src/pool.c:74
 74			if (!p-&gt;stopping) {
@@ -576,9 +576,9 @@ pool_shutdown (p=p@entry=0x5641c70ff010) at src/pool.c:128
 #0  pool_shutdown (p=p@entry=0x5641c70ff010) at src/pool.c:128
 #1  0x000056419dcc2272 in main () at tests/test_pool_shutdown.c:24
 Breakpoint 3 at 0x56419dcc2433: file src/pool.c, line 77.
-[Switching to Thread 1.172]
+[Switching to Thread 1.167]
 
-Thread 4 hit Breakpoint 3, worker (arg=0x5641c70ff010) at src/pool.c:77
+Thread 3 hit Breakpoint 3, worker (arg=0x5641c70ff010) at src/pool.c:77
 77				p-&gt;queue-&gt;completed++;
 #0  worker (arg=0x5641c70ff010) at src/pool.c:77
 [Inferior 1 (process 1) detached]</code></pre>
@@ -619,13 +619,13 @@ Thread 4 hit Breakpoint 3, worker (arg=0x5641c70ff010) at src/pool.c:77
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb e1c5127e <span class="number">4785</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'watch -l p-&gt;queue'</span> <span class="option">-ex</span> reverse-continue <span class="option">-ex</span> <span class="string">'bt 2'</span></span>
-<span class="ansi-dim">rewind:</span> step 4785 ran in process 166; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb 3e0ec5cb <span class="number">4543</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'watch -l p-&gt;queue'</span> <span class="option">-ex</span> reverse-continue <span class="option">-ex</span> <span class="string">'bt 2'</span></span>
+<span class="ansi-dim">rewind:</span> step 4543 ran in process 166; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
-<span class="ansi-dim">rewind:</span> gdb at step 4785 of e1c5127e046044df
+<span class="ansi-dim">rewind:</span> gdb at step 4543 of 3e0ec5cb8d173da5
 arch_local_irq_restore (flags=6) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags &amp; X86_EFLAGS_IF);
-[Switching to thread 4 (Thread 1.172)]
+[Switching to thread 3 (Thread 1.167)]
 #0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
 77				p-&gt;queue-&gt;completed++;
 Hardware watchpoint 1: -location p-&gt;queue
@@ -662,31 +662,31 @@ pool_shutdown (p=p@entry=0x5641c70ff010) at src/pool.c:125
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb e1c5127e <span class="number">4782</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'break force_sig_fault'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'bt 4'</span> <span class="option">-ex</span> <span class="string">'pipe lx-ps | tail -4'</span> <span class="option">-ex</span> <span class="string">'pipe lx-dmesg | tail -2'</span></span>
-<span class="ansi-dim">rewind:</span> step 4782 ran in process 166; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb 3e0ec5cb <span class="number">4540</span> -- <span class="option">-batch</span> <span class="option">-ex</span> <span class="string">'break force_sig_fault'</span> <span class="option">-ex</span> continue <span class="option">-ex</span> <span class="string">'bt 4'</span> <span class="option">-ex</span> <span class="string">'pipe lx-ps | tail -4'</span> <span class="option">-ex</span> <span class="string">'pipe lx-dmesg | tail -2'</span></span>
+<span class="ansi-dim">rewind:</span> step 4540 ran in process 166; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
-<span class="ansi-dim">rewind:</span> gdb at step 4782 of e1c5127e046044df
+<span class="ansi-dim">rewind:</span> gdb at step 4540 of 3e0ec5cb8d173da5
 arch_local_irq_restore (flags=518) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags &amp; X86_EFLAGS_IF);
-[Switching to thread 4 (Thread 1.172)]
+[Switching to thread 3 (Thread 1.167)]
 #0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
 56		ret
 Downloading 133.41 K source file /build/linux-7.2.8/kernel/signal.c...
-Breakpoint 1 at 0xffffffff812c4c30: file kernel/signal.c, line 1757.
+Breakpoint 1 at 0xffffffff812c3530: file kernel/signal.c, line 1757.
 [Switching to Thread 1.4194305]
 
 Thread 1 hit Breakpoint 1, force_sig_fault (sig=11, code=1, addr=0x108) at kernel/signal.c:1757
 1757	{
 #0  force_sig_fault (sig=11, code=1, addr=0x108) at kernel/signal.c:1757
-#1  0xffffffff81eea890 in handle_page_fault (regs=0xffffc900001e3f58, error_code=6, address=264) at arch/x86/mm/fault.c:1483
-#2  exc_page_fault (regs=0xffffc900001e3f58, error_code=6) at arch/x86/mm/fault.c:1536
+#1  0xffffffff81fccf40 in handle_page_fault (regs=0xffffc900001dbf58, error_code=6, address=264) at arch/x86/mm/fault.c:1483
+#2  exc_page_fault (regs=0xffffc900001dbf58, error_code=6) at arch/x86/mm/fault.c:1536
 #3  0xffffffff810012a6 in asm_exc_page_fault () at ./arch/x86/include/asm/idtentry.h:595
-0xffff888003811f80  162  bash
-0xffff888003bfcec0  166  test_pool_shutd
-0xffff888003810fc0  171  test_pool_shutd
-0xffff888003bfee40  172  test_pool_shutd
-[    0.199297] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)
-[    0.199302] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 &lt;83&gt; 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00
+0xffff888003849f80  162  bash
+0xffff888003c6de80  166  test_pool_shutd
+0xffff888003848000  167  test_pool_shutd
+0xffff888003c6ee40  168  test_pool_shutd
+[    0.199032] test_pool_shutd[167]: segfault at 108 ip 000056419dcc2437 sp 00007fe55fecce10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)
+[    0.199037] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 &lt;83&gt; 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00
 [Inferior 1 (process 1) detached]</code></pre>
         <p>
           The kernel's DWARF comes from <code>rewindvm.cachix.org</code> with Nix, and from the
@@ -721,10 +721,10 @@ Thread 1 hit Breakpoint 1, force_sig_fault (sig=11, code=1, addr=0x108) at kerne
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb e1c5127e <span class="number">4785</span> <span class="option">--listen</span> <span class="number">127</span>.<span class="number">0</span>.<span class="number">0</span>.<span class="number">1</span>:<span class="number">1234</span></span>
-<span class="ansi-dim">rewind:</span> step 4785 ran in process 166; loading symbols for 4 of its files
+        ><code><span class="cmd"><span class="prompt">$</span> rewind gdb 3e0ec5cb <span class="number">4543</span> <span class="option">--listen</span> <span class="number">127</span>.<span class="number">0</span>.<span class="number">0</span>.<span class="number">1</span>:<span class="number">1234</span></span>
+<span class="ansi-dim">rewind:</span> step 4543 ran in process 166; loading symbols for 4 of its files
 <span class="ansi-dim">rewind:</span> read 3 source files fetched from the VM earlier
-<span class="ansi-dim">rewind:</span> gdb at step 4785 of e1c5127e046044df; connect with: gdb -q -iex 'add-auto-load-safe-path /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25' -iex 'set debuginfod enabled on' -iex 'set debuginfod urls http://127.0.0. ...</code></pre>
+<span class="ansi-dim">rewind:</span> gdb at step 4543 of 3e0ec5cb8d173da5; connect with: gdb -q -iex 'add-auto-load-safe-path /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25' -iex 'set debuginfod enabled on' -iex 'set debuginfod urls http://127.0.0. ...</code></pre>
       </section>
 
       <section class="step">
@@ -737,9 +737,9 @@ Thread 1 hit Breakpoint 1, force_sig_fault (sig=11, code=1, addr=0x108) at kerne
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> <span class="keyword">printf</span> <span class="string">'objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit\n'</span> <span class="operator">|</span> rewind shell e1c5127e <span class="number">4785</span> <span class="option">--pid</span> <span class="number">166</span> <span class="option">--with</span> nixpkgs#binutils</span>
+        ><code><span class="cmd"><span class="prompt">$</span> <span class="keyword">printf</span> <span class="string">'objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit\n'</span> <span class="operator">|</span> rewind shell 3e0ec5cb <span class="number">4543</span> <span class="option">--pid</span> <span class="number">166</span> <span class="option">--with</span> nixpkgs#binutils</span>
 rewind: packing 21 store paths for --with
-<span class="ansi-dim">rewind:</span> a shell at step 4785 of e1c5127e046044df; exit it to leave
+<span class="ansi-dim">rewind:</span> a shell at step 4543 of 3e0ec5cb8d173da5; exit it to leave
 [rewind] /build/mylib # objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit
     142c:	mov    (%rax),%edi
     142e:	call   10c0 &lt;fflush@plt&gt;
@@ -757,11 +757,11 @@ rewind: packing 21 store paths for --with
               width="1440"
               height="900"
               loading="lazy"
-              alt="The app&#x27;s shell pane at step 4785 of the failing run, in /build/mylib, after pwd and ls tests"
+              alt="The app&#x27;s shell pane at step 4543 of the failing run, in /build/mylib, after pwd and ls tests"
             />
           </picture>
           <figcaption>
-            The app&#x27;s shell pane at step 4785 of the failing run, in /build/mylib, after pwd
+            The app&#x27;s shell pane at step 4543 of the failing run, in /build/mylib, after pwd
             and ls tests
           </figcaption>
         </figure>
@@ -780,12 +780,12 @@ rewind: packing 21 store paths for --with
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind nix <span class="option">--cores</span> <span class="number">4</span> <span class="option">--epoch</span> <span class="number">1790985600</span> github:fzakaria/rewindvm#mylib</span>
 ...
-<span class="ansi-dim">rewind:</span> run 5e862af037a329f0 <span class="ansi-green">exited:0</span> after 6031 steps, 0.215s virtual, 0.485s wall (poweroff)
+<span class="ansi-dim">rewind:</span> run fe3ca64609d60619 <span class="ansi-green">exited:0</span> after 6033 steps, 0.215s virtual, 0.539s wall (poweroff)
 /nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  <span class="ansi-green">matches rewindvm.cachix.org</span></code></pre>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> <span class="keyword">printf</span> <span class="string">'nproc; echo $NIX_BUILD_CORES; exit\n'</span> <span class="operator">|</span> rewind shell 5e862af0 <span class="number">2677</span> <span class="option">--pid</span> <span class="number">110</span></span>
-<span class="ansi-dim">rewind:</span> a shell at step 2677 of 5e862af037a329f0; exit it to leave
+        ><code><span class="cmd"><span class="prompt">$</span> <span class="keyword">printf</span> <span class="string">'nproc; echo $NIX_BUILD_CORES; exit\n'</span> <span class="operator">|</span> rewind shell fe3ca646 <span class="number">2676</span> <span class="option">--pid</span> <span class="number">110</span></span>
+<span class="ansi-dim">rewind:</span> a shell at step 2676 of fe3ca64609d60619; exit it to leave
 [rewind] /build/mylib # nproc; echo $NIX_BUILD_CORES; exit
 4
 4</code></pre>
@@ -810,7 +810,7 @@ rewind: packing 21 store paths for --with
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind time 5e862af0</span>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind time fe3ca646</span>
 mylib-0.3.0
     212 ms  elapsed on the VM's one CPU
     205 ms  critical path: the least it can take on any number of CPUs
@@ -873,25 +873,25 @@ What would shorten it
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind fork e1c5127e <span class="number">4485</span> <span class="option">--schedule</span> <span class="number">1</span> <span class="option">--quiet</span></span>
-<span class="ansi-dim">rewind:</span> run 26f080cb01489dc2 <span class="ansi-green">exited:0</span> after 6725 steps, 0.225s virtual, 0.159s wall (poweroff)
-<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4498
-<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open 26f080cb01489dc2 4498 --compare e1c5127e046044df
+        ><code><span class="cmd"><span class="prompt">$</span> rewind fork 3e0ec5cb <span class="number">4393</span> <span class="option">--schedule</span> <span class="number">1</span> <span class="option">--quiet</span></span>
+<span class="ansi-dim">rewind:</span> run 74d26aa0c1a12a07 <span class="ansi-green">exited:0</span> after 6958 steps, 0.229s virtual, 0.169s wall (poweroff)
+<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4398
+<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open 74d26aa0c1a12a07 4398 --compare 3e0ec5cb8d173da5
 
-<span class="cmd"><span class="prompt">$</span> rewind fork e1c5127e <span class="number">4485</span> <span class="option">--schedule</span> <span class="number">2</span> <span class="option">--quiet</span></span>
-<span class="ansi-dim">rewind:</span> run 895a1ae8ddc9a010 <span class="ansi-green">exited:0</span> after 6510 steps, 0.220s virtual, 0.119s wall (poweroff)
-<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4498
-<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open 895a1ae8ddc9a010 4498 --compare e1c5127e046044df
+<span class="cmd"><span class="prompt">$</span> rewind fork 3e0ec5cb <span class="number">4393</span> <span class="option">--schedule</span> <span class="number">2</span> <span class="option">--quiet</span></span>
+<span class="ansi-dim">rewind:</span> run 66700e965b466b30 <span class="ansi-green">exited:0</span> after 6819 steps, 0.224s virtual, 0.118s wall (poweroff)
+<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4406
+<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open 66700e965b466b30 4406 --compare 3e0ec5cb8d173da5
 
-<span class="cmd"><span class="prompt">$</span> rewind fork e1c5127e <span class="number">4485</span> <span class="option">--schedule</span> <span class="number">3</span> <span class="option">--quiet</span></span>
-<span class="ansi-dim">rewind:</span> run 9ff44e695181e3a5 <span class="ansi-red">exited:2</span> after 5131 steps, 0.203s virtual, 0.070s wall (poweroff)
-<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4498
-<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open 9ff44e695181e3a5 4498 --compare e1c5127e046044df
+<span class="cmd"><span class="prompt">$</span> rewind fork 3e0ec5cb <span class="number">4393</span> <span class="option">--schedule</span> <span class="number">3</span> <span class="option">--quiet</span></span>
+<span class="ansi-dim">rewind:</span> run cf362e07a496f381 <span class="ansi-green">exited:0</span> after 7156 steps, 0.231s virtual, 0.128s wall (poweroff)
+<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4421
+<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open cf362e07a496f381 4421 --compare 3e0ec5cb8d173da5
 
-<span class="cmd"><span class="prompt">$</span> rewind fork e1c5127e <span class="number">4485</span> <span class="option">--schedule</span> <span class="number">4</span> <span class="option">--quiet</span></span>
-<span class="ansi-dim">rewind:</span> run 749b144540502174 <span class="ansi-red">exited:2</span> after 4828 steps, 0.200s virtual, 0.067s wall (poweroff)
-<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4784
-<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open 749b144540502174 4784 --compare e1c5127e046044df</code></pre>
+<span class="cmd"><span class="prompt">$</span> rewind fork 3e0ec5cb <span class="number">4393</span> <span class="option">--schedule</span> <span class="number">4</span> <span class="option">--quiet</span></span>
+<span class="ansi-dim">rewind:</span> run 17f0479d7af41913 <span class="ansi-red">exited:2</span> after 4608 steps, 0.200s virtual, 0.069s wall (poweroff)
+<span class="ansi-dim">rewind:</span> the fork <span class="ansi-red">first differs from its parent</span> at step 4398
+<span class="ansi-dim">rewind:</span> open it beside its parent in the desktop app: rewind open 17f0479d7af41913 4398 --compare 3e0ec5cb8d173da5</code></pre>
         <p>
           The app's Runs tab, or the runs pill in its header, shows every run of the build, with
           forks under the run and step they branched from:
@@ -930,13 +930,12 @@ What would shorten it
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind ls <span class="option">-n</span> <span class="number">3</span></span>
-749b144540502174  <span class="ansi-red">exited:2</span>          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
-9ff44e695181e3a5  <span class="ansi-red">exited:2</span>          5131 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 3)
-895a1ae8ddc9a010  <span class="ansi-green">exited:0</span>          6510 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 2)
+17f0479d7af41913  <span class="ansi-red">exited:2</span>          4608 steps  mylib-0.3.0 (fork of 3e0ec5cb8d173da5 at 4393, schedule 4)
+cf362e07a496f381  <span class="ansi-green">exited:0</span>          7156 steps  mylib-0.3.0 (fork of 3e0ec5cb8d173da5 at 4393, schedule 3)
+66700e965b466b30  <span class="ansi-green">exited:0</span>          6819 steps  mylib-0.3.0 (fork of 3e0ec5cb8d173da5 at 4393, schedule 2)
 
-<span class="cmd"><span class="prompt">$</span> rewind ls <span class="option">--forks-of</span> e1c5127e <span class="option">--status</span> failed</span>
-749b144540502174  <span class="ansi-red">exited:2</span>          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
-9ff44e695181e3a5  <span class="ansi-red">exited:2</span>          5131 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 3)</code></pre>
+<span class="cmd"><span class="prompt">$</span> rewind ls <span class="option">--forks-of</span> 3e0ec5cb <span class="option">--status</span> failed</span>
+17f0479d7af41913  <span class="ansi-red">exited:2</span>          4608 steps  mylib-0.3.0 (fork of 3e0ec5cb8d173da5 at 4393, schedule 4)</code></pre>
         <p>
           <code>--name</code> and <code>--since</code> (<code>30m</code>, <code>2h</code>,
           <code>7d</code> or a date) filter too.
@@ -947,7 +946,7 @@ What would shorten it
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind open e1c5127e <span class="number">4785</span> <span class="option">--compare</span> 481445ee</span></code></pre>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind open 3e0ec5cb <span class="number">4543</span> <span class="option">--compare</span> 54096e23</span></code></pre>
       </section>
 
       <section class="step">
@@ -964,16 +963,16 @@ What would shorten it
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind show @</span>
-749b144540502174  <span class="ansi-red">exited:2</span>          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
+17f0479d7af41913  <span class="ansi-red">exited:2</span>          4608 steps  mylib-0.3.0 (fork of 3e0ec5cb8d173da5 at 4393, schedule 4)
 ...
-rewind nix /nix/store/...-mylib-0.3.0.drv --epoch 1790985600 --schedule 4 --schedule-from 4400 --schedule-until 4774 --cpu v3 --clock branches --name mylib-0.3.0  # e1c5127e046044df
-rewind fork e1c5127e046044df 4485 --schedule 4  # 749b144540502174</code></pre>
+rewind nix /nix/store/...-mylib-0.3.0.drv --epoch 1790985600 --schedule 17 --schedule-from 3475 --schedule-until 4532 --cpu v3 --clock branches --name mylib-0.3.0  # 3e0ec5cb8d173da5
+rewind fork 3e0ec5cb8d173da5 4393 --schedule 4  # 17f0479d7af41913</code></pre>
         <p>The failing run's command makes it again, with the same id:</p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind show e1c5127e <span class="operator">|</span> tail <span class="option">-1</span> <span class="operator">|</span> sh</span>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind show 3e0ec5cb <span class="operator">|</span> tail <span class="option">-1</span> <span class="operator">|</span> sh</span>
 ...
-rewind: run e1c5127e046044df exited:2 after 4830 steps, 0.200s virtual, 0.439s wall (poweroff)</code></pre>
+rewind: run 3e0ec5cb8d173da5 exited:2 after 4590 steps, 0.199s virtual, 0.456s wall (poweroff)</code></pre>
       </section>
 
       <section class="step">
@@ -986,19 +985,19 @@ rewind: run e1c5127e046044df exited:2 after 4830 steps, 0.200s virtual, 0.439s w
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind diff 481445ee e1c5127e</span>
-<span class="ansi-red">first difference</span> at event 1670: step 4782 on the left, step 4782 on the right
-  both        4760   166/171   write(1, "worker picked job 16\n")
-  both        4772   166/171   write(1, "job 16 done: 5986\n")
-  both        4773   166/171   write(1, "worker picked job 17\n")
-  <span class="ansi-yellow">left</span>        4782   166/172   thread exit(test_pool_shutd) exited:0
-  <span class="ansi-yellow">left</span>        4793   166/171   thread exit(test_pool_shutd) exited:0
-  <span class="ansi-yellow">left</span>        4796   166/166   write(1, "round 2: ok\n")
-  <span class="ansi-yellow">left</span>        4799   166/166   clone(CLONE_THREAD) = 173
-  <span class="ansi-blue">right</span>       4782   166/172   write(1, "job 15 done: 42559\n")
-  <span class="ansi-blue">right</span>       4783     0/0     console "[    0.199297] test_pool_shutd[172]: segfault at 108 ip 000056419dcc2437 sp 00007fe55f6cbe10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)"
-  <span class="ansi-blue">right</span>       4784     0/0     console "[    0.199302] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 &lt;83&gt; 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00"
-  <span class="ansi-blue">right</span>       4785   166/172   SIGSEGV code=1 addr=0x108</code></pre>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind diff 54096e23 3e0ec5cb</span>
+<span class="ansi-red">first difference</span> at event 1588: step 4539 on the left, step 4540 on the right
+  both        4517   166/168   write(1, "worker picked job 16\n")
+  both        4530   166/168   write(1, "job 16 done: 5986\n")
+  both        4531   166/168   write(1, "worker picked job 17\n")
+  <span class="ansi-yellow">left</span>        4539   166/167   thread exit(test_pool_shutd) exited:0
+  <span class="ansi-yellow">left</span>        4551   166/168   thread exit(test_pool_shutd) exited:0
+  <span class="ansi-yellow">left</span>        4554   166/166   write(1, "round 0: ok\n")
+  <span class="ansi-yellow">left</span>        4557   166/166   clone(CLONE_THREAD) = 169
+  <span class="ansi-blue">right</span>       4540   166/167   write(1, "job 15 done: 42559\n")
+  <span class="ansi-blue">right</span>       4541     0/0     console "[    0.199032] test_pool_shutd[167]: segfault at 108 ip 000056419dcc2437 sp 00007fe55fecce10 error 6 in test_pool_shutdown[1437,56419dcc2000+1000] likely on CPU 0 (core 0, socket 0)"
+  <span class="ansi-blue">right</span>       4542     0/0     console "[    0.199037] Code: fa 48 8d 35 2a 0c 00 00 bf 02 00 00 00 b8 00 00 00 00 e8 ac fc ff ff 48 8b 05 b5 2b 00 00 48 8b 38 e8 8d fc ff ff 49 8b 46 58 &lt;83&gt; 80 08 01 00 00 01 e9 b5 fe ff ff 55 48 89 e5 41 54 53 be 78 00"
+  <span class="ansi-blue">right</span>       4543   166/167   SIGSEGV code=1 addr=0x108</code></pre>
         <p>
           In the app, any run compared with another shows where they part, on the timeline and in
           the divergence card:
@@ -1053,11 +1052,11 @@ rewind: run e1c5127e046044df exited:2 after 4830 steps, 0.200s virtual, 0.439s w
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> <span class="keyword">for</span> s <span class="keyword">in</span> <span class="number">5</span> <span class="number">6</span> <span class="number">7</span> <span class="number">8</span><span class="operator">;</span> <span class="keyword">do</span> rewind fork e1c5127e <span class="number">4485</span> <span class="option">--schedule</span> <span class="variable">$s</span> <span class="option">--quiet</span> <span class="number">2</span><span class="operator">&gt;</span>/dev/null<span class="operator">;</span> <span class="keyword">echo</span> <span class="string">"schedule $s: exit $?"</span><span class="operator">;</span> <span class="keyword">done</span></span>
+        ><code><span class="cmd"><span class="prompt">$</span> <span class="keyword">for</span> s <span class="keyword">in</span> <span class="number">5</span> <span class="number">6</span> <span class="number">7</span> <span class="number">8</span><span class="operator">;</span> <span class="keyword">do</span> rewind fork 3e0ec5cb <span class="number">4393</span> <span class="option">--schedule</span> <span class="variable">$s</span> <span class="option">--quiet</span> <span class="number">2</span><span class="operator">&gt;</span>/dev/null<span class="operator">;</span> <span class="keyword">echo</span> <span class="string">"schedule $s: exit $?"</span><span class="operator">;</span> <span class="keyword">done</span></span>
 schedule 5: exit 0
-schedule 6: exit 0
+schedule 6: exit 2
 schedule 7: exit 0
-schedule 8: exit 2</code></pre>
+schedule 8: exit 0</code></pre>
         <p>The other commands answer a question with their exit status:</p>
         <div class="table">
           <table>
@@ -1119,13 +1118,12 @@ schedule 8: exit 2</code></pre>
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind ls <span class="option">--forks-of</span> e1c5127e <span class="option">--status</span> failed <span class="option">--json</span> <span class="operator">|</span> jq <span class="option">-r</span> .id</span>
-e4d76be6eb7e1a39
-749b144540502174
-9ff44e695181e3a5
+        ><code><span class="cmd"><span class="prompt">$</span> rewind ls <span class="option">--forks-of</span> 3e0ec5cb <span class="option">--status</span> failed <span class="option">--json</span> <span class="operator">|</span> jq <span class="option">-r</span> .id</span>
+d86a9429d2ce4b47
+17f0479d7af41913
 
-<span class="cmd"><span class="prompt">$</span> rewind diff 481445ee e1c5127e <span class="option">--json</span> <span class="operator">|</span> jq <span class="option">-c</span> <span class="string">'.divergence | {left_step, right_step}'</span></span>
-{"left_step":4782,"right_step":4782}</code></pre>
+<span class="cmd"><span class="prompt">$</span> rewind diff 54096e23 3e0ec5cb <span class="option">--json</span> <span class="operator">|</span> jq <span class="option">-c</span> <span class="string">'.divergence | {left_step, right_step}'</span></span>
+{"left_step":4539,"right_step":4540}</code></pre>
       </section>
 
       <section class="step">
@@ -1142,20 +1140,20 @@ e4d76be6eb7e1a39
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind summary e1c5127e <span class="option">--compare</span> 481445ee</span>
-run e1c5127e046044df: mylib-0.3.0
+        ><code><span class="cmd"><span class="prompt">$</span> rewind summary 3e0ec5cb <span class="option">--compare</span> 54096e23</span>
+run 3e0ec5cb8d173da5: mylib-0.3.0
 verdict: failed
   exited with status 2
-ended: exited:2 at step 4830 (poweroff)
-failing step: 4785, in process 166 (test_pool_shutdown), thread 172: SIGSEGV delivered, fault address 0x108
-output (the last 20 of 147 lines):
+ended: exited:2 at step 4590 (poweroff)
+failing step: 4543, in process 166 (test_pool_shutdown), thread 167: SIGSEGV delivered, fault address 0x108
+output (the last 20 of 71 lines):
 ...
-compared with run 481445eee794e477: mylib-0.3.0
+compared with run 54096e23801f931e: mylib-0.3.0
   verdict: passed
-  ended: exited:0 at step 6105 (poweroff)
-the runs part at step 4782 here and step 4782 there, in the events of ./tests/test_pool_shutdown
-  here:  process 166 (test_pool_shutdown), thread 172: write(1, "job 15 done: 42559\n")
-  there: process 166 (test_pool_shutdown), thread 172: thread exit(test_pool_shutd) exited:0</code></pre>
+  ended: exited:0 at step 6295 (poweroff)
+the runs part at step 4540 here and step 4539 there, in the events of ./tests/test_pool_shutdown
+  here:  process 166 (test_pool_shutdown), thread 167: write(1, "job 15 done: 42559\n")
+  there: process 166 (test_pool_shutdown), thread 167: thread exit(test_pool_shutd) exited:0</code></pre>
       </section>
 
       <section class="step">
@@ -1197,8 +1195,8 @@ exit 1</code></pre>
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1790985600</span> <span class="option">--property</span> script=./adds-up.sh github:fzakaria/rewindvm#bank <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'decides it|failing run violates adds-up'</span></span>
 rewind: packing 62 store paths for bank-0.1.0
 schedule 1 violates adds-up, sdk; finding the step that decides it
-step 3360 decides it: a request to switch threads there makes the run violate adds-up, sdk
-failing run violates adds-up: balance 370, expected 400</code></pre>
+step 3357 decides it: a request to switch threads there makes the run violate adds-up, sdk
+failing run violates adds-up: balance 380, expected 400</code></pre>
         <p>
           <code>--properties</code> reads properties from a file, one a line, so a repository can
           keep them beside its tests. A script's path in the file is relative to the file's
@@ -1213,7 +1211,7 @@ script=adds-up.sh
 
 <span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1790985600</span> <span class="option">--properties</span> rewind.properties github:fzakaria/rewindvm#bank <span class="operator">|</span> grep <span class="string">'decides it'</span></span>
 schedule 1 violates adds-up, sdk; finding the step that decides it
-step 3360 decides it: a request to switch threads there makes the run violate adds-up, sdk</code></pre>
+step 3357 decides it: a request to switch threads there makes the run violate adds-up, sdk</code></pre>
       </section>
 
       <section class="step">
@@ -1229,27 +1227,27 @@ step 3360 decides it: a request to switch threads there makes the run violate ad
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--run</span> 481445ee <span class="option">--schedule-from</span> <span class="number">4773</span> <span class="option">--schedules</span> <span class="number">16</span> <span class="option">--all</span> <span class="option">--no-narrow</span></span>
-schedule   0: <span class="ansi-green">exited:0</span>             6105 steps  a9d703ba8977  run 481445eee794e477
-schedule   1: <span class="ansi-green">exited:0</span>             6581 steps  a9d703ba8977  run b00706603241e065
-schedule   2: <span class="ansi-green">exited:0</span>             6539 steps  a9d703ba8977  run d001b4140a659188
-schedule   3: <span class="ansi-red">exited:2</span>             4837 steps    run 28dce8a38a8fbc4f
-schedule   4: <span class="ansi-red">exited:2</span>             4828 steps    run 19d33e1ca3bc4f95
-schedule   5: <span class="ansi-red">exited:2</span>             4835 steps    run 1f67bd82ff73ebb8
-schedule   6: <span class="ansi-green">exited:0</span>             6684 steps  a9d703ba8977  run 0752d79e88397de6
-schedule   7: <span class="ansi-green">exited:0</span>             6581 steps  a9d703ba8977  run a533537f258e0ef2
-schedule   8: <span class="ansi-green">exited:0</span>             6543 steps  a9d703ba8977  run a6eef62734b943c6
-schedule   9: <span class="ansi-green">exited:0</span>             6513 steps  a9d703ba8977  run c6176c92f218bc5a
-schedule  10: <span class="ansi-red">exited:2</span>             4834 steps    run d0037a43100160bb
-schedule  11: <span class="ansi-green">exited:0</span>             6517 steps  a9d703ba8977  run b34464f21c3f3e9a
-schedule  12: <span class="ansi-green">exited:0</span>             6602 steps  a9d703ba8977  run c9c3c7c6613b5df4
-schedule  13: <span class="ansi-green">exited:0</span>             6590 steps  a9d703ba8977  run cebe8b3f9877f332
-schedule  14: <span class="ansi-green">exited:0</span>             6565 steps  a9d703ba8977  run a325cf867b076bb9
-schedule  15: <span class="ansi-red">exited:2</span>             4849 steps    run 80577d92261b5355
-schedule  16: <span class="ansi-green">exited:0</span>             6609 steps  a9d703ba8977  run b614dcc27acae84e
-<span class="ansi-red">5 of 16 other schedules ended differently</span></code></pre>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--run</span> 54096e23 <span class="option">--schedule-from</span> <span class="number">4531</span> <span class="option">--schedules</span> <span class="number">16</span> <span class="option">--all</span> <span class="option">--no-narrow</span></span>
+schedule   0: <span class="ansi-green">exited:0</span>             6295 steps  a9d703ba8977  run 54096e23801f931e
+schedule   1: <span class="ansi-green">exited:0</span>             6870 steps  a9d703ba8977  run 16cdee312e292f64
+schedule   2: <span class="ansi-green">exited:0</span>             6909 steps  a9d703ba8977  run f9159ecd2be014c5
+schedule   3: <span class="ansi-green">exited:0</span>             6944 steps  a9d703ba8977  run 72cf932d6ff90cd5
+schedule   4: <span class="ansi-green">exited:0</span>             6860 steps  a9d703ba8977  run 228eccc4ebfeb5bf
+schedule   5: <span class="ansi-green">exited:0</span>             6813 steps  a9d703ba8977  run 26969f993f8582d0
+schedule   6: <span class="ansi-green">exited:0</span>             6910 steps  a9d703ba8977  run 9d59295f71765372
+schedule   7: <span class="ansi-green">exited:0</span>             6841 steps  a9d703ba8977  run 274b53b9d85fb928
+schedule   8: <span class="ansi-red">exited:2</span>             4587 steps    run 66ea2f41945e08c2
+schedule   9: <span class="ansi-green">exited:0</span>             6707 steps  a9d703ba8977  run b58ac4ccbf138e13
+schedule  10: <span class="ansi-green">exited:0</span>             6809 steps  a9d703ba8977  run b8515b5d5a852315
+schedule  11: <span class="ansi-red">exited:2</span>             4592 steps    run 0daffe19240cb2a3
+schedule  12: <span class="ansi-green">exited:0</span>             6897 steps  a9d703ba8977  run 52eb208de978b56d
+schedule  13: <span class="ansi-red">exited:2</span>             4591 steps    run a07bd504a513633d
+schedule  14: <span class="ansi-green">exited:0</span>             6852 steps  a9d703ba8977  run 0447066b2ca95707
+schedule  15: <span class="ansi-red">exited:2</span>             4609 steps    run a12ff4e00e2b1778
+schedule  16: <span class="ansi-green">exited:0</span>             6866 steps  a9d703ba8977  run c39e8c3c85210bb8
+<span class="ansi-red">4 of 16 other schedules ended differently</span></code></pre>
         <p>
-          5 of the 16 crash. Without <code>--no-narrow</code>, <code>check --run</code> narrows the
+          4 of the 16 crash. Without <code>--no-narrow</code>, <code>check --run</code> narrows the
           first of them to the step that decides it, as for a build.
         </p>
         <p>
@@ -1265,11 +1263,11 @@ schedule  16: <span class="ansi-green">exited:0</span>             6609 steps  a
               width="1440"
               height="900"
               loading="lazy"
-              alt="The app after Check from here at step 4773 of the passing run: a card counting how the 16 schedules ended, a cell per schedule, the first picked with its run and Compare and Open"
+              alt="The app after Check from here at step 4531 of the passing run: a card counting how the 16 schedules ended, a cell per schedule, the first picked with its run and Compare and Open"
             />
           </picture>
           <figcaption>
-            The app after Check from here at step 4773 of the passing run: a card counting how the
+            The app after Check from here at step 4531 of the passing run: a card counting how the
             16 schedules ended, a cell per schedule, the first picked with its run and Compare and
             Open
           </figcaption>
@@ -1305,16 +1303,16 @@ schedule  16: <span class="ansi-green">exited:0</span>             6609 steps  a
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--root</span> ready <span class="option">--stall-max</span> 50ms -- /bin/ready <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'ends differently|limited to|decides it|passing:|failing:'</span></span>
-schedule 5 ends differently from schedule 0; finding the step that decides it
-schedule 5 limited to steps 721..788 still ends differently
-step 787 decides it: a 40.96 ms pause of the running thread there makes the run fail
-passing: run b6cffe5b67909646, schedule 5 over steps 721..787, stalls up to 50 ms
-failing: run 42d97ea966a0c998, schedule 5 over steps 721..788, stalls up to 50 ms</code></pre>
+schedule 51 ends differently from schedule 0; finding the step that decides it
+schedule 51 limited to steps 744..745 still ends differently
+step 744 decides it: a 50 ms pause of the running thread there makes the run fail
+passing: run 05dab514e7bbd8cb, schedule 0
+failing: run 27e3501bb2754889, schedule 51 over steps 744..745, stalls up to 50 ms</code></pre>
         <p>
           The same steps stall, one step in 128, but each stall picks one of the doublings of 10 µs
           up to the maximum, 14 of them for 50 ms, so fewer stalls are short. How often a race turns
-          up then depends on how long it needs a thread held: 32 schedules of mylib crash 6 times by
-          default and 7 times with <code>--stall-max 100ms</code>, in 3.3 s and 3.3 s. A stall is
+          up then depends on how long it needs a thread held: 32 schedules of mylib crash 7 times by
+          default and 7 times with <code>--stall-max 100ms</code>, in 4.3 s and 4.2 s. A stall is
           virtual time, so the guest's clock moves further, and a program's own timeouts see the
           extra time. The maximum is part of each run's spec, so <code>rewind show</code>, a replay
           and a fork of the run keep the maximum, and a run made without the flag keeps its id. A
@@ -1342,9 +1340,9 @@ failing: run 42d97ea966a0c998, schedule 5 over steps 721..788, stalls up to 50 m
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--run</span> hash-order <span class="option">--seeds</span> <span class="number">8</span> <span class="option">--schedules</span> <span class="number">0</span> <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'decides it|passing:|failing:'</span></span>
-seed 4 decides it: under schedule 0, seed 0 passes and seed 4 fails
-passing: run fee2bba5c5468b75, seed 0, schedule 0
-failing: run eaf30d4af8b1fa79, seed 4 from step 714, schedule 0</code></pre>
+seed 1 decides it: under schedule 0, seed 0 passes and seed 1 fails
+passing: run 97cad4e47b08459c, seed 0, schedule 0
+failing: run 4427731839fce30b, seed 1 from step 704, schedule 0</code></pre>
       </section>
 
       <section class="step">
@@ -1412,18 +1410,18 @@ failing: run eaf30d4af8b1fa79, seed 4 from step 714, schedule 0</code></pre>
         </h2>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind <span class="keyword">export</span> e1c5127e <span class="option">--replayable</span> <span class="option">-o</span> crash.rwd</span>
-<span class="ansi-dim">rewind:</span> wrote crash.rwd (231.4 MB)
+        ><code><span class="cmd"><span class="prompt">$</span> rewind <span class="keyword">export</span> 3e0ec5cb <span class="option">--replayable</span> <span class="option">-o</span> crash.rwd</span>
+<span class="ansi-dim">rewind:</span> wrote crash.rwd (233.3 MB)
 
 <span class="cmd"><span class="prompt">$</span> REWIND_HOME=elsewhere rewind import crash.rwd</span>
-e1c5127e046044df  <span class="ansi-red">exited:2</span>          4830 steps  mylib-0.3.0
+3e0ec5cb8d173da5  <span class="ansi-red">exited:2</span>          4590 steps  mylib-0.3.0
 
-<span class="cmd"><span class="prompt">$</span> REWIND_HOME=elsewhere rewind replay e1c5127e</span>
-<span class="ansi-green">identical</span> to the recording: 1693 events, 1107 context switches and 1476 read and write records over 4830 steps, and the whole machine at its 2 keyframes</code></pre>
+<span class="cmd"><span class="prompt">$</span> REWIND_HOME=elsewhere rewind replay 3e0ec5cb</span>
+<span class="ansi-green">identical</span> to the recording: 1611 events, 1163 context switches and 1476 read and write records over 4590 steps, and the whole machine at its 2 keyframes</code></pre>
         <p>
           A replayable export carries the keyframes, the image and the VM's kernel, and replays on
           any machine with the same CPU vendor. Without <code>--replayable</code> it is the events
-          alone, 35.8 KB: enough to read and to scrub in the app, whose Export button writes the
+          alone, 35.2 KB: enough to read and to scrub in the app, whose Export button writes the
           replayable kind. Both kinds carry the run's bookmarks, and <code>summary.txt</code>, the
           run in plain text as <code>rewind summary</code> prints it: the verdict, the failing step
           and the last lines of output. With <code>--with-answers</code>, an export also carries
@@ -1455,7 +1453,7 @@ probe branches: 3000000 branches, as built
 probe locked: 2000000 branches, as built
 probe not-branches: 1000000 branches, as built
 probe exits: 8192 branches, as built
-self-test: 58072673 and 58072673 branches, exact at every step
+self-test: 58072998 and 58072998 branches, exact at every step
 runs will use counter time</code></pre>
         <p>
           With counter time the VM's clock follows the work done inside it; with exit time
@@ -1484,7 +1482,7 @@ runs will use counter time</code></pre>
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind run <span class="option">--root</span> spin <span class="option">--timeout</span> <span class="number">5</span> <span class="option">--name</span> spin -- /bin/spin</span>
-<span class="ansi-dim">rewind:</span> run 2748133ffa9cc691 <span class="ansi-red">timed-out</span> after 724 steps, 0.004s virtual, 5.016s wall (timed out computing without exits for 4.9s, in user space in main+15 (spin.c:2), process 34 (spin))</code></pre>
+<span class="ansi-dim">rewind:</span> run 71d671d45d78b374 <span class="ansi-red">timed-out</span> after 716 steps, 0.004s virtual, 5.009s wall (timed out computing without exits for 4.9s, in user space in main+15 (spin.c:2), process 34 (spin))</code></pre>
         <p>
           A run that timed out while still making exits was slow rather than stuck, and says so.
           <code>rewind check</code> gives each perturbed schedule ten times as long as schedule 0
@@ -1497,7 +1495,7 @@ runs will use counter time</code></pre>
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind ls <span class="option">--status</span> timed-out</span>
-2748133ffa9cc691  <span class="ansi-red">timed-out</span>          724 steps  spin</code></pre>
+71d671d45d78b374  <span class="ansi-red">timed-out</span>          716 steps  spin</code></pre>
       </section>
 
       <section class="step">
@@ -1508,12 +1506,12 @@ runs will use counter time</code></pre>
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> REWIND_HOME=elsewhere rewind ls</span>
-895a1ae8ddc9a010  <span class="ansi-green">exited:0</span>          6510 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 2)
-26f080cb01489dc2  <span class="ansi-green">exited:0</span>          6725 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 1)
-e1c5127e046044df  <span class="ansi-red">exited:2</span>          4830 steps  mylib-0.3.0
+66700e965b466b30  <span class="ansi-green">exited:0</span>          6819 steps  mylib-0.3.0 (fork of 3e0ec5cb8d173da5 at 4393, schedule 2)
+74d26aa0c1a12a07  <span class="ansi-green">exited:0</span>          6958 steps  mylib-0.3.0 (fork of 3e0ec5cb8d173da5 at 4393, schedule 1)
+3e0ec5cb8d173da5  <span class="ansi-red">exited:2</span>          4590 steps  mylib-0.3.0
 
-<span class="cmd"><span class="prompt">$</span> REWIND_HOME=elsewhere rewind remove 895a1ae8</span>
-removed 895a1ae8ddc9a010
+<span class="cmd"><span class="prompt">$</span> REWIND_HOME=elsewhere rewind remove 66700e96</span>
+removed 66700e965b466b30
 <span class="ansi-dim">rewind:</span> `rewind gc` removes the pages no run uses any more</code></pre>
         <p>
           <code>remove</code> takes a run with every run forked from it. To remove every fork and

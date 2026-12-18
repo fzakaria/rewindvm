@@ -33,12 +33,12 @@ schedule 0 already violates it and check finds the bug with no search:
 ```console
 $ rewind check --epoch 1790985600 --schedules 8 --property 'atomic-replace=*.conf' github:fzakaria/rewindvm#config-reload
 rewind: packing 62 store paths for config-reload-0.1.0
-schedule   0: exited:0             4493 steps  f7b1c7741aba  run 213d6280f14863b4  violates atomic-replace
-  atomic-replace: step 3317: process 139 (config) truncated /build/config-reload/app.conf in place, which the run wrote at step 3312; a reader can see it empty or half written
+schedule   0: exited:0             4488 steps  f7b1c7741aba  run 4044fe2c5a217bb7  violates atomic-replace
+  atomic-replace: step 3312: process 139 (config) truncated /build/config-reload/app.conf in place, which the run wrote at step 3307; a reader can see it empty or half written
 ...
-schedule   8: exited:0             5673 steps  f7b1c7741aba  run 04936107b9332786  violates atomic-replace
+schedule   8: exited:0             5657 steps  f7b1c7741aba  run a37a1a364c0dff5d  violates atomic-replace
 every schedule violated a property, as schedule 0 did
-open it at the step: rewind open 213d6280f14863b4 3317
+open it at the step: rewind open 4044fe2c5a217bb7 3312
 ```
 
 `atomic-replace` flags the unsafe write whether or not a reader saw the
@@ -49,9 +49,9 @@ narrows it to the step that decides it:
 
 ```console
 $ rewind check --epoch 1790985600 --property 'no-read-while-written=*.conf' github:fzakaria/rewindvm#config-reload | grep -E 'decides it|failing run'
-schedule 4 violates no-read-while-written; finding the step that decides it
-step 3346 decides it: a request to switch threads there makes the run violate no-read-while-written
-failing run violates no-read-while-written: step 3351: process 140 (config) opened /build/config-reload/app.conf for reading while process 139 (config), which opened it for writing at step 3346, had not closed it
+schedule 1 violates no-read-while-written; finding the step that decides it
+step 3790 decides it: a request to switch threads there makes the run violate no-read-while-written
+failing run violates no-read-while-written: step 3796: process 140 (config) opened /build/config-reload/app.conf for reading while process 139 (config), which opened it for writing at step 3790, had not closed it
 ```
 
 `--property` replaces the default, and you can repeat it to judge runs by
@@ -103,7 +103,7 @@ finished its deposit before the other started, and check reports the
 ```console
 $ rewind check --epoch 1790985600 --schedules 0 github:fzakaria/rewindvm#bank
 ...
-schedule   0: exited:0             4518 steps  2ffd6b62eb30  run e708a22e92e58ec4  holds
+schedule   0: exited:0             4515 steps  2ffd6b62eb30  run d9ad978a0980f593  holds
 never true in any run: sometimes "deposits-concurrent"
 every property held under the one schedule tried
 ```
@@ -113,12 +113,12 @@ a run that loses a deposit:
 
 ```console
 $ rewind check --epoch 1790985600 github:fzakaria/rewindvm#bank | grep -E 'decides it|passing:|failing:|failing run violates sdk|^true in'
-true in 15 of 17 runs that checked it: sometimes "deposits-concurrent"
+true in 14 of 17 runs that checked it: sometimes "deposits-concurrent"
 schedule 1 violates same-outcome, sdk; finding the step that decides it
-step 3360 decides it: a request to switch threads there makes the run violate same-outcome, sdk
-passing: run e708a22e92e58ec4, schedule 0
-failing: run 5e413e76841c00f3, schedule 1 over steps 3360..3361
-failing run violates sdk: step 3402: always "balance-adds-up" failed: balance 370, expected 400
+step 3357 decides it: a request to switch threads there makes the run violate same-outcome, sdk
+passing: run d9ad978a0980f593, schedule 0
+failing: run 9e49e6352d431e8a, schedule 1 over steps 3357..3358
+failing run violates sdk: step 3398: always "balance-adds-up" failed: balance 380, expected 400
 ```
 
 Outside Rewind the SDK's calls do nothing, so they can stay in the program.
@@ -170,11 +170,11 @@ balance to its store:
 ```console
 $ rewind check --epoch 1790985600 .#bank | grep -E '^true in|^every property'
 rewind: packing 62 store paths for bank-0.1.0
-true in 61 of 65 runs that checked it: sometimes "deposits-concurrent"
+true in 60 of 65 runs that checked it: sometimes "deposits-concurrent"
 every property held under all 65 schedules
 ```
 
-The balance adds up in all 65 runs, and in 61 of them both
+The balance adds up in all 65 runs, and in 60 of them both
 tellers were mid-deposit at once, so the search made them contend for the
 lock and the lock held. Without the `sometimes`, a clean search could also
 mean the tellers never overlapped.
@@ -195,12 +195,12 @@ bug. `--seeds 8` runs the job under 8 seeds:
 ```console
 $ rewind check --epoch 1790985600 --seeds 8 --schedules 0 github:fzakaria/rewindvm#hash-order | grep -E '^seed|decides it|passing:|failing:'
 rewind: packing 67 store paths for hash-order-0.1.0
-seed  0 schedule   0: exited:0             4715 steps  83f239c2e313  run fee2bba5c5468b75
-seed  1 schedule   0: exited:0             4715 steps  83f239c2e313  run edd78227d443ab1a
-seed  2 schedule   0: exited:2             3611 steps    run 55c2587900f42e0f
+seed  0 schedule   0: exited:0             4707 steps  83f239c2e313  run 97cad4e47b08459c
+seed  1 schedule   0: exited:0             4707 steps  83f239c2e313  run 5476e067ef6bca6b
+seed  2 schedule   0: exited:2             3601 steps    run 62bc51ccc15f9d6e
 seed 2 decides it: under schedule 0, seed 0 passes and seed 2 fails
-passing: run fee2bba5c5468b75, seed 0, schedule 0
-failing: run 55c2587900f42e0f, seed 2, schedule 0
+passing: run 97cad4e47b08459c, seed 0, schedule 0
+failing: run 62bc51ccc15f9d6e, seed 2, schedule 0
 ```
 
 Seed 2 puts the tags in the other order and the test fails.
@@ -212,10 +212,10 @@ seed, so one search varies the randomness and the timing together.
 Open the failing `bank` run beside the passing one, at the assertion:
 
 ```console
-$ rewind open 5e413e76 3402 --compare e708a22e
+$ rewind open 9e49e635 3398 --compare d9ad978a
 ```
 
-![The app zoomed in around step 3402 of the failing bank run: a red mark above the track where always "balance-adds-up" failed, the test's span under the track in red, and the event card naming it](../site/img/app-assertion.png)
+![The app zoomed in around step 3398 of the failing bank run: a red mark above the track where always "balance-adds-up" failed, the test's span under the track in red, and the event card naming it](../site/img/app-assertion.png)
 
 The red mark above the track is the failed assertion; hover over it to see
 its message. The event card names it too, and Jump to failure goes to it.
