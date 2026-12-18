@@ -414,6 +414,8 @@ pub struct Job {
     /// the `init` of a NixOS system. A helper process runs the job in its
     /// place and powers off the VM when the job stops, so the system runs
     /// for as long as the job does. The job's root must be init's root.
+    /// With `argv` empty, there is no job: the program runs alone as PID 1
+    /// and stops the VM itself, with no marks.
     pub boot: Option<String>,
 }
 

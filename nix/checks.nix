@@ -2826,6 +2826,64 @@ in
       touch $out
     '';
 
+  # checks.rewind-nodes: `inRewind` and `onRewind` write a `nodes` list
+  # into `rewindNodes` as JSON, with each `boot` as a store path whose
+  # derivation is an input of the build. A list with a boot for node 0, a
+  # peer with no boot or an attribute that a node does not take fails at
+  # evaluation. No `nodes` gives no attribute. Builds nothing in a VM.
+  rewind-nodes =
+    let
+      server = pkgs.writeScript "rewind-nodes-server" "#!/bin/sh\n";
+      nodes = [
+        { vlans = [ 1 ]; }
+        {
+          boot = server;
+          mem = 512;
+          vlans = [ 1 ];
+        }
+      ];
+      machine = {
+        epoch = 1790985600;
+        inherit nodes;
+      };
+      wrapped = rewindLib.inRewind machine pkgs.hello;
+      platform = rewindLib.onRewind machine pkgs.hello;
+      expected = builtins.toJSON [
+        { vlans = [ 1 ]; }
+        {
+          boot = toString server;
+          mem = 512;
+          vlans = [ 1 ];
+        }
+      ];
+      fails =
+        nodes:
+        !(builtins.tryEval
+          (rewindLib.inRewind {
+            epoch = 1790985600;
+            inherit nodes;
+          } pkgs.hello).drvPath
+        ).success;
+    in
+    assert builtins.unsafeDiscardStringContext wrapped.rewindNodes == expected;
+    assert builtins.unsafeDiscardStringContext platform.rewindNodes == expected;
+    assert builtins.hasContext wrapped.rewindNodes;
+    assert !(fails nodes);
+    assert !(rewindLib.inRewind { epoch = 1790985600; } pkgs.hello ? rewindNodes);
+    assert fails [ { boot = server; } ];
+    assert fails [
+      { }
+      { vlans = [ 1 ]; }
+    ];
+    assert fails [
+      { }
+      {
+        boot = server;
+        cores = 2;
+      }
+    ];
+    pkgs.runCommand "rewind-nodes" { } "touch $out";
+
   # checks.in-rewind-drv-input: a derivation whose inputs name a `.drv`
   # builds in `inRewind`. `exportReferencesGraph` adds the outputs of every
   # derivation in the graph that the machine holds to the closure of the

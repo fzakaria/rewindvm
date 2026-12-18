@@ -52,8 +52,8 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
             Some(program)
         }
         // A described build's machine and store layers are in its
-        // description, the derivation's rewindFlags and rewindLayers, and
-        // `rewind build` takes no other.
+        // description, the derivation's rewindFlags, rewindLayers and
+        // rewindNodes, and `rewind build` takes no other.
         Source::Build { description, .. } => {
             return Ok(vec!["build".to_string(), description.clone()]);
         }
@@ -258,6 +258,7 @@ pub(crate) mod tests {
             preemption: rewind_vmm::Preemption::AtExits,
             extras: rewind_vmm::Extras::Reserved,
             cmdline: BASE_CMDLINE.into(),
+            network: None,
             job,
         }
     }

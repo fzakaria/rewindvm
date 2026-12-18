@@ -1,0 +1,347 @@
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 3ff3cfe24..622b39f44 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -896,7 +896,7 @@ config BHYVE_GUEST
+ 
+ config REWIND_GUEST
+ 	bool "Rewind VM guest support"
+-	depends on X86_64 && !SMP
++	depends on X86_64 && !SMP && NET
+ 	select X86_HV_CALLBACK_VECTOR
+ 	select TRACEPOINTS
+ 	help
+diff --git a/arch/x86/kernel/cpu/rewind.c b/arch/x86/kernel/cpu/rewind.c
+index 859b472f4..4996d3578 100644
+--- a/arch/x86/kernel/cpu/rewind.c
++++ b/arch/x86/kernel/cpu/rewind.c
+@@ -31,7 +31,9 @@
+  *   - a terminal for the workload's output, as nix-daemon gives a
+  *     builder, whose writes join the event stream,
+  *   - the CPU count the affinity system calls report, which may exceed the
+- *     one vCPU (rewind.cpus=).
++ *     one vCPU (rewind.cpus=),
++ *   - a network device for each NIC the monitor gives the machine, which
++ *     joins it to the other machines of a run.
+  *
+  * The port layout and record format must match crates/rewind-vmm.
+  */
+@@ -40,6 +42,7 @@
+ #include <linux/clocksource.h>
+ #include <linux/console.h>
+ #include <linux/cpumask.h>
++#include <linux/etherdevice.h>
+ #include <linux/fcntl.h>
+ #include <linux/file.h>
+ #include <linux/fs.h>
+@@ -51,6 +54,7 @@
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
+ #include <linux/namei.h>
++#include <linux/netdevice.h>
+ #include <linux/pm.h>
+ #include <linux/poll.h>
+ #include <linux/random.h>
+@@ -97,6 +101,7 @@
+ /* Ports the monitor traps. Each access is one exit, and one step. */
+ #define REWIND_PORT_EMIT	0x5e0	/* outl: physical address of a record */
+ #define REWIND_PORT_CLOCK	0x5e4	/* inl: refresh rewind_shared.now */
++#define REWIND_PORT_NET		0x5e8	/* outl: frames in rewind_net_tx */
+ #define REWIND_PORT_TIMER	0x5ec	/* outl: arm the timer, ns from now */
+ #define REWIND_PORT_IDLE	0x5f0	/* outl: nothing is runnable */
+ #define REWIND_PORT_EXIT	0x5f4	/* outl: stop the machine */
+@@ -114,9 +119,10 @@
+  * a process exits when its last thread does. Interface 7 added to each
+  * switch record the thread that left the CPU, whether it could still run
+  * and the system call it was in, and a wake record to the read and write
+- * records' buffer.
++ * records' buffer. Interface 8 added the network device: REWIND_PORT_NET,
++ * REWIND_PENDING_NET and rewind_shared.net_*.
+  */
+-#define REWIND_INTERFACE	7
++#define REWIND_INTERFACE	8
+ 
+ /* Values written to REWIND_PORT_EXIT. */
+ enum rewind_exit {
+@@ -211,6 +217,9 @@ struct rewind_tasks {
+  */
+ #define REWIND_PT_REGS_WORDS	21
+ 
++/* The most NICs a machine can have. */
++#define REWIND_NET_NICS_MAX	8
++
+ /*
+  * The page the monitor writes into: the virtual clock on every
+  * REWIND_PORT_CLOCK read, the boot wall clock once at setup, and, before
+@@ -254,6 +263,20 @@ struct rewind_shared {
+ 	u32 io_size;
+ 	u32 io_head;
+ 	u32 io_lost;
++	u32 pad;
++	/*
++	 * The network buffers (see rewind_net_xmit and rewind_net_poll), and
++	 * the NICs the monitor gives the machine, which it writes at setup:
++	 * their count and a MAC address for each, in 8 bytes.
++	 */
++	u64 net_tx;		/* physical address of rewind_net_tx */
++	u32 net_tx_size;
++	u32 net_tx_head;
++	u64 net_rx;		/* physical address of rewind_net_rx */
++	u32 net_rx_size;
++	u32 net_rx_head;
++	u32 net_nics;
++	u8 net_macs[REWIND_NET_NICS_MAX][8];
+ };
+ 
+ /* Reasons for an interrupt, in rewind_shared.pending. */
+@@ -263,6 +286,7 @@ struct rewind_shared {
+ #define REWIND_PENDING_INPUT	BIT(3)	/* input for /dev/rewind-console */
+ #define REWIND_PENDING_STALL	BIT(4)	/* stall the running task stall_ns */
+ #define REWIND_PENDING_RESEED	BIT(5)	/* reseed the RNG from reseed */
++#define REWIND_PENDING_NET	BIT(6)	/* frames in rewind_net_rx */
+ 
+ /*
+  * /dev/rewind-console's input: bytes the monitor sends, in arrival order.
+@@ -642,6 +666,209 @@ static void rewind_stall_current(void)
+ 		kfree(stall);
+ }
+ 
++/*
++ * The network device. The monitor gives the machine up to
++ * REWIND_NET_NICS_MAX NICs, each on one network segment of the run, and
++ * the kernel registers a net_device for each, in the order of
++ * rewind_shared.net_macs.
++ *
++ * Both directions use a buffer of records. A record is a u32 frame
++ * length, a u16 NIC index and 2 bytes of padding, then the frame, padded
++ * to 4 bytes. To send, the kernel appends records to rewind_net_tx at
++ * net_tx_head and writes REWIND_PORT_NET; the monitor takes the frames
++ * and sets net_tx_head back to 0 before the write completes. To receive,
++ * the monitor writes records into rewind_net_rx when net_rx_head is 0,
++ * sets net_rx_head to their length and raises REWIND_PENDING_NET; the
++ * kernel takes them in a NAPI poll and sets net_rx_head back to 0. The
++ * monitor gives a frame to the machine only when the machine's clock has
++ * reached the frame's arrival, so the frames arrive at the same steps on
++ * every run.
++ *
++ * No offloads: the frames are plain Ethernet frames with an MTU of 1500.
++ */
++#define REWIND_NET_BUF_SIZE	65536
++#define REWIND_NET_HEADER	8
++#define REWIND_NET_FRAME_MAX	(ETH_HLEN + ETH_DATA_LEN)
++
++struct rewind_net_header {
++	u32 len;
++	u16 nic;
++	u16 pad;
++} __packed;
++
++static u8 rewind_net_tx[REWIND_NET_BUF_SIZE] __aligned(PAGE_SIZE);
++static u8 rewind_net_rx[REWIND_NET_BUF_SIZE] __aligned(PAGE_SIZE);
++static DEFINE_SPINLOCK(rewind_net_tx_lock);
++
++static struct net_device *rewind_net_devs[REWIND_NET_NICS_MAX];
++static unsigned int rewind_net_count;
++/* The NAPI context of the receive buffer, which all NICs share. */
++static struct net_device *rewind_net_napi_dev;
++static struct napi_struct rewind_net_napi;
++/* Where the poll is in rewind_net_rx, when one poll did not take all. */
++static u32 rewind_net_rx_at;
++
++struct rewind_net_priv {
++	u16 nic;
++};
++
++static void rewind_net_flush(void)
++{
++	if (READ_ONCE(rewind_shared.net_tx_head))
++		outl(0, REWIND_PORT_NET);
++}
++
++static netdev_tx_t rewind_net_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct rewind_net_priv *priv = netdev_priv(dev);
++	struct rewind_net_header header = { .len = skb->len, .nic = priv->nic };
++	u32 record = REWIND_NET_HEADER + ALIGN(skb->len, 4);
++	unsigned long flags;
++	u32 head;
++
++	if (skb->len > REWIND_NET_FRAME_MAX || skb_linearize(skb)) {
++		dev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	spin_lock_irqsave(&rewind_net_tx_lock, flags);
++	head = READ_ONCE(rewind_shared.net_tx_head);
++	if (head + record > REWIND_NET_BUF_SIZE) {
++		rewind_net_flush();
++		head = 0;
++	}
++	memcpy(rewind_net_tx + head, &header, sizeof(header));
++	memcpy(rewind_net_tx + head + REWIND_NET_HEADER, skb->data, skb->len);
++	memset(rewind_net_tx + head + REWIND_NET_HEADER + skb->len, 0,
++	       record - REWIND_NET_HEADER - skb->len);
++	WRITE_ONCE(rewind_shared.net_tx_head, head + record);
++	/* One exit for a batch of frames: the stack says when it ends. */
++	if (!netdev_xmit_more())
++		rewind_net_flush();
++	spin_unlock_irqrestore(&rewind_net_tx_lock, flags);
++
++	dev->stats.tx_packets++;
++	dev->stats.tx_bytes += skb->len;
++	dev_consume_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int rewind_net_poll(struct napi_struct *napi, int budget)
++{
++	u32 head = min_t(u32, READ_ONCE(rewind_shared.net_rx_head),
++			 REWIND_NET_BUF_SIZE);
++	int done = 0;
++
++	while (done < budget && rewind_net_rx_at + REWIND_NET_HEADER <= head) {
++		struct rewind_net_header header;
++		struct net_device *dev;
++		struct sk_buff *skb;
++
++		memcpy(&header, rewind_net_rx + rewind_net_rx_at, sizeof(header));
++		if (header.len > REWIND_NET_FRAME_MAX ||
++		    rewind_net_rx_at + REWIND_NET_HEADER + header.len > head) {
++			pr_err("rewind: a bad frame record at %u of %u\n",
++			       rewind_net_rx_at, head);
++			rewind_net_rx_at = head;
++			break;
++		}
++		dev = header.nic < rewind_net_count ?
++		      rewind_net_devs[header.nic] : NULL;
++		skb = dev && (dev->flags & IFF_UP) ?
++		      napi_alloc_skb(napi, header.len) : NULL;
++		if (skb) {
++			skb_put_data(skb, rewind_net_rx + rewind_net_rx_at +
++				     REWIND_NET_HEADER, header.len);
++			skb->protocol = eth_type_trans(skb, dev);
++			dev->stats.rx_packets++;
++			dev->stats.rx_bytes += header.len;
++			netif_receive_skb(skb);
++		} else if (dev) {
++			dev->stats.rx_dropped++;
++		}
++		rewind_net_rx_at += REWIND_NET_HEADER + ALIGN(header.len, 4);
++		done++;
++	}
++
++	if (done < budget) {
++		/* All taken: the monitor can write the next frames. */
++		rewind_net_rx_at = 0;
++		WRITE_ONCE(rewind_shared.net_rx_head, 0);
++		napi_complete_done(napi, done);
++	}
++	return done;
++}
++
++static int rewind_net_open(struct net_device *dev)
++{
++	netif_start_queue(dev);
++	return 0;
++}
++
++static int rewind_net_stop(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++	return 0;
++}
++
++static const struct net_device_ops rewind_net_ops = {
++	.ndo_open		= rewind_net_open,
++	.ndo_stop		= rewind_net_stop,
++	.ndo_start_xmit		= rewind_net_xmit,
++	.ndo_set_mac_address	= eth_mac_addr,
++	.ndo_validate_addr	= eth_validate_addr,
++};
++
++/* The interrupt said there are frames in rewind_net_rx. */
++static void rewind_net_interrupt(void)
++{
++	if (rewind_net_napi_dev)
++		napi_schedule(&rewind_net_napi);
++}
++
++static int __init rewind_net_init(void)
++{
++	u32 nics = min_t(u32, READ_ONCE(rewind_shared.net_nics),
++			 REWIND_NET_NICS_MAX);
++	unsigned int i;
++	int err;
++
++	if (!nics)
++		return 0;
++
++	rewind_net_napi_dev = alloc_netdev_dummy(0);
++	if (!rewind_net_napi_dev)
++		return -ENOMEM;
++	netif_napi_add(rewind_net_napi_dev, &rewind_net_napi, rewind_net_poll);
++	napi_enable(&rewind_net_napi);
++
++	for (i = 0; i < nics; i++) {
++		struct net_device *dev = alloc_etherdev(sizeof(struct rewind_net_priv));
++		struct rewind_net_priv *priv;
++
++		if (!dev)
++			return -ENOMEM;
++		priv = netdev_priv(dev);
++		priv->nic = i;
++		dev->netdev_ops = &rewind_net_ops;
++		dev->min_mtu = ETH_MIN_MTU;
++		dev->max_mtu = ETH_DATA_LEN;
++		eth_hw_addr_set(dev, rewind_shared.net_macs[i]);
++		err = register_netdev(dev);
++		if (err) {
++			free_netdev(dev);
++			return err;
++		}
++		rewind_net_devs[i] = dev;
++		rewind_net_count = i + 1;
++	}
++	/* Frames that came before the devices existed are in the buffer. */
++	if (READ_ONCE(rewind_shared.net_rx_head))
++		napi_schedule(&rewind_net_napi);
++	return 0;
++}
++
+ /* Takes the input the monitor left in the shared page. */
+ static void rewind_take_input(void)
+ {
+@@ -680,6 +907,9 @@ DEFINE_IDTENTRY_SYSVEC(sysvec_rewind_callback)
+ 	if (pending & REWIND_PENDING_INPUT)
+ 		rewind_take_input();
+ 
++	if (pending & REWIND_PENDING_NET)
++		rewind_net_interrupt();
++
+ 	if (pending & REWIND_PENDING_STALL)
+ 		rewind_stall_current();
+ 
+@@ -908,6 +1138,10 @@ static void __init rewind_init_platform(void)
+ 	rewind_shared.interface = REWIND_INTERFACE;
+ 	rewind_shared.io_buf = __pa_symbol(rewind_io_buf);
+ 	rewind_shared.io_size = REWIND_IO_BUF_SIZE;
++	rewind_shared.net_tx = __pa_symbol(rewind_net_tx);
++	rewind_shared.net_tx_size = REWIND_NET_BUF_SIZE;
++	rewind_shared.net_rx = __pa_symbol(rewind_net_rx);
++	rewind_shared.net_rx_size = REWIND_NET_BUF_SIZE;
+ 	outl(__pa_symbol(&rewind_shared), REWIND_PORT_SETUP);
+ 
+ 	/*
+@@ -1862,6 +2096,11 @@ static int __init rewind_events_init(void)
+ 	if (err)
+ 		return err;
+ 
++	/* Without the network, the machine still runs: only say so. */
++	err = rewind_net_init();
++	if (err)
++		pr_err("rewind: no network device: %d\n", err);
++
+ 	WARN_ON(register_trace_sched_process_exec(rewind_probe_exec, NULL));
+ 	WARN_ON(register_trace_sched_process_fork(rewind_probe_fork, NULL));
+ 	WARN_ON(register_trace_sched_process_exit(rewind_probe_exit, NULL));

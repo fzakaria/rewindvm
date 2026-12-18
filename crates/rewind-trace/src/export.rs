@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::answers::{ANSWERS, ANSWERS_DIR};
-use crate::manifest::{BOOKMARKS, KEYFRAMES_DIR, MANIFEST, TRACE};
+use crate::manifest::{BOOKMARKS, KEYFRAMES_DIR, MANIFEST, TRACE, TURNS};
 use crate::summary::SUMMARY;
 
 /// The file extension of an export.
@@ -68,6 +68,8 @@ pub enum Member {
     Answers,
     /// The bytes of a file the answers carry.
     Answer,
+    /// The turns of a run with a network, which its replay takes.
+    Turns,
     /// A keyframe, or the mark that the run took keyframes as it executed.
     Keyframe,
     /// A page's contents, under its hash.
@@ -93,6 +95,9 @@ impl Member {
         if path == Path::new(BOOKMARKS) {
             return Member::Bookmarks;
         }
+        if path == Path::new(TURNS) {
+            return Member::Turns;
+        }
         if path == Path::new(ANSWERS) {
             return Member::Answers;
         }
@@ -113,7 +118,10 @@ impl Member {
 
     /// Whether only a replayable export carries the member.
     pub fn replay_only(self) -> bool {
-        matches!(self, Member::Keyframe | Member::Page | Member::Input)
+        matches!(
+            self,
+            Member::Turns | Member::Keyframe | Member::Page | Member::Input
+        )
     }
 }
 
@@ -314,6 +322,15 @@ mod tests {
                 Member::Other,
             ]
         );
+    }
+
+    #[test]
+    fn the_turns_of_a_network_run_are_replay_only() {
+        // A run with a network replays from its turns, so an export
+        // carries them only when it carries what a replay needs.
+        let member = Member::of(Path::new("turns.bin"));
+        assert_eq!(member, Member::Turns);
+        assert!(member.replay_only());
     }
 
     #[test]

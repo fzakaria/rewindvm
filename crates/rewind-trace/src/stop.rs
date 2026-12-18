@@ -26,6 +26,10 @@ pub enum Stop {
     /// The wall-clock limit passed first. Unlike the others this depends
     /// on the host, not the guest: a faster one may have finished.
     TimedOut(Timeout),
+    /// The machine was a peer in a network, and machine 0 of the network
+    /// stopped first. Like a timeout this is not the guest's doing: the
+    /// network stopped, and the peer stopped with it.
+    Ended,
 }
 
 /// Where a guest was when its run reached its time limit.
@@ -86,6 +90,13 @@ impl Stop {
             _ => None,
         }
     }
+
+    /// Whether something outside the guest stopped it: its time limit, or
+    /// the end of its network. A replay of such a run stops at the same
+    /// step, since only the replay's guest went on.
+    pub fn stopped_outside(&self) -> bool {
+        matches!(self, Stop::TimedOut(_) | Stop::Ended)
+    }
 }
 
 impl Timeout {
@@ -114,6 +125,7 @@ impl fmt::Display for Stop {
             Stop::TripleFault => write!(f, "triple fault"),
             Stop::Idle => write!(f, "stalled: idle with no timer armed"),
             Stop::TimedOut(timeout) => write!(f, "{timeout}"),
+            Stop::Ended => write!(f, "ended: machine 0 of its network stopped"),
         }
     }
 }
