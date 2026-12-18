@@ -125,62 +125,53 @@
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1791936000</span> <span class="option">--all</span> <span class="option">--schedules</span> <span class="number">256</span> <span class="string">'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds-15693-gdb'</span></span>
 <span class="ansi-dim">rewind:</span> packing 260 store paths for nix-functional-concurrent-builds-gdb-2.35.0pre20260414_a94dee9
-schedule   0: <span class="ansi-green">exited:0</span>            32513 steps  a50a5ab6d992  run b7ea5b62b074239f
-schedule   1: <span class="ansi-green">exited:0</span>            43095 steps  a50a5ab6d992  run a121372d1de214c4
+schedule   0: <span class="ansi-green">exited:0</span>            33302 steps  a50a5ab6d992  run e98af88a3550a390
+schedule   1: <span class="ansi-green">exited:0</span>            44433 steps  a50a5ab6d992  run 08b7efa31a5e1538
 ...
-schedule  45: <span class="ansi-red">exited:1</span>           445499 steps    run 8e6b4a32d3698a11
+schedule  29: <span class="ansi-red">exited:1</span>           450082 steps    run 6d20f3bdea6e16cc
 ...
-schedule  54: <span class="ansi-red">exited:1</span>           595286 steps    run 9b780797f1c98c8f
+schedule  37: <span class="ansi-red">exited:1</span>           444501 steps    run 48a9198bedf2ba9d
 ...
-schedule  85: <span class="ansi-red">exited:1</span>           447164 steps    run 72eb9ebe6b82fd8f
+schedule  58: <span class="ansi-red">exited:1</span>           446081 steps    run f0343e60e93404d8
 ...
-schedule  94: <span class="ansi-red">exited:1</span>           595430 steps    run 9a4c9e4b3ae0fdd1
+schedule  61: <span class="ansi-red">exited:1</span>           448706 steps    run b689bbb53f118b0c
 ...
-schedule 125: <span class="ansi-red">exited:1</span>           449608 steps    run 632589109c09fc95
+schedule  76: <span class="ansi-red">exited:1</span>           604831 steps    run ac8756502f5ee382
 ...
-schedule 128: <span class="ansi-red">exited:1</span>           594165 steps    run 6ebffad43494ceb4
+schedule  99: <span class="ansi-red">exited:1</span>           443728 steps    run 30457ad3c8c459f0
 ...
-schedule 130: <span class="ansi-red">exited:1</span>           448319 steps    run 1a9a2e2bfc810bb1
+schedule 193: <span class="ansi-red">exited:1</span>           594683 steps    run b6edf8a687ce082e
 ...
-schedule 159: <span class="ansi-red">exited:1</span>           447942 steps    run 4ce521809e05d314
+schedule 228: <span class="ansi-red">exited:1</span>           446819 steps    run a4eb89989e3a01f0
 ...
-schedule 191: <span class="ansi-red">exited:1</span>           598117 steps    run b5acc2e35bb1ab9b
+schedule 232: <span class="ansi-red">exited:1</span>           446857 steps    run 546de909b87e2b50
 ...
-schedule 209: <span class="ansi-red">exited:1</span>           600787 steps    run 066ad743c5dd1c00
+schedule 240: <span class="ansi-red">exited:1</span>           445566 steps    run 68792069f556800f
 ...
-schedule 211: <span class="ansi-red">exited:1</span>           443826 steps    run f767f70bcb89d76c
-...
-schedule 213: <span class="ansi-red">exited:1</span>           445906 steps    run 2f9f12a9928b8abb
-...
-schedule 215: <span class="ansi-red">exited:1</span>           446562 steps    run 74383778f24e718a
-...
-schedule 223: <span class="ansi-red">exited:1</span>           446183 steps    run e46e67bd7cd56865
-...
-schedule 240: <span class="ansi-red">exited:1</span>           447968 steps    run b7f3a374a7c56bda
-...
-<span class="ansi-red">15 of 256 other schedules ended differently</span>
+<span class="ansi-red">10 of 256 other schedules ended differently</span>
 
-schedule 45 ends differently from schedule 0; finding the step that decides it
-schedule 45 limited to steps 1448..28127 still ends differently
-step 28126 decides it: a request to switch threads there makes the run fail
+schedule 29 ends differently from schedule 0; finding the step that decides it
+schedule 29 limited to steps 1821..29186 still ends differently
+step 29185 decides it: a 40 µs pause of the running thread there makes the run fail
 
-<span class="ansi-blue">passing</span>: run 1320aafa1ce36790, schedule 45 over steps 1448..28126
-<span class="ansi-yellow">failing</span>: run 39e700132f40c7d9, schedule 45 over steps 1448..28127
-the two are the same run until step 28126
+<span class="ansi-blue">passing</span>: run 9e48cdd9b8843dd8, schedule 29 over steps 1821..29185
+<span class="ansi-yellow">failing</span>: run 38e8e5c0fd6577fc, schedule 29 over steps 1821..29186
+the two are the same run until step 29185
 
 where /nix/store/...-bash-5.3p3/bin/bash -x -e -u -o pipefail concurrent-builds.sh first behaves differently:
-  both          22406   188/188   fork() = 225
-  both          22409   188/188   fork() = 226
-  both          38781   188/188   SIGCHLD code=1 addr=0x0
-  <span class="ansi-yellow">failing</span>      271102   188/188   SIGTERM code=0 addr=0x0
-  <span class="ansi-yellow">failing</span>      271103   188/188   exit_group(bash) killed:SIGTERM
-  <span class="ansi-blue">passing</span>       37600   188/188   exit_group(bash) exited:0
+  both          22186   188/188   fork() = 225
+  both          22189   188/188   fork() = 226
+  both          38537   188/188   SIGCHLD code=1 addr=0x0
+  <span class="ansi-yellow">failing</span>      270947   188/188   SIGTERM code=0 addr=0x0
+  <span class="ansi-yellow">failing</span>      270948   188/188   exit_group(bash) killed:SIGTERM
+  <span class="ansi-blue">passing</span>       36263   188/188   SIGCHLD code=1 addr=0x0
+  <span class="ansi-blue">passing</span>       36264   188/188   exit_group(bash) exited:0
 
-open both in the desktop app: rewind open 39e700132f40c7d9 271102 --compare 1320aafa1ce36790</code></pre>
+open both in the desktop app: rewind open 38e8e5c0fd6577fc 270947 --compare 9e48cdd9b8843dd8</code></pre>
         <p>
-          Schedule 0 passes and 15 of the other 256 fail. The step that decides schedule 45, 28126,
+          Schedule 0 passes and 10 of the other 256 fail. The step that decides schedule 29, 29185,
           falls inside the race, after the test starts its first <code>nix build</code> at step
-          22341: one <code>nix</code> process is executing an SQLite statement there, and a single
+          22145: one <code>nix</code> process is executing an SQLite statement there, and a single
           switch at that moment decides whether all six get through the migrations. On the host the
           test passed 51 of 51 runs.
         </p>
@@ -191,29 +182,29 @@ open both in the desktop app: rewind open 39e700132f40c7d9 271102 --compare 1320
           <a class="anchor" href="#what-the-failing-run-shows">What the failing run shows</a>
         </h2>
         <p>
-          Schedule 130 ends with meson's 300 second timeout, reached in seconds of wall time since
+          Schedule 61 ends with meson's 300 second timeout, reached in seconds of wall time since
           the VM skips ahead while it sleeps:
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind log 1a9a2e2b <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'UNIQUE|is busy|TIMEOUT'</span> <span class="operator">|</span> sort <span class="operator">|</span> uniq <span class="option">-c</span></span>
-      1 1/1 nix-functional-tests:ca / concurrent-builds <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.02s   killed by signal 15 SIGTERM
-      1 1/1 nix-functional-tests:ca / concurrent-builds        <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.02s   killed by signal 15 SIGTERM
+        ><code><span class="cmd"><span class="prompt">$</span> rewind log b689bbb5 <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'UNIQUE|is busy|TIMEOUT'</span> <span class="operator">|</span> sort <span class="operator">|</span> uniq <span class="option">-c</span></span>
+      1 1/1 nix-functional-tests:ca / concurrent-builds <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.05s   killed by signal 15 SIGTERM
+      1 1/1 nix-functional-tests:ca / concurrent-builds        <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.05s   killed by signal 15 SIGTERM
       2        insert into SchemaMigrations values('20251017-ca-derivations')': constraint failed, UNIQUE constraint failed: SchemaMigrations.migration (in '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite')
      28 warning: SQLite database '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite' is busy
 
-<span class="cmd"><span class="prompt">$</span> rewind events 1a9a2e2b <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'exit_group\(nix\)'</span></span>
-     28665   224/230   exit_group(nix) exited:1
-     29410   225/234   exit_group(nix) exited:1
-     33835   239/239   exit_group(nix) killed:SIGTERM
-     38762   226/235   exit_group(nix) exited:0
-     42006   223/228   exit_group(nix) exited:0
-     49443   222/227   exit_group(nix) exited:0
-    448122   221/229   exit_group(nix) exited:1</code></pre>
+<span class="cmd"><span class="prompt">$</span> rewind events b689bbb5 <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'exit_group\(nix\)'</span></span>
+     27215   224/233   exit_group(nix) exited:1
+     27552   226/235   exit_group(nix) exited:1
+     32694   239/239   exit_group(nix) killed:SIGTERM
+     37811   223/232   exit_group(nix) exited:0
+     41088   225/231   exit_group(nix) exited:0
+     41572   222/227   exit_group(nix) exited:0
+    448538   221/228   exit_group(nix) exited:1</code></pre>
         <p>
-          Both failures from the issue are in this run. 224 and 225 lost the race to record a
+          Both failures from the issue are in this run. 224 and 226 lost the race to record a
           migration and exited with the UNIQUE error. 221 hung until meson killed the test at step
-          448122. (239 is the build hook, which often ends with SIGTERM in passing runs too.)
+          448538. (239 is the build hook, which often ends with SIGTERM in passing runs too.)
         </p>
       </section>
 
@@ -227,15 +218,15 @@ open both in the desktop app: rewind open 39e700132f40c7d9 271102 --compare 1320
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind ps 1a9a2e2b <span class="number">200000</span></span>
+        ><code><span class="cmd"><span class="prompt">$</span> rewind ps b689bbb5 <span class="number">200000</span></span>
      1 /init
     34   bash -e /nix/store/...-source-stdenv.sh /nix/store/...-default-builder.sh
    187     /nix/store/...-python3-3.13.11/bin/python3.13 /nix/store/...-meson-1.9.1/bin/meson test --no-rebuild --print-errorlogs concurrent-builds
    188       /nix/store/...-bash-5.3p3/bin/bash -x -e -u -o pipefail concurrent-builds.sh
    221         nix build --no-link --file ./racy.nix
-   229           (thread)
+   228           (thread)
 
-<span class="cmd"><span class="prompt">$</span> rewind cat 1a9a2e2b <span class="number">200000</span> /proc/locks</span>
+<span class="cmd"><span class="prompt">$</span> rewind cat b689bbb5 <span class="number">200000</span> /proc/locks</span>
 1: POSIX  ADVISORY  READ 221 00:03:1812 124 124
 2: POSIX  ADVISORY  READ 221 00:03:1812 128 128
 3: POSIX  ADVISORY  READ 221 00:03:1809 1073741826 1073742335
@@ -260,9 +251,8 @@ open both in the desktop app: rewind open 39e700132f40c7d9 271102 --compare 1320
         </p>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind shell 1a9a2e2b <span class="number">200000</span> <span class="option">--pid</span> <span class="number">221</span> <span class="operator">&lt;</span> gdb.sh</span>
-<span class="ansi-dim">rewind:</span> a shell at step 200000 of 1a9a2e2bfc810bb1; exit it to leave
-...
+        ><code><span class="cmd"><span class="prompt">$</span> rewind shell b689bbb5 <span class="number">200000</span> <span class="option">--pid</span> <span class="number">221</span> <span class="operator">&lt;</span> gdb.sh</span>
+<span class="ansi-dim">rewind:</span> a shell at step 200000 of b689bbb53f118b0c; exit it to leave
 [rewind] /build/source/tests/functional/ca # cat &gt; /tmp/g.cmd &lt;&lt;'END'
 &gt; set pagination off
 &gt; handle SIGSTOP nostop noprint nopass
@@ -283,21 +273,21 @@ open both in the desktop app: rewind open 39e700132f40c7d9 271102 --compare 1320
 &gt; detach
 &gt; END
 [rewind] /build/source/tests/functional/ca # gdb -p 221 -batch -x /tmp/g.cmd 2&gt;&amp;1 | grep -vE "^warning|auto-load|add-auto-load|line to your|To (enable|completely)|set auto-load|For more information|info .\(gdb\)|^$"
-[New LWP 229]
+[New LWP 228]
 ...
-Breakpoint 1 at 0x7ff740d84b76
-Thread 1 "nix" hit Breakpoint 1, 0x00007ff740d84b76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&amp;, long&amp;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#0  0x00007ff740d84b76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&amp;, long&amp;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#1  0x00007ff740c2d8d5 in void nix::retrySQLite&lt;void, nix::SQLite::exec(std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt; const&amp;)::{lambda()#1}&gt;(nix::SQLite::exec(std::__cxx11::basic_string&lt; ...
-#2  0x00007ff740d2b37e in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&amp;)::{lambda(std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt; const&amp;, std::__cxx11::basic_string&lt;char, std::c ...
-#3  0x00007ff740d2d8a9 in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&amp;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#4  0x00007ff740d2e605 in nix::LocalStore::LocalStore(nix::ref&lt;nix::LocalStoreConfig const&gt;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#5  0x00007ff740d28046 in nix::LocalStoreConfig::openStore() const () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
-#6  0x00007ff74046eddc in nix::StoreCommand::createStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
-#7  0x00007ff74046eedc in nix::StoreCommand::getStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
+Breakpoint 1 at 0x7f1dc51cfb76
+Thread 1 "nix" hit Breakpoint 1, 0x00007f1dc51cfb76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&amp;, long&amp;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#0  0x00007f1dc51cfb76 in nix::handleSQLiteBusy(nix::SQLiteBusy const&amp;, long&amp;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#1  0x00007f1dc50788d5 in void nix::retrySQLite&lt;void, nix::SQLite::exec(std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt; const&amp;)::{lambda()#1}&gt;(nix::SQLite::exec(std::__cxx11::basic_string&lt; ...
+#2  0x00007f1dc517637e in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&amp;)::{lambda(std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt; const&amp;, std::__cxx11::basic_string&lt;char, std::c ...
+#3  0x00007f1dc51788a9 in nix::LocalStore::upgradeDBSchema(nix::LocalStore::State&amp;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#4  0x00007f1dc5179605 in nix::LocalStore::LocalStore(nix::ref&lt;nix::LocalStoreConfig const&gt;) () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#5  0x00007f1dc5173046 in nix::LocalStoreConfig::openStore() const () from /nix/store/...-nix-store-2.35.0pre/lib/libnixstore.so.2.35.0
+#6  0x00007f1dc48b9ddc in nix::StoreCommand::createStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
+#7  0x00007f1dc48b9edc in nix::StoreCommand::getStore() () from /nix/store/...-nix-cmd-2.35.0pre/lib/libnixcmd.so.2.35.0
 ...
-Breakpoint 2 at 0x7ff73f244a68
-Thread 1 "nix" hit Breakpoint 2, 0x00007ff73f244a68 in sqlite3_exec () from /nix/store/...-sqlite-3.50.4/lib/libsqlite3.so
+Breakpoint 2 at 0x7f1dc368fa68
+Thread 1 "nix" hit Breakpoint 2, 0x00007f1dc368fa68 in sqlite3_exec () from /nix/store/...-sqlite-3.50.4/lib/libsqlite3.so
 statement: drop index if exists IndexReferrer;
 insert into SchemaMigrations values('20260309-drop-redundant-indexreferrer')
 ...
@@ -349,55 +339,47 @@ autocommit 0
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1791936000</span> <span class="option">--all</span> <span class="option">--schedules</span> <span class="number">256</span> <span class="string">'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds-15694'</span></span>
 <span class="ansi-dim">rewind:</span> packing 216 store paths for nix-functional-concurrent-builds-2.35.0pre20260416_c390460
-schedule   0: <span class="ansi-green">exited:0</span>            33681 steps  a50a5ab6d992  run 8779b7d68183768a
+schedule   0: <span class="ansi-green">exited:0</span>            33150 steps  a50a5ab6d992  run fdfbe7bfd16342e5
 ...
-schedule   2: <span class="ansi-red">exited:1</span>           446660 steps    run 82f87b887afe6b44
+schedule   5: <span class="ansi-red">exited:1</span>           449878 steps    run 99bd7569fcf15901
 ...
-schedule   5: <span class="ansi-red">exited:1</span>           452062 steps    run 45c2195f0eebb4d8
-schedule   6: <span class="ansi-red">exited:1</span>           448811 steps    run 4b3cf6087dcd2bdd
+schedule  15: <span class="ansi-red">exited:1</span>           448602 steps    run 40456b58acf423fc
 ...
-schedule  10: <span class="ansi-red">exited:1</span>           447296 steps    run 5ebf0f9aaea81810
+schedule  44: <span class="ansi-red">exited:1</span>           452138 steps    run 0e134a7edb52fd2d
 ...
-schedule  23: <span class="ansi-red">exited:1</span>           448799 steps    run eb0047dfe7b666bc
+schedule  53: <span class="ansi-red">exited:1</span>           449036 steps    run 7cc57137e41c2334
 ...
-schedule  25: <span class="ansi-red">exited:1</span>           451131 steps    run a654949ee3e78e7f
+schedule  60: <span class="ansi-red">exited:1</span>           449413 steps    run a7de30aded36e980
 ...
-schedule  51: <span class="ansi-red">exited:1</span>           451432 steps    run 3759af1cefb5507e
+schedule 103: <span class="ansi-red">exited:1</span>           450015 steps    run 9c6194754510b194
 ...
-schedule  54: <span class="ansi-red">exited:1</span>           448360 steps    run 45e582d8db2b1550
+schedule 106: <span class="ansi-red">exited:1</span>           599736 steps    run 65e599c153adb349
 ...
-schedule  56: <span class="ansi-red">exited:1</span>           447107 steps    run 4496fa6850345ac2
+schedule 119: <span class="ansi-red">exited:1</span>           448379 steps    run 124fa64e53ee0ee5
 ...
-schedule 102: <span class="ansi-red">exited:1</span>           448341 steps    run 9fbaf733e771a488
+schedule 136: <span class="ansi-red">exited:1</span>           451947 steps    run 2e1d38f79cc8091a
+schedule 137: <span class="ansi-red">exited:1</span>           446345 steps    run d8586f841bfa2632
 ...
-schedule 104: <span class="ansi-red">exited:1</span>           449252 steps    run 6cedede37fba1f7d
+schedule 140: <span class="ansi-red">exited:1</span>           448942 steps    run 3be04ed8abbfbdc7
 ...
-schedule 125: <span class="ansi-red">exited:1</span>           451894 steps    run 7f43665b6446448d
+schedule 145: <span class="ansi-red">exited:1</span>           447204 steps    run 10f2051ed7a644b7
 ...
-schedule 128: <span class="ansi-red">exited:1</span>           451796 steps    run 798c4b26b81b54df
+schedule 194: <span class="ansi-red">exited:1</span>           448030 steps    run 1de9a08d8ce3050f
 ...
-schedule 152: <span class="ansi-red">exited:1</span>           450160 steps    run 23a3aaf6987995de
+schedule 205: <span class="ansi-red">exited:1</span>           448932 steps    run 4b68eabb29270e98
 ...
-schedule 182: <span class="ansi-red">exited:1</span>           449558 steps    run f6a53a5299cd4399
+schedule 231: <span class="ansi-red">exited:1</span>           449189 steps    run d73a01370067ed6a
 ...
-schedule 205: <span class="ansi-red">exited:1</span>           451694 steps    run 1d62ba839e8d6e9a
-...
-schedule 208: <span class="ansi-red">exited:1</span>           452081 steps    run c20f15936672c8bc
-...
-schedule 241: <span class="ansi-red">exited:1</span>           448624 steps    run 8a182cd184288100
-...
-schedule 246: <span class="ansi-red">exited:1</span>           451859 steps    run e3e2ffca1e95baaf
-...
-<span class="ansi-red">19 of 256 other schedules ended differently</span>
+<span class="ansi-red">15 of 256 other schedules ended differently</span>
 ...</code></pre>
         <pre
           class="console"
-        ><code><span class="cmd"><span class="prompt">$</span> rewind log 82f87b88 <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'UNIQUE|is busy|TIMEOUT'</span> <span class="operator">|</span> sort <span class="operator">|</span> uniq <span class="option">-c</span></span>
-      1 1/1 nix-functional-tests:ca / concurrent-builds <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.03s   killed by signal 15 SIGTERM
-      1 1/1 nix-functional-tests:ca / concurrent-builds        <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.03s   killed by signal 15 SIGTERM
+        ><code><span class="cmd"><span class="prompt">$</span> rewind log 99bd7569 <span class="operator">|</span> grep <span class="option">-E</span> <span class="string">'UNIQUE|is busy|TIMEOUT'</span> <span class="operator">|</span> sort <span class="operator">|</span> uniq <span class="option">-c</span></span>
+      1 1/1 nix-functional-tests:ca / concurrent-builds <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.05s   killed by signal 15 SIGTERM
+      1 1/1 nix-functional-tests:ca / concurrent-builds        <span class="ansi-bold ansi-red">TIMEOUT       </span> 300.05s   killed by signal 15 SIGTERM
      28 warning: SQLite database '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite' is busy</code></pre>
         <p>
-          All 19 failing runs hang the same way, with no UNIQUE error.
+          All 15 failing runs hang the same way, with no UNIQUE error.
           <a href="https://github.com/NixOS/nix/pull/15967">#15967</a> takes the big lock
           exclusively while a migration runs, so no other process can commit during its transaction.
           Nix 2.35.2 from nixpkgs has both fixes and passes every schedule:
@@ -406,7 +388,7 @@ schedule 246: <span class="ansi-red">exited:1</span>           451859 steps    r
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind check <span class="option">--epoch</span> <span class="number">1791936000</span> <span class="option">--all</span> <span class="option">--schedules</span> <span class="number">256</span> <span class="string">'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds'</span></span>
 <span class="ansi-dim">rewind:</span> packing 217 store paths for nix-functional-concurrent-builds-2.35.2
-schedule   0: <span class="ansi-green">exited:0</span>            36497 steps  a50a5ab6d992  run 3751b34375d1413c
+schedule   0: <span class="ansi-green">exited:0</span>            36498 steps  a50a5ab6d992  run c7b4f0b0808d2d2a
 ...
 <span class="ansi-green">0 of 256 other schedules ended differently</span>
 <span class="ansi-green">same result under all 257 schedules</span></code></pre>
@@ -426,7 +408,7 @@ schedule   0: <span class="ansi-green">exited:0</span>            36497 steps  a
               href="https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang.rwd"
               >nix-schema-migration-hang.rwd</a
             >
-            (223.1 KB), the trace, for <code>rewind events</code>, <code>rewind log</code> and the
+            (222.6 KB), the trace, for <code>rewind events</code>, <code>rewind log</code> and the
             app; the
             <a href="../viewer/?url=examples/nix-schema-migration-hang.rwd">viewer</a> opens it in a
             browser.
@@ -436,15 +418,15 @@ schedule   0: <span class="ansi-green">exited:0</span>            36497 steps  a
               href="https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang-replayable.rwd"
               >nix-schema-migration-hang-replayable.rwd</a
             >
-            (526.4 MB), with the kernel, input image and keyframes, for
+            (527.5 MB), with the kernel, input image and keyframes, for
             <code>rewind replay</code> and <code>rewind shell</code> on an AMD Zen 2 or later.
           </li>
         </ul>
         <pre
           class="console"
         ><code><span class="cmd"><span class="prompt">$</span> rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang-replayable.rwd</span>
-<span class="cmd"><span class="prompt">$</span> rewind replay 1a9a2e2b</span>
-<span class="cmd"><span class="prompt">$</span> rewind shell 1a9a2e2b <span class="operator">&lt;</span>step<span class="operator">&gt;</span></span>
+<span class="cmd"><span class="prompt">$</span> rewind replay b689bbb5</span>
+<span class="cmd"><span class="prompt">$</span> rewind shell b689bbb5 <span class="operator">&lt;</span>step<span class="operator">&gt;</span></span>
 <span class="cmd"><span class="prompt">$</span> rewind-app https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang.rwd</span></code></pre>
       </section>
 

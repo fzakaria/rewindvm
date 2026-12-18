@@ -94,11 +94,11 @@ async fn test_failed_task_keeps_last_lines() -> Result<(), Error> {
 ## Run it
 
 `tokio::select!` takes its branch order from the VM's randomness, which
-`--seed` and `--epoch`, the VM's clock, set. Seed 13 fails on the first
+`--seed` and `--epoch`, the VM's clock, set. Seed 24 fails on the first
 run:
 
 ```console
-$ rewind nix --epoch 1791936000 --seed 13 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-before-2296'
+$ rewind nix --epoch 1791936000 --seed 24 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-before-2296'
 rewind: packing 57 store paths for devenv-tasks-test-last-lines-before-2296
 iteration 1
 
@@ -116,12 +116,12 @@ assertion `left == right` failed
   left: ["line1", "line2"]
  right: ["line1", "line2", "line3"]
 ...
-rewind: run e346bbf36940cd78 exited:101 after 1607 steps, 0.036s virtual, 0.215s wall (poweroff)
+rewind: run 5fd2ebb79efab6e3 exited:101 after 1600 steps, 0.036s virtual, 0.259s wall (poweroff)
 ```
 
 ```console
-$ rewind replay e346bbf3
-identical to the recording: 762 events, 494 context switches and 145 read and write records over 1607 steps, and the whole machine at its 2 keyframes
+$ rewind replay 5fd2ebb7
+identical to the recording: 764 events, 487 context switches and 145 read and write records over 1600 steps, and the whole machine at its 2 keyframes
 ```
 
 The task printed three lines and devenv kept two, as in the issue.
@@ -129,44 +129,44 @@ The task printed three lines and devenv kept two, as in the issue.
 ## How often it fails
 
 ```console
-$ rewind check --epoch 1791936000 --seed 13 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-before-2296'
-schedule   0: exited:101           1607 steps    run e346bbf36940cd78
-schedule   1: exited:101           1748 steps    run a7955b34c72f7cb2
-schedule   2: exited:101           1766 steps    run e4cacbbafe7d5b21
-schedule   3: exited:0             1795 steps  77ac62e2629d  run 34ad1be0ee24d313
+$ rewind check --epoch 1791936000 --seed 24 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-before-2296'
+schedule   0: exited:101           1600 steps    run 5fd2ebb79efab6e3
+schedule   1: exited:101           1733 steps    run 49c0c1b7c44518af
+schedule   2: exited:101           1722 steps    run 2572ebbeece5129c
+schedule   3: exited:101           1767 steps    run 5b891bdfb0664d8d
 ...
-schedule 256: exited:101           1756 steps    run dbab38a42c514c00
-schedule 0 failed; 51 of 256 other schedules ended differently
+schedule 256: exited:101           1740 steps    run 5997e609daeb1244
+schedule 0 failed; 33 of 256 other schedules ended differently
 
-schedule 3 passes where schedule 0 fails; finding the step that decides it
-schedule 3 limited to steps 1450..1581 still ends differently
-step 1580 decides it: a request to switch threads there makes the run pass
+schedule 16 passes where schedule 0 fails; finding the step that decides it
+schedule 16 limited to steps 707..1657 still ends differently
+step 1656 decides it: a request to switch threads there makes the run pass
 
-passing: run 0beee39d454a6f96, schedule 3 over steps 1450..1581
-failing: run 4393b20e5f4d6077, schedule 3 over steps 1450..1580
-the two are the same run until step 1580
+passing: run bb3307fbd1efadce, schedule 16 over steps 707..1657
+failing: run f18b806d90cd9f5a, schedule 16 over steps 707..1656
+the two are the same run until step 1656
 
 where /nix/store/195dbbvj5h0yq9f4vnp833dsbgxpp8w0-devenv-tasks-tests-1.10.1/bin/devenv-tasks-tests test_failed_task_keeps_last_lines first behaves differently:
-  both           1445    40/42    open("/build/.tmpHMi311/tasks.db-shm", 0o2400102)
-  both           1572    40/41    open("/build/devenv_task_output4UH3z3.json", 0o2000302)
-  both           1575    40/41    fork() = 43
-  failing        1583    40/41    SIGCHLD code=1 addr=0x0
-  failing        1592    40/41    close("anon_inode:[pidfd]")
-  failing        1594    40/41    unlink("/build/devenv_task_output4UH3z3.json")
-  failing        1595    40/41    close("/build/devenv_task_output4UH3z3.json")
-  passing        1604    40/41    close("anon_inode:[pidfd]")
-  passing        1606    40/41    unlink("/build/devenv_task_output4UH3z3.json")
-  passing        1607    40/41    close("/build/devenv_task_output4UH3z3.json")
-  passing        1619    40/42    thread exit(sqlx-sqlite-wor) exited:0
+  both           1546    40/42    open("/build/.tmpNa7EGd/tasks.db-shm", 0o2400102)
+  both           1648    40/41    open("/build/devenv_task_outputuvVK87.json", 0o2000302)
+  both           1653    40/41    fork() = 43
+  failing        1659    40/41    SIGCHLD code=1 addr=0x0
+  failing        1668    40/41    close("anon_inode:[pidfd]")
+  failing        1670    40/41    unlink("/build/devenv_task_outputuvVK87.json")
+  failing        1671    40/41    close("/build/devenv_task_outputuvVK87.json")
+  passing        1680    40/41    close("anon_inode:[pidfd]")
+  passing        1682    40/41    unlink("/build/devenv_task_outputuvVK87.json")
+  passing        1683    40/41    close("/build/devenv_task_outputuvVK87.json")
+  passing        1695    40/42    thread exit(sqlx-sqlite-wor) exited:0
 
-open both in the desktop app: rewind open 4393b20e5f4d6077 1583 --compare 0beee39d454a6f96
+open both in the desktop app: rewind open f18b806d90cd9f5a 1659 --compare bb3307fbd1efadce
 ```
 
-206 of 257 runs fail, each keeping `["line1", "line2"]`. The narrowed
+224 of 257 runs fail, each keeping `["line1", "line2"]`. The narrowed
 pair's calls part where the test learns that the task's shell has exited: in
-the failing run SIGCHLD reaches it at step 1583, and in the passing
+the failing run SIGCHLD reaches it at step 1659, and in the passing
 run the first call that differs is the close of the child's pidfd, at step
-1604, with no SIGCHLD before it. What differs is when the task's
+1680, with no SIGCHLD before it. What differs is when the task's
 shell gets the CPU.
 
 ## Who had the CPU
@@ -175,56 +175,58 @@ shell gets the CPU.
 steps, here for the failing run and then the passing one:
 
 ```console
-$ rewind threads 4393b20e5f4d6077 --from 1564 --to 1612
-      1564       1567         40/41  tests::test_fai
-      1568       1568     kernel 11  ksoftirqd/0
-      1569       1569         40/42  sqlx-sqlite-wor
-      1570       1575         40/41  tests::test_fai
-      1576       1577     kernel 11  ksoftirqd/0
-      1578       1578         43/43  tests::test_fai
-      1579       1580         43/43  scriptASH6i2.sh
-      1581       1581     kernel 11  ksoftirqd/0
-      1582       1608         40/41  tests::test_fai
-      1609       1610     kernel 11  ksoftirqd/0
-      1611       1612         40/40  devenv-tasks-te
+$ rewind threads f18b806d90cd9f5a --from 1640 --to 1688
+      1640       1643         40/41  tests::test_fai
+      1644       1644     kernel 11  ksoftirqd/0
+      1645       1645         40/42  sqlx-sqlite-wor
+      1646       1649         40/41  tests::test_fai
+      1650       1650     kernel 11  ksoftirqd/0
+      1651       1653         40/41  tests::test_fai
+      1654       1654         43/43  tests::test_fai
+      1655       1656         43/43  scriptJ4X8q4.sh
+      1657       1657     kernel 11  ksoftirqd/0
+      1658       1684         40/41  tests::test_fai
+      1685       1686     kernel 11  ksoftirqd/0
+      1687       1688         40/40  devenv-tasks-te
 
-$ rewind threads 0beee39d454a6f96 --from 1564 --to 1612
-      1564       1567         40/41  tests::test_fai
-      1568       1568     kernel 11  ksoftirqd/0
-      1569       1569         40/42  sqlx-sqlite-wor
-      1570       1575         40/41  tests::test_fai
-      1576       1577     kernel 11  ksoftirqd/0
-      1578       1578         43/43  tests::test_fai
-      1579       1580         43/43  scriptASH6i2.sh
-      1581       1581     kernel 11  ksoftirqd/0
-      1582       1596         40/41  tests::test_fai
-      1597       1598     kernel 11  ksoftirqd/0
-      1599       1599         43/43  scriptASH6i2.sh
-      1600       1600     kernel 11  ksoftirqd/0
-      1601       1612         40/41  tests::test_fai
+$ rewind threads bb3307fbd1efadce --from 1640 --to 1688
+      1640       1643         40/41  tests::test_fai
+      1644       1644     kernel 11  ksoftirqd/0
+      1645       1645         40/42  sqlx-sqlite-wor
+      1646       1649         40/41  tests::test_fai
+      1650       1650     kernel 11  ksoftirqd/0
+      1651       1653         40/41  tests::test_fai
+      1654       1654         43/43  tests::test_fai
+      1655       1656         43/43  scriptJ4X8q4.sh
+      1657       1657     kernel 11  ksoftirqd/0
+      1658       1672         40/41  tests::test_fai
+      1673       1674     kernel 11  ksoftirqd/0
+      1675       1675         43/43  scriptJ4X8q4.sh
+      1676       1676     kernel 11  ksoftirqd/0
+      1677       1688         40/41  tests::test_fai
 ```
 
-The shell (43) starts exiting at step 1580 in both runs. In the
+The shell (43) starts exiting at step 1656 in both runs. In the
 failing run it finishes before thread 41 runs. In the passing run
 a request to switch threads at that step takes the CPU from the shell in the middle of
 its exit: thread 41 runs ahead, and the shell gets the CPU back to
-finish only at step 1599. The app's Threads tab shows the same:
+finish only at step 1675. The app's Threads tab shows the same:
 
-![The Threads tab on the failing and passing runs: the task's shell, 43, on the CPU from step 1579 in both, and again at 1599 only in the passing run](../../site/img/devenv-threads.png)
+![The Threads tab on the failing and passing runs: the task's shell, 43, on the CPU from step 1655 in both, and again at 1675 only in the passing run](../../site/img/devenv-threads.png)
 
-Perturbing only from step 1533, where the run forks the task's shell,
+Perturbing only from step 1526, where the run forks the task's shell,
 still lets some schedules pass, so the outcome is decided after the task
 starts:
 
 ```console
-$ rewind check --run e346bbf3 --schedule-from 1533 --schedules 64 --all --no-narrow
-schedule   0: exited:101           1607 steps    run e346bbf36940cd78
-schedule   1: exited:101           1628 steps    run b5b1ffb9a1605ec7
-schedule   2: exited:0             1688 steps  77ac62e2629d  run 2a37415ddb99fa9a
-schedule   3: exited:101           1632 steps    run 5bc3d18b6de7c00a
+$ rewind check --run 5fd2ebb7 --schedule-from 1526 --schedules 64 --all --no-narrow
+schedule   0: exited:101           1600 steps    run 5fd2ebb79efab6e3
+schedule   1: exited:0             1683 steps  77ac62e2629d  run 06ce8f0563d51aed
+schedule   2: exited:0             1683 steps  77ac62e2629d  run d560a7ffbbe66a03
+schedule   3: exited:0             1694 steps  77ac62e2629d  run 4472beda0cc2102a
 ...
-schedule  64: exited:101           1627 steps    run ee263c4eb74f2866
-run e346bbf36940cd78 failed; 13 of 64 other schedules ended differently
+schedule  64: exited:101           1631 steps    run 6b9dd49937db07a8
+run 5fd2ebb79efab6e3 failed; 13 of 64 other schedules ended differently
 ```
 
 ## Where the third line went
@@ -232,12 +234,12 @@ run e346bbf36940cd78 failed; 13 of 64 other schedules ended differently
 The events of schedule 0's run around the task:
 
 ```console
-$ rewind events e346bbf3 --from 1525 --to 1545
-      1530    40/41    open("/build/devenv_task_output4UH3z3.json", 0o2000302)
-      1533    40/41    fork() = 43
-      1537    43/43    execve("/build/scriptASH6i2.sh", ["/bin/sh", "/build/scriptASH6i2.sh"])
-      1538    43/43    exit_group(scriptASH6i2.sh) exited:1
-      1541    40/41    SIGCHLD code=1 addr=0x0
+$ rewind events 5fd2ebb7 --from 1518 --to 1538
+      1523    40/41    open("/build/devenv_task_outputeZV7J4.json", 0o2000302)
+      1526    40/41    fork() = 43
+      1530    43/43    execve("/build/scriptpUUOBQ.sh", ["/bin/sh", "/build/scriptpUUOBQ.sh"])
+      1531    43/43    exit_group(scriptpUUOBQ.sh) exited:1
+      1534    40/41    SIGCHLD code=1 addr=0x0
 ```
 
 The shell prints all three lines and exits before the loop reads anything.
@@ -245,10 +247,10 @@ The shell prints all three lines and exits before the loop reads anything.
 stdout pipe (fd 13) and on the `child.wait()` branch:
 
 ```console
-$ rewind gdb e346bbf3 1530 -- -batch -ex 'break read if $rdi == 13' -ex 'break task_state.rs:409' -ex continue -ex 'set $buf = $rsi' -ex finish -ex 'x/s $buf' -ex 'delete 1' -ex continue
-rewind: step 1530 ran in process 40; loading symbols for 5 of its files
+$ rewind gdb 5fd2ebb7 1523 -- -batch -ex 'break read if $rdi == 13' -ex 'break task_state.rs:409' -ex continue -ex 'set $buf = $rsi' -ex finish -ex 'x/s $buf' -ex 'delete 1' -ex continue
+rewind: step 1523 ran in process 40; loading symbols for 5 of its files
 rewind: source files for /nix/store/195dbbvj5h0yq9f4vnp833dsbgxpp8w0-devenv-tasks-tests-1.10.1 from /nix/store/hs2328bm8f7s0cq77jjjgdlcqrc13mhm-source
-rewind: gdb at step 1530 of e346bbf36940cd78
+rewind: gdb at step 1523 of 5fd2ebb79efab6e3
 Downloading 1.72 M separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/libm.so.6...
 Downloading 4.35 M separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/libc.so.6...
 Downloading 658.16 K separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2...
@@ -260,16 +262,16 @@ Downloading 1.79 K source file /build/glibc-2.44/nptl/../sysdeps/unix/sysv/linux
 #0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
 56		ret
 Downloading 1.18 K source file /build/glibc-2.44/io/../sysdeps/unix/sysv/linux/read.c...
-Breakpoint 1 at 0x7f099cf2a190: file ../sysdeps/unix/sysv/linux/read.c, line 25.
-Breakpoint 2 at 0x559358f568a7: task_state.rs:409. (2 locations)
+Breakpoint 1 at 0x7f2788338190: file ../sysdeps/unix/sysv/linux/read.c, line 25.
+Breakpoint 2 at 0x561f9ecc78a7: task_state.rs:409. (2 locations)
 
-Thread 3 hit Breakpoint 1, __GI___libc_read (fd=13, buf=0x7f0998015f20, nbytes=8192) at ../sysdeps/unix/sysv/linux/read.c:25
+Thread 3 hit Breakpoint 1, __GI___libc_read (fd=13, buf=0x7f2784015f20, nbytes=8192) at ../sysdeps/unix/sysv/linux/read.c:25
 25	{
-0x000055935922d9bd in std::fs::{impl#9}::read (buf=Python Exception <class 'gdb.error'>: value has been optimized out
+0x0000561f9ef9e9bd in std::fs::{impl#9}::read (buf=Python Exception <class 'gdb.error'>: value has been optimized out
 &mut [u8](size=8192), self=<optimized out>) at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library/std/src/fs.rs:1335
 ⚠️ warning: 1335	/rustc/48a229ceaefd4985c50990b14116b6d856af0985/library/std/src/fs.rs: No such file or directory
 Value returned is $1 = 18
-0x7f0998015f20:	"line1\nline2\nline3\n"
+0x7f2784015f20:	"line1\nline2\nline3\n"
 
 Thread 3 hit Breakpoint 2.1, devenv_tasks::task_state::{impl#1}::run::{async_fn#0}::{async_block#0}::{async_block#0} () at devenv-tasks/src/task_state.rs:415
 415	                            let expanded_paths = expand_glob_patterns(&self.task.exec_if_modified);
@@ -323,11 +325,11 @@ reading until both pipes are closed:
 The same test at the merge commit passes every schedule:
 
 ```console
-$ rewind check --epoch 1791936000 --seed 13 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-2296'
+$ rewind check --epoch 1791936000 --seed 24 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-2296'
 rewind: packing 57 store paths for devenv-tasks-test-last-lines-2296
-schedule   0: exited:0             1631 steps  77ac62e2629d  run 861c056cb1822962
-schedule   1: exited:0             1781 steps  77ac62e2629d  run d453a1d3d8172ece
-schedule   2: exited:0             1793 steps  77ac62e2629d  run a943570922ff4a04
+schedule   0: exited:0             1624 steps  77ac62e2629d  run 969f54dd8633d061
+schedule   1: exited:0             1778 steps  77ac62e2629d  run c4653602606903c7
+schedule   2: exited:0             1773 steps  77ac62e2629d  run 8f4abce3b28d3415
 ...
 0 of 256 other schedules ended differently
 same result under all 257 schedules
@@ -345,12 +347,12 @@ Both files are in the
   (16.6 KB), the trace, for `rewind events`, `rewind log` and the app; the
   [viewer](https://rewindvm.dev/viewer/?url=examples/devenv-task-output-race.rwd) opens it in a browser.
 - [devenv-task-output-race-replayable.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/devenv-task-output-race-replayable.rwd)
-  (212.7 MB), with the kernel, input image and keyframes, for `rewind replay`,
+  (214.7 MB), with the kernel, input image and keyframes, for `rewind replay`,
   `rewind gdb` and `rewind shell`.
 
 ```console
 $ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/devenv-task-output-race-replayable.rwd
-$ rewind replay e346bbf3
-$ rewind gdb e346bbf3 1530
+$ rewind replay 5fd2ebb7
+$ rewind gdb 5fd2ebb7 1523
 $ rewind-app https://github.com/fzakaria/rewindvm/releases/download/case-studies/devenv-task-output-race.rwd
 ```

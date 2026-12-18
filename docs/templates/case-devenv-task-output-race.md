@@ -1,7 +1,7 @@
 # Case study: lost task output in devenv
 
 <!-- let epoch = 1791936000 -->
-<!-- let seed = 13 -->
+<!-- let seed = 24 -->
 <!-- let flake = github:fzakaria/rewindvm?dir=examples/case-studies -->
 
 [devenv](https://devenv.sh/) could drop the last lines a task printed. This is

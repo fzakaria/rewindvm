@@ -1,6 +1,6 @@
 # Case study: a SIGPIPE in Nix's gc-closure test
 
-<!-- let epoch = 1793664000 -->
+<!-- let epoch = 1794182400 -->
 <!-- let flake = github:fzakaria/rewindvm?dir=examples/case-studies -->
 
 Nix's functional test `gc-closure.sh` can fail with exit status 141. Rewind VM
