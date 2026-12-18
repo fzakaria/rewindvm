@@ -312,10 +312,8 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     rdirs.sort();
     for dir in rdirs {
         match scan_standalone_run_dir(&dir, collect_pages) {
-            Ok((image, hashes)) => {
-                if let Some(img) = image {
-                    named.insert(img);
-                }
+            Ok((images, hashes)) => {
+                named.extend(images);
                 if collect_pages {
                     live_pages.extend(hashes);
                 }
@@ -430,9 +428,15 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
 fn scan_standalone_run_dir(
     dir: &Path,
     collect_pages: bool,
-) -> Result<(Option<PathBuf>, Vec<[u8; 32]>)> {
+) -> Result<(Vec<PathBuf>, Vec<[u8; 32]>)> {
     let uses = read_uses(dir)?;
-    let image = uses.as_ref().and_then(|spec| spec.image.clone());
+    let images = uses
+        .as_ref()
+        .map(|spec| {
+            let layers = spec.layers.iter().map(|l| l.path.clone());
+            spec.image.iter().cloned().chain(layers).collect()
+        })
+        .unwrap_or_default();
     let mut hashes = Vec::new();
     if collect_pages {
         let recorded = dir.join(crate::keyframes::DIR);
@@ -479,7 +483,7 @@ fn scan_standalone_run_dir(
             }
         }
     }
-    Ok((image, hashes))
+    Ok((images, hashes))
 }
 
 fn unused_images_with_used(home: &Home, used: &HashSet<(u64, u64)>) -> Result<Vec<Image>> {
@@ -515,7 +519,7 @@ fn run_dirs(home: &Home) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// The one field of a manifest that names the run's image.
+/// The fields of a manifest that name the run's image and its layers.
 #[derive(Deserialize)]
 struct Uses {
     spec: UsesSpec,
@@ -525,7 +529,14 @@ struct Uses {
 struct UsesSpec {
     image: Option<PathBuf>,
     #[serde(default)]
+    layers: Vec<UsesLayer>,
+    #[serde(default)]
     virtio_devices: bool,
+}
+
+#[derive(Deserialize)]
+struct UsesLayer {
+    path: PathBuf,
 }
 
 fn read_uses(dir: &Path) -> Result<Option<UsesSpec>> {
@@ -544,11 +555,16 @@ fn read_uses(dir: &Path) -> Result<Option<UsesSpec>> {
     Ok(Some(uses.spec))
 }
 
-/// The image the run in `dir` boots, if it has one. A directory with no
-/// manifest names none. A manifest that does not say is an error, since
-/// collecting could otherwise remove the image the run needs.
-fn named_image(dir: &Path) -> Result<Option<PathBuf>> {
-    Ok(read_uses(dir)?.and_then(|spec| spec.image))
+/// The images the run in `dir` boots, its image and its layers. A
+/// directory with no manifest names none. A manifest that does not say is
+/// an error, since collecting could otherwise remove an image the run
+/// needs.
+fn named_images(dir: &Path) -> Result<Vec<PathBuf>> {
+    let Some(spec) = read_uses(dir)? else {
+        return Ok(Vec::new());
+    };
+    let layers = spec.layers.into_iter().map(|l| l.path);
+    Ok(spec.image.into_iter().chain(layers).collect())
 }
 
 /// Whether a process with id `pid` is alive.
@@ -989,10 +1005,8 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
-                if entry.file_type()?.is_dir()
-                    && let Some(image) = named_image(&entry.path())?
-                {
-                    images.push(image);
+                if entry.file_type()?.is_dir() {
+                    images.extend(named_images(&entry.path())?);
                 }
             }
         }

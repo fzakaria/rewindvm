@@ -2165,6 +2165,8 @@ pub fn prepare_cluster(
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: Sandbox::Shared,
+            layers: 0,
+            boot: None,
             net: Some(NetConfig {
                 interface: "eth0".into(),
                 ip: resolved_ips[idx].clone(),
@@ -2223,6 +2225,7 @@ pub fn prepare_cluster(
             kernel_debug: guest.kernel_debug.clone(),
             image,
             image_hash,
+            layers: Vec::new(),
             mem_mib: n.mem_mib.unwrap_or(default_mem),
             cores: n.cores.unwrap_or(default_cores),
             seed: node_seed,
@@ -2524,6 +2527,7 @@ struct ClusterRecorder {
     node_names: Vec<String>,
     traces: Vec<TraceWriter<File>>,
     statuses: Vec<Option<i32>>,
+    init_marks: Vec<rewind_trace::InitMarks>,
     net_log: NetLogWriter<File>,
     echo: bool,
     error: Option<anyhow::Error>,
@@ -2539,8 +2543,10 @@ impl ClusterRecorder {
             traces.push(TraceWriter::new(f));
         }
         let net_file = File::create(dir.join(CLUSTER_NETWORK_LOG))?;
+        let n = node_names.len();
         Ok(ClusterRecorder {
-            statuses: vec![None; node_names.len()],
+            statuses: vec![None; n],
+            init_marks: vec![rewind_trace::InitMarks::default(); n],
             node_names,
             traces,
             net_log: NetLogWriter::new(net_file),
@@ -2582,7 +2588,9 @@ impl ClusterObserver for ClusterRecorder {
                 }
             }
             EventKind::Mark { .. } => {
-                if let Some(rewind_init::Mark::Exit { status }) = event.init_mark() {
+                if let Some(rewind_init::Mark::Exit { status }) =
+                    self.init_marks[node].mark(&event)
+                {
                     self.statuses[node] = Some(status);
                 }
             }
@@ -2591,6 +2599,11 @@ impl ClusterObserver for ClusterRecorder {
     }
 
     fn net_event(&mut self, event: &NetEvent) {
+        if let NetEvent::NodeRestart { node, .. } = event
+            && let Some(marks) = self.init_marks.get_mut(*node)
+        {
+            *marks = rewind_trace::InitMarks::default();
+        }
         if let Err(e) = self.net_log.record(event) {
             self.error.get_or_insert(e.into());
         }
@@ -4794,6 +4807,7 @@ pub(crate) struct InMemoryJudgeObserver {
     /// extraction orders crashes after equal-time pre-crash probes and restarts
     /// before equal-time post-restart probes (#1560, #1574).
     pub(crate) lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
+    init_marks: Vec<rewind_trace::InitMarks>,
     node_slice_ns: Vec<u64>,
     trace: Option<DivergenceTraceCapture>,
 }
@@ -4804,6 +4818,7 @@ impl InMemoryJudgeObserver {
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],
             lifecycle_resets: Vec::new(),
+            init_marks: vec![rewind_trace::InitMarks::default(); nodes],
             node_slice_ns: vec![0; nodes],
             trace: None,
         }
@@ -4815,10 +4830,12 @@ impl InMemoryJudgeObserver {
         lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
         node_slice_ns: Vec<u64>,
     ) -> Self {
+        let nodes = statuses.len();
         Self {
             statuses,
             failed_assertions,
             lifecycle_resets,
+            init_marks: vec![rewind_trace::InitMarks::default(); nodes],
             node_slice_ns,
             trace: None,
         }
@@ -4883,7 +4900,9 @@ impl ClusterObserver for InMemoryJudgeObserver {
                 }
             }
             EventKind::Mark { .. } => {
-                if let Some(rewind_init::Mark::Exit { status }) = event.init_mark() {
+                if let Some(rewind_init::Mark::Exit { status }) =
+                    self.init_marks[node].mark(&event)
+                {
                     self.statuses[node] = Some(status);
                 }
                 if let Some(mark) = event.sdk_mark()
@@ -4920,6 +4939,9 @@ impl ClusterObserver for InMemoryJudgeObserver {
                     .push((*ns, *node, LifecycleResetKind::Crash));
             }
             NetEvent::NodeRestart { ns, node, .. } => {
+                if let Some(marks) = self.init_marks.get_mut(*node) {
+                    *marks = rewind_trace::InitMarks::default();
+                }
                 self.lifecycle_resets
                     .push((*ns, *node, LifecycleResetKind::Restart));
             }

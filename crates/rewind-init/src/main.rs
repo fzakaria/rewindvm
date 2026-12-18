@@ -50,6 +50,13 @@ const STDOUT_TERMINAL: &str = "/dev/rewind-tty0";
 const STDERR_TERMINAL: &str = "/dev/rewind-tty1";
 const MARK_DEVICE: &str = "/dev/rewind";
 
+/// The node a program opens to make a TUN or TAP device, and the mode
+/// udev's static node rule gives the node on a host: every user may open
+/// the node, and the kernel then asks for CAP_NET_ADMIN over the opener's
+/// network namespace before it makes a device.
+const TUN_DEVICE: &str = "/dev/net/tun";
+const TUN_MODE: u32 = 0o666;
+
 type Result<T> = std::result::Result<T, String>;
 
 /// Threads and atomic additions per thread in the self-test.
@@ -100,10 +107,9 @@ const TOOLS_IN_IMAGE: &str = "/.rewind-tools";
 const SHELL_TERM: &str = "xterm-256color";
 
 /// The extras slot's device, filled by Rewind for `rewind shell --with`:
-/// the second persistent memory device when the job has an input image,
-/// the first when it has none. Mounted here, then each store path in it is
-/// bind-mounted into the view's /nix/store.
-const EXTRAS_DEVICE_AFTER_IMAGE: &str = "/dev/pmem1";
+/// the device after the input image and its layers when the job has an
+/// input image, the first when it has none. Mounted here, then each store
+/// path in it is bind-mounted into the view's /nix/store.
 const EXTRAS_DEVICE_ALONE: &str = "/dev/pmem0";
 const EXTRAS_MOUNT: &str = "/rewind/extras";
 
@@ -144,6 +150,7 @@ fn run() -> Result<()> {
     mkdir("/dev/shm")?;
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777")?;
     dev_links()?;
+    share_tun()?;
     mount_cov_fs()?;
     // Keep the returned handle alive until `run()` exits so HVC's
     // TTY_DRIVER_RESET_TERMIOS never resets raw mode between guest opens.
@@ -166,6 +173,9 @@ fn run() -> Result<()> {
 
     if job.root != Root::Initramfs {
         wait_for(IMAGE_DEVICE)?;
+        for i in 1..=job.layers {
+            wait_for(&layer_device(i))?;
+        }
     }
     // The job's root. Only the job is chrooted into an image, never init:
     // init shares its root with the kernel's threads, and the kernel starts
@@ -176,7 +186,7 @@ fn run() -> Result<()> {
             "/"
         }
         Root::Image => {
-            image_root()?;
+            image_root(&job)?;
             if let Some(net) = &job.net {
                 write_hosts(Path::new(IMAGE_ROOT), &net.hosts)?;
             }
@@ -203,8 +213,16 @@ fn run() -> Result<()> {
         prepare_uid_range(&job)?;
     }
 
+    if let Some(program) = &job.boot {
+        return boot(program, &job, root);
+    }
     mark(&Mark::Start);
-    let status = spawn_and_reap(&job, root)?;
+    finish(&job, root)
+}
+
+/// Runs the job to its end, then reports its outputs and its status.
+fn finish(job: &Job, root: &str) -> Result<()> {
+    let status = spawn_and_reap(job, root)?;
     if status == 0 {
         for output in &job.outputs {
             match nar_hash(&within(root, output)) {
@@ -222,11 +240,134 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// Nix mode: the store image read-only under a writable overlay at
-/// /nix/store, and /build owned by the builder, as in the build sandbox.
+/// Executes `program` as PID 1 and runs the job in a helper process next to
+/// it. The helper reaps the orphans of the job, as init does without a
+/// booted program, and powers off the VM when the job stops. Thus the
+/// booted program does not decide when the run ends, and the marks of the
+/// run are the same as without it. Returns only when `program` cannot
+/// start before the fork.
+fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
+    // The booted program sees init's root, so the job must see it too.
+    if root != "/" {
+        return Err(format!(
+            "booting {program} needs the job's root at /, and it is at {root}"
+        ));
+    }
+    let program_c = CString::new(program).map_err(|e| e.to_string())?;
+    // Look before the fork: a program that cannot start after it would
+    // give two Exit marks, one from each process.
+    // SAFETY: a valid string.
+    if unsafe { libc::access(program_c.as_ptr(), libc::X_OK) } != 0 {
+        return Err(format!(
+            "booting {program}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // An init such as systemd mounts a tmpfs on /run if it is not a mount
+    // point. That tmpfs would hide what the program writes in /run before
+    // it starts the init, for example the activation of NixOS.
+    mkdir("/run")?;
+    mount(
+        "tmpfs",
+        "/run",
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        "mode=0755",
+    )?;
+
+    // The helper waits for the Helper mark: the host accepts init's marks
+    // from the helper only after that mark, and no longer from PID 1. The
+    // exec closes the write end, and the helper then reads the end of the
+    // pipe. When the exec fails, PID 1 writes a byte instead, and the
+    // helper writes the Exit mark.
+    let mut fds = [0; 2];
+    // SAFETY: a valid array of two file descriptors.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe: {}", std::io::Error::last_os_error()));
+    }
+    let [read_end, write_end] = fds;
+
+    mark(&Mark::Start);
+    // SAFETY: init has no other thread, so the child may allocate.
+    match unsafe { libc::fork() } {
+        -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
+        0 => {
+            // SAFETY: file descriptors of this process. The read waits for
+            // the end of the pipe or for the byte of a failed exec.
+            let failed = unsafe {
+                libc::close(write_end);
+                let mut byte = 0u8;
+                let n = libc::read(read_end, (&raw mut byte).cast(), 1);
+                libc::close(read_end);
+                n == 1
+            };
+            if failed {
+                mark(&Mark::Exit { status: 127 << 8 });
+                power_off();
+            }
+            // The orphans of the job come to the helper, not to PID 1.
+            // SAFETY: prctl with integer arguments only.
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+            if let Err(e) = finish(job, root) {
+                eprintln!("rewind-init: {e}");
+                mark(&Mark::Exit { status: 127 << 8 });
+            }
+            power_off();
+        }
+        helper => {
+            // SAFETY: a file descriptor of this process.
+            unsafe { libc::close(read_end) };
+            mark(&Mark::Helper { pid: helper as u32 });
+            let argv = [program_c.as_ptr(), std::ptr::null()];
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+            // SAFETY: null-terminated arrays of valid strings.
+            unsafe { libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            let error = std::io::Error::last_os_error();
+            eprintln!("rewind-init: executing {program}: {error}");
+            // The host no longer accepts marks from PID 1, so the helper
+            // writes the Exit mark and powers off the VM.
+            // SAFETY: a file descriptor of this process, and a child of it.
+            unsafe {
+                libc::write(write_end, [1u8].as_ptr().cast(), 1);
+                libc::waitpid(helper, std::ptr::null_mut(), 0);
+            }
+            loop {
+                // SAFETY: no arguments.
+                unsafe { libc::pause() };
+            }
+        }
+    }
+}
+
+/// The persistent memory device of store layer `i`, counted from 1: the
+/// devices follow the input image in the order of their addresses.
+fn layer_device(i: u32) -> String {
+    format!("/dev/pmem{i}")
+}
+
+/// Mounts the input image read-only at `image_at`, and each store layer
+/// read-only next to it. Gives the `lowerdir` of an overlay over them:
+/// the image on top, then the layers in their order.
+fn mount_lower(job: &Job, image_at: &str) -> Result<String> {
+    mkdir(image_at)?;
+    mount(IMAGE_DEVICE, image_at, "erofs", libc::MS_RDONLY, "")?;
+    let mut lower = image_at.to_string();
+    for i in 1..=job.layers {
+        let at = format!("{image_at}-layer-{i}");
+        mkdir(&at)?;
+        mount(&layer_device(i), &at, "erofs", libc::MS_RDONLY, "")?;
+        lower.push(':');
+        lower.push_str(&at);
+    }
+    Ok(lower)
+}
+
+/// Nix mode: the store image and its layers read-only under a writable
+/// overlay at /nix/store, and /build owned by the builder, as in the build
+/// sandbox.
 fn store_root(job: &Job) -> Result<()> {
-    mkdir("/nix/.ro-store")?;
-    mount(IMAGE_DEVICE, "/nix/.ro-store", "erofs", libc::MS_RDONLY, "")?;
+    let lower = mount_lower(job, "/nix/.ro-store")?;
     mkdir("/nix/.rw-store")?;
     mount("tmpfs", "/nix/.rw-store", "tmpfs", 0, "mode=0755")?;
     mkdir("/nix/.rw-store/upper")?;
@@ -237,7 +378,7 @@ fn store_root(job: &Job) -> Result<()> {
         "/nix/store",
         "overlay",
         0,
-        "lowerdir=/nix/.ro-store,upperdir=/nix/.rw-store/upper,workdir=/nix/.rw-store/work",
+        &format!("lowerdir={lower},upperdir=/nix/.rw-store/upper,workdir=/nix/.rw-store/work"),
     )?;
 
     // The builder writes its outputs straight into the store, as it does
@@ -326,12 +467,11 @@ fn mount_disk(root: &str, mount_point: &str, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Image mode: the image is a root filesystem; overlay it writable at
-/// IMAGE_ROOT, with /dev, /proc and /sys bound into it, for the job to be
-/// chrooted into.
-fn image_root() -> Result<()> {
-    mkdir(IMAGE_LOWER)?;
-    mount(IMAGE_DEVICE, IMAGE_LOWER, "erofs", libc::MS_RDONLY, "")?;
+/// Image mode: the image is a root filesystem; overlay it and its layers
+/// writable at IMAGE_ROOT, with /dev, /proc and /sys bound into it, for
+/// the job to be chrooted into.
+fn image_root(job: &Job) -> Result<()> {
+    let lower = mount_lower(job, IMAGE_LOWER)?;
     mkdir("/rw")?;
     mount("tmpfs", "/rw", "tmpfs", 0, "mode=0755")?;
     mkdir("/rw/upper")?;
@@ -342,7 +482,7 @@ fn image_root() -> Result<()> {
         "/newroot",
         "overlay",
         0,
-        &format!("lowerdir={IMAGE_LOWER},upperdir=/rw/upper,workdir=/rw/work"),
+        &format!("lowerdir={lower},upperdir=/rw/upper,workdir=/rw/work"),
     )?;
     default_hosts(Path::new(IMAGE_LOWER), Path::new(IMAGE_ROOT))?;
     for dir in ["/dev", "/proc", "/sys"] {
@@ -1541,24 +1681,25 @@ fn main_process() -> Option<i32> {
 
 /// Mounts the extras slot's image, filled by Rewind for `--with`, and makes
 /// each store path in it appear in the store of the view at `root`. The
-/// slot is the second persistent memory device when the job has an input
-/// image, the first otherwise. The boot's partition scan read the empty
-/// slot through the block device's cache, so that cache is dropped first.
+/// slot is the persistent memory device after the input image and its
+/// layers when the job has an input image, the first otherwise. The boot's
+/// partition scan read the empty slot through the block device's cache, so
+/// that cache is dropped first.
 fn mount_extras(root: &str, job: &Job) -> Result<()> {
     use std::os::fd::AsRawFd;
 
     let device = if job.root == Root::Initramfs {
-        EXTRAS_DEVICE_ALONE
+        EXTRAS_DEVICE_ALONE.to_string()
     } else {
-        EXTRAS_DEVICE_AFTER_IMAGE
+        layer_device(1 + job.layers)
     };
-    let dev = File::open(device).map_err(|e| format!("opening {device}: {e}"))?;
+    let dev = File::open(&device).map_err(|e| format!("opening {device}: {e}"))?;
     // SAFETY: an ioctl without arguments on an open block device.
     unsafe { libc::ioctl(dev.as_raw_fd(), BLKFLSBUF as libc::Ioctl, 0) };
     drop(dev);
 
     mkdir(EXTRAS_MOUNT)?;
-    mount(device, EXTRAS_MOUNT, "erofs", libc::MS_RDONLY, "")?;
+    mount(&device, EXTRAS_MOUNT, "erofs", libc::MS_RDONLY, "")?;
     let store = within(root, "/nix/store");
     for entry in fs::read_dir(EXTRAS_MOUNT).map_err(|e| format!("reading {EXTRAS_MOUNT}: {e}"))? {
         let name = entry.map_err(|e| e.to_string())?.file_name();
@@ -1900,6 +2041,19 @@ fn device_report() -> String {
         .collect();
     let platform = Path::new("/sys/bus/platform/devices/e820_pmem").exists();
     format!("nd devices: {nd:?}\ne820_pmem platform device: {platform}\niomem: {iomem:?}")
+}
+
+/// Lets every user open /dev/net/tun, as udev's static node rule does on
+/// a host. devtmpfs makes the node with mode 0600, owned by init's root.
+/// A uid-range build runs as root of a user namespace that does not map
+/// init's root, so it cannot open the node: `vde_plug2tap` then makes no
+/// TAP device, and systemd-nspawn gives the container no /dev/net. A
+/// kernel without TUN devices makes no node, and the job runs without one.
+fn share_tun() -> Result<()> {
+    if !Path::new(TUN_DEVICE).exists() {
+        return Ok(());
+    }
+    chmod(TUN_DEVICE, TUN_MODE)
 }
 
 /// The links the Nix sandbox and most programs expect under /dev.
@@ -2298,6 +2452,8 @@ mod tests {
             outputs: vec![],
             output: Output::Terminal,
             sandbox: Sandbox::Shared,
+            layers: 0,
+            boot: None,
             net: None,
             disk_mount: None,
         };

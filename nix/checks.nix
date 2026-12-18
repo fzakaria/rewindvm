@@ -1412,6 +1412,51 @@ let
         $CC -static -O1 -o $out/bin/openat2 openat2.c
       '';
 
+  # A root for checks.container-kernel: iptables-nft and crun with their
+  # closures, a static busybox, and at /bundle a container whose root is
+  # that busybox and whose process prints a line. The bundle keeps the
+  # device rules `runc spec` writes: every device denied but a few.
+  # `crun spec` would need a cgroup hierarchy in the build's sandbox.
+  containerRoot =
+    let
+      busybox = pkgs.pkgsStatic.busybox;
+      closure = pkgs.closureInfo {
+        rootPaths = [
+          pkgs.iptables
+          pkgs.crun
+        ];
+      };
+    in
+    pkgs.runCommand "rewind-container-root"
+      {
+        nativeBuildInputs = [
+          pkgs.runc
+          pkgs.jq
+        ];
+      }
+      ''
+        mkdir -p $out/bin $out/nix/store $out/run $out/var $out/tmp
+        while read -r path; do
+          cp -a "$path" $out/nix/store/
+        done < ${closure}/store-paths
+        ln -s ${pkgs.iptables}/bin/iptables ${pkgs.crun}/bin/crun $out/bin/
+        cp ${busybox}/bin/busybox $out/bin/
+        for tool in sh cat mkdir mount test; do
+          ln -s busybox $out/bin/$tool
+        done
+        ln -s ../run $out/var/run
+
+        mkdir -p $out/bundle/rootfs/bin
+        cp ${busybox}/bin/busybox $out/bundle/rootfs/bin/
+        ln -s busybox $out/bundle/rootfs/bin/sh
+        cd $out/bundle
+        runc spec
+        jq '.process.terminal = false
+          | .process.args = ["/bin/sh", "-c", "echo hello from the container"]' \
+          config.json > config.json.new
+        mv config.json.new config.json
+      '';
+
   # Background jobs racing through a pipe, the kernel's RNG, and a sleep:
   # everything that would differ between two runs of an ordinary VM.
   workload = ''
@@ -1507,6 +1552,120 @@ in
   # The guest's init passes the engine's lints (nix/guest.nix).
   init-clippy = guest.clippy;
 
+  # checks.kernel-config: a Kconfig fragment given to the guest kernel
+  # (`kernel.withConfig`, nix/kernel.nix) is merged over guest/linux/config,
+  # and the configure phase fails for a fragment that changes a line of
+  # guest/linux/config or that asks for a value the kernel does not take.
+  # Runs the configure phase of the kernel with each fragment, one after
+  # another in one unpacked tree, and compiles nothing: a kernel build per
+  # fragment would add minutes to every flake check.
+  kernel-config =
+    let
+      inherit (pkgs) lib;
+
+      # Fragments that must take, each with a line their .config must hold.
+      taken = {
+        wireguard = {
+          fragment = "CONFIG_WIREGUARD=y\n";
+          holds = "CONFIG_WIREGUARD=y";
+        };
+      };
+
+      # Fragments the configure phase must refuse, each with a line its
+      # log must hold: one that turns on SMP, which guest/linux/config
+      # turns off, one that asks for a module in a kernel without
+      # modules, a misspelt symbol on a last line without a newline,
+      # lines that are not Kconfig (one in the form of nixpkgs' kernel
+      # `extraConfig`, and an indented one), and two that would let a
+      # root process replace or write the guest kernel: kexec_file_load,
+      # and /dev/mem.
+      refused = {
+        smp = {
+          fragment = "CONFIG_SMP=y\n";
+          says = "config did not take: # CONFIG_SMP is not set";
+        };
+        module = {
+          fragment = "CONFIG_WIREGUARD=m\n";
+          says = "config did not take: CONFIG_WIREGUARD=m";
+        };
+        last-line = {
+          fragment = "CONFIG_WIREGAURD=y";
+          says = "config did not take: CONFIG_WIREGAURD=y";
+        };
+        nixpkgs-form = {
+          fragment = "WIREGUARD y\n";
+          says = "not a Kconfig line: WIREGUARD y";
+        };
+        indented = {
+          fragment = "  CONFIG_WIREGUARD=y\n";
+          says = "not a Kconfig line:   CONFIG_WIREGUARD=y";
+        };
+        kexec-file = {
+          fragment = "CONFIG_KEXEC_FILE=y\n";
+          says = "config did not take: # CONFIG_KEXEC_FILE is not set";
+        };
+        devmem = {
+          fragment = "CONFIG_DEVMEM=y\n";
+          says = "config did not take: # CONFIG_DEVMEM is not set";
+        };
+      };
+
+      # The configure phase of the kernel with `fragment`, as a script.
+      configure =
+        name: fragment:
+        pkgs.writeText "rewind-configure-${name}" (kernel.withConfig fragment).configurePhase;
+
+      # Runs the configure phase for one fragment and sets `status` to its
+      # exit status. The phase runs in a subshell of its own with `set -e`,
+      # as stdenv runs it, and its log goes to the named file.
+      run = name: fragment: ''
+        set +e
+        (
+          set -e
+          source ${configure name fragment}
+        ) > ${name}.log 2>&1
+        status=$?
+        set -e
+        cat ${name}.log
+      '';
+    in
+    kernel.overrideAttrs {
+      pname = "rewind-kernel-config";
+      separateDebugInfo = false;
+      outputs = [ "out" ];
+      configurePhase = ''
+        runHook preConfigure
+        runHook postConfigure
+      '';
+      buildPhase = ''
+        runHook preBuild
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: want: ''
+            # ${name} takes, and its .config holds ${want.holds}.
+            ${run name want.fragment}
+            test "$status" = 0
+            grep -qxF ${lib.escapeShellArg want.holds} .config
+          '') taken
+        )}
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: want: ''
+            # ${name} is refused, and its log says why.
+            ${run name want.fragment}
+            if [ "$status" = 0 ]; then
+              echo "kernel config fragment ${name} was not refused" >&2
+              exit 1
+            fi
+            grep -qxF ${lib.escapeShellArg want.says} ${name}.log
+          '') refused
+        )}
+        runHook postBuild
+      '';
+      installPhase = ''
+        touch $out
+      '';
+      dontFixup = true;
+    };
+
   # House style, checked rather than remembered: no em dashes and none of
   # the vocabulary that marks machine written prose, in docs, site copy and
   # code comments alike. Runs over a copy of the whole tree.
@@ -1591,7 +1750,12 @@ in
       }
       ''
         export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --name a --root ${busyboxRoot} -- sh -c '${workload}'
+        # The epoch, pinned: by default it is today's date in UTC, and
+        # the check executes the inputs of two of its runs again, which
+        # is the same run only at the same epoch. Either side of
+        # midnight the second execution would be another run.
+        epoch=1790985600
+        rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c '${workload}'
         rewind replay a | tee replay
         grep -q '^identical' replay
 
@@ -1603,11 +1767,11 @@ in
         # the trace and the manifest byte for byte as they were. 200,000
         # writes take a few seconds, long enough to kill.
         writes='for i in $(seq 200000); do echo $i; done'
-        rewind run -q --name many --root ${busyboxRoot} -- sh -c "$writes"
+        rewind run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes"
         many=$(dirname "$(grep -l '"name": "many"' $REWIND_HOME/runs/*/manifest.json)")
         cp $many/trace.bin $many/manifest.json $TMPDIR/
         status=0
-        timeout -s INT 1 rewind run -q --name many --root ${busyboxRoot} -- sh -c "$writes" || status=$?
+        timeout -s INT 1 rewind run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes" || status=$?
         test $status = 124
         cmp $many/trace.bin $TMPDIR/trace.bin
         cmp $many/manifest.json $TMPDIR/manifest.json
@@ -1656,7 +1820,7 @@ in
         REWIND_HOME=$TMPDIR/long-elsewhere rewind import long-after.rwd
         REWIND_HOME=$TMPDIR/long-elsewhere rewind replay long | grep '^identical'
 
-        rewind run -q --name b --seed 1 --root ${busyboxRoot} -- sh -c '${workload}'
+        rewind run -q --epoch $epoch --name b --seed 1 --root ${busyboxRoot} -- sh -c '${workload}'
         # rewind diff exits 1 for runs that differ, 0 for identical ones.
         status=0
         rewind diff a b > diff || status=$?
@@ -1759,7 +1923,7 @@ in
 
         # Running the fork's inputs again as a plain run leaves the fork
         # with no parent, still reading a's keyframes, so a stays.
-        rewind run -q --schedule 3 --schedule-from 400 --root ${busyboxRoot} -- sh -c '${workload}'
+        rewind run -q --epoch $epoch --schedule 3 --schedule-from 400 --root ${busyboxRoot} -- sh -c '${workload}'
         grep -q '"parent": null' "$(manifest $fork)"
         if rewind remove a 2> refused; then exit 1; fi
         cat refused
@@ -1866,7 +2030,11 @@ in
         # steps of writes apart after the first at step 256, so 40,000
         # writes take four.
         writes='for i in $(seq 40000); do echo $i; done; head -c 64 /dev/urandom | od -An -tx1'
-        rewind run -q --name a --root ${busyboxRoot} -- sh -c "$writes"
+        # The epoch, pinned: by default it is today's date in UTC, and
+        # the run recorded again below is the same run, under the same
+        # id, only at the same epoch.
+        epoch=1790985600
+        rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes"
         a=$(dirname "$(grep -l '"name": "a"' $REWIND_HOME/runs/*/manifest.json)")
         keyframes() { ls "$a/keyframes" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//'; }
         echo "keyframes: $(keyframes | tr '\n' ' ')"
@@ -1875,7 +2043,7 @@ in
         # Recording the run again, in a home of its own where it keeps no
         # keyframes from the first, takes its keyframes at the same steps:
         # they follow the guest's progress, not the host's time for it.
-        REWIND_HOME=$TMPDIR/again rewind run -q --name a --root ${busyboxRoot} -- sh -c "$writes" > /dev/null
+        REWIND_HOME=$TMPDIR/again rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes" > /dev/null
         again=$TMPDIR/again/runs/$(basename "$a")
         ls "$again/keyframes" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//' > again-keyframes
         echo "keyframes again: $(tr '\n' ' ' < again-keyframes)"
@@ -1956,13 +2124,19 @@ in
       ''
         export REWIND_HOME=$TMPDIR/rewind
 
+        # The epoch, pinned: by default it is today's date in UTC. The
+        # check compares what two runs of a probe print, and executes
+        # rdrand's inputs again, which is the same run only at the same
+        # epoch.
+        epoch=1790985600
+
         # Every probe but rdrand's replays exactly, run twice under two
         # seeds so a value that leaked would differ between them as well.
         for probe in counters xinuse results; do
-          rewind run --name $probe --root ${determinismRoot} -- /bin/$probe | tee $probe.out
+          rewind run --epoch $epoch --name $probe --root ${determinismRoot} -- /bin/$probe | tee $probe.out
           rewind replay $probe | tee $probe.replay
           grep -q '^identical' $probe.replay
-          rewind run --seed 1 --name $probe-1 --root ${determinismRoot} -- /bin/$probe > $probe-1.out
+          rewind run --epoch $epoch --seed 1 --name $probe-1 --root ${determinismRoot} -- /bin/$probe > $probe-1.out
           cmp $probe.out $probe-1.out
         done
         rewind run --name cpuinfo --root ${determinismRoot} -- cat /proc/cpuinfo > cpuinfo
@@ -1982,14 +2156,16 @@ in
         fi
 
         if grep -q AuthenticAMD /proc/cpuinfo; then
-          rewind run -q --name rdrand --root ${determinismRoot} -- /bin/rdrand
+          rewind run -q --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand
           if rewind replay rdrand > rdrand.replay; then exit 1; fi
           cat rdrand.replay
           grep -q '^DIFFERENT' rdrand.replay
 
           # hidden keeps the number it drew and prints a fixed word: its
           # events replay identically, its machine does not, and the
-          # replay names the variable that holds the number. A look
+          # replay names the variable that holds the number. The replay
+          # names the first byte that differs, so one draw in 256, whose
+          # low byte is the recorded one, reads `secret+1`. A look
           # before that keyframe warns that it may show values the
           # recording never had. The clock is exit time, which the report
           # below names, on a machine whose sandbox shows the branch
@@ -1999,7 +2175,7 @@ in
           cat hidden.replay
           grep -q '^identical to the recording: ' hidden.replay
           grep -q '^the machine is DIFFERENT from the recording at the keyframe at step ' hidden.replay
-          grep -q 'secret, a variable (hidden.c:' hidden.replay
+          grep -Eq 'secret(\+[0-9]+)?, a variable \(hidden\.c:' hidden.replay
           differs=$(sed -n 's/^the machine is DIFFERENT from the recording at the keyframe at step \([0-9]*\)\..*/\1/p' hidden.replay)
           rewind cat hidden $((differs - 1)) /bin/hidden 2> look.err > /dev/null
           grep -q 'can be values the recording never had' look.err
@@ -2031,7 +2207,7 @@ in
 
           # Executing the run's inputs again keeps its keyframes, makes
           # another trace, and blames the host rather than the build.
-          if rewind run --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> again.err; then exit 1; fi
+          if rewind run --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> again.err; then exit 1; fi
           cat again.err
           grep -q 'not deterministic on this host' again.err
 
@@ -2473,21 +2649,22 @@ in
       touch $out
     '';
 
-  # checks.in-rewind-containers: a NixOS test that defines `containers`
-  # but no `nodes` builds in `inRewind`. Its derivation asks for
-  # uid-range, which `inRewind` takes out of the features the host must
-  # have and passes to the VM in `rewindSandbox`. The test driver runs as
-  # root of a user namespace that maps 65536 ids from 872415232, as
-  # nix-daemon maps them, and can neither write a sysctl nor open the
-  # Rewind console, which belong to init. It starts each container with
+  # checks.in-rewind-containers: a NixOS test that defines `containers` but
+  # no `nodes` builds in `inRewind`. Its derivation asks for uid-range,
+  # which `inRewind` takes out of the features the host must have and passes
+  # to the VM in `rewindSandbox`. The test driver runs as root of a user
+  # namespace that maps 65536 ids from 872415232, as nix-daemon maps them,
+  # and can neither write a sysctl nor open the Rewind console, which belong
+  # to init. It can open /dev/net/tun, which also belongs to init. A
+  # container can make a dummy link. The driver starts each container with
   # systemd-nspawn in a cgroup of its own. Two containers share a bridge
   # through veth devices. The server's firewall, in nf_tables, lets port 80
   # in and rejects port 81, where nginx also listens. The client reaches
   # port 80, and curl is refused on port 81 (exit 7) rather than timed out
-  # (exit 28), which a dropped packet would give. A unit in the client
-  # with `PrivateUsers=` starts, so the guest has user namespaces. With 4
-  # cores, the client's /proc/cpuinfo says 4. The clock is exit time,
-  # which needs no counter. Boots the VM, so it needs /dev/kvm.
+  # (exit 28), which a dropped packet would give. A unit in the client with
+  # `PrivateUsers=` starts, so the guest has user namespaces. With 4 cores,
+  # the client's /proc/cpuinfo says 4. The clock is exit time, which needs
+  # no counter. Boots the VM, so it needs /dev/kvm.
   in-rewind-containers =
     let
       inherit (pkgs) lib;
@@ -2552,8 +2729,12 @@ in
           except PermissionError:
               pass
           assert not os.access("/dev/rewind-console", os.W_OK)
+          # The TUN node is not the driver's, but its mode lets the driver
+          # open it, so vde_plug2tap can make the TAP device of the VLAN.
+          os.close(os.open("/dev/net/tun", os.O_RDWR))
 
           start_all()
+          server.succeed("ip link add dummy0 type dummy")
           server.wait_for_unit("nginx.service")
           server.wait_for_open_port(81)
           assert "tcp dport 80 accept" in server.succeed("nft list ruleset")
@@ -2573,6 +2754,73 @@ in
     assert !(lib.elem "uid-range" wrapped.requiredSystemFeatures);
     assert wrapped.rewindSandbox == "uid-range";
     inRewindForCI { inherit machine flags; } derivation;
+
+  # checks.in-rewind-layers: a derivation with a store layer builds in
+  # `inRewind`. The layer holds the closure of `hello`, and the builder
+  # runs `hello` from it. The layer goes into `rewindLayers` and not into
+  # `rewindFlags`, and is packed by whichever builder Nix picks, never
+  # fetched from a cache. Boots the VM, so it needs /dev/kvm.
+  in-rewind-layers =
+    let
+      layer = rewindLib.storeLayer "rewind-in-rewind-layer" [ pkgs.hello ];
+      machine = {
+        epoch = 1790985600;
+        clock = "exits";
+        layers = [ layer ];
+      };
+      flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 1 --mem 1024";
+      greeted = inRewindForCI { inherit machine flags; } (
+        pkgs.runCommand "rewind-in-rewind-layers" { } ''
+          ${pkgs.lib.getExe pkgs.hello} > $out
+        ''
+      );
+    in
+    assert greeted.rewindLayers == toString layer;
+    assert !layer.allowSubstitutes;
+    assert !(layer.preferLocalBuild or false);
+    pkgs.runCommand "rewind-in-rewind-layers-check" { } ''
+      test "$(cat ${greeted})" = "Hello, world!"
+      ${pkgs.erofs-utils}/bin/dump.erofs --ls --path=/ ${layer} \
+        | grep " ${builtins.baseNameOf pkgs.hello}$" > /dev/null
+      touch $out
+    '';
+
+  # checks.in-rewind-drv-input: a derivation whose inputs name a `.drv`
+  # builds in `inRewind`. `exportReferencesGraph` adds the outputs of every
+  # derivation in the graph that the machine holds to the closure of the
+  # inputs, and the sandbox holds none of them, so the list of store paths
+  # must lose them. The dependency is built before the derivation by a
+  # gate that does not refer to its output, so the output is in the store
+  # and in no input. The `.drv` is named without its output dependency,
+  # which would make the output an input. The builder checks that the
+  # output is not in the sandbox. Boots the VM, so it needs /dev/kvm.
+  in-rewind-drv-input =
+    let
+      machine = {
+        epoch = 1790985600;
+        clock = "exits";
+      };
+      flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 1 --mem 1024";
+      dep = pkgs.runCommand "rewind-in-rewind-drv-input-dep" { } "echo dep > $out";
+      gate = pkgs.runCommand "rewind-in-rewind-drv-input-gate" { built = dep; } "touch $out";
+      named = inRewindForCI { inherit machine flags; } (
+        pkgs.runCommand "rewind-in-rewind-drv-input"
+          {
+            depDrv = builtins.unsafeDiscardOutputDependency dep.drvPath;
+            depOut = builtins.unsafeDiscardStringContext (toString dep);
+            inherit gate;
+          }
+          ''
+            test ! -e "$depOut"
+            test -e "$depDrv"
+            echo named > $out
+          ''
+      );
+    in
+    pkgs.runCommand "rewind-in-rewind-drv-input-check" { } ''
+      test "$(cat ${named})" = named
+      touch $out
+    '';
 
   # checks.in-rewind-cores: a derivation that asks for nothing builds in
   # `inRewind` with 4 cores, and a user namespace inside the build, as
@@ -2634,6 +2882,164 @@ in
         ''
     );
 
+  # checks.build-no-keyframes: `rewind build` of a derivation whose
+  # `rewindFlags` give --no-keyframes copies the outputs out of the VM
+  # while the VM is paused at the builder's exit, and the run comes out
+  # as the run without the copy does. The check writes the description
+  # nix-daemon hands an external builder, with a static busybox as the
+  # builder, and gives the description to `rewind build` with a home that
+  # keeps the run. A derivation with one output and a derivation with two
+  # get every output, their runs take no keyframe, and a replay of each
+  # run, which copies nothing, makes the same trace. A forked child holds
+  # the job's pages meanwhile, which costs the build no second copy of
+  # them: the build's log does not say that the pages were copied, on a
+  # host that lets a process read its child's memory. A builder that exits
+  # 0 without its output fails the build, and a builder that exits 3
+  # gives the build that status: both runs are recorded whole, and both
+  # replay. A CPU of neither vendor skips the check and says so. Boots
+  # the VM, so it needs /dev/kvm.
+  build-no-keyframes =
+    let
+      busybox = pkgs.pkgsStatic.busybox;
+    in
+    pkgs.runCommand "rewind-build-no-keyframes"
+      {
+        nativeBuildInputs = [
+          rewind
+          pkgs.jq
+        ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        case $(awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo) in
+          AuthenticAMD) vendor=amd ;;
+          GenuineIntel) vendor=intel ;;
+          *)
+            echo "skipped: this CPU is neither AMD's nor Intel's"
+            touch $out
+            exit 0
+            ;;
+        esac
+
+        # A store of the check's own that holds the builder.
+        export HOME=$TMPDIR/home
+        store=$TMPDIR/store/nix/store
+        mkdir -p $store
+        cp -a ${busybox} $store/
+
+        # output_path <name> <number> <output>: where the store of the
+        # check has an output of the build <name>.
+        output_path() {
+          echo "$store/$(printf %032d "$2")-$1-$3"
+        }
+
+        # describe <name> <outputs> <script>: the description of a build
+        # <name> whose builder runs <script> and makes <outputs>, which
+        # are separated by spaces, in the directory <name>.
+        describe() {
+          local name=$1 outputs=$2 script=$3 paths='{}' number=0 output
+          mkdir -p $name/build
+          for output in $outputs; do
+            number=$((number + 1))
+            paths=$(jq -c --arg output "$output" \
+              --arg path "/nix/store/$(basename "$(output_path $name $number $output)")" \
+              '. + {($output): $path}' <<< "$paths")
+          done
+          jq -n --arg name "$name" --arg script "$script" --arg vendor "$vendor" \
+            --arg store "$store" --arg dir "$PWD/$name" --argjson outputs "$paths" '{
+              version: 1,
+              builder: "${busybox}/bin/busybox",
+              args: ["sh", "-e", "-c", $script],
+              env: ({
+                name: $name,
+                PATH: "${busybox}/bin",
+                rewindFlags: "--epoch 1790985600 --cpu v3-compat --clock exits --no-keyframes",
+                rewindRuntime: "${rewind}"
+              } + $outputs),
+              inputPaths: ["${busybox}"],
+              outputs: $outputs,
+              storeDir: "/nix/store",
+              realStoreDir: $store,
+              system: ("x86_64-rewind-" + $vendor),
+              tmpDir: ($dir + "/build"),
+              tmpDirInSandbox: "/build",
+              topTmpDir: $dir
+            }' > $name/desc.json
+        }
+
+        # build <name>: the build <name>, in a home of its own.
+        build() {
+          REWIND_HOME=$TMPDIR/home-$1 rewind build $1/desc.json
+        }
+
+        # run_of <name>: the directory of the one run the build <name> made.
+        run_of() {
+          echo $TMPDIR/home-$1/runs/*
+        }
+
+        # replays <name>: a replay of the run of the build <name> makes
+        # the trace the run recorded.
+        replays() {
+          REWIND_HOME=$TMPDIR/home-$1 rewind replay "$(basename "$(run_of $1)")" \
+            | grep '^identical to the recording'
+        }
+
+        # held_in_child <log>: the build with this log copied none of the
+        # job's pages at the exit. Yama's ptrace_scope from 2 up lets no
+        # process read its child, and the build then says that it copies.
+        held_in_child() {
+          if [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2> /dev/null || echo 0)" -ge 2 ]; then
+            return 0
+          fi
+          ! grep 'no child process could hold them' $1
+        }
+
+        # One output: a file, an executable and a link arrive, and the
+        # run took no keyframe, so the copy came from the paused VM.
+        describe one "out" 'mkdir -p $out/bin; date -u +%F > $out/date; echo "#!/bin/sh" > $out/bin/tool; chmod +x $out/bin/tool; ln -s tool $out/bin/alias'
+        build one 2> one.log || { cat one.log; exit 1; }
+        cat one.log
+        held_in_child one.log
+        one=$(output_path one 1 out)
+        test "$(cat $one/date)" = 2026-10-03
+        test -x $one/bin/tool
+        test "$(readlink $one/bin/alias)" = tool
+        test ! -e "$(run_of one)/keyframes"
+        replays one
+
+        # Two outputs: both arrive, each copied from the VM as the
+        # builder left it.
+        describe two "out doc" 'mkdir -p $out $doc; date -u +%F > $out/date; echo read me > $doc/readme'
+        build two 2> two.log || { cat two.log; exit 1; }
+        cat two.log
+        held_in_child two.log
+        test "$(cat "$(output_path two 1 out)/date")" = 2026-10-03
+        test "$(cat "$(output_path two 2 doc)/readme")" = "read me"
+        test ! -e "$(run_of two)/keyframes"
+        replays two
+
+        # A builder that exits 0 without its output: the build fails and
+        # says why, and the run is recorded with how it ended.
+        describe none "out" 'echo the builder ran'
+        if build none 2> none.log; then
+          echo "built a derivation whose builder made no output" >&2
+          exit 1
+        fi
+        cat none.log
+        grep -q 'exited 0 without making output out' none.log
+        grep -q 'missing-output after' none.log
+        replays none
+
+        # A builder that exits 3: the build exits 3 and copies nothing.
+        describe fails "out" 'mkdir $out; echo half > $out/half; exit 3'
+        status=0
+        build fails || status=$?
+        test "$status" = 3
+        test ! -e "$(output_path fails 1 out)"
+        replays fails
+        touch $out
+      '';
+
   # checks.external-builder: Nix hands a build for the platform
   # x86_64-rewind-<vendor> to `rewind build --external-builder`, and takes
   # the output the command copied into the store. A Nix inside the check
@@ -2646,12 +3052,24 @@ in
   # is refused by that Nix, whose system-features lack it. `onRewind`
   # moves the request into `rewindSandbox`, and the same Nix then builds
   # the derivation with the VM's uid-range sandbox: the builder is root of
-  # a user namespace that maps 65536 ids from 872415232. Boots the VM, so
-  # it needs /dev/kvm.
+  # a user namespace that maps 65536 ids from 872415232. A derivation
+  # whose `rewindLayers` names a store layer that only the check's store
+  # holds builds too: `rewind build` reads the layer from the directory
+  # that store is kept in, and the build's image holds neither the
+  # builder, which the layer has, nor the layer, so the build packs one
+  # store path fewer than the build without the layer. A derivation whose
+  # `rewindBoot` names a script builds with the script as PID 1 and the
+  # builder as root next to it, and one whose `rewindBoot` names a file
+  # that does not execute fails with exit status 127, saying why. Boots
+  # the VM, so it needs /dev/kvm.
   external-builder =
     let
       inherit (pkgs) lib;
       busybox = pkgs.pkgsStatic.busybox;
+
+      # The system calls that wait for what a process wrote to reach the
+      # disk, as strace's -e trace= names them.
+      syncCalls = "fsync,fdatasync,sync,syncfs,sync_file_range,msync";
 
       # `onRewind` of a derivation that asks for uid-range, as a NixOS
       # test with containers does. The day derivation below writes the
@@ -2706,26 +3124,34 @@ in
         # The day derivation, or with `sandbox` the attributes `onRewind`
         # gives a derivation that asks for uid-range (or, with `features`,
         # the request left as it was) and a builder that writes its ids.
+        # With `layer`, the day derivation mounts that store layer. With
+        # `boot`, it boots that program as PID 1 and writes PID 1's command
+        # line and its own uid.
         cat > day.nix <<EOF
         {
           runtime ? builtins.storePath ${rewind},
           sandbox ? null,
           features ? [ ],
+          layer ? null,
+          boot ? null,
         }:
         let
           busybox = "\''${builtins.storePath ${busybox}}/bin/busybox";
           day = "echo the builder ran; \''${busybox} date -u +%F > \\\$out";
           ids = "\''${busybox} id -u > \\\$out; \''${busybox} cat /proc/self/uid_map >> \\\$out";
+          booted = "\''${busybox} cat /proc/1/cmdline > \\\$out; echo >> \\\$out; \''${busybox} id -u >> \\\$out";
         in
         derivation ({
           name = "day";
           system = "x86_64-rewind-$vendor";
           builder = busybox;
-          args = [ "sh" "-c" (if sandbox == null && features == [ ] then day else ids) ];
+          args = [ "sh" "-c" (if boot != null then booted else if sandbox == null && features == [ ] then day else ids) ];
           rewindFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
           rewindRuntime = runtime;
           requiredSystemFeatures = features;
-        } // (if sandbox == null then { } else { rewindSandbox = sandbox; }))
+        } // (if sandbox == null then { } else { rewindSandbox = sandbox; })
+          // (if layer == null then { } else { rewindLayers = builtins.storePath layer; })
+          // (if boot == null then { } else { rewindBoot = builtins.storePath boot; }))
         EOF
         build_day() {
           nix-build day.nix --store $store --no-out-link \
@@ -2740,6 +3166,30 @@ in
         cat log
         grep -q 'the builder ran' log
         test "$(cat $store$built)" = 2026-10-03
+        packed=$(sed -n 's/.*packing \([0-9]*\) store paths.*/\1/p' log)
+
+        # The day derivation built again under strace, which writes each
+        # sync system call of `rewind build` and its children to the file
+        # named first.
+        traced_day() {
+          nix-build day.nix --store $store --no-out-link --check \
+            --extra-experimental-features external-builders \
+            --external-builders '[{"systems":["x86_64-rewind-'$vendor'"],"program":"${pkgs.strace}/bin/strace","args":["-f","-qq","-e","signal=none","-e","trace=${syncCalls}","-o","'$PWD/$1'","${rewind}/bin/rewind","build","--external-builder"]}]' \
+            --option substituters "" > /dev/null 2> log || { cat log; exit 1; }
+          grep -q 'the builder ran' log
+        }
+
+        # A build whose home is in its scratch directory syncs nothing:
+        # Nix removes the directory after the build, so a crash loses the
+        # whole home. One whose REWIND_HOME names the home syncs it.
+        traced_day scratch-syncs
+        if [ -s scratch-syncs ]; then
+          cat scratch-syncs
+          echo "a build whose home is in its scratch directory synced" >&2
+          exit 1
+        fi
+        REWIND_HOME=$TMPDIR/rewind-home traced_day home-syncs
+        grep -q fsync home-syncs
 
         # A different package changes the recipe and fails before its job.
         if build_day --argstr runtime ${busybox} > mismatch-out 2> mismatch; then
@@ -2764,6 +3214,117 @@ in
         cat $store$sandboxed
         test "$(head -n 1 $store$sandboxed)" = 0
         test "$(tail -n 1 $store$sandboxed | tr -s ' ' | sed 's/^ //')" = "0 872415232 65536"
+
+        # A layer of the builder, in the check's store alone. The build
+        # reads the layer from where that store is kept, and packs neither
+        # the builder nor the layer into its own image: the runtime's
+        # closure, which is an input too, is all the image holds.
+        rewind layer layer.erofs ${busybox}
+        layer=$(nix-store --store $store --add layer.erofs)
+        test ! -e $layer
+        layered=$(build_day --argstr layer $layer 2> log) || { cat log; exit 1; }
+        cat log
+        grep -q "packing $((packed - 1)) store paths" log
+        test "$(cat $store$layered)" = 2026-10-03
+
+        # A script booted as PID 1, which sleeps for as long as the
+        # builder runs: PID 1's command line names it, and the builder
+        # next to it is root.
+        printf '#!${busybox}/bin/busybox sh\n${busybox}/bin/busybox sleep 1000000\n' > boot.sh
+        chmod +x boot.sh
+        program=$(nix-store --store $store --add boot.sh)
+        booted=$(build_day --argstr boot $program 2> log) || { cat log; exit 1; }
+        cat log
+        cat $store$booted
+        grep -aq "$program" $store$booted
+        test "$(tail -n 1 $store$booted)" = 0
+
+        # A boot program that does not execute ends the job with status
+        # 127, and the error says why.
+        printf 'not a program\n' > noexec
+        chmod +x noexec
+        noexec=$(nix-store --store $store --add noexec)
+        if build_day --argstr boot $noexec > noexec-out 2> noexec-log; then
+          echo "built with a boot program that does not execute" >&2
+          exit 1
+        fi
+        cat noexec-log
+        grep -q "executing $noexec: Exec format error" noexec-log
+        grep -q 'exited:127' noexec-log
+        touch $out
+      '';
+
+  # checks.nixos-boot: a minimal NixOS system with `nixosModules.rewindBoot`
+  # (nix/nixos-boot.nix) boots as PID 1 of a build and reaches `running`,
+  # and the builder writes its output to the store. Boots the VM, so it
+  # needs /dev/kvm.
+  nixos-boot =
+    let
+      busybox = pkgs.pkgsStatic.busybox;
+      nixos = pkgs.nixos {
+        imports = [ ./nixos-boot.nix ];
+        fileSystems."/" = {
+          device = "none";
+          fsType = "tmpfs";
+        };
+        documentation.enable = false;
+        system.stateVersion = pkgs.lib.trivial.release;
+      };
+      inherit (nixos.config.system.build) toplevel;
+      systemctl = "${nixos.config.systemd.package}/bin/systemctl";
+      closure = pkgs.closureInfo {
+        rootPaths = [
+          busybox
+          rewind
+          toplevel
+        ];
+      };
+    in
+    pkgs.runCommand "rewind-nixos-boot"
+      {
+        nativeBuildInputs = [
+          rewind
+          pkgs.nix
+        ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        case $(awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo) in
+          AuthenticAMD) vendor=amd ;;
+          GenuineIntel) vendor=intel ;;
+          *)
+            echo "skipped: this CPU is neither AMD's nor Intel's"
+            touch $out
+            exit 0
+            ;;
+        esac
+
+        export HOME=$TMPDIR/home
+        store=$TMPDIR/store
+        mkdir -p $store/nix/store
+        xargs -I{} cp -a {} $store/nix/store/ < ${closure}/store-paths
+        nix-store --store $store --load-db < ${closure}/registration
+
+        # The builder waits until systemd answers and the system is up,
+        # then writes the state of the system.
+        cat > boot.nix <<EOF
+        derivation {
+          name = "nixos-boot";
+          system = "x86_64-rewind-$vendor";
+          builder = "\''${builtins.storePath ${busybox}}/bin/busybox";
+          args = [ "sh" "-c" "until \''${builtins.storePath ${systemctl}} is-system-running --wait > \\\$out; do \''${builtins.storePath ${busybox}}/bin/busybox sleep 1; done" ];
+          rewindFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
+          rewindRuntime = builtins.storePath ${rewind};
+          rewindBoot = "\''${builtins.storePath ${toplevel}}/init";
+        }
+        EOF
+        built=$(nix-build boot.nix --store $store --no-out-link \
+          --extra-experimental-features external-builders \
+          --external-builders '[{"systems":["x86_64-rewind-'$vendor'"],"program":"${rewind}/bin/rewind","args":["build","--external-builder"]}]' \
+          --option substituters "" 2> log) || { cat log; exit 1; }
+        cat log
+        cat $store$built
+        test "$(cat $store$built)" = running
         touch $out
       '';
 
@@ -2779,10 +3340,13 @@ in
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
+        # The run's epoch, pinned: by default it is today's date in UTC,
+        # and either side of midnight the two runs would differ by it.
+        epoch=1790985600
         REWIND_HOME=$TMPDIR/shell SOURCE_DATE_EPOCH=315532800 \
-          rewind run -q --root ${busyboxRoot} -- echo hi
+          rewind run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
         env -u SOURCE_DATE_EPOCH REWIND_HOME=$TMPDIR/plain \
-          rewind run -q --root ${busyboxRoot} -- echo hi
+          rewind run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
         shell=$(REWIND_HOME=$TMPDIR/shell rewind ls | awk '{print $1}')
         plain=$(REWIND_HOME=$TMPDIR/plain rewind ls | awk '{print $1}')
         echo "in a shell: $shell, outside one: $plain"
@@ -3454,10 +4018,10 @@ in
   # the new page table and its record does not stop it. A session at the
   # step the message names stops in the new program. A Ctrl-C in a step back across 10 million
   # rounds of a loop stops it there, where gdb goes on. A Ctrl-C while a
-  # continue runs a loop that makes no exit stops it in the loop within a
-  # second, between two steps, where going back is refused until the
-  # fork reaches the next step, and SIGTERM stops a replay through the
-  # same loop. Boots the VM, so it needs /dev/kvm.
+  # continue runs a loop that makes no exit stops it in the loop, between
+  # two steps, where going back is refused until the fork reaches the
+  # next step, and SIGTERM stops a replay through the same loop. Boots
+  # the VM, so it needs /dev/kvm.
   gdb-reverse =
     pkgs.runCommand "rewind-gdb-reverse"
       {
@@ -3817,8 +4381,12 @@ in
 
           # A watch on the first byte of a 1 MiB read() stops once, after
           # the read returns, at the instruction after its syscall
-          # instruction, in under 5 seconds: the kernel copies the rest at
-          # full speed, not a single step at a time, which took 14.
+          # instruction: the kernel copies the rest at full speed, not a
+          # single step at a time. The session takes about 1 second on
+          # an idle builder and took up to 6.7 on one loaded with other
+          # builds; single-stepped through the copy it took 14 on an
+          # idle one. The limit of 10 seconds lies between the two.
+          large_limit_ms=10000
           rewind run -q --clock "$clock" --name "large-$clock" --root ${gdbRoot} \
             -- /bin/large > /dev/null
           start=$(rewind events "large-$clock" | grep 'write(1, "start' | awk '{print $1}')
@@ -3834,7 +4402,7 @@ in
           test "$(grep -c 'hit Hardware watchpoint 1: buffer\[0\]' large)" = 1
           grep -q "New value = 120 'x'" large
           grep -q '^0x[0-9a-f]* <[^>]*>:[[:space:]]*0x0f[[:space:]]*0x05$' large
-          test "$took" -lt 5000
+          test "$took" -lt $large_limit_ms
 
           # The kernel makes each record with an out, in a step that began
           # in user space and entered the kernel by a syscall instruction,
@@ -4148,8 +4716,12 @@ in
           spend "$parent" 5
           kill "-$signal" "$gdb"
 
-          # The second stop, or the session's end, within 1 s of the signal.
-          for _ in $(seq 1 10); do
+          # The second stop, or the session's end, within 5 s of the
+          # signal. Either comes in well under a second on an idle
+          # builder; the 5 leave room for a loaded one. A command that
+          # ran on to its own end instead is no SIGINT stop, which the
+          # count below tells apart.
+          for _ in $(seq 1 50); do
             if [ "$(grep -c 'received signal SIGINT' "$out")" = 2 ] \
               || ! kill -0 "$parent" 2> /dev/null; then
               break
@@ -4178,10 +4750,18 @@ in
 
         # SIGTERM, as the desktop app's Cancel sends it, stops a replay
         # through the loop between two instructions: the command ends
-        # within a second, saying the replay was interrupted. It runs
-        # before any session keeps a keyframe near the loop, and the
-        # signal goes a moment after the replay says it began, so the
-        # replay is in the loop or on its way there.
+        # saying the replay was interrupted. It runs before any session
+        # keeps a keyframe near the loop, and the signal goes a moment
+        # after the replay says it began, so the replay is in the loop or
+        # on its way there. The command ends a few milliseconds after
+        # the signal on an idle builder and took 1.1 seconds on a loaded
+        # one. Two seconds after the signal a command that has not
+        # stopped its machines exits as the signal would have ended it
+        # (TERM_GRACE in crates/rewind/src/main.rs), without the line
+        # the check looks for below. The limit is just under those two
+        # seconds, so the stop was the interruption's and not the
+        # grace's end.
+        term_limit_ms=1900
         rewind --progress json cat spin "$exec" /etc/hosts > /dev/null 2> cancelled &
         cat=$!
         for _ in $(seq 1 600); do grep -q replaying cancelled && break; sleep 0.1; done
@@ -4193,18 +4773,20 @@ in
         took=$(( ($(date +%s%N) - began) / 1000000 ))
         cat cancelled
         echo "the replay ended $took ms after SIGTERM"
-        test "$took" -lt 1000
+        test "$took" -lt $term_limit_ms
         grep -q "to step $exec was interrupted at step" cancelled
 
         # A continue from the spin's write runs its loop, which makes no
         # exit for a second or two. A Ctrl-C half a second in stops the
-        # fork in the loop, within a second, where gdb reads the pc, in
-        # main. Stopped between two steps, the fork has no position to go
-        # back from: a reverse-stepi there says so and stays. The next
-        # continue runs on to the exec, then goes back to the step's
-        # start, where it stops; a continue is refused there, and a
-        # reverse-stepi moves. A session that hangs is cut short, and
-        # fails.
+        # fork in the loop, where gdb reads the pc, in main. The stop is
+        # waited for 5 seconds, for a loaded builder; a continue that the
+        # Ctrl-C did not stop ends at the exec instead, which the counts
+        # below tell apart. Stopped between two steps, the fork has no
+        # position to go back from: a reverse-stepi there says so and
+        # stays. The next continue runs on to the exec, then goes back to
+        # the step's start, where it stops; a continue is refused there,
+        # and a reverse-stepi moves. A session that hangs is cut short,
+        # and fails.
         rewind gdb spin "$spin" -- -batch -ex 'echo begin-forward\n' -ex continue \
           -ex 'echo stopped-in-loop\n' -ex 'print $pc' -ex reverse-stepi -ex 'print $pc' \
           -ex continue -ex 'print $pc' -ex continue -ex 'print $pc' -ex reverse-stepi \
@@ -4214,7 +4796,7 @@ in
         grep -q begin-forward spun
         sleep 0.5
         kill -INT "$(pgrep -P "$parent" -x gdb)"
-        for _ in $(seq 1 10); do grep -q stopped-in-loop spun && break; sleep 0.1; done
+        for _ in $(seq 1 50); do grep -q stopped-in-loop spun && break; sleep 0.1; done
         grep -q stopped-in-loop spun
         timeout 120 tail --pid="$parent" -f /dev/null
         wait "$parent" || true
@@ -5092,7 +5674,7 @@ in
           and .verdict.reasons[0].why == "failed_assertions"
           and .verdict.reasons[0].assertions[0].text == "always \"even\" failed: byte 3 is odd"' run.json
         manifest=$(jq -r .dir run.json)/manifest.json
-        jq -e '.version == 5 and .outcome.status == 0' $manifest
+        jq -e '.version == 6 and .outcome.status == 0' $manifest
         [ "$(jq -cS .verdict $manifest)" = "$(jq -cS .verdict run.json)" ]
 
         # The list reads the same field: the run is failed, with its
@@ -5607,14 +6189,17 @@ in
         touch $out
       '';
 
-  # checks.pmu-boot: `rewind pmu enable` as the NixOS module's boot service
-  # runs it, with no HOME or anything else in its environment. Whether the
-  # workaround can be set depends on the machine, so this only checks that
-  # the command gets as far as trying.
+  # checks.pmu-boot: `rewind pmu enable` and `rewind pmu selftest` as the
+  # NixOS module's boot services run them, with no HOME or anything else in
+  # their environment. Whether the workaround can be set, and whether the
+  # self-test can run, depends on the machine, so this only checks that
+  # each command gets as far as trying.
   pmu-boot = pkgs.runCommand "rewind-pmu-boot" { nativeBuildInputs = [ rewind ]; } ''
-    env -i ${pkgs.lib.getExe rewind} pmu enable > out 2>&1 || true
-    cat out
-    test "$(grep -c 'HOME' out)" = 0
+    for action in enable selftest; do
+      env -i ${pkgs.lib.getExe rewind} pmu $action > out 2>&1 || true
+      cat out
+      test "$(grep -c 'HOME' out)" = 0
+    done
     touch $out
   '';
 
@@ -5768,6 +6353,71 @@ in
         touch $out
       '';
 
+  # checks.kernel-stack-guard: no function of the guest kernel reads
+  # memory through %gs. The kernel is built without CONFIG_SMP, so the
+  # stack protector canary is the global __stack_chk_guard and the GS
+  # base is 0. In a function with a `target` attribute GCC drops
+  # -mstack-protector-guard=global and reads the canary at %gs:0x28,
+  # which is then address 0x28: an oops at every call, as in zstd's BMI2
+  # functions before nix/kernel.nix turned them off. A kernel without
+  # SMP keeps no per-CPU data behind %gs either, so every %gs operand
+  # in the disassembly of vmlinux is such a read. Only disassembles the
+  # kernel, so it needs no KVM.
+  kernel-stack-guard =
+    pkgs.runCommand "rewind-kernel-stack-guard" { nativeBuildInputs = [ pkgs.binutils ]; }
+      ''
+        # A kernel with SMP reads its per-CPU data, the canary included,
+        # through %gs, and none of the above holds for one.
+        grep -qx '# CONFIG_SMP is not set' ${kernel}/.config
+
+        # Each function with a %gs operand, and how many operands.
+        objdump -d ${kernel}/vmlinux |
+          awk '/^[0-9a-f]+ <.*>:$/ { name = $2 }
+               /%gs:/ { sites[name]++ }
+               END { for (name in sites) print sites[name], name }' |
+          sort -k2 > through-gs
+        cat through-gs
+        test ! -s through-gs
+        touch $out
+      '';
+
+  # checks.initrd-zstd: the guest kernel unpacks an initramfs compressed
+  # with zstd, and the run replays. Unpacking an initramfs is the only
+  # zstd decompression the kernel's configuration has (CONFIG_RD_ZSTD),
+  # and the initramfs of nix/guest.nix is not compressed, so no other
+  # check runs the kernel's zstd code. Every CPU model shows the guest
+  # BMI2, so zstd takes its BMI2 functions when the kernel has them.
+  # With the canary of those functions read at %gs:0x28 (see
+  # checks.kernel-stack-guard) the worker that unpacks oopses and the
+  # boot waits for that worker forever, so a timeout turns the hang into
+  # a failure. Boots the VM, so it needs /dev/kvm.
+  initrd-zstd =
+    pkgs.runCommand "rewind-initrd-zstd"
+      {
+        nativeBuildInputs = [
+          rewind
+          pkgs.zstd
+        ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+
+        # The monitor appends the job's archive to the initramfs, and the
+        # kernel takes an archive after a compressed one only at a
+        # multiple of four bytes. The compressed initramfs is padded to
+        # one with zeros, which the kernel skips.
+        zstd -q -c ${guest.initrd}/initrd > initrd
+        truncate -s %4 initrd
+        export REWIND_INITRD=$PWD/initrd
+
+        rewind run -q --clock exits --timeout 60 --name zstd --root ${busyboxRoot} -- /bin/echo unpacked
+        rewind log zstd | tee log
+        grep -qx unpacked log
+        rewind replay zstd | grep '^identical'
+        touch $out
+      '';
+
   # checks.guest-tsc: RDTSC reads the guest's clock in every process,
   # whatever started it, and prctl cannot turn the trap off. A program
   # that asks for PR_TSC_ENABLE is told yes, still sees the trap on, and
@@ -5793,6 +6443,164 @@ in
         end=$(rewind ls --json | sed -n 's/.*"name":"tsc",.*"steps":\([0-9]*\).*/\1/p')
         printf '/bin/tsc enable; exit\n' | rewind shell tsc "$end" | tee shell
         grep -q 'mode 2 tsc' shell
+        touch $out
+      '';
+
+  # checks.guest-trace-clock: the x86-tsc trace clock reads the guest's
+  # clock, not the host's time stamp counter. A job mounts tracefs,
+  # selects the clock, records a kprobe event on the open system call and
+  # prints the event with its time stamp. The run replays identically,
+  # the machine included: with the kernel executing RDTSC, the time stamp
+  # the job prints and the trace buffer that holds it differ in the
+  # replay. Boots the VM, so it needs /dev/kvm.
+  guest-trace-clock =
+    pkgs.runCommand "rewind-guest-trace-clock"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        job='
+        /bin/busybox mount -t tracefs tracefs /tmp
+        echo x86-tsc > /tmp/trace_clock
+        cat /tmp/trace_clock
+        echo "p:opened do_sys_openat2" > /tmp/kprobe_events
+        echo 1 > /tmp/events/kprobes/enable
+        cat /dev/null
+        echo 0 > /tmp/events/kprobes/enable
+        grep "opened: " /tmp/trace
+        '
+        rewind run --clock exits --name clock --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        grep -q '\[x86-tsc\]' out
+        grep -q 'opened: (do_sys_openat2' out
+        rewind replay clock | tee replay
+        grep -q '^identical to the recording: .* and the whole machine at its ' replay
+        touch $out
+      '';
+
+  # checks.guest-msr: the guest kernel has no msr device, through which
+  # root reads the time stamp counter's MSR, which KVM answers from the
+  # host's counter, and can write the MSR that turns KVM's paravirtual
+  # clock on. A job makes the device's node itself, so the check does not
+  # rest on devtmpfs leaving the node out, and reads MSR 0x10 if the node
+  # opens. The job must find no device, and its run must replay
+  # identically. Boots the VM, so it needs /dev/kvm.
+  guest-msr =
+    pkgs.runCommand "rewind-guest-msr"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        job='
+        /bin/busybox mknod /tmp/msr c 202 0
+        if (exec 3< /tmp/msr) 2> /dev/null; then
+          echo "the msr device opens"
+          /bin/busybox dd if=/tmp/msr bs=8 skip=2 count=1 2> /dev/null | /bin/busybox hexdump -C
+        else
+          echo "no msr device"
+        fi
+        '
+        rewind run --clock exits --name msr --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        grep -qx 'no msr device' out
+        rewind replay msr | tee replay
+        grep -q '^identical to the recording: .* and the whole machine at its ' replay
+        touch $out
+      '';
+
+  # checks.guest-devmem: the guest kernel has no /dev/mem, through which
+  # root maps the local APIC's registers, arms the APIC's timer and reads
+  # its current count, which KVM computes from host time. A job makes the
+  # device's node itself, so the check does not rest on devtmpfs leaving
+  # the node out, and if the node opens arms the timer, masked, and reads
+  # the count. The job must find no device, and its run must replay
+  # identically. Boots the VM, so it needs /dev/kvm.
+  guest-devmem =
+    pkgs.runCommand "rewind-guest-devmem"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        # The local APIC's timer registers: divide configuration (0xb
+        # divides by 1), initial count and current count.
+        job='
+        /bin/busybox mknod /tmp/mem c 1 1
+        if (exec 3< /tmp/mem) 2> /dev/null; then
+          echo "the mem device opens"
+          /bin/busybox devmem 0xfee003e0 32 0xb
+          /bin/busybox devmem 0xfee00380 32 0xffffffff
+          /bin/busybox devmem 0xfee00390 32
+        else
+          echo "no mem device"
+        fi
+        '
+        rewind run --clock exits --name mem --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        grep -qx 'no mem device' out
+        rewind replay mem | tee replay
+        grep -q '^identical to the recording: .* and the whole machine at its ' replay
+        touch $out
+      '';
+
+  # checks.kernel-host-reads: the functions of the guest kernel that hold
+  # an instruction that reads the host are the ones
+  # guest/linux/host-reads lists, each with the reason the instruction
+  # reads nothing of the host in a run. RDTSC, RDTSCP, RDRAND, RDSEED,
+  # RDPMC and RDPRU execute in the kernel as on the host's CPU: KVM gives
+  # the monitor no exit for them, so the kernel must not reach one, and
+  # a new kernel version, option or patch can add a function that does,
+  # as the x86-tsc trace clock did (see checks.guest-trace-clock). The
+  # list is keyed on the function, the instruction and how many times
+  # the function holds the instruction. The count catches a new
+  # instruction in a function already listed, which the name alone
+  # would let through. The names are those of the source: GCC's clones
+  # of a function (.constprop.0, .isra.0, .part.0, .cold) count as the
+  # function, so a compiler that clones another way changes nothing. A
+  # compiler that inlines a function somewhere else does move the
+  # instruction to another name and fails the check; the compiler
+  # changes only with nixpkgs, and the list is due a look then. Only
+  # disassembles the kernel, so it needs no KVM.
+  kernel-host-reads =
+    pkgs.runCommand "rewind-kernel-host-reads" { nativeBuildInputs = [ pkgs.binutils ]; }
+      ''
+        # Each function with such an instruction, the instruction, and
+        # how many of them. The alternatives' section has no functions
+        # and is counted under its own name.
+        objdump -d --no-show-raw-insn ${kernel}/vmlinux |
+          awk '/^Disassembly of section / { name = $4; sub(/:$/, "", name) }
+               /^[0-9a-f]+ <.*>:$/ {
+                 name = substr($2, 2, length($2) - 3)
+                 if (name !~ /^\./) sub(/\..*$/, "", name)
+               }
+               $2 ~ /^(rdtsc|rdtscp|rdrand|rdseed|rdpmc|rdpru)$/ { sites[name " " $2]++ }
+               END { for (site in sites) print site, sites[site] }' |
+          LC_ALL=C sort > found
+
+        # The reviewed list: the same three fields, then the reason,
+        # which every line must give.
+        grep -v -e '^#' -e '^$' ${../guest/linux/host-reads} > listed
+        if awk 'NF < 5 { missing = 1; print } END { exit !missing }' listed; then
+          echo "each of these lines of guest/linux/host-reads needs a class and a reason" >&2
+          exit 1
+        fi
+        awk '{ print $1, $2, $3 }' listed | LC_ALL=C sort > reviewed
+
+        if ! cmp -s found reviewed; then
+          echo "the guest kernel's functions that hold RDTSC, RDTSCP, RDRAND, RDSEED," \
+            "RDPMC or RDPRU are not the ones guest/linux/host-reads lists" >&2
+          echo "in vmlinux and not on the list (function, instruction, count):" >&2
+          LC_ALL=C comm -23 found reviewed | sed 's/^/  /' >&2
+          echo "on the list and not in vmlinux:" >&2
+          LC_ALL=C comm -13 found reviewed | sed 's/^/  /' >&2
+          echo "The reviewed list is guest/linux/host-reads. Before the list changes," \
+            "show for each function added that a run never executes the instruction" \
+            "or that the patch gives the function the guest's clock; the list's own" \
+            "comment names the classes." >&2
+          exit 1
+        fi
         touch $out
       '';
 
@@ -5936,6 +6744,45 @@ in
         touch $out
       '';
 
+  # checks.container-kernel: the guest kernel has what Docker and the
+  # tools of NixOS tests need of it, for a job that is root of the VM.
+  # Through iptables-nft the job writes the nat table as dockerd writes it
+  # for its default bridge network: a chain of dockerd's own, the jump to
+  # it, the masquerade of the bridge's subnet and the DNAT of a published
+  # port. br_netfilter's switch, which dockerd sets, exists. crun starts a
+  # container (containerRoot), and filters the container's devices with a
+  # BPF program in the container's cgroup, as runc does. /dev/fuse
+  # exists, for envfs, and so do the system call trace events, for
+  # bpftrace. The run replays identically. Boots the VM, so it needs
+  # /dev/kvm.
+  container-kernel =
+    pkgs.runCommand "rewind-container-kernel"
+      {
+        nativeBuildInputs = [ rewind ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        export REWIND_HOME=$TMPDIR/rewind
+        rewind run -q --clock exits --name docker --root ${containerRoot} -- sh -c '
+          set -e
+          iptables -t nat -N DOCKER
+          iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+          iptables -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+          iptables -t nat -A DOCKER ! -i docker0 -p tcp --dport 8080 \
+            -j DNAT --to-destination 172.17.0.2:8080
+          test -e /proc/sys/net/bridge/bridge-nf-call-iptables
+          mount -t cgroup2 none /sys/fs/cgroup
+          crun --cgroup-manager=cgroupfs run -b /bundle probe
+          test -c /dev/fuse
+          mount -t tracefs none /sys/kernel/tracing
+          test -d /sys/kernel/tracing/events/syscalls/sys_enter_openat
+        '
+        rewind log docker | tee log
+        grep -qx 'hello from the container' log
+        rewind replay docker | grep '^identical'
+        touch $out
+      '';
+
   # checks.overcommit: a mapping larger than the VM's memory, which a
   # program touches only in part, is let through. /bin/bigstack
   # (bigStackRoot) starts a thread with a stack of 4 GiB in a VM of 1 GiB,
@@ -6040,8 +6887,9 @@ in
 
   # checks.module: the NixOS module installs rewind, adds Rewind's
   # binary cache, sets the AMD workaround at boot with its marker in the
-  # Nix sandbox, and adds the `rewind-amd` system feature beside NixOS's
-  # own, which it must not replace. Only evaluates, so it needs no KVM.
+  # Nix sandbox, runs the self-test at boot after the workaround, and adds
+  # the `rewind-amd` system feature beside NixOS's own, which it must not
+  # replace. Only evaluates, so it needs no KVM.
   module =
     let
       config = moduleSystem.config;
@@ -6051,12 +6899,24 @@ in
     assert builtins.elem "msr" config.boot.kernelModules;
     assert builtins.elem "https://rewindvm.cachix.org" config.nix.settings.extra-substituters;
     assert config.nix.settings.extra-system-features == [ "rewind-amd" ];
-    assert config.nix.settings.extra-sandbox-paths == [ "/run/rewind?" ];
+    # The marker's directory, the directory of PMUs that Rewind lists, and
+    # the optional directories its entries link to.
+    assert
+      builtins.sort builtins.lessThan config.nix.settings.extra-sandbox-paths == [
+        "/run/rewind?"
+        "/sys/bus/event_source?"
+        "/sys/devices/cpu?"
+        "/sys/devices/cpu_atom?"
+        "/sys/devices/cpu_core?"
+        "/sys/devices/cpu_lowpower?"
+      ];
+    assert config.systemd.services.rewind-pmu-selftest.after == [ "rewind-pmu.service" ];
     assert builtins.elem "kvm" config.nix.settings.system-features;
     # The nix.conf the system would install, which NixOS checks with Nix
     # itself when it builds the file.
     pkgs.writeText "rewind-module" ''
       ${config.systemd.services.rewind-pmu.serviceConfig.ExecStart}
+      ${config.systemd.services.rewind-pmu-selftest.serviceConfig.ExecStart}
       ${config.environment.etc."nix/nix.conf".source}
     '';
 }

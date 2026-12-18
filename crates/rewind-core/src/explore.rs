@@ -10683,6 +10683,7 @@ mod tests {
                 kernel: kernel.clone(),
                 initrd: Vec::new(),
                 image: Some(image.clone()),
+                layers: Vec::new(),
                 mem_bytes: 128 * 1024 * 1024,
                 cmdline: String::new(),
                 seed: [seed_byte; 32],

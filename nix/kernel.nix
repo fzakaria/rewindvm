@@ -13,8 +13,19 @@
 # runs and `rewind gdb` start from: `vmlinux` (and `Image` on aarch64),
 # `System.map`, `.config` and the kernel's gdb scripts (`lx-ps`, `lx-dmesg`
 # and the rest). `debug` is nixpkgs' separateDebugInfo output: `vmlinux`'s
-# DWARF under `lib/debug/.build-id`.
-{ pkgs }:
+# DWARF under `lib/debug/.build-id`, which gdb and debuginfod servers such as
+# nixseparatedebuginfod2 find by build ID, with links to the source and
+# the files the Rewind patch changes. Runs depend on `out` only, so the
+# DWARF is fetched only by someone who debugs.
+#
+# `extraConfig` is a Kconfig fragment merged after the base config. It
+# cannot change a symbol that the base config sets, since the configure
+# phase fails on any line of the two that does not come out as written.
+# `withConfig` gives the kernel with another fragment.
+{
+  pkgs,
+  extraConfig ? "",
+}:
 let
   inherit (pkgs) lib;
   isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
@@ -23,6 +34,19 @@ let
   # via the aarch64-linux cross package set.
   kernelPkgs =
     if pkgs.stdenv.hostPlatform.isLinux then pkgs else pkgs.pkgsCross.aarch64-multiplatform;
+
+  baseConfig = if isAarch64 then ../guest/linux/config-arm64 else ../guest/linux/config;
+
+  # The fragment ends with a newline, so that the check of the configure
+  # phase reads its last line too.
+  fragments = [
+    baseConfig
+  ]
+  ++ lib.optional (extraConfig != "") (
+    pkgs.writeText "rewind-extra-config" (
+      if lib.hasSuffix "\n" extraConfig then extraConfig else extraConfig + "\n"
+    )
+  );
 
   # A named series rather than linux_latest, so updating nixpkgs never
   # moves the guest to a new major version without the patch being ported.
@@ -115,10 +139,38 @@ kernelPkgs.stdenv.mkDerivation {
 
   # A fixed build identity, so the kernel's version banner does not change
   # between otherwise identical builds.
+  #
+  # The last two keep the derivation's output path out of the build.
+  # The path changes with any change to this file's text, a comment
+  # included, and a run's id hashes vmlinux, so every run's id moved
+  # with such a change. stdenv has the linker add `$out/lib` to the run
+  # path of what it links, and the kernel links its vDSO images as
+  # shared objects and keeps them inside vmlinux: NIX_NO_SELF_RPATH
+  # leaves the run path out, and the kernel loads no library through
+  # one. stdenv also seeds the compiler's random names with the start of
+  # the output path's hash, and GCC writes the flag into the DWARF,
+  # which the build IDs of the vDSOs and of vmlinux are hashes of:
+  # NIX_OUTPATH_USED_AS_RANDOM_SEED gives the seed a fixed name instead.
   env = {
     KBUILD_BUILD_USER = "rewind";
     KBUILD_BUILD_HOST = "rewind";
     KBUILD_BUILD_TIMESTAMP = "1970-01-01";
+    NIX_NO_SELF_RPATH = "1";
+    NIX_OUTPATH_USED_AS_RANDOM_SEED = "rewind-guest-kernel";
+
+    # zstd compiles some functions with `target("bmi2")`. In such a
+    # function, GCC reads the stack protector canary at `%gs:0x28`, not at
+    # the global `__stack_chk_guard` that a kernel without SMP uses. The GS
+    # base of the guest is 0, so each call of such a function causes an
+    # oops. `DYNAMIC_BMI2=0` removes these functions.
+    #
+    # The cause is GCC PR target/128960: a function with a `target`
+    # attribute loses `-mstack-protector-guard=global`. GCC 16.2.0 has
+    # the bug. The gcc-14, gcc-15 and gcc-16 branches carry the fix since
+    # 2026-12-03, so the releases after 16.2 will have it, and the flag
+    # can go once the kernel is built with one of them. If the flag goes
+    # too early, checks.kernel-stack-guard fails.
+    KCFLAGS = "-DDYNAMIC_BMI2=0";
   };
 
   makeFlags = lib.optionals (
@@ -128,56 +180,67 @@ kernelPkgs.stdenv.mkDerivation {
     "CROSS_COMPILE=${kernelPkgs.stdenv.cc.targetPrefix}"
   ];
 
-  configurePhase =
-    if isAarch64 then
-      ''
-        runHook preConfigure
-        make $makeFlags allnoconfig
-        scripts/kconfig/merge_config.sh -m .config ${../guest/linux/config-arm64}
-        make $makeFlags olddefconfig
+  configurePhase = ''
+    runHook preConfigure
+    ${if isAarch64 then ''
+      make $makeFlags allnoconfig
+      scripts/kconfig/merge_config.sh -m .config ${lib.escapeShellArgs fragments}
+      make $makeFlags olddefconfig
 
-        grep -qxF "CONFIG_REWIND_GUEST=y" .config
-        grep -qxF "CONFIG_OF_PMEM=y" .config
-        grep -qxF "CONFIG_EVENT_TRACING=y" .config
-        runHook postConfigure
-      ''
-    else
-      ''
-        runHook preConfigure
-        make x86_64_defconfig
-        scripts/kconfig/merge_config.sh -m .config ${../guest/linux/config}
-        make olddefconfig
+      grep -qxF "CONFIG_REWIND_GUEST=y" .config
+      grep -qxF "CONFIG_OF_PMEM=y" .config
+      grep -qxF "CONFIG_EVENT_TRACING=y" .config
+    '' else ''
+      make x86_64_defconfig
+      scripts/kconfig/merge_config.sh -m .config ${lib.escapeShellArgs fragments}
+      make olddefconfig
+    ''}
 
-        # merge_config warns and carries on when a symbol does not take. Here
-        # that would mean a kernel that boots somewhere else than intended, so
-        # every symbol the fragment sets must come out exactly as written.
-        failed=0
-        while IFS= read -r line; do
-          case "$line" in
-            CONFIG_*=*)
-              grep -qxF "$line" .config || { echo "config did not take: $line"; failed=1; } ;;
-            "# CONFIG_"*" is not set")
-              sym=''${line#\# }; sym=''${sym%% *}
-              if grep -q "^$sym=" .config; then echo "config did not take: $line"; failed=1; fi ;;
-          esac
-        done < ${../guest/linux/config}
-        [ "$failed" = 0 ]
-        runHook postConfigure
-      '';
+    # merge_config warns and carries on when a symbol does not take. Here
+    # that would mean a kernel that boots somewhere else than intended, so
+    # every symbol the fragments set must come out exactly as written.
+    # merge_config also skips a line it cannot read, such as an indented
+    # one, so such a line fails too rather than set nothing.
+    failed=0
+    while IFS= read -r line; do
+      case "$line" in
+        CONFIG_*=*)
+          grep -qxF "$line" .config || { echo "config did not take: $line"; failed=1; } ;;
+        "# CONFIG_"*" is not set")
+          sym=''${line#\# }; sym=''${sym%% *}
+          if grep -q "^$sym=" .config; then echo "config did not take: $line"; failed=1; fi ;;
+        "" | "#"*) ;;
+        *)
+          echo "not a Kconfig line: $line"; failed=1 ;;
+      esac
+    done < <(cat ${lib.escapeShellArgs fragments})
+    [ "$failed" = 0 ]
+    runHook postConfigure
+  '';
 
-  buildPhase =
-    if isAarch64 then
-      ''
-        runHook preBuild
-        make $makeFlags -j$NIX_BUILD_CORES Image vmlinux scripts_gdb
-        runHook postBuild
-      ''
-    else
-      ''
-        runHook preBuild
-        make -j$NIX_BUILD_CORES vmlinux scripts_gdb
-        runHook postBuild
-      '';
+  buildPhase = ''
+    runHook preBuild
+
+    # No flag the compiler and linker wrappers add may name an output
+    # path (see `env` above). The seed stdenv gives the compiler is the
+    # first ten characters of the path's last part, the start of its
+    # hash, so those are what to look for.
+    for output in $outputs; do
+      path=''${!output}
+      name=''${path##*/}
+      if env | grep -E '^NIX_[A-Za-z0-9_]*FLAGS' | grep -F "''${name:0:10}"; then
+        echo "a flag of the compiler's or the linker's wrapper names the output $output" >&2
+        exit 1
+      fi
+    done
+
+    ${if isAarch64 then ''
+      make $makeFlags -j$NIX_BUILD_CORES Image vmlinux scripts_gdb
+    '' else ''
+      make -j$NIX_BUILD_CORES vmlinux scripts_gdb
+    ''}
+    runHook postBuild
+  '';
 
   # vmlinux goes in whole: the separateDebugInfo hook moves its DWARF to
   # `debug` in the fixup phase, and the strip after it, told about
@@ -200,6 +263,18 @@ kernelPkgs.stdenv.mkDerivation {
   # The hook's source overlay holds the files that differ from the
   # tarball, for gdb to show as built.
   postFixup = ''
+    # vmlinux must be the same bytes whatever this derivation's output
+    # path and build directory are, so that only a change to the kernel
+    # moves a run's id. vmlinux, the vDSO images inside it included,
+    # names no store path and nothing under the build directory.
+    for path in "$NIX_STORE/" "$NIX_BUILD_TOP/"; do
+      if grep -a -q -F "$path" $out/vmlinux; then
+        echo "vmlinux holds a path under $path:" >&2
+        strings -a $out/vmlinux | grep -F "$path" >&2
+        exit 1
+      fi
+    done
+
     overlay=$debug/src/overlay/$sourceRoot
     rm -rf "$overlay"
     ${if isAarch64 then ''
@@ -228,6 +303,11 @@ kernelPkgs.stdenv.mkDerivation {
 
   passthru = {
     bootImage = if isAarch64 then "Image" else "vmlinux";
+    withConfig =
+      extraConfig:
+      import ./kernel.nix {
+        inherit pkgs extraConfig;
+      };
   };
 
   meta = {

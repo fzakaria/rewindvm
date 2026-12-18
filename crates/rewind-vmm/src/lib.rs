@@ -217,6 +217,11 @@ const SLOT_RAM_HIGH: u32 = 3;
 const SLOT_RAM_TAIL: u32 = 4;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_DAX_BASE: u32 = 8;
+/// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
+/// Placed above the maximum number of dynamic `virtio-fs` DAX memslots
+/// (`SLOT_DAX_BASE + 2 * MAX_DAX_MAPPINGS + 1`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SLOT_LAYERS: u32 = 256;
 
 /// One active KVM memslot mapping a contiguous segment of the `virtio-fs` DAX
 /// coverage window `[gpa, gpa + len)` to canonical backing offset `foffset`
@@ -747,6 +752,10 @@ pub struct Config {
     pub kernel: PathBuf,
     pub initrd: Vec<u8>,
     pub image: Option<PathBuf>,
+    /// Images of more store paths, which the guest sees as persistent
+    /// memory after the image, one device each, in order. Only with an
+    /// image.
+    pub layers: Vec<PathBuf>,
     pub mem_bytes: u64,
     pub cmdline: String,
     pub seed: [u8; 32],
@@ -1113,7 +1122,8 @@ pub struct Machine {
     pub(crate) vm: VmFd,
     pub(crate) vcpu: VcpuFd,
     pub(crate) dev: Devices,
-    pub(crate) pmem: Option<Mapping>,
+    /// The image, then each layer, as persistent memory.
+    pub(crate) pmem: Vec<Mapping>,
     /// The extras slot's memory, when the machine reserves one.
     pub(crate) extras: Option<Mapping>,
     pub(crate) config: Config,
@@ -1192,7 +1202,8 @@ impl Drop for Machine {
 
 /// Where a machine's memory started.
 pub(crate) enum Origin {
-    /// Boot wrote the kernel, its command line and page tables into it.
+    /// Boot wrote the kernel, its command line and page tables into it;
+    /// `checkpoints.boot_written` records the bitmap of pages boot wrote.
     Boot,
     /// Keyframes held its pages: each non-zero page's number and the hash
     /// of its contents, in page order.
@@ -1382,28 +1393,38 @@ impl Machine {
             )?;
         }
 
-        let pmem = match &config.image {
-            Some(path) => {
-                let image = Mapping::file(path, PMEM_ALIGN)?;
-                let start = pmem_start(ram.len() as u64);
-                if start + image.len() as u64 > EXTRAS_START {
-                    bail!("the image does not fit below the extras slot");
-                }
-                // SAFETY: as above; the slot is read-only, so guest writes
-                // arrive as MMIO exits instead of reaching the file.
-                unsafe {
-                    vm.set_user_memory_region(kvm_userspace_memory_region {
-                        slot: SLOT_PMEM,
-                        flags: KVM_MEM_READONLY,
-                        guest_phys_addr: start,
-                        memory_size: image.len() as u64,
-                        userspace_addr: image.host_addr(),
-                    })?;
-                }
-                Some(image)
+        if config.image.is_none() && !config.layers.is_empty() {
+            bail!("store layers need an image");
+        }
+        let pmem = config
+            .image
+            .iter()
+            .chain(&config.layers)
+            .map(|path| Mapping::file(path, PMEM_ALIGN))
+            .collect::<Result<Vec<_>>>()?;
+        let lens: Vec<u64> = pmem.iter().map(|m| m.len() as u64).collect();
+        let starts = pmem_starts(ram.len() as u64, &lens);
+        for (i, (image, &start)) in pmem.iter().zip(&starts).enumerate() {
+            if start + image.len() as u64 > EXTRAS_START {
+                bail!("the image and its layers do not fit below the extras slot");
             }
-            None => None,
-        };
+            let slot = if i == 0 {
+                SLOT_PMEM
+            } else {
+                SLOT_LAYERS + i as u32 - 1
+            };
+            // SAFETY: as above; the slot is read-only, so guest writes
+            // arrive as MMIO exits instead of reaching the file.
+            unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot,
+                    flags: KVM_MEM_READONLY,
+                    guest_phys_addr: start,
+                    memory_size: image.len() as u64,
+                    userspace_addr: image.host_addr(),
+                })?;
+            }
+        }
 
         // The extras slot, empty: anonymous memory reads as zeros and costs
         // nothing until a fork maps an image over it.
@@ -1610,10 +1631,20 @@ impl Machine {
     /// page tables) into guest RAM and returns the kernel's entry point.
     fn write_boot_ram(&mut self) -> Result<u64> {
         let kernel = memory::read_file_cached(&self.config.kernel)?;
-        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref());
+        let pmem = self.pmem_regions();
+        let spec = Self::boot_spec(&self.config, &kernel, &pmem, self.extras.as_ref());
         let entry = boot::load_into(&mut self.dev.ram, &spec)?;
         boot::write_tables_into(&mut self.dev.ram)?;
         Ok(entry)
+    }
+
+    /// Guest physical `(start, len)` pairs for the input image and its store layers.
+    fn pmem_regions(&self) -> Vec<(u64, u64)> {
+        let lens: Vec<u64> = self.pmem.iter().map(|p| p.len() as u64).collect();
+        pmem_starts(self.dev.ram.len() as u64, &lens)
+            .into_iter()
+            .zip(lens)
+            .collect()
     }
 
     /// What boot loads for a machine of `config` with these memory slots,
@@ -1622,7 +1653,7 @@ impl Machine {
     fn boot_spec<'a>(
         config: &'a Config,
         kernel: &'a [u8],
-        pmem: Option<&Mapping>,
+        pmem: &'a [(u64, u64)],
         extras: Option<&Mapping>,
     ) -> boot::BootSpec<'a> {
         boot::BootSpec {
@@ -1630,7 +1661,7 @@ impl Machine {
             initrd: &config.initrd,
             cmdline: &config.cmdline,
             seed: config.seed,
-            pmem_len: pmem.map_or(0, |p| p.len() as u64),
+            pmem,
             extras_len: extras.map_or(0, |e| e.len() as u64),
             fb: config.fb,
             coverage: config.coverage,
@@ -1645,7 +1676,8 @@ impl Machine {
     /// allocating a full-RAM scratch copy.
     pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
         let kernel = memory::read_file_cached(&self.config.kernel)?;
-        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref());
+        let pmem = self.pmem_regions();
+        let spec = Self::boot_spec(&self.config, &kernel, &pmem, self.extras.as_ref());
         let mut target = memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
         boot::load_into(&mut target, &spec)?;
         boot::write_tables_into(&mut target)?;
@@ -4489,6 +4521,7 @@ mod machine_tests {
             kernel: PathBuf::new(),
             initrd: Vec::new(),
             image: None,
+            layers: Vec::new(),
             mem_bytes: 64 << 20,
             cmdline: String::new(),
             seed: [0; 32],
@@ -4851,5 +4884,466 @@ mod machine_tests {
         let (flags_reentered, len_reentered) = nested_flags_and_len(&m);
         assert_ne!(flags_reentered & KVM_STATE_NESTED_GUEST_MODE, 0);
         assert_eq!(len_reentered, X86_NESTED_STATE_VMCS12_LEN);
+    }
+
+    /// The pages of a machine no keyframe restored: none, so a read of
+    /// one is a failure of the test.
+    struct NoPages;
+
+    impl snapshot::Pages for NoPages {
+        fn put_all(&mut self, _pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+            bail!("the test stores no pages")
+        }
+        fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+            bail!("the test reads no pages")
+        }
+    }
+
+    /// A keyframe's pages kept in memory, each under a hash that is its
+    /// place in the order the pages were put, counted from 1 so that no
+    /// page's hash is the zero page's.
+    #[derive(Default)]
+    struct PagesInMemory(Vec<Vec<u8>>);
+
+    /// The bytes of a hash that hold a page's place.
+    const PLACE_BYTES: usize = 8;
+
+    impl snapshot::Pages for PagesInMemory {
+        fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+            let mut hashes = Vec::new();
+            for page in pages {
+                if page.iter().all(|&byte| byte == 0) {
+                    hashes.push(snapshot::ZERO_PAGE);
+                    continue;
+                }
+                self.0.push(page.to_vec());
+                let mut hash = snapshot::ZERO_PAGE;
+                hash[..PLACE_BYTES].copy_from_slice(&(self.0.len() as u64).to_le_bytes());
+                hashes.push(hash);
+            }
+            Ok(hashes)
+        }
+        fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+            let mut place = [0u8; PLACE_BYTES];
+            place.copy_from_slice(&hash[..PLACE_BYTES]);
+            let place = u64::from_le_bytes(place) as usize;
+            out.copy_from_slice(&self.0[place - 1]);
+            Ok(())
+        }
+    }
+
+    /// The step at which the idle guest disarms the timer, and the step
+    /// of its first idle exit.
+    const TIMER_STEP: u64 = 1;
+    const IDLE_STEP: u64 = 2;
+
+    /// A machine about to run a guest that goes idle for good: real-mode
+    /// code that disarms the timer once, an exit that leaves the guest
+    /// runnable, and then writes the idle port in a loop, with no timer
+    /// armed and nothing to wake the guest.
+    fn idle_guest(config: &Config) -> Machine {
+        // Where the guest's code is, a page the real-mode vCPU reaches
+        // with a code segment based at 0.
+        const CODE_AT: u64 = 0x1000;
+        // The reserved flag, the only one set, which KVM wants set.
+        const RFLAGS_RESERVED: u64 = 0x2;
+
+        let mut m = Machine::create(config, DirtyLog::On).expect("creating idle guest machine");
+
+        // mov dx, PORT_TIMER; out dx, al, which writes the 0 the vCPU
+        // starts with in al and so disarms the timer; mov dx, PORT_IDLE;
+        // out dx, al; jmp back to the second out.
+        let [timer_low, timer_high] = pv::PORT_TIMER.to_le_bytes();
+        let [idle_low, idle_high] = pv::PORT_IDLE.to_le_bytes();
+        let code = [
+            0xba, timer_low, timer_high, 0xee, 0xba, idle_low, idle_high, 0xee, 0xeb, 0xfd,
+        ];
+        m.dev
+            .ram
+            .write(CODE_AT, &code)
+            .expect("writing idle guest code");
+        let mut sregs = m.vcpu.get_sregs().expect("reading sregs");
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        m.vcpu.set_sregs(&sregs).expect("writing sregs");
+        let regs = kvm_bindings::kvm_regs {
+            rip: CODE_AT,
+            rflags: RFLAGS_RESERVED,
+            ..Default::default()
+        };
+        m.vcpu.set_regs(&regs).expect("writing regs");
+        m
+    }
+
+    /// A machine paused right after an idle exit with no timer armed and
+    /// then rewound to a checkpoint from before the exit runs on from the
+    /// checkpoint: the idle exit belongs to a step the rewind undid, so
+    /// the machine must not stop as stalled before the guest runs again.
+    /// The machine takes a checkpoint after the idle guest's timer step,
+    /// runs to the end of the next step, the first idle exit, and is
+    /// rewound to the checkpoint. A second run to that step must pause
+    /// there again. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn a_rewind_forgets_the_idle_exit_of_a_step_after_the_checkpoint() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+
+        assert_eq!(
+            m.run(Some(TIMER_STEP), &mut Ignore).unwrap(),
+            Outcome::Paused
+        );
+        let before_idle = m.checkpoint().unwrap();
+        let first = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(first, Outcome::Paused);
+        assert_eq!(m.step(), IDLE_STEP);
+
+        m.rewind(before_idle, &NoPages).unwrap();
+        assert_eq!(m.step(), TIMER_STEP);
+        let again = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(again, Outcome::Paused, "at step {}", m.step());
+        assert_eq!(m.step(), IDLE_STEP);
+    }
+
+    /// A machine paused right after an idle exit with no timer armed and
+    /// then put at an earlier keyframe in place runs on from the
+    /// keyframe, as a machine newly restored from that keyframe does. The
+    /// idle guest runs its timer step and a full keyframe is taken. A
+    /// machine restored from the keyframe runs to the first idle exit, is
+    /// put back at the keyframe in place, and must pause at the idle
+    /// exit's step again instead of stopping as stalled at the
+    /// keyframe's. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn a_restore_in_place_forgets_the_idle_exit_of_a_step_after_the_keyframe() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        drop(recorded);
+
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        let first = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(first, Outcome::Paused);
+        assert_eq!(m.step(), IDLE_STEP);
+
+        m.restore_in_place(&[&keyframe], &pages, &[]).unwrap();
+        assert_eq!(m.step(), TIMER_STEP);
+        let again = m.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(again, Outcome::Paused, "at step {}", m.step());
+        assert_eq!(m.step(), IDLE_STEP);
+    }
+
+    /// A machine restored from a keyframe taken right at an idle exit
+    /// stops as stalled at that step, as the recording did, instead of
+    /// running the guest into another idle exit first. The idle guest
+    /// runs to its first idle exit and a full keyframe is taken there;
+    /// the recording then stops as stalled without a step more. A
+    /// machine restored from the keyframe must stop the same way at the
+    /// same step. Needs /dev/kvm; without one the test says so and
+    /// passes.
+    #[test]
+    fn a_keyframe_at_an_idle_exit_restores_a_machine_that_stalls_there() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+
+        // The recording: paused at the idle exit, a keyframe there, then
+        // stalled at that step.
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(IDLE_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        let ended = recorded.run(None, &mut Ignore).unwrap();
+        assert_eq!(ended, Outcome::Stopped(Stop::Stalled));
+        assert_eq!(recorded.step(), IDLE_STEP);
+        drop(recorded);
+
+        // The machine restored from the keyframe ends as the recording did.
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        let restored = m.run(None, &mut Ignore).unwrap();
+        assert_eq!(restored, Outcome::Stopped(Stop::Stalled));
+        assert_eq!(m.step(), IDLE_STEP);
+    }
+
+    /// The page the tests below write as the monitor does, far from the
+    /// idle guest's code, and the bytes they write there.
+    const SCRATCH_PAGE: u32 = 0x40;
+    const SCRATCH_AT: u64 = SCRATCH_PAGE as u64 * PAGE_SIZE as u64;
+    const KEPT_BYTE: u8 = 0xa5;
+    const LATER_BYTE: u8 = 0x5a;
+
+    /// Writes `byte` at the start of the scratch page and names the page
+    /// as written since the machine's last checkpoint, as the dirty log
+    /// does for a page the guest wrote.
+    fn write_scratch(m: &mut Machine, byte: u8) {
+        m.dev
+            .ram
+            .write(SCRATCH_AT, &[byte])
+            .expect("writing scratch byte");
+        m.checkpoints.since.insert(SCRATCH_PAGE);
+    }
+
+    /// The byte at the start of the scratch page.
+    fn scratch(m: &Machine) -> u8 {
+        let mut byte = [0];
+        m.read_physical(SCRATCH_AT, &mut byte)
+            .expect("reading scratch byte");
+        byte[0]
+    }
+
+    /// A rewind's own writes into memory are not the guest's, so the
+    /// dirty log does not name them: the log is empty once a rewind has
+    /// written a page back, and no page counts as written since the
+    /// checkpoint. A rewind reads the log once, before it writes pages
+    /// back, and relies on this to leave the log clear for the run that
+    /// follows. The idle guest runs its timer step, the scratch page is
+    /// written and a checkpoint taken, and the page is written again. A
+    /// rewind to the checkpoint must put the checkpoint's byte back and
+    /// leave the dirty log with no page to name. Needs /dev/kvm; without
+    /// one the test says so and passes.
+    #[test]
+    fn a_rewind_leaves_the_dirty_log_empty() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut m, KEPT_BYTE);
+        let kept = m.checkpoint().unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+
+        m.rewind(kept, &NoPages).unwrap();
+        assert_eq!(scratch(&m), KEPT_BYTE);
+        assert!(m.checkpoints.since.is_empty());
+        assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
+        assert!(m.checkpoints.since.is_empty());
+    }
+
+    /// A restore in place writes pages as a rewind does, and leaves the
+    /// dirty log as empty: the log is read once, before the pages are
+    /// written. The idle guest runs its timer step with the scratch page
+    /// written, and a full keyframe is taken. A machine restored from the
+    /// keyframe has the page written again and is put back at the
+    /// keyframe in place, which must put the keyframe's byte back and
+    /// leave the dirty log with no page to name. Needs /dev/kvm; without
+    /// one the test says so and passes.
+    #[test]
+    fn a_restore_in_place_leaves_the_dirty_log_empty() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut recorded, KEPT_BYTE);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        drop(recorded);
+
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+
+        m.restore_in_place(&[&keyframe], &pages, &[]).unwrap();
+        assert_eq!(scratch(&m), KEPT_BYTE);
+        assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
+        assert!(m.checkpoints.since.is_empty());
+    }
+
+    /// A rewind puts a page back as zero when the machine's origin had
+    /// the page as zero, without asking the origin for the page's
+    /// contents. The machine here has no kernel to boot, so a rewind that
+    /// made boot's writes again to read the page would fail. The idle
+    /// guest runs its timer step and a checkpoint is taken, and the
+    /// scratch page, which nothing wrote before, is written. A rewind to
+    /// the checkpoint must succeed and leave the page zero. Needs
+    /// /dev/kvm; without one the test says so and passes.
+    #[test]
+    fn a_rewind_zeroes_a_page_boot_did_not_write() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        let kept = m.checkpoint().unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+
+        m.rewind(kept, &NoPages).unwrap();
+        assert_eq!(scratch(&m), 0);
+    }
+
+    /// A forked checkpoint keeps its pages in a child, copies none of
+    /// them, and a rewind puts back each page from the right place: the
+    /// child for a page written before the checkpoint, below the MMIO
+    /// hole and above it, and a copying checkpoint taken after for the
+    /// pages written between the two, as the copy of a build's outputs
+    /// nests one. The guest has RAM above the hole. A low and a high
+    /// page are written and a forked checkpoint is taken, which must say
+    /// that a child holds its pages. The low page is written again and a
+    /// copying checkpoint is taken. All of a third page, which nothing
+    /// wrote before, and the low and the high page are then written. A
+    /// rewind to the copying checkpoint must put back the low page as
+    /// that checkpoint copied it, the high page from the child, and
+    /// zero the third; a rewind to the forked checkpoint must then put
+    /// back the low page from the child. Needs /dev/kvm, and a host that
+    /// lets a process read its child; without either the test says so
+    /// and passes.
+    #[test]
+    fn a_forked_checkpoint_keeps_its_pages_in_a_child() {
+        /// RAM above the MMIO hole, past the 3 GiB below it.
+        const HIGH_RAM: u64 = 64 << 20;
+        const HIGH_PAGE: u32 = (HIGH_RAM_START / PAGE_SIZE as u64) as u32 + SCRATCH_PAGE;
+        const HIGH_AT: u64 = HIGH_PAGE as u64 * PAGE_SIZE as u64;
+        const NEW_PAGE: u32 = SCRATCH_PAGE + 1;
+        const NEW_AT: u64 = NEW_PAGE as u64 * PAGE_SIZE as u64;
+        const BETWEEN_BYTE: u8 = 0x3c;
+
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        if !checkpoint::reads_a_child() {
+            eprintln!("skipped: this host lets no process read its child's memory");
+            return;
+        }
+        let config = Config {
+            mem_bytes: RAM_MAX + HIGH_RAM,
+            ..config(cpu::default_model(&kvm).unwrap())
+        };
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+
+        // Writes `byte` at `at`, in page `page`, as the guest would.
+        let write = |m: &mut Machine, page: u32, at: u64, byte: u8| {
+            m.dev.ram.write(at, &[byte]).unwrap();
+            m.checkpoints.since.insert(page);
+        };
+        let read = |m: &Machine, at: u64| {
+            let mut byte = [0];
+            m.read_physical(at, &mut byte).unwrap();
+            byte[0]
+        };
+
+        // The forked checkpoint, whose pages a child holds.
+        write(&mut m, SCRATCH_PAGE, SCRATCH_AT, KEPT_BYTE);
+        write(&mut m, HIGH_PAGE, HIGH_AT, KEPT_BYTE);
+        let (forked, held) = m.checkpoint_forked().unwrap();
+        assert!(matches!(held, checkpoint::Held::InChild), "{held:?}");
+
+        // The copying checkpoint inside it, and the writes after both.
+        write(&mut m, SCRATCH_PAGE, SCRATCH_AT, BETWEEN_BYTE);
+        let copied = m.checkpoint().unwrap();
+        write(&mut m, SCRATCH_PAGE, SCRATCH_AT, LATER_BYTE);
+        write(&mut m, HIGH_PAGE, HIGH_AT, LATER_BYTE);
+        write(&mut m, NEW_PAGE, NEW_AT, LATER_BYTE);
+
+        m.rewind(copied, &NoPages).unwrap();
+        assert_eq!(read(&m, SCRATCH_AT), BETWEEN_BYTE);
+        assert_eq!(read(&m, HIGH_AT), KEPT_BYTE);
+        assert_eq!(read(&m, NEW_AT), 0);
+
+        m.rewind(forked, &NoPages).unwrap();
+        assert_eq!(read(&m, SCRATCH_AT), KEPT_BYTE);
+        assert_eq!(read(&m, HIGH_AT), KEPT_BYTE);
+        assert_eq!(read(&m, NEW_AT), 0);
+    }
+
+    /// A forked checkpoint keeps a page under a debugger's int3 as the
+    /// guest wrote the page, as a copying checkpoint does. The child that
+    /// holds the checkpoint's pages has the int3 in its memory, so a
+    /// rewind that read the page from the child would leave an int3 that
+    /// no debugger knows of. The idle guest runs its timer step, the
+    /// scratch page is written, an int3 is written over its first byte,
+    /// and a forked checkpoint is taken. The page is written again past
+    /// the int3. A rewind to the checkpoint must take the int3 out and
+    /// leave the first byte as it was written before the int3. Needs
+    /// /dev/kvm; without one the test says so and passes.
+    #[test]
+    fn a_forked_checkpoint_keeps_the_byte_under_an_int3() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut m = idle_guest(&config);
+        let paused = m.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut m, KEPT_BYTE);
+        m.insert_int3(SCRATCH_AT).unwrap();
+        let (kept, _held) = m.checkpoint_forked().unwrap();
+        m.dev.ram.write(SCRATCH_AT + 1, &[LATER_BYTE]).unwrap();
+        m.checkpoints.since.insert(SCRATCH_PAGE);
+
+        m.rewind(kept, &NoPages).unwrap();
+        assert!(m.int3s.replaced.is_empty());
+        let mut raw = [0u8; 2];
+        m.dev.ram.read(SCRATCH_AT, &mut raw).unwrap();
+        assert_eq!(raw, [KEPT_BYTE, 0]);
+    }
+
+    /// A rewind of a machine restored from a keyframe tells the pages the
+    /// keyframe holds from the pages it had as zero: the first get the
+    /// keyframe's contents back and the second are zeroed. The idle guest
+    /// runs its timer step with the scratch page written, and a full
+    /// keyframe is taken. A machine restored from the keyframe takes a
+    /// checkpoint, and then has the scratch page and the page after it,
+    /// which the keyframe had as zero, both written. A rewind to the
+    /// checkpoint must put the keyframe's byte back in the scratch page
+    /// and leave the page after it zero. Needs /dev/kvm; without one the
+    /// test says so and passes.
+    #[test]
+    fn a_rewind_tells_a_keyframes_pages_from_its_zero_pages() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let config = config(cpu::default_model(&kvm).unwrap());
+        let mut recorded = idle_guest(&config);
+        let paused = recorded.run(Some(TIMER_STEP), &mut Ignore).unwrap();
+        assert_eq!(paused, Outcome::Paused);
+        write_scratch(&mut recorded, KEPT_BYTE);
+        let mut pages = PagesInMemory::default();
+        let keyframe = recorded.keyframe(&mut pages, None).unwrap();
+        drop(recorded);
+
+        let chain = std::slice::from_ref(&keyframe);
+        let mut m = Machine::restore(&config, chain, &pages, &[], DirtyLog::On).unwrap();
+        let kept = m.checkpoint().unwrap();
+        write_scratch(&mut m, LATER_BYTE);
+        let zero_page = SCRATCH_PAGE + 1;
+        let zero_at = SCRATCH_AT + PAGE_SIZE as u64;
+        m.dev.ram.write(zero_at, &[LATER_BYTE]).unwrap();
+        m.checkpoints.since.insert(zero_page);
+
+        m.rewind(kept, &pages).unwrap();
+        assert_eq!(scratch(&m), KEPT_BYTE);
+        let mut byte = [LATER_BYTE];
+        m.read_physical(zero_at, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
     }
 }

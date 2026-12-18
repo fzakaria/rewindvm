@@ -17,7 +17,10 @@ pub const IMAGE_ROOT: &str = "/newroot";
 
 /// Init's process id. Any process can write to /dev/rewind, so only marks
 /// from this pid are init's: a job that writes `rewind-exit 0` there
-/// reports nothing.
+/// reports nothing. When the job boots a system, this pid runs a program
+/// that the job selects, so the host accepts init's marks only from the
+/// helper after the boot. The builder is then root of the VM, so it can
+/// still write marks as the helper, for example with ptrace.
 pub const INIT_PID: u32 = 1;
 
 /// A mark init writes to /dev/rewind, one write each: around the job, and
@@ -41,6 +44,10 @@ pub enum Mark {
     InspectEnd(InspectStatus),
     /// Around each run of a counter self-test probe's loop.
     Probe(Probe),
+    /// Init boots a system: the process with this pid runs the job and
+    /// writes init's marks after this one, because the system takes PID 1.
+    /// Only PID 1 can name it, and only once.
+    Helper { pid: u32 },
 }
 
 /// How each mark starts. A mark with more to say has it after a space.
@@ -50,6 +57,7 @@ const OUTPUT_MARK: &str = "rewind-output";
 const INSPECT_BEGIN_MARK: &str = "rewind-inspect-begin";
 const INSPECT_END_MARK: &str = "rewind-inspect-end";
 const PROBE_MARK: &str = "rewind-probe";
+const HELPER_MARK: &str = "rewind-helper";
 
 impl Mark {
     /// The mark a write to /dev/rewind holds, if it is one of these.
@@ -75,6 +83,9 @@ impl Mark {
                 code.parse().ok()?,
             ))),
             (PROBE_MARK, Some(name)) => Some(Mark::Probe(Probe::from_name(name)?)),
+            (HELPER_MARK, Some(pid)) => Some(Mark::Helper {
+                pid: pid.parse().ok()?,
+            }),
             _ => None,
         }
     }
@@ -89,6 +100,7 @@ impl std::fmt::Display for Mark {
             Mark::InspectBegin => write!(f, "{INSPECT_BEGIN_MARK}"),
             Mark::InspectEnd(status) => write!(f, "{INSPECT_END_MARK} {}", status.code()),
             Mark::Probe(probe) => write!(f, "{PROBE_MARK} {}", probe.name()),
+            Mark::Helper { pid } => write!(f, "{HELPER_MARK} {pid}"),
         }
     }
 }
@@ -392,11 +404,17 @@ pub struct Job {
     pub outputs: Vec<String>,
     /// What the job's standard output and error are.
     pub output: Output,
-    /// The namespaces the job runs in. A job in init's own namespaces
-    /// writes no `sandbox` field, so its job file, and with it every such
-    /// run, stays as it was before sandboxes existed.
-    #[serde(default, skip_serializing_if = "Sandbox::is_shared")]
+    /// The namespaces the job runs in.
     pub sandbox: Sandbox,
+    /// How many store layers the job has: erofs images on the persistent
+    /// memory devices after the input image, each one a lower layer of
+    /// the overlay under the image.
+    pub layers: u32,
+    /// A program that init executes as PID 1 next to the job, for example
+    /// the `init` of a NixOS system. A helper process runs the job in its
+    /// place and powers off the VM when the job stops, so the system runs
+    /// for as long as the job does. The job's root must be init's root.
+    pub boot: Option<String>,
     /// Optional network interface configuration for multi-node clusters.
     /// Absent on single-node runs so their job files stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -438,12 +456,6 @@ pub enum Sandbox {
     /// its own namespaces. The job owns a cgroup, in which it can start
     /// containers.
     UidRange,
-}
-
-impl Sandbox {
-    pub fn is_shared(&self) -> bool {
-        *self == Sandbox::Shared
-    }
 }
 
 /// The first id outside a [`Sandbox::UidRange`] job's user namespace that
@@ -1011,6 +1023,7 @@ mod tests {
             },
             Mark::InspectBegin,
             Mark::InspectEnd(InspectStatus::NotFound),
+            Mark::Helper { pid: 34 },
         ]
         .into_iter()
         .chain(Probe::ALL.map(Mark::Probe));
@@ -1028,6 +1041,8 @@ mod tests {
             "rewind-started",
             "rewind-probe",
             "rewind-probe loads",
+            "rewind-helper",
+            "rewind-helper -1",
             "build",
             "",
         ] {
@@ -1209,20 +1224,21 @@ mod tests {
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox,
+            layers: 0,
+            boot: None,
             net: None,
             disk_mount: None,
         }
     }
 
     #[test]
-    fn a_shared_job_file_names_no_sandbox() {
-        // A job in init's namespaces is written without a sandbox field,
-        // so its job file, and every run made of it, stays the same, and a
-        // job file without the field reads back as such a job. A uid-range
-        // job names its sandbox and reads back with it.
+    fn a_job_file_names_its_sandbox() {
+        // A job file names its sandbox, init's namespaces as `shared` and
+        // nix-daemon's uid-range sandbox as `uid_range`, and reads back
+        // with it.
         let shared = root_job(Sandbox::Shared);
         let json = serde_json::to_value(&shared).unwrap();
-        assert!(json.get("sandbox").is_none(), "{json}");
+        assert_eq!(json["sandbox"], "shared");
         assert_eq!(serde_json::from_value::<Job>(json).unwrap(), shared);
 
         let uid_range = root_job(Sandbox::UidRange);

@@ -82,34 +82,55 @@ impl Pages for ReadPages<'_> {
 /// (6 devices: fs, vsock, net, gpu, input_ptr, input_kbd).
 /// Format 3: format 1 followed by bincode-encoded [`VirtioDevicesSnapshot`]
 /// (adds blk, console, rng).
+/// Format 4: format 1 followed by bincode-encoded [`KeyframeV4Trailer`]
+/// (adds the monitor's idle flag alongside [`VirtioDevicesSnapshot`]).
 pub const KEYFRAME_MAGIC: &[u8; 8] = b"rwkeyfr\0";
 pub const KEYFRAME_VERSION_V1: u32 = 1;
 pub const KEYFRAME_VERSION_V2: u32 = 2;
-pub const KEYFRAME_VERSION: u32 = 3;
+pub const KEYFRAME_VERSION_V3: u32 = 3;
+pub const KEYFRAME_VERSION: u32 = 4;
 const HEADER_LEN: usize = KEYFRAME_MAGIC.len() + 4;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeyframeV4Trailer {
+    idle: bool,
+    virtio: rewind_vmm::virtio_mmio::VirtioDevicesSnapshot,
+}
 
 /// A keyframe as its file holds it.
 ///
-/// Keyframes without VirtIO device state are written in format 1 so standalone
-/// recordings remain compatible with older collectors and base binaries;
-/// keyframes with only v1 VirtIO devices use format 2; keyframes carrying
-/// v2 VirtIO devices (`blk`, `console`, `rng`) use format 3.
+/// Keyframes without VirtIO device state or the monitor idle flag are written
+/// in format 1 so standalone recordings remain compatible with older
+/// collectors and base binaries; keyframes with only v1 VirtIO devices use
+/// format 2; keyframes carrying v2 VirtIO devices (`blk`, `console`, `rng`)
+/// without the monitor idle flag use format 3; keyframes with the monitor
+/// idle flag set use format 4.
 pub fn encode(kf: &Keyframe) -> Result<Vec<u8>> {
     let virtio = kf.virtio_state();
+    let idle = kf.monitor_idle();
     let mut bytes = KEYFRAME_MAGIC.to_vec();
-    if virtio.is_empty() {
+    if !idle && virtio.is_empty() {
         bytes.extend(KEYFRAME_VERSION_V1.to_le_bytes());
         bytes.extend(bincode::serialize(kf)?);
-    } else if !virtio.has_v2_devices() {
+    } else if !idle && !virtio.has_v2_devices() {
         virtio.validate()?;
         bytes.extend(KEYFRAME_VERSION_V2.to_le_bytes());
         bytes.extend(bincode::serialize(kf)?);
         bytes.extend(bincode::serialize(&virtio.to_v1())?);
-    } else {
+    } else if !idle {
         virtio.validate()?;
-        bytes.extend(KEYFRAME_VERSION.to_le_bytes());
+        bytes.extend(KEYFRAME_VERSION_V3.to_le_bytes());
         bytes.extend(bincode::serialize(kf)?);
         bytes.extend(bincode::serialize(virtio)?);
+    } else {
+        virtio.validate()?;
+        let trailer = KeyframeV4Trailer {
+            idle,
+            virtio: virtio.clone(),
+        };
+        bytes.extend(KEYFRAME_VERSION.to_le_bytes());
+        bytes.extend(bincode::serialize(kf)?);
+        bytes.extend(bincode::serialize(&trailer)?);
     }
     Ok(bytes)
 }
@@ -126,11 +147,14 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     let version = &bytes[KEYFRAME_MAGIC.len()..HEADER_LEN];
     let version = u32::from_le_bytes(version.try_into().expect("four bytes"));
     if version != KEYFRAME_VERSION
+        && version != KEYFRAME_VERSION_V3
         && version != KEYFRAME_VERSION_V2
         && version != KEYFRAME_VERSION_V1
     {
         bail!(
-            "a keyframe of format {version}; this build of rewind reads format {KEYFRAME_VERSION}"
+            "a keyframe of format {version}; this build of rewind reads format \
+             {KEYFRAME_VERSION}, so record the run again with the commands `rewind show` \
+             prints for it"
         );
     }
 
@@ -159,11 +183,17 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
             virtio.validate()?;
             kf.set_virtio_state(virtio);
         }
-        KEYFRAME_VERSION => {
+        KEYFRAME_VERSION_V3 => {
             let virtio: rewind_vmm::virtio_mmio::VirtioDevicesSnapshot =
                 crate::cluster::bincode_deserialize_exact(trailing)?;
             virtio.validate()?;
             kf.set_virtio_state(virtio);
+        }
+        KEYFRAME_VERSION => {
+            let trailer: KeyframeV4Trailer = crate::cluster::bincode_deserialize_exact(trailing)?;
+            trailer.virtio.validate()?;
+            kf.set_monitor_idle(trailer.idle);
+            kf.set_virtio_state(trailer.virtio);
         }
         _ => unreachable!(),
     }
@@ -1100,16 +1130,20 @@ impl Taking {
     /// Makes the pages put since the last flush durable, then each
     /// keyframe saved since, oldest first, and lists each under its own
     /// name. The pages first, then the keyframes naming them, so a crash
-    /// never leaves a listed keyframe whose pages are gone.
+    /// never leaves a listed keyframe whose pages are gone. A process that
+    /// skips syncs (see [`rewind_store::skip_syncs`]) only lists them.
     pub fn flush(&mut self, store: &Store) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
         store.sync()?;
+        let durable = rewind_store::durable();
         for Pending { tmp, path } in self.pending.drain(..) {
-            fs::File::open(&tmp)
-                .and_then(|f| f.sync_all())
-                .with_context(|| format!("flushing {}", tmp.display()))?;
+            if durable {
+                fs::File::open(&tmp)
+                    .and_then(|f| f.sync_all())
+                    .with_context(|| format!("flushing {}", tmp.display()))?;
+            }
             fs::rename(&tmp, &path)
                 .with_context(|| format!("renaming {} into place", tmp.display()))?;
         }
@@ -1155,6 +1189,10 @@ mod format_tests {
 
     #[test]
     fn a_keyframe_names_its_format_first() {
+        // A keyframe encodes its magic and version ahead of the body and
+        // decodes back; one with another version is refused naming that
+        // version and how to record the run again, and one without a
+        // header is refused as older than formats.
         let mut kf = Keyframe::default();
         kf.step = 4;
         // Keyframes without VirtIO state stay on v1 for backward compatibility.
@@ -1189,15 +1227,45 @@ mod format_tests {
             rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
             ..Default::default()
         });
-        let bytes = encode(&v3_kf).unwrap();
+        let v3_bytes = encode(&v3_kf).unwrap();
+        assert_eq!(&v3_bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
+        assert_eq!(
+            v3_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
+            KEYFRAME_VERSION_V3.to_le_bytes()
+        );
+        let decoded_v3 = decode(&v3_bytes).unwrap();
+        assert_eq!(decoded_v3.step, 4);
+        assert!(decoded_v3.virtio_state().has_v2_devices());
+        assert!(!decoded_v3.monitor_idle());
+
+        // Keyframes with the monitor idle flag set use v4 (both with and without VirtIO).
+        let mut v4_kf = v3_kf.clone();
+        v4_kf.set_monitor_idle(true);
+        let bytes = encode(&v4_kf).unwrap();
         assert_eq!(&bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
         assert_eq!(
             bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
             KEYFRAME_VERSION.to_le_bytes()
         );
-        let decoded_v3 = decode(&bytes).unwrap();
-        assert_eq!(decoded_v3.step, 4);
-        assert!(decoded_v3.virtio_state().has_v2_devices());
+        let decoded_v4 = decode(&bytes).unwrap();
+        assert_eq!(decoded_v4.step, 4);
+        assert!(decoded_v4.virtio_state().has_v2_devices());
+        assert!(decoded_v4.monitor_idle());
+
+        let mut v4_idle_only = kf.clone();
+        v4_idle_only.set_monitor_idle(true);
+        let idle_only_bytes = encode(&v4_idle_only).unwrap();
+        assert_eq!(
+            idle_only_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
+            KEYFRAME_VERSION.to_le_bytes()
+        );
+        let decoded_idle_only = decode(&idle_only_bytes).unwrap();
+        assert!(decoded_idle_only.monitor_idle());
+        assert!(decoded_idle_only.virtio_state().is_empty());
+        let mut v4_trailing = idle_only_bytes.clone();
+        v4_trailing.push(0x99);
+        assert!(decode(&v4_trailing).is_err());
+        assert!(decode(&idle_only_bytes[..idle_only_bytes.len() - 1]).is_err());
 
         let mut other = bytes.clone();
         other[KEYFRAME_MAGIC.len()..HEADER_LEN]
@@ -1207,6 +1275,7 @@ mod format_tests {
             err.contains(&format!("format {}", KEYFRAME_VERSION + 1)),
             "{err}"
         );
+        assert!(err.contains("rewind show"), "{err}");
 
         let before = bincode::serialize(&kf).unwrap();
         let err = format!("{:#}", decode(&before).unwrap_err());

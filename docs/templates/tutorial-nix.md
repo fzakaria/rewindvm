@@ -109,12 +109,13 @@ $ rewind check --epoch {{epoch}} {{flake}}
 <!-- capture first_diff: \n  failing +(\d+) -->
 <!-- capture check_crash: \n  failing +(\d+) +\d+/\d+ +SIGSEGV -->
 <!-- capture check_crash_tid: \n  failing +\d+ +\d+/(\d+) +SIGSEGV -->
-<!-- assert: test {{first_diff}} = {{check_crash}} -->
-<!-- capture held_job: \n  both +{{deciding}} +\d+/{{check_crash_tid}} +write\(1, "job (\d+) done -->
-<!-- capture pass_pick: \n  passing +(\d+) +\d+/{{check_crash_tid}} +write\(1, "worker picked job \d+ -->
-<!-- capture pass_job: \n  passing +\d+ +\d+/{{check_crash_tid}} +write\(1, "worker picked job (\d+) -->
-<!-- assert: grep -m1 '^  passing' {{out:check}} | grep -qE ' {{pass_pick}} +[0-9]+/{{check_crash_tid}} +write\(1, "worker picked job {{pass_job}}\\n' -->
-<!-- assert: grep -m1 '^  failing' {{out:check}} | grep -qE ' [0-9]+/{{check_crash_tid}} +SIGSEGV code=1 addr=0x108' -->
+<!-- assert: test {{first_diff}} -lt {{check_crash}} -->
+<!-- capture held_tid: \n  both +{{deciding}} +\d+/(\d+) +write\(1, "worker picked job -->
+<!-- capture held_job: \n  both +{{deciding}} +\d+/\d+ +write\(1, "worker picked job (\d+) -->
+<!-- capture report_job: \n  failing +{{first_diff}} +\d+/{{check_crash_tid}} +write\(1, "job (\d+) done -->
+<!-- assert: test {{held_tid}} != {{check_crash_tid}} -->
+<!-- assert: grep -m1 '^  passing' {{out:check}} | grep -qE ' {{first_diff}} +[0-9]+/{{check_crash_tid}} +thread exit\(.*\) exited:0' -->
+<!-- assert: grep '^  failing' {{out:check}} | sed -n 2p | grep -qE ' {{check_crash}} +[0-9]+/{{check_crash_tid}} +SIGSEGV code=1 addr=0x108' -->
 
 {{failed_said}}. `check` narrows schedule {{narrowed}}'s failure to one step,
 {{deciding}}. The passing run perturbs the same steps less that one, so the two
@@ -122,13 +123,16 @@ runs are the same until {{deciding}}, and only the failing one gets
 {{deciding_words}} there. The search took {{check_seconds}} seconds.
 
 The last block shows where the test's own events then differ. At the
-deciding step thread {{check_crash_tid}} has reported job {{held_job}} and has
-yet to count it, which a worker does outside the lock. In the failing run it
-is held there: the test sees half the jobs done and shuts the pool down,
-and the thread's next event is its SIGSEGV at step {{check_crash}}, when it
-counts its job through the queue the shutdown freed. In the passing run
-thread {{check_crash_tid}} counts job {{held_job}} and picks job {{pass_job}}
-at step {{pass_pick}}.
+deciding step thread {{held_tid}} prints the job it picked, {{held_job}}. In
+the failing run the CPU then goes to thread {{check_crash_tid}}, which has run
+job {{report_job}} and checks whether the pool is stopping, outside the lock.
+It is not yet, so the thread goes on to report and count the job. Meanwhile
+the test sees half the jobs done and shuts the pool down. The thread reports
+job {{report_job}} at step {{first_diff}}, and its next event is its SIGSEGV
+at step {{check_crash}}, when it counts the job through the queue the shutdown
+freed. In the passing run the test shuts the pool down first, and thread
+{{check_crash_tid}} sees it stopping and exits at step {{first_diff}} without
+counting its job.
 
 `--all` tries every schedule, which measures how flaky a build is:
 
@@ -247,7 +251,7 @@ $ rewind-app ~/.local/share/rewind/runs/{{failing}} --compare ~/.local/share/rew
 
 <!-- assert: rewind where {{failing}} {{crash_step}} 2>/dev/null | grep -q '^#0 worker (src/pool.c:77)' -->
 <!-- assert: rewind where {{failing}} {{crash_step}} 2>/dev/null | grep -q '^> *77 .*p->queue->completed++;' -->
-<!-- assert: rewind where {{failing}} {{deciding}} 2>/dev/null | grep -q ', thread {{check_crash_tid}}, at step {{deciding}}$' -->
+<!-- assert: rewind where {{failing}} {{deciding}} 2>/dev/null | grep -q ', thread {{held_tid}}, at step {{deciding}}$' -->
 
 Press f to jump to the failure at step {{crash_step}}, then s to open the
 source panel. After a few seconds it shows `worker` at `src/pool.c:77`, with

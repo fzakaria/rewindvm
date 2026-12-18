@@ -1,6 +1,6 @@
 [
  {
-  "text": "$ rewind check --epoch 1793318400 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'\nrewind: packing 217 store paths for nix-functional-gc-closure-2.36pre20260912_203f85b2\n...\nschedule  37: exited:1            64518 steps    run f7284fdbab2fd66f\n...\n\nschedule 37 ends differently from schedule 0; finding the step that decides it\nschedule 37 limited to steps 723..64293 still ends differently\nstep 64292 decides it: a request to switch threads there makes the run fail\n\npassing: run 0f230238b8df849f, schedule 37 over steps 723..64292\nfailing: run ca143a58325125d2, schedule 37 over steps 723..64293\nthe two are the same run until step 64292\n\nwhere /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh first behaves differently:\n  both          64283   359/359   fork() = 478\n  both          64287   478/478   fork() = 479\n  both          64290   478/478   fork() = 480\n  failing       64328   479/479   SIGPIPE code=0 addr=0x0\n  failing       64329   479/479   exit_group(bash) killed:SIGPIPE\n  failing       64332   478/478   SIGCHLD code=1 addr=0x0\n  failing       64333   478/478   exit_group(bash) exited:141\n  passing       64293   479/479   exit_group(bash) exited:0\n  passing       64322   478/478   SIGCHLD code=1 addr=0x0\n  passing       64323   478/478   exit_group(bash) exited:0\n  passing       64328   359/359   SIGCHLD code=1 addr=0x0\n\nopen both in the desktop app: rewind open ca143a58325125d2 64328 --compare 0f230238b8df849f",
+  "text": "$ rewind check --epoch 1793664000 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'\nrewind: packing 217 store paths for nix-functional-gc-closure-2.36pre20260912_203f85b2\n...\nschedule  38: exited:1            64395 steps    run 10541c83a7215120\n...\n\nschedule 38 ends differently from schedule 0; finding the step that decides it\nschedule 38 limited to steps 1560..64391 still ends differently\nstep 64390 decides it: a request to switch threads there makes the run fail\n\npassing: run 98515113b420f6be, schedule 38 over steps 1560..64390\nfailing: run 8c158ae8607c232f, schedule 38 over steps 1560..64391\nthe two are the same run until step 64390\n\nwhere /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh first behaves differently:\n  both          81609   359/359   fork() = 535\n  both          81613   535/535   fork() = 536\n  both          81616   535/535   fork() = 537\n  failing       81672   536/536   SIGPIPE code=0 addr=0x0\n  failing       81673   536/536   exit_group(bash) killed:SIGPIPE\n  failing       81676   535/535   SIGCHLD code=1 addr=0x0\n  failing       81677   535/535   exit_group(bash) exited:141\n  passing       81724   536/536   exit_group(bash) exited:0\n  passing       81761   535/535   SIGCHLD code=1 addr=0x0\n  passing       81762   535/535   exit_group(bash) exited:0\n  passing       81764   359/359   SIGCHLD code=1 addr=0x0\n\nopen both in the desktop app: rewind open 8c158ae8607c232f 81672 --compare 98515113b420f6be",
   "spans": [
    [
     1,
@@ -77,7 +77,7 @@
   ]
  },
  {
-  "text": "$ rewind log ca143a58\n...\n++(gc-closure.sh:14) nix build -f dependencies2.nix input2_drv --no-link --print-out-paths\n...\n+(gc-closure.sh:14) input2=$'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6rpyn ...\n++(gc-closure.sh:15) printf %s $'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6 ...\n++(gc-closure.sh:15) head -n1\n+(gc-closure.sh:15) input2_out=/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\n...\n++(gc-closure.sh:14) nix build -f dependencies2.nix input2_drv --no-link --print-out-paths\n...\n+(gc-closure.sh:14) input2=$'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6rpyn ...\n++(gc-closure.sh:15) head -n1\n++(gc-closure.sh:15) printf %s $'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6 ...\n+(gc-closure.sh:15) input2_out=/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\n...\n1/1 main - nix-functional-tests:gc-closure FAIL             0.69s   (exit status 141 or signal 13 SIGPIPE)\n...",
+  "text": "$ rewind log 8c158ae8\n...\n++(gc-closure.sh:14) nix build -f dependencies2.nix input2_drv --no-link --print-out-paths\n...\n+(gc-closure.sh:14) input2=$'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6rpyn ...\n++(gc-closure.sh:15) printf %s $'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6 ...\n++(gc-closure.sh:15) head -n1\n+(gc-closure.sh:15) input2_out=/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\n...\n++(gc-closure.sh:14) nix build -f dependencies2.nix input2_drv --no-link --print-out-paths\n...\n+(gc-closure.sh:14) input2=$'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6rpyn ...\n++(gc-closure.sh:15) printf %s $'/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\\n/build/nix-test/main/gc-closure/store/hw6dm6 ...\n++(gc-closure.sh:15) head -n1\n+(gc-closure.sh:15) input2_out=/build/nix-test/main/gc-closure/store/ij8qwx0m6dvpmggqmq8zmhbaiw6ym8pg-dependencies-input-2\n...\n1/1 main - nix-functional-tests:gc-closure FAIL             1.01s   (exit status 141 or signal 13 SIGPIPE)\n...",
   "spans": [
    [
     16,
@@ -88,7 +88,7 @@
   ]
  },
  {
-  "text": "$ rewind replay ca143a58\nidentical to the recording: 10281 events, 9915 context switches and 18611 read and write records over 64502 steps, and the whole machine at its 11 keyframes",
+  "text": "$ rewind replay 8c158ae8\nidentical to the recording: 10721 events, 10397 context switches and 20155 read and write records over 81849 steps, and the whole machine at its 12 keyframes",
   "spans": [
    [
     1,
@@ -99,7 +99,7 @@
   ]
  },
  {
-  "text": "$ rewind check --epoch 1793318400 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'\nschedule   0: exited:0            79875 steps  a50a5ab6d992  run 5658330d0941ceae\nschedule   1: exited:0            94435 steps  a50a5ab6d992  run 5a1439405f1b0ce2\n...\nschedule  37: exited:1            64518 steps    run f7284fdbab2fd66f\n...\n1 of 256 other schedules ended differently\n\nschedule 37 ends differently from schedule 0; finding the step that decides it\nschedule 37 limited to steps 723..64293 still ends differently\nstep 64292 decides it: a request to switch threads there makes the run fail\n\npassing: run 0f230238b8df849f, schedule 37 over steps 723..64292\nfailing: run ca143a58325125d2, schedule 37 over steps 723..64293\nthe two are the same run until step 64292\n\nwhere /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh first behaves differently:\n  both          64283   359/359   fork() = 478\n  both          64287   478/478   fork() = 479\n  both          64290   478/478   fork() = 480\n  failing       64328   479/479   SIGPIPE code=0 addr=0x0\n  failing       64329   479/479   exit_group(bash) killed:SIGPIPE\n  failing       64332   478/478   SIGCHLD code=1 addr=0x0\n  failing       64333   478/478   exit_group(bash) exited:141\n  passing       64293   479/479   exit_group(bash) exited:0\n  passing       64322   478/478   SIGCHLD code=1 addr=0x0\n  passing       64323   478/478   exit_group(bash) exited:0\n  passing       64328   359/359   SIGCHLD code=1 addr=0x0\n\nopen both in the desktop app: rewind open ca143a58325125d2 64328 --compare 0f230238b8df849f",
+  "text": "$ rewind check --epoch 1793664000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure'\nschedule   0: exited:0            79650 steps  a50a5ab6d992  run d2b1b04250dea053\nschedule   1: exited:0            94537 steps  a50a5ab6d992  run a900750e4fcc9464\n...\nschedule  38: exited:1            64395 steps    run 10541c83a7215120\n...\nschedule 100: exited:1            64985 steps    run 9cc44e09ef787f28\n...\nschedule 144: exited:1            44022 steps    run c2a127db762da6b1\n...\n3 of 256 other schedules ended differently\n\nschedule 38 ends differently from schedule 0; finding the step that decides it\nschedule 38 limited to steps 1560..64391 still ends differently\nstep 64390 decides it: a request to switch threads there makes the run fail\n\npassing: run 98515113b420f6be, schedule 38 over steps 1560..64390\nfailing: run 8c158ae8607c232f, schedule 38 over steps 1560..64391\nthe two are the same run until step 64390\n\nwhere /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u -o pipefail gc-closure.sh first behaves differently:\n  both          81609   359/359   fork() = 535\n  both          81613   535/535   fork() = 536\n  both          81616   535/535   fork() = 537\n  failing       81672   536/536   SIGPIPE code=0 addr=0x0\n  failing       81673   536/536   exit_group(bash) killed:SIGPIPE\n  failing       81676   535/535   SIGCHLD code=1 addr=0x0\n  failing       81677   535/535   exit_group(bash) exited:141\n  passing       81724   536/536   exit_group(bash) exited:0\n  passing       81761   535/535   SIGCHLD code=1 addr=0x0\n  passing       81762   535/535   exit_group(bash) exited:0\n  passing       81764   359/359   SIGCHLD code=1 addr=0x0\n\nopen both in the desktop app: rewind open 8c158ae8607c232f 81672 --compare 98515113b420f6be",
   "spans": [
    [
     1,
@@ -121,66 +121,78 @@
    ],
    [
     6,
+    14,
+    22,
+    "red"
+   ],
+   [
+    8,
+    14,
+    22,
+    "red"
+   ],
+   [
+    10,
     0,
     42,
     "red"
    ],
    [
-    12,
+    16,
     0,
     7,
     "blue"
    ],
    [
-    13,
+    17,
     0,
     7,
-    "yellow"
-   ],
-   [
-    20,
-    2,
-    9,
-    "yellow"
-   ],
-   [
-    21,
-    2,
-    9,
-    "yellow"
-   ],
-   [
-    22,
-    2,
-    9,
-    "yellow"
-   ],
-   [
-    23,
-    2,
-    9,
     "yellow"
    ],
    [
     24,
     2,
     9,
-    "blue"
+    "yellow"
    ],
    [
     25,
     2,
     9,
-    "blue"
+    "yellow"
    ],
    [
     26,
     2,
     9,
-    "blue"
+    "yellow"
    ],
    [
     27,
+    2,
+    9,
+    "yellow"
+   ],
+   [
+    28,
+    2,
+    9,
+    "blue"
+   ],
+   [
+    29,
+    2,
+    9,
+    "blue"
+   ],
+   [
+    30,
+    2,
+    9,
+    "blue"
+   ],
+   [
+    31,
     2,
     9,
     "blue"
@@ -188,7 +200,7 @@
   ]
  },
  {
-  "text": "$ rewind check --run ca143a58 --schedule-from 64287 --schedules 64 --all --no-narrow\nschedule   0: exited:1            64502 steps    run ca143a58325125d2\nschedule   1: exited:0            93684 steps  a50a5ab6d992  run 05a809a96a687c11\nschedule   2: exited:0            93718 steps  a50a5ab6d992  run 2adbc7531d27f545\n...\nschedule  37: exited:1            64518 steps    run 4e9e0537fc2ed3b9\n...\nschedule  64: exited:0            94086 steps  a50a5ab6d992  run dba32f4c5a48242a\nrun ca143a58325125d2 failed; 63 of 64 other schedules ended differently",
+  "text": "$ rewind check --run 8c158ae8 --schedule-from 81613 --schedules 1024 --all --no-narrow\nschedule   0: exited:1            81849 steps    run 8c158ae8607c232f\nschedule   1: exited:0            91911 steps  a50a5ab6d992  run abbbb421ad9ec635\nschedule   2: exited:0            91809 steps  a50a5ab6d992  run fb63e16b220f9ab8\n...\nschedule 263: exited:1            81878 steps    run 9deccc97cb3c3b4b\n...\nschedule 408: exited:1            81860 steps    run 4b5d74831393de73\n...\nschedule 538: exited:1            81906 steps    run 90c7ed9b886b262f\n...\nschedule 809: exited:1            81865 steps    run c899d7746a88b820\n...\nschedule 912: exited:1            81854 steps    run 605bed335540ad29\n...\nschedule 963: exited:1            81876 steps    run 484fba3ef399afcd\n...\nschedule 1024: exited:0            91845 steps  a50a5ab6d992  run 8355257f0d730c68\nrun 8c158ae8607c232f failed; 1018 of 1024 other schedules ended differently",
   "spans": [
    [
     1,
@@ -230,24 +242,54 @@
     7,
     14,
     22,
-    "green"
-   ],
-   [
-    7,
-    47,
-    59,
     "red"
    ],
    [
-    8,
+    9,
+    14,
+    22,
+    "red"
+   ],
+   [
+    11,
+    14,
+    22,
+    "red"
+   ],
+   [
+    13,
+    14,
+    22,
+    "red"
+   ],
+   [
+    15,
+    14,
+    22,
+    "red"
+   ],
+   [
+    17,
+    15,
+    23,
+    "green"
+   ],
+   [
+    17,
+    48,
+    60,
+    "red"
+   ],
+   [
+    18,
     0,
-    71,
+    75,
     "red"
    ]
   ]
  },
  {
-  "text": "$ rewind check --epoch 1793318400 --all --schedules 1024 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-gc-closure'\nrewind: packing 217 store paths for nix-functional-gc-closure-2.35.2\n...\nschedule 196: exited:1            82660 steps    run a03d37e0a716aefa\n...\nschedule 650: exited:1            62884 steps    run 2a4579dc8e14fd70\n...\nschedule 741: exited:1            82209 steps    run 7e7ff2067ad9d371\n...\nschedule 904: exited:1            82121 steps    run cb695778aee3c5ad\n...\nschedule 935: exited:1            82500 steps    run 87be2b02f02e12a6\n...\n5 of 1024 other schedules ended differently\n...",
+  "text": "$ rewind check --epoch 1793664000 --all --schedules 1024 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-gc-closure'\nrewind: packing 217 store paths for nix-functional-gc-closure-2.35.2\n...\nschedule  55: exited:1            82600 steps    run 92e3a8b9c2476eb4\n...\nschedule 193: exited:1            42591 steps    run 7eb6133262ff644e\n...\nschedule 401: exited:1            82210 steps    run fa908f758a83deb3\n...\nschedule 781: exited:1            63183 steps    run 9a1ddd78a5b944bb\n...\nschedule 921: exited:1            43075 steps    run 2d5949953482ab79\n...\n5 of 1024 other schedules ended differently\n...",
   "spans": [
    [
     1,
@@ -294,7 +336,7 @@
   ]
  },
  {
-  "text": "$ rewind check --epoch 1793318400 --all 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure-fixed'\nschedule   0: exited:0            79680 steps  a50a5ab6d992  run f015240c164ff130\nschedule   1: exited:0            94146 steps  a50a5ab6d992  run 28db6f952bb16e0a\n...\n0 of 64 other schedules ended differently\nsame result under all 65 schedules",
+  "text": "$ rewind check --epoch 1793664000 --all 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-git-gc-closure-fixed'\nschedule   0: exited:0            79608 steps  a50a5ab6d992  run d03a5f42e9ce7a31\nschedule   1: exited:0            94102 steps  a50a5ab6d992  run 103ff1af4ad550e8\n...\n0 of 64 other schedules ended differently\nsame result under all 65 schedules",
   "spans": [
    [
     1,

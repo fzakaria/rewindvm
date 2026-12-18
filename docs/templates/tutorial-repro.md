@@ -35,10 +35,10 @@ $ rewind check --epoch {{epoch}} --seeds 8 --schedules 0 --all --no-narrow {{rep
 ```
 
 <!-- capture seed0: seed +0 schedule +0: .* run (\w+) -->
-<!-- capture seed1: seed +1 schedule +0: .* run (\w+) -->
 <!-- capture hash0: seed +0 schedule +0: \S+ +\d+ steps +(\w+) -->
-<!-- capture hash1: seed +1 schedule +0: \S+ +\d+ steps +(\w+) -->
-<!-- assert: test {{hash0}} != {{hash1}} -->
+<!-- set other_seed: awk -v h={{hash0}} '$1 == "seed" && $8 != h {print $2; exit}' {{out:seeds}} -->
+<!-- set other: awk -v h={{hash0}} '$1 == "seed" && $8 != h {print $10; exit}' {{out:seeds}} -->
+<!-- assert: test -n "{{other_seed}}" && test -n "{{other}}" -->
 <!-- set n_outputs: grep '^seed' {{out:seeds}} | awk '{print $8}' | sort -u | wc -l -->
 <!-- assert: test {{n_outputs}} -ge 2 -->
 
@@ -48,11 +48,12 @@ last is the run id. Eight builds made {{n_outputs}} different outputs, so
 
 ## What differs
 
-Compare seed 0's run with seed 1's:
+Compare seed 0's run with seed {{other_seed}}'s, the first seed whose output
+differs:
 
 ```console run name=outputs elide
-$ rewind diff --outputs {{seed0|short}} {{seed1|short}}
-$ rewind diff --file /build/tiles/tiles.pc {{seed0|short}} {{seed1|short}}
+$ rewind diff --outputs {{seed0|short}} {{other|short}}
+$ rewind diff --file /build/tiles/tiles.pc {{seed0|short}} {{other|short}}
 ```
 
 <!-- set left_order: grep '^- Requires.private: ' {{out:outputs}} | cut -d: -f2- | tr -d ' ' -->
@@ -71,7 +72,7 @@ from. `--file` shows the lines: the same three packages in another order.
 the first byte that differs:
 
 ```console run name=blame elide
-$ rewind blame {{seed0|short}} {{seed1|short}} {{pc}}
+$ rewind blame {{seed0|short}} {{other|short}} {{pc}}
 ```
 
 <!-- capture writer: differs at byte \d+\. (\S+) \(pid -->
@@ -98,14 +99,14 @@ without replaying either run.
 Open the two runs side by side:
 
 ```console
-$ rewind open {{seed0|short}} --compare {{seed1|short}}
+$ rewind open {{seed0|short}} --compare {{other|short}}
 ```
 
 The Compare tab's Files that differ link lists what `diff --outputs` does:
 
-<!-- screenshot site/img/app-repro-files: {{home}}/runs/{{seed0}} --compare {{home}}/runs/{{seed1}} ;; click 1153 242 ;; click 1239 280 ;; wait 8 -->
+<!-- screenshot site/img/app-repro-files: {{home}}/runs/{{seed0}} --compare {{home}}/runs/{{other}} ;; click 1153 242 ;; click 1239 280 ;; wait 8 -->
 
-![The app on seed 0's tiles run, compared with seed 1's, with the Files that differ tab listing both copies of tiles.pc](../site/img/app-repro-files.png)
+![The app on seed 0's tiles run, compared with seed {{other_seed}}'s, with the Files that differ tab listing both copies of tiles.pc](../site/img/app-repro-files.png)
 
 A click on a file opens it from both runs. One under the other puts each
 run's copy of a changed line together, this run's in amber and the other's
@@ -113,7 +114,7 @@ in blue. Go to the write moves the playhead to the step whose write set the
 first byte that differs. For `/build/tiles/tiles.pc` that is step
 {{write_step}}, with `python3 gen-pc.py` in the process tree:
 
-<!-- screenshot site/img/app-repro-write: {{home}}/runs/{{seed0}} --compare {{home}}/runs/{{seed1}} ;; click 1153 242 ;; click 1239 280 ;; wait 8 ;; click 1000 387 ;; wait 10 ;; click 1263 415 ;; click 1123 346 ;; wait 10 -->
+<!-- screenshot site/img/app-repro-write: {{home}}/runs/{{seed0}} --compare {{home}}/runs/{{other}} ;; click 1153 242 ;; click 1239 280 ;; wait 8 ;; click 1000 387 ;; wait 10 ;; click 1263 415 ;; click 1123 346 ;; wait 10 -->
 
 ![The app at step {{write_step}}, where python3 writes tiles.pc, with the file from both runs one under the other and the Requires.private line in amber and blue](../site/img/app-repro-write.png)
 

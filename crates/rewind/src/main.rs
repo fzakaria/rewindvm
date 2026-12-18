@@ -109,6 +109,11 @@ enum PmuAction {
     ///
     /// Run it as root: sudo rewind pmu enable.
     Enable,
+    /// Run the self-test of the counter and keep its verdict for every user
+    /// of the host, until reboot.
+    ///
+    /// Run it as root, after `rewind pmu enable`: sudo rewind pmu selftest.
+    Selftest,
 }
 
 /// What `rewind generate` writes, for packagers.
@@ -146,6 +151,13 @@ enum Command {
     /// build's own temporary directory, which goes when Nix removes it. `inRewind` in
     /// the flake's lib wraps a derivation's builder in this command.
     Build(cmd::build::BuildArgs),
+    /// Pack store paths into a store layer, which a build mounts with
+    /// `rewind nix --layer` or the `rewindLayers` attribute.
+    ///
+    /// The layer is an image as a run's own image is, packed the same way,
+    /// so one set of paths makes the same file on each machine. Runs that
+    /// mount it leave its paths out of their own images.
+    Layer(cmd::build::LayerArgs),
     /// Find a schedule that changes how a build or command ends, and where
     /// it went its own way.
     ///
@@ -403,6 +415,7 @@ impl Command {
             | Command::Cluster(_)
             | Command::Nix(_)
             | Command::Build(_)
+            | Command::Layer(_)
             | Command::Check(_)
             | Command::Fork(_)
             | Command::Replay(_)
@@ -451,6 +464,7 @@ impl Command {
             // `build` holds the home it picks for itself.
             Command::Build(_)
             | Command::Cluster(_)
+            | Command::Layer(_)
             | Command::Prune(_)
             | Command::Remove(_)
             | Command::Gc(_)
@@ -508,11 +522,14 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     // Setting the AMD workaround needs no runs, and the NixOS module's boot
     // service runs it with no HOME to find them under.
-    if let Command::Pmu(cmd::setup::PmuArgs {
-        action: PmuAction::Enable,
-    }) = cli.command
-    {
-        return cmd::setup::pmu_enable();
+    // Likewise the self-test that the module's boot service keeps for the
+    // host.
+    if let Command::Pmu(cmd::setup::PmuArgs { action }) = &cli.command {
+        match action {
+            PmuAction::Enable => return cmd::setup::pmu_enable(),
+            PmuAction::Selftest => return cmd::setup::pmu_selftest(),
+            PmuAction::Status => {}
+        }
     }
 
     // Completions and man pages need no runs, and a package's build has no
@@ -525,6 +542,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         // A build for Nix runs as a build user or in a sandbox, with no
         // home of its own, and keeps its run where its description says.
         Command::Build(args) => return cmd::build::build(args),
+        // A layer is packed in a Nix build too, and takes no home.
+        Command::Layer(args) => return cmd::build::layer(&args),
         command => command,
     };
     let home = Home::open()?;
@@ -545,6 +564,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Cluster(args) => cmd::cluster::dispatch(&home, args),
         Command::Nix(args) => cmd::record::nix(&home, args),
         Command::Build(args) => cmd::build::build(args),
+        Command::Layer(args) => cmd::build::layer(&args),
         Command::Check(args) => cmd::record::check(&home, args),
         Command::Fork(args) => cmd::record::fork(&home, args),
         Command::Prune(args) => cmd::remove::prune(&home, args),
@@ -627,6 +647,20 @@ mod tests {
         assert!(parses("rewind check nixpkgs#hello --dirents 3"));
         assert!(parses("rewind check --dirents 3 --root r -- true"));
         assert!(!parses("rewind check --run abc --dirents 3"));
+    }
+
+    #[test]
+    fn check_takes_store_layers_only_for_an_installable() {
+        // A layer holds store paths for a derivation's builder, as with
+        // `rewind nix --layer`. A command in a root filesystem has no
+        // store to layer, and a run recorded already has its layers.
+        let parses = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
+        assert!(parses("rewind check nixpkgs#hello --layer a.erofs"));
+        assert!(parses(
+            "rewind check nixpkgs#hello --layer a.erofs --layer b.erofs"
+        ));
+        assert!(!parses("rewind check --layer a.erofs --root r -- true"));
+        assert!(!parses("rewind check --run abc --layer a.erofs"));
     }
 
     #[test]

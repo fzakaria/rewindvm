@@ -195,6 +195,18 @@ pub(crate) struct LocalMachineBackupState {
     cluster_mode: bool,
 }
 
+/// Where a checkpoint that asked for a child process to hold its pages
+/// keeps them.
+#[derive(Debug)]
+#[must_use]
+pub enum Held {
+    /// In a forked child, which shares the pages with the machine.
+    InChild,
+    /// In this process, each page copied, as much memory again as the
+    /// guest has written: no child could hold the pages, for this reason.
+    Copied(anyhow::Error),
+}
+
 /// The checkpoints' lines of parents and the pages each wrote, without
 /// the pages' contents: which pages a rewind writes back, and where each
 /// one's contents come from.
@@ -293,15 +305,9 @@ impl Tree {
     }
 
     /// Where page `page` of checkpoint `target` comes from: the nearest
-    /// checkpoint up its line that wrote it, else the origin.
-    #[cfg(test)]
-    fn source(&self, target: CheckpointId, page: Page) -> Source {
-        let line = self.line(Some(target));
-        self.source_along(&line, page)
-    }
-
-    /// Same as `source`, reusing a precomputed `target` parent line to avoid
-    /// allocating per page during a rewind.
+    /// checkpoint up its line that wrote it, else the origin, reusing a
+    /// precomputed `target` parent line to avoid allocating per page during
+    /// a rewind.
     fn source_along(&self, line: &[CheckpointId], page: Page) -> Source {
         line.iter()
             .copied()
@@ -319,14 +325,121 @@ struct KeptPages {
     /// Where each page's contents start in `bytes`.
     at: HashMap<Page, usize>,
     bytes: Vec<u8>,
+    /// A child process that holds the guest RAM as it was at the
+    /// checkpoint, for the pages that are not in `bytes`.
+    holder: Option<Holder>,
+}
+
+/// A forked child that holds the parent's memory as it was at the fork.
+/// The kernel shares the pages and copies a page only when one of the two
+/// processes writes it. Thus the child costs memory only for the pages
+/// that the parent writes after the fork. The child does nothing until
+/// the parent kills it, and the kernel kills it if the parent thread
+/// that forked it stops first.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct Holder {
+    pid: libc::pid_t,
+    /// Where guest RAM starts, in the child as in the parent.
+    ram: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Holder {
+    /// Forks a holder of the guest RAM at `ram`. This fails if the
+    /// kernel cannot fork the process, or if it does not let this process
+    /// read the child's memory, for example with Yama's `ptrace_scope` at
+    /// 2 or more.
+    fn fork(ram: usize) -> Result<Holder> {
+        // SAFETY: getpid has no preconditions.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the parent has other threads, thus the child calls only
+        // async-signal-safe functions.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(std::io::Error::last_os_error()).context("forking the holder");
+        }
+        if pid == 0 {
+            // SAFETY: as above. If the parent stopped before the prctl,
+            // the kernel sends no signal, thus the child stops itself.
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != parent {
+                    libc::_exit(0);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let holder = Holder { pid, ram };
+        holder.read(0, &mut [0u8; 1])?;
+        Ok(holder)
+    }
+
+    fn read(&self, at: usize, out: &mut [u8]) -> Result<()> {
+        let local = libc::iovec {
+            iov_base: out.as_mut_ptr().cast(),
+            iov_len: out.len(),
+        };
+        let remote = libc::iovec {
+            iov_base: (self.ram + at) as *mut libc::c_void,
+            iov_len: out.len(),
+        };
+        // SAFETY: `out` is ours and writable for its length.
+        let n = unsafe { libc::process_vm_readv(self.pid, &local, 1, &remote, 1, 0) };
+        if n != out.len() as isize {
+            return Err(std::io::Error::last_os_error()).context("reading a page from the holder");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Holder {
+    fn drop(&mut self) {
+        // SAFETY: our own child.
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+            libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct Holder;
+
+#[cfg(not(target_os = "linux"))]
+impl Holder {
+    fn fork(_ram: usize) -> Result<Holder> {
+        bail!("forked checkpoints are only supported on Linux")
+    }
+
+    fn read(&self, _at: usize, _out: &mut [u8]) -> Result<()> {
+        bail!("forked checkpoints are only supported on Linux")
+    }
 }
 
 impl KeptPages {
+    /// Page `page`'s contents, read from the holder once if not kept.
+    fn fetch(&mut self, page: Page) -> Result<Option<&[u8]>> {
+        if !self.at.contains_key(&page)
+            && let Some(holder) = &self.holder
+        {
+            let mut bytes = [0u8; PAGE_SIZE];
+            holder.read(page as usize * PAGE_SIZE, &mut bytes)?;
+            self.insert(page, &bytes);
+        }
+        Ok(self.get(page))
+    }
+
     /// Room for `pages` pages without growing.
     fn with_capacity(pages: usize) -> KeptPages {
         KeptPages {
             at: HashMap::with_capacity(pages),
             bytes: Vec::with_capacity(pages * PAGE_SIZE),
+            holder: None,
         }
     }
 
@@ -486,9 +599,6 @@ impl Machine {
             .map(|off| (off as usize / PAGE_SIZE) as Page)
     }
 
-    /// Keeps the machine as it is now, at a step's start, its pending exit
-    /// completed, to rewind to later. The memory a debugger's int3 holds
-    /// is kept as the guest wrote it.
     pub(crate) fn check_not_poisoned(&self) -> Result<()> {
         if let Some(reason) = &self.dev.poisoned {
             bail!("VM is poisoned after unrecoverable rollback failure: {reason}");
@@ -496,7 +606,47 @@ impl Machine {
         Ok(())
     }
 
+    /// Keeps the machine as it is now, at a step's start, its pending exit
+    /// completed, to rewind to later. The memory a debugger's int3 holds
+    /// is kept as the guest wrote it.
     pub fn checkpoint(&mut self) -> Result<CheckpointId> {
+        self.settle_for_checkpoint()?;
+        self.keep_checkpoint(None)
+    }
+
+    /// As [`Machine::checkpoint`], but a forked child process holds the
+    /// guest RAM until the machine is dropped, and a rewind reads from it
+    /// only the pages it puts back. Thus the checkpoint copies no pages
+    /// but the ones under a debugger's int3, which are few: the kernel
+    /// copies a page only when the machine writes it after the
+    /// checkpoint. This is for a checkpoint that holds many pages and that
+    /// the run rewinds to at most a few times. If the child cannot be
+    /// forked or read, the checkpoint copies the pages as
+    /// [`Machine::checkpoint`] does, and the answer says why, since the
+    /// copy takes as much memory again as the guest has written.
+    ///
+    /// The kernel stops the child when the thread that forked it ends, so
+    /// the thread that takes the checkpoint must be the one that rewinds
+    /// to it, or must outlive every rewind to it.
+    ///
+    /// The child shares every private page of the process, the RAM of
+    /// the process's other machines included. While the child lives, the
+    /// kernel copies each page that any of those machines writes. A
+    /// process that runs several machines at once, as `rewind check`
+    /// does, pays that for all of them, and takes a copying checkpoint
+    /// instead.
+    pub fn checkpoint_forked(&mut self) -> Result<(CheckpointId, Held)> {
+        self.settle_for_checkpoint()?;
+        match Holder::fork(self.dev.ram.host_addr() as usize) {
+            Ok(holder) => Ok((self.keep_checkpoint(Some(holder))?, Held::InChild)),
+            Err(why) => Ok((self.keep_checkpoint(None)?, Held::Copied(why))),
+        }
+    }
+
+    /// Brings the machine's memory to where a checkpoint keeps it: the
+    /// pending exit completed, and the pages the guest wrote since the
+    /// last checkpoint named.
+    fn settle_for_checkpoint(&mut self) -> Result<()> {
         self.check_not_poisoned()?;
         let prof = crate::profile_stats::enabled();
         self.complete_pending_exit()?;
@@ -506,29 +656,69 @@ impl Machine {
         // already-captured pages as freshly dirtied.
         let t_dirty = prof.then(std::time::Instant::now);
         let _ = self.dirty_pages()?;
-        // Stage `written` from `checkpoints.since` without mutating it yet so
-        // any error while reading pages or vCPU state leaves `checkpoints.since`
-        // intact for future checkpoints and rewinds.
-        let mut written = self.checkpoints.since.clone();
-        written.extend(self.shared_page());
         if let Some(t) = t_dirty {
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.ckpt_dirty_log_ns,
                 t.elapsed().as_nanos() as u64,
             );
         }
+        Ok(())
+    }
+
+    /// Takes the checkpoint of a machine settled for one, with the pages
+    /// written since the last checkpoint held by `holder`, or copied when
+    /// there is none.
+    fn keep_checkpoint(&mut self, holder: Option<Holder>) -> Result<CheckpointId> {
+        let prof = crate::profile_stats::enabled();
+        // Stage `written` from `checkpoints.since` without mutating it yet so
+        // any error while reading pages or vCPU state leaves `checkpoints.since`
+        // intact for future checkpoints and rewinds.
+        let mut written = self.checkpoints.since.clone();
+        written.extend(self.shared_page());
 
         let t_copy = prof.then(std::time::Instant::now);
-        let mut pages = KeptPages::with_capacity(written.len());
-        let mut bytes = [0u8; PAGE_SIZE];
-        for &page in &written {
-            let at = RAM_BASE + page as u64 * PAGE_SIZE as u64;
-            self.read_physical(at, &mut bytes)?;
-            pages.insert(page, &bytes);
-        }
+        let (pages, copied_pages) = if let Some(holder) = holder {
+            let mut pages = KeptPages {
+                holder: Some(holder),
+                ..KeptPages::default()
+            };
+
+            // The child's memory has each int3 a debugger wrote. The
+            // pages under them are copied here as the guest wrote them,
+            // so a rewind puts back no int3 that the debugger has
+            // forgotten.
+            let under_int3: BTreeSet<Page> = self
+                .int3s
+                .replaced
+                .keys()
+                .filter_map(|physical| physical.checked_sub(RAM_BASE))
+                .map(|off| (off / PAGE_SIZE as u64) as Page)
+                .filter(|page| written.contains(page))
+                .collect();
+            let count = under_int3.len();
+            let mut bytes = [0u8; PAGE_SIZE];
+            for page in under_int3 {
+                let at = RAM_BASE + page as u64 * PAGE_SIZE as u64;
+                self.read_physical(at, &mut bytes)?;
+                pages.insert(page, &bytes);
+            }
+            (pages, count)
+        } else {
+            let mut pages = KeptPages::with_capacity(written.len());
+            let mut bytes = [0u8; PAGE_SIZE];
+            for &page in &written {
+                let at = RAM_BASE + page as u64 * PAGE_SIZE as u64;
+                self.read_physical(at, &mut bytes)?;
+                pages.insert(page, &bytes);
+            }
+            (pages, written.len())
+        };
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.ckpt_calls, 1);
-            crate::profile_stats::add(&crate::profile_stats::STATS.ckpt_pages, written.len() as u64);
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.ckpt_pages,
+                copied_pages as u64,
+            );
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.ckpt_copy_ns,
                 t.elapsed().as_nanos() as u64,
@@ -730,13 +920,25 @@ impl Machine {
         let rewritten = back.len();
         let target_line = self.checkpoints.tree.line(Some(id));
 
-        // Stage-then-commit: resolve every required non-zero origin page BEFORE
-        // removing int3s or writing a single byte of guest RAM.
+        // Stage-then-commit: resolve every required non-zero origin page and
+        // fetch any forked-holder checkpoint page BEFORE validating the shared
+        // page, removing int3s, or writing a single byte of guest RAM.
         let mut planned: Vec<(Page, Source)> = Vec::with_capacity(rewritten);
         for page in back {
             let source = self.checkpoints.tree.source_along(&target_line, page);
-            if source == Source::Origin && !self.is_zero_origin_page(page) {
-                self.read_origin_page(page, pages)?;
+            match source {
+                Source::Origin if !self.is_zero_origin_page(page) => {
+                    self.read_origin_page(page, pages)?;
+                }
+                Source::Checkpoint(from) => {
+                    self.checkpoints
+                        .taken
+                        .get_mut(&from)
+                        .expect("ancestor checkpoint is live")
+                        .pages
+                        .fetch(page)?;
+                }
+                Source::Origin => {}
             }
             planned.push((page, source));
         }
@@ -1474,7 +1676,7 @@ impl Machine {
 
     /// Returns true if `page` is known to be all-zeros in the machine's origin
     /// (either absent from a restored keyframe's non-zero page list or never
-    /// written by `write_boot(BootInto::Ram)`).
+    /// written by `write_boot_ram`).
     fn is_zero_origin_page(&self, page: Page) -> bool {
         match &self.origin {
             Origin::Restored(hashes) => hashes.binary_search_by_key(&page, |(p, _)| *p).is_err(),
@@ -1482,7 +1684,7 @@ impl Machine {
                 .checkpoints
                 .boot_written
                 .as_ref()
-                .is_some_and(|bits| !crate::memory::Mapping::page_in_bitmap(bits, page as usize)),
+                .is_none_or(|bits| !crate::memory::Mapping::page_in_bitmap(bits, page as usize)),
         }
     }
 
@@ -1554,6 +1756,24 @@ fn to_rewrite(
         .collect()
 }
 
+/// Whether this host lets a process read the memory of its child, as a
+/// forked checkpoint does: Yama's `ptrace_scope` is below 2, or the host
+/// has no Yama. For the tests that expect a child to hold the pages.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn reads_a_child() -> bool {
+    /// The lowest `ptrace_scope` that refuses a process its child.
+    const ADMIN_ONLY: u32 = 2;
+    let Ok(scope) = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") else {
+        return true;
+    };
+    scope.trim().parse::<u32>().is_ok_and(|s| s < ADMIN_ONLY)
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) fn reads_a_child() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     // The checkpoints' bookkeeping on plain page numbers, with no VM: which
@@ -1562,6 +1782,37 @@ mod tests {
 
     fn pages(list: &[Page]) -> BTreeSet<Page> {
         list.iter().copied().collect()
+    }
+
+    /// A holder reads a mapping's pages as they were when the holder was
+    /// forked, whatever the mapping holds since. Two pages of a mapping
+    /// that prefers huge pages, as guest RAM does, are written, a holder
+    /// is forked, and the first page is written again: the holder reads
+    /// both pages as they were, and the mapping has the later byte. A
+    /// host that lets no process read its child skips the test and says
+    /// so.
+    #[test]
+    fn a_holder_reads_the_pages_as_they_were_at_the_fork() {
+        const BEFORE: u8 = 0xa5;
+        const AFTER: u8 = 0x5a;
+        if !reads_a_child() {
+            eprintln!("skipped: this host lets no process read its child's memory");
+            return;
+        }
+        let mut ram = crate::memory::Mapping::anonymous(4 * PAGE_SIZE).unwrap();
+        let _advice = ram.prefer_huge_pages();
+        ram.write(0, &[BEFORE]).unwrap();
+        ram.write(PAGE_SIZE as u64, &[BEFORE]).unwrap();
+
+        let holder = Holder::fork(ram.host_addr() as usize).unwrap();
+        ram.write(0, &[AFTER]).unwrap();
+
+        let mut page = [0u8; PAGE_SIZE];
+        holder.read(0, &mut page).unwrap();
+        assert_eq!(page[0], BEFORE);
+        holder.read(PAGE_SIZE, &mut page).unwrap();
+        assert_eq!(page[0], BEFORE);
+        assert_eq!(ram.as_slice()[0], AFTER);
     }
 
     /// A line of checkpoints over the origin, each over the one before:
@@ -1658,17 +1909,21 @@ mod tests {
     }
 
     /// A page's contents come from the nearest checkpoint up the target's
-    /// line that wrote it, and from the origin when none did.
+    /// line that wrote it, and from the origin when none did. The line is
+    /// made once for each target and asked about several pages, as a
+    /// rewind asks.
     #[test]
     fn a_page_comes_from_the_nearest_checkpoint_that_wrote_it() {
         let mut tree = Tree::default();
         let a = tree.add(None, pages(&[1, 2]));
         let b = tree.add(Some(a), pages(&[2]));
         let other = tree.add(Some(a), pages(&[3]));
-        assert_eq!(tree.source(b, 2), Source::Checkpoint(b));
-        assert_eq!(tree.source(b, 1), Source::Checkpoint(a));
-        assert_eq!(tree.source(b, 3), Source::Origin);
-        assert_eq!(tree.source(other, 3), Source::Checkpoint(other));
+        let line = tree.line(Some(b));
+        assert_eq!(tree.source_along(&line, 2), Source::Checkpoint(b));
+        assert_eq!(tree.source_along(&line, 1), Source::Checkpoint(a));
+        assert_eq!(tree.source_along(&line, 3), Source::Origin);
+        let line = tree.line(Some(other));
+        assert_eq!(tree.source_along(&line, 3), Source::Checkpoint(other));
     }
 
     #[test]

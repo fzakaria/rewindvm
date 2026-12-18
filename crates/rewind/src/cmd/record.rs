@@ -3,6 +3,7 @@
 //! ends, and a fork of a run at a step. A build nix-daemon described is
 //! recorded here too, for `rewind build` (see [`super::build`]).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
@@ -14,12 +15,13 @@ use rewind_core::run::{
     RestoreStore, Start, Store, default_epoch,
 };
 use rewind_core::{
-    Created, Echo, Execution, Guest, Home, Keyframes, Run, Source, Spec, TimeLimit, compare, image,
-    nix,
+    AtExit, Created, Echo, Execution, Guest, Home, Keyframes, Run, Source, Spec, TimeLimit,
+    compare, image, nix,
 };
 use rewind_init::{Job, Output, Root};
 use rewind_trace::compare::Comparison;
 use rewind_trace::located::Located;
+use rewind_trace::manifest::Layer;
 use rewind_trace::schedule::{Reseed, StallMax};
 
 use crate::color::{self, Paint, Same, Style};
@@ -51,7 +53,7 @@ pub(crate) fn run_command(home: &Home, args: RunArgs) -> Result<ExitCode> {
     } = args;
     let guest = Guest::from_env()?;
     let workload = Workload::Image(image);
-    let run = run_workload(home, &guest, &workload, &machine, Report::of(json))?;
+    let run = run_workload(home, &guest, &workload, &machine, Report::of(json), None)?;
     if json {
         println!("{}", json::run(&run)?);
     }
@@ -73,6 +75,13 @@ pub(crate) struct NixArgs {
     /// binary cache.
     #[arg(long)]
     pub(crate) no_compare: bool,
+    /// A store layer: an image of store paths that the VM mounts below
+    /// the run's own image, which then leaves those paths out. Builds that
+    /// share a large closure pack it once, into a layer they all mount.
+    ///
+    /// Repeatable; the first layer given is the uppermost.
+    #[arg(long = "layer", value_name = "IMAGE")]
+    pub(crate) layers: Vec<PathBuf>,
     /// Print the run as one JSON object on standard output once it
     /// ends, for programs, instead of its output and summary: as `run
     /// --json` does, with what each store and cache said of each output.
@@ -87,12 +96,16 @@ pub(crate) fn nix(home: &Home, args: NixArgs) -> Result<ExitCode> {
         installable,
         compare_with,
         no_compare,
+        layers,
         json,
         machine,
     } = args;
     let guest = Guest::from_env()?;
-    let workload = Workload::Nix(installable);
-    let run = run_workload(home, &guest, &workload, &machine, Report::of(json))?;
+    let workload = Workload::Nix {
+        installable,
+        layers: resolved_layers(&layers)?,
+    };
+    let run = run_workload(home, &guest, &workload, &machine, Report::of(json), None)?;
     let lookup = if no_compare {
         compare::Lookup::Off
     } else {
@@ -133,6 +146,12 @@ pub(crate) struct CheckArgs {
     pub(crate) installable: Option<String>,
     #[command(flatten)]
     pub(crate) image: ImageArgs,
+    /// A store layer for the installable, as `rewind nix --layer` takes
+    /// one: every run of the search mounts it below the run's own image.
+    ///
+    /// Repeatable; the first layer given is the uppermost.
+    #[arg(long = "layer", value_name = "IMAGE", requires = "installable")]
+    pub(crate) layers: Vec<PathBuf>,
     /// Check a run recorded already instead of recording a job: each
     /// schedule is a fork of the run at --schedule-from, as `rewind
     /// fork` makes one, and the run stands for the unperturbed schedule.
@@ -244,8 +263,9 @@ pub(crate) struct CheckArgs {
 
 /// The options of `rewind check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 18] = [
+const RUN_FIXES: [&str; 19] = [
     "installable",
+    "layers",
     "root",
     "env",
     "cwd",
@@ -432,6 +452,7 @@ fn fork_window(
         limit: time_limit(machine.timeout, machine.late_timeout.as_ref()),
         store: RestoreStore::Shared(store),
         handoff: None,
+        at_exit: None,
         created,
     };
     Run::execute(
@@ -451,6 +472,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
     let CheckArgs {
         installable,
         image,
+        layers,
         run,
         schedules,
         seeds,
@@ -559,7 +581,10 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
             // one that crosses midnight.
             machine.epoch = Some(machine.epoch.unwrap_or_else(default_epoch));
             let workload = match installable {
-                Some(i) => Workload::Nix(i),
+                Some(installable) => Workload::Nix {
+                    installable,
+                    layers: resolved_layers(&layers)?,
+                },
                 None => Workload::Image(image),
             };
             prepared = prepare(home, &guest, &workload, &mut machine)?;
@@ -1691,6 +1716,7 @@ fn with_first_batch<T: Send>(
                 store: RestoreStore::Own,
                 handoff: Some(&handoff),
                 created: None,
+                at_exit: None,
             })
         },
         batch,
@@ -1924,6 +1950,7 @@ pub(crate) fn fork(home: &Home, args: ForkArgs) -> Result<ExitCode> {
         store: RestoreStore::Own,
         handoff: None,
         created: None,
+        at_exit: None,
     };
     let child = Run::execute(
         home,
@@ -2260,12 +2287,18 @@ pub(crate) struct ImageArgs {
 
 /// What a run runs.
 pub(super) enum Workload {
-    Nix(String),
+    /// A derivation's builder, and the store layers it mounts.
+    Nix {
+        installable: String,
+        layers: Vec<PathBuf>,
+    },
     Image(ImageArgs),
-    /// A build nix-daemon described, and the file the description is in.
+    /// A build nix-daemon described, the file the description is in, and
+    /// the store layers the build mounts.
     Described {
         description: Box<nix::Description>,
         path: PathBuf,
+        layers: Vec<PathBuf>,
     },
 }
 
@@ -2337,6 +2370,8 @@ struct Prepared {
     source: Source,
     image: Option<PathBuf>,
     image_hash: Option<String>,
+    /// The store layers below the image, each with its hash.
+    layers: Vec<Layer>,
     job: Job,
 }
 
@@ -2355,13 +2390,15 @@ impl Report {
 }
 
 /// Runs a workload with the given machine options, reported as `report`
-/// says.
+/// says. A run that takes its one keyframe at the job's exit does
+/// `at_exit` there in place of the keyframe.
 pub(super) fn run_workload(
     home: &Home,
     guest: &Guest,
     workload: &Workload,
     machine: &MachineArgs,
     report: Report,
+    at_exit: Option<&dyn AtExit>,
 ) -> Result<Run> {
     refuse_unscheduled_stall_max(machine.schedule, machine.stall_max)?;
     let mut machine = machine.clone();
@@ -2380,7 +2417,10 @@ pub(super) fn run_workload(
         &machine,
         Start::Boot,
         announce,
-        Shares::ALONE,
+        Shares {
+            at_exit,
+            ..Shares::ALONE
+        },
     )
 }
 
@@ -2403,11 +2443,28 @@ fn prepare(
         machine.resolved_clock = Some(resolve_clock(home, guest, machine.clock)?);
     }
     let (name, source, image, job) = match workload {
-        Workload::Nix(installable) => prepare_nix(home, installable, machine.cores)?,
-        Workload::Described { description, path } => {
-            prepare_described(home, description, path, machine.cores)?
-        }
+        Workload::Nix {
+            installable,
+            layers,
+        } => prepare_nix(home, installable, layers, machine.cores)?,
+        Workload::Described {
+            description,
+            path,
+            layers,
+        } => prepare_described(home, description, path, layers, machine.cores)?,
         Workload::Image(args) => prepare_image(home, args)?,
+    };
+    let layers = match workload {
+        Workload::Nix { layers, .. } | Workload::Described { layers, .. } => layers
+            .iter()
+            .map(|path| {
+                Ok(Layer {
+                    path: path.clone(),
+                    hash: image::hash_file(path)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Workload::Image(_) => Vec::new(),
     };
     let image_hash = match &image {
         Some(path) => Some(image::hash_file(path)?),
@@ -2418,6 +2475,7 @@ fn prepare(
         source,
         image,
         image_hash,
+        layers,
         job,
     })
 }
@@ -2434,6 +2492,7 @@ fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Optio
     let image = root_image(home, root)?;
     let job = Job {
         program: None,
+        boot: None,
         argv: args.argv.clone(),
         env: parse_env(&args.env)?,
         cwd: args.cwd.clone(),
@@ -2449,6 +2508,7 @@ fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Optio
             Output::Plain
         },
         sandbox: rewind_init::Sandbox::Shared,
+        layers: 0,
         net: None,
         disk_mount: None,
     };
@@ -2462,6 +2522,7 @@ fn prepare_image(home: &Home, args: &ImageArgs) -> Result<(String, Source, Optio
 fn prepare_nix(
     home: &Home,
     installable: &str,
+    layers: &[PathBuf],
     cores: u32,
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
     let drv_path = nix::resolve(installable)?;
@@ -2478,7 +2539,7 @@ fn prepare_nix(
             .map(|(_, p)| p.display().to_string())
             .collect(),
     };
-    prepare_build(home, &build, Path::new(nix::STORE), source)
+    prepare_build(home, &build, Path::new(nix::STORE), source, layers)
 }
 
 /// The builder of a build nix-daemon described in the file at `path`,
@@ -2488,6 +2549,7 @@ fn prepare_described(
     home: &Home,
     description: &nix::Description,
     path: &Path,
+    layers: &[PathBuf],
     cores: u32,
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
     let mut build = description.build.clone();
@@ -2500,23 +2562,39 @@ fn prepare_described(
             .map(|(_, p)| p.display().to_string())
             .collect(),
     };
-    prepare_build(home, &build, &description.real_store, source)
+    prepare_build(home, &build, &description.real_store, source, layers)
 }
 
 /// A described build's builder, with the build's inputs as the image.
-/// `store` is where this machine has the inputs' files.
+/// `store` is where this machine has the inputs' files. The image leaves
+/// out the inputs that the store layers `layers` hold, and the layer
+/// files themselves, which the builder does not read.
 fn prepare_build(
     home: &Home,
     build: &nix::Build,
     store: &Path,
     source: Source,
+    layers: &[PathBuf],
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
+    let mut layered: HashSet<PathBuf> = HashSet::new();
+    for layer in layers {
+        layered.extend(image::store_paths_of(layer)?);
+        if let Some(own) = store_path_of(store, layer) {
+            layered.insert(own);
+        }
+    }
+    let inputs: Vec<PathBuf> = build
+        .inputs
+        .iter()
+        .filter(|p| !layered.contains(*p))
+        .cloned()
+        .collect();
+
     // Images of store paths are named by the paths, which already name
     // their contents in one store. A store kept somewhere else may hold
     // other contents under a path's name, so its images are named by
     // where the store is as well.
-    let mut names: Vec<String> = build
-        .inputs
+    let mut names: Vec<String> = inputs
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
@@ -2529,15 +2607,39 @@ fn prepare_build(
         eprintln!(
             "{} packing {} store paths for {}",
             color::stderr().prefix(),
-            build.inputs.len(),
+            inputs.len(),
             build.name
         );
         let tmp = image::temp_beside(&image);
-        image::from_store_paths(store, &build.inputs, &tmp)?;
+        image::from_store_paths(store, &inputs, &tmp)?;
         image::place(&tmp, &image)?;
     }
 
-    Ok((build.name.clone(), source, Some(image), build.job()))
+    let mut job = build.job();
+    job.layers = u32::try_from(layers.len()).context("too many store layers")?;
+    Ok((build.name.clone(), source, Some(image), job))
+}
+
+/// The store layers a command line names, each by the absolute path of
+/// its file with every symlink followed. The run's manifest names the
+/// layers by these paths, and a replay started in another directory, or
+/// after a `result` link is gone, reads them there.
+fn resolved_layers(layers: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    layers
+        .iter()
+        .map(|layer| {
+            std::fs::canonicalize(layer)
+                .with_context(|| format!("resolving the store layer {}", layer.display()))
+        })
+        .collect()
+}
+
+/// The store path a file is in, as /nix/store/<name> of
+/// <store>/<name>/<more>, where `store` is the directory this machine
+/// keeps the store in; nothing for a file outside the store.
+fn store_path_of(store: &Path, file: &Path) -> Option<PathBuf> {
+    let name = file.strip_prefix(store).ok()?.components().next()?;
+    Some(Path::new(nix::STORE).join(name))
 }
 
 /// Whether a run prints its one-line summary when it ends.
@@ -2556,6 +2658,8 @@ struct Shares<'a> {
     store: RestoreStore<'a>,
     handoff: Option<&'a Handoff>,
     created: Option<&'a Created>,
+    /// What the run does at the job's exit in place of the keyframe there.
+    at_exit: Option<&'a dyn AtExit>,
 }
 
 impl Shares<'_> {
@@ -2565,6 +2669,7 @@ impl Shares<'_> {
         store: RestoreStore::Own,
         handoff: None,
         created: None,
+        at_exit: None,
     };
 }
 
@@ -2588,6 +2693,7 @@ fn execute(
         kernel_debug: guest.kernel_debug.clone(),
         image: prepared.image.clone(),
         image_hash: prepared.image_hash.clone(),
+        layers: prepared.layers.clone(),
         mem_mib: machine.mem,
         cores: machine.cores,
         seed: machine.seed,
@@ -2627,6 +2733,7 @@ fn execute(
         store: shares.store,
         handoff: shares.handoff,
         created: shares.created,
+        at_exit: shares.at_exit,
     };
     let run = Run::execute(
         home,
@@ -2666,6 +2773,7 @@ fn execute_all(
                         store: RestoreStore::Shared(store),
                         handoff: None,
                         created,
+                        at_exit: None,
                     };
                     execute(home, guest, prepared, &m, start, Announce::No, shared)
                 })
@@ -2934,6 +3042,59 @@ pub(super) fn exit_status(run: &Run) -> ExitCode {
 mod tests {
     // How a run echoes, from its flags and where its output goes.
     use super::*;
+
+    #[test]
+    fn a_layer_is_named_by_the_file_it_resolves_to() {
+        // A layer given by a path from the working directory, which cargo
+        // makes the crate's directory, and one given through a symlink:
+        // each is named by the absolute path of its file, which a replay
+        // started in another directory still finds. A layer that is not
+        // there is refused by its name.
+        let relative = resolved_layers(&[PathBuf::from("Cargo.toml")]).unwrap();
+        assert!(relative[0].is_absolute(), "{relative:?}");
+        assert!(relative[0].ends_with("Cargo.toml"), "{relative:?}");
+
+        let dir = std::env::temp_dir().join(format!("rewind-layer-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(dir.join("layer.erofs"), b"layer").unwrap();
+        std::os::unix::fs::symlink("layer.erofs", dir.join("result")).unwrap();
+        assert_eq!(
+            resolved_layers(&[dir.join("result")]).unwrap(),
+            [dir.join("layer.erofs")]
+        );
+
+        let missing = resolved_layers(&[dir.join("gone.erofs")]).unwrap_err();
+        assert!(format!("{missing:#}").contains("gone.erofs"), "{missing:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_layer_file_names_the_store_path_that_holds_it() {
+        // A layer that is a store path, a layer file inside one, and the
+        // same two in a store kept in another directory: each names the
+        // path under /nix/store that a build's inputs list, which the
+        // build's image then leaves out. A file outside the store names
+        // none.
+        let store = Path::new(nix::STORE);
+        let elsewhere = Path::new("/elsewhere/nix/store");
+        let own = Some(PathBuf::from("/nix/store/aaa-base"));
+        assert_eq!(store_path_of(store, Path::new("/nix/store/aaa-base")), own);
+        assert_eq!(
+            store_path_of(store, Path::new("/nix/store/aaa-base/layer.erofs")),
+            own
+        );
+        assert_eq!(
+            store_path_of(elsewhere, Path::new("/elsewhere/nix/store/aaa-base")),
+            own
+        );
+        assert_eq!(
+            store_path_of(elsewhere, Path::new("/nix/store/aaa-base")),
+            None
+        );
+        assert_eq!(store_path_of(store, Path::new("/tmp/layer.erofs")), None);
+    }
 
     #[test]
     fn the_v3_compat_notice_names_what_this_cpu_lacks() {

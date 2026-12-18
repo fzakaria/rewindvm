@@ -34,6 +34,8 @@ const SLOT_PMEM: u32 = 1;
 const SLOT_EXTRAS: u32 = 2;
 const SLOT_RAM_TAIL: u32 = 3;
 const SLOT_DAX_BASE: u32 = 8;
+/// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
+const SLOT_LAYERS: u32 = 256;
 
 /// One active KVM memslot mapping a contiguous segment of the `virtio-fs` DAX
 /// coverage window `[gpa, gpa + len)` to canonical backing offset `foffset`
@@ -256,7 +258,7 @@ pub struct Machine {
     pub(crate) vm: VmFd,
     pub(crate) _kvm: Kvm,
     pub(crate) dev: Devices,
-    pub(crate) pmem: Option<Mapping>,
+    pub(crate) pmem: Vec<Mapping>,
     pub(crate) extras: Option<Mapping>,
     pub(crate) config: Config,
     pub(crate) dirty_log: DirtyLog,
@@ -403,18 +405,28 @@ impl Machine {
             )?;
         }
 
-        let pmem = match &config.image {
-            Some(path) => {
-                let image = Mapping::file(path, PMEM_ALIGN)?;
-                let start = pmem_start(ram.len() as u64);
-                if start + image.len() as u64 > EXTRAS_START {
-                    bail!("the image does not fit below the extras slot");
-                }
-                map_region(&vm, SLOT_PMEM, start, &image, KVM_MEM_READONLY)?;
-                Some(image)
+        if config.image.is_none() && !config.layers.is_empty() {
+            bail!("store layers need an image");
+        }
+        let pmem = config
+            .image
+            .iter()
+            .chain(&config.layers)
+            .map(|path| Mapping::file(path, PMEM_ALIGN))
+            .collect::<Result<Vec<_>>>()?;
+        let lens: Vec<u64> = pmem.iter().map(|m| m.len() as u64).collect();
+        let starts = pmem_starts(ram.len() as u64, &lens);
+        for (i, (image, &start)) in pmem.iter().zip(&starts).enumerate() {
+            if start + image.len() as u64 > EXTRAS_START {
+                bail!("the image and its layers do not fit below the extras slot");
             }
-            None => None,
-        };
+            let slot = if i == 0 {
+                SLOT_PMEM
+            } else {
+                SLOT_LAYERS + i as u32 - 1
+            };
+            map_region(&vm, slot, start, image, KVM_MEM_READONLY)?;
+        }
 
         let extras = match config.extras {
             crate::Extras::Absent => None,
@@ -591,13 +603,22 @@ impl Machine {
         Ok(m)
     }
 
+    /// Guest physical `(start, len)` pairs for the input image and its store layers.
+    fn pmem_regions(&self) -> Vec<(u64, u64)> {
+        let lens: Vec<u64> = self.pmem.iter().map(|p| p.len() as u64).collect();
+        pmem_starts(self.dev.ram.len() as u64, &lens)
+            .into_iter()
+            .zip(lens)
+            .collect()
+    }
+
     /// What boot loads for a machine of `config` with these memory slots,
     /// `kernel` its kernel's bytes. It takes the machine's fields rather
     /// than the machine, so boot can write into the machine's RAM.
     fn boot_spec<'a>(
         config: &'a Config,
         kernel: &'a [u8],
-        pmem: Option<&Mapping>,
+        pmem: &'a [(u64, u64)],
         extras: Option<&Mapping>,
         gic: Option<(u64, u64, u64, u64)>,
     ) -> BootSpec<'a> {
@@ -606,7 +627,7 @@ impl Machine {
             initrd: &config.initrd,
             cmdline: &config.cmdline,
             seed: config.seed,
-            pmem_len: pmem.map_or(0, |p| p.len() as u64),
+            pmem,
             extras_len: extras.map_or(0, |e| e.len() as u64),
             fb: config.fb,
             coverage: config.coverage,
@@ -621,13 +642,27 @@ impl Machine {
 
     fn write_boot_ram(&mut self) -> Result<boot::BootAddresses> {
         let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
-        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref(), self.gic_layout());
+        let pmem = self.pmem_regions();
+        let spec = Self::boot_spec(
+            &self.config,
+            &kernel,
+            &pmem,
+            self.extras.as_ref(),
+            self.gic_layout(),
+        );
         boot::load_into(&mut self.dev.ram, &spec)
     }
 
     pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
         let kernel = crate::memory::read_file_cached(&self.config.kernel)?;
-        let spec = Self::boot_spec(&self.config, &kernel, self.pmem.as_ref(), self.extras.as_ref(), self.gic_layout());
+        let pmem = self.pmem_regions();
+        let spec = Self::boot_spec(
+            &self.config,
+            &kernel,
+            &pmem,
+            self.extras.as_ref(),
+            self.gic_layout(),
+        );
         let mut target = crate::memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
         boot::load_into(&mut target, &spec)?;
         Ok(())
@@ -1874,6 +1909,7 @@ mod tests {
             kernel: std::path::PathBuf::new(),
             initrd: Vec::new(),
             image: None,
+            layers: Vec::new(),
             mem_bytes: 64 << 20,
             cmdline: String::new(),
             seed: [0; 32],

@@ -70,7 +70,7 @@ derivation's builder inside Rewind and receives its outputs as usual. The
 
 ```console
 $ nix build --no-link --print-out-paths --impure -f stamp.nix
-/nix/store/yxg5v0g43rd25dn4z160k4fy4v4lfask-stamp-0.1.0
+/nix/store/7z84qp4xggw25izalrcrd6073qmhw4r2-stamp-0.1.0
 
 $ $(nix build --no-link --print-out-paths --impure -f stamp.nix)/bin/stamp
 build 63189a49-4c3a-482b-9763-dee6132a827c at 2026-10-03T00:00:00Z
@@ -84,7 +84,7 @@ checking outputs of '/nix/store/...-stamp-0.1.0.drv'...
 ...
 stamp> gcc -O1 -Wall -DBUILD_ID='"63189a49-4c3a-482b-9763-dee6132a827c"' -DBUILT_AT='"2026-10-03T00:00:00Z"' -o stamp stamp.c
 ...
-stamp> rewind: run 2bd8d9470d729fe0 exited:0 after 4306 steps, 0.022s virtual, 0.536s wall (poweroff)
+stamp> rewind: run cc5b4e9f1f35d304 exited:0 after 4306 steps, 0.022s virtual, 0.447s wall (poweroff)
 ```
 
 `--rebuild` passes. The program still reads the clock and the kernel's
@@ -104,7 +104,7 @@ Change the epoch to midnight on 2025-06-15:
 $ sed -i 's/1790985600/1749945600/' stamp.nix
 $ nix build --no-link --print-out-paths --impure -f stamp.nix
 ...
-/nix/store/64jwbpxcczpqsrgv1fns8cbz23yq22zh-stamp-0.1.0
+/nix/store/mb5piv5n8nv5mxcjj7vl4p5l52cz3nfg-stamp-0.1.0
 
 $ $(nix build --no-link --print-out-paths --impure -f stamp.nix)/bin/stamp
 build ef00bdcb-bcb7-4176-9733-d92d122a5726 at 2025-06-15T00:00:00Z

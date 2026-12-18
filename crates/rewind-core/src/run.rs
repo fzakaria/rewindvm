@@ -96,6 +96,9 @@ impl SpecExt for Spec {
     fn id(&self) -> RunId {
         let mut inputs = self.clone();
         inputs.image = None;
+        for layer in &mut inputs.layers {
+            layer.path = PathBuf::new();
+        }
         inputs.kernel_debug = None;
         let content =
             |p: &Path| crate::image::hash_file(p).unwrap_or_else(|_| p.display().to_string());
@@ -117,6 +120,28 @@ impl SpecExt for Spec {
     }
 
     fn config(&self) -> Result<Config> {
+        if self.job.layers as usize != self.layers.len() {
+            bail!(
+                "the job mounts {} store layers, and the run has {}",
+                self.job.layers,
+                self.layers.len()
+            );
+        }
+
+        // Each store layer is the one the run was recorded with. A layer is
+        // the user's file, outside the home, and the run names it by path:
+        // a file rebuilt in place since would give the guest other bytes,
+        // which a replay or a restored keyframe would read without a word.
+        for layer in &self.layers {
+            if crate::image::hash_file(&layer.path)? != layer.hash {
+                bail!(
+                    "store layer {} changed since the run was recorded; put back the layer \
+                     the run used, or record the run again",
+                    layer.path.display()
+                );
+            }
+        }
+
         let mut initrd =
             fs::read(&self.initrd).with_context(|| format!("reading {}", self.initrd.display()))?;
         initrd.extend_from_slice(&job_archive(&self.job)?);
@@ -124,6 +149,7 @@ impl SpecExt for Spec {
             kernel: self.kernel.clone(),
             initrd,
             image: self.image.clone(),
+            layers: self.layers.iter().map(|l| l.path.clone()).collect(),
             mem_bytes: self.mem_mib << 20,
             cmdline: self.boot_cmdline(),
             seed: self.rng_seed(),
@@ -210,6 +236,21 @@ pub struct Execution<'a> {
     /// Where the execution notes its run when it made the run's directory,
     /// rather than finding one there.
     pub created: Option<&'a Created>,
+    /// What a run that takes its one keyframe at the job's exit does
+    /// there in place of that keyframe.
+    pub at_exit: Option<&'a dyn AtExit>,
+}
+
+/// What a run does on the machine at the job's exit in place of a keyframe
+/// there, such as a copy of a build's outputs, which would otherwise fork
+/// the run at that step later. The run puts the machine back after, and
+/// goes on to its end as it would have.
+pub trait AtExit: std::fmt::Debug + Sync {
+    /// Called with the machine paused at `step`, where init reports that
+    /// the job exited with `status`. The hook keeps what it found, a
+    /// failure included, for its owner to read once the run is recorded:
+    /// nothing the hook finds stops the run.
+    fn at_exit(&self, machine: &mut Machine, step: u64, status: i32);
 }
 
 /// The runs whose directories executions made, rather than found already
@@ -478,6 +519,8 @@ struct Recorder<'a> {
     echo: Echo,
     progress: ProgressLine,
     status: Option<i32>,
+    /// Finds init's marks among the events.
+    init_marks: rewind_trace::InitMarks,
     error: Option<anyhow::Error>,
     /// Whether the machine pauses once init reports the job's exit.
     pause_at_exit: bool,
@@ -616,7 +659,7 @@ impl Observer for Recorder<'_> {
                     _ => std::io::stdout().write_all(bytes),
                 };
             }
-            EventKind::Mark { .. } => match event.init_mark() {
+            EventKind::Mark { .. } => match self.init_marks.mark(&event) {
                 Some(rewind_init::Mark::Exit { status }) => self.status = Some(status),
                 Some(rewind_init::Mark::Start) => {
                     if let Some(handing) = &mut self.handing {
@@ -1079,6 +1122,7 @@ impl Run {
             store: restore_store,
             handoff,
             created,
+            at_exit,
         } = how;
         let dir = home.runs().join(&manifest.id);
 
@@ -1213,6 +1257,7 @@ impl Run {
         // keyframes once it has finished.
         let (new_trace, trace_file) = NewTrace::create(&dir)?;
         let mut recorder = Recorder {
+            init_marks: Default::default(),
             trace: TraceWriter::new(trace_file),
             echo,
             progress: ProgressLine::new(start),
@@ -1343,8 +1388,9 @@ impl Run {
             Keyframes::Skip => machine.run(None, &mut recorder)?,
 
             // To the step where init reports the job's exit, a keyframe
-            // there holding every page, and on to the end as the run would
-            // have gone. A run that stops first takes none.
+            // there holding every page, or the run's hook there in its place,
+            // and on to the end as the run would have gone. A run that stops
+            // first takes none.
             Keyframes::AtExit => {
                 recorder.pause_at_exit = true;
                 match machine.run(None, &mut recorder)? {
@@ -1354,13 +1400,39 @@ impl Run {
                             Some(s) => s,
                             None => store.insert(Store::open(&home.store())?),
                         };
-                        let kf =
-                            machine.keyframe(&mut crate::keyframes::StorePages(store), None)?;
+                        if let Some(hook) = at_exit {
+                            // The hook in place of the keyframe, on the
+                            // machine as the job left it, which is then put
+                            // back. Pages from before the run come from the
+                            // store. A forked child holds the job's pages,
+                            // thus the checkpoint copies none of them and
+                            // the run needs no memory for a second copy.
+                            let step = machine.step();
+                            let status = recorder
+                                .status
+                                .expect("a run pauses at the exit only once init reports it");
+                            let (kept, held) = machine.checkpoint_forked()?;
 
-                        // The pages first, durably, then the keyframe naming
-                        // them.
-                        store.sync()?;
-                        crate::keyframes::save(&dir, &kf)?;
+                            // A copy takes as much memory again as the
+                            // job wrote, which a builder may not have, so
+                            // the build's log says when the run made one.
+                            if let rewind_vmm::checkpoint::Held::Copied(why) = &held {
+                                eprintln!(
+                                    "rewind: copying the job's pages at its exit, since no \
+                                     child process could hold them: {why:#}"
+                                );
+                            }
+                            hook.at_exit(&mut machine, step, status);
+                            machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
+                        } else {
+                            let kf =
+                                machine.keyframe(&mut crate::keyframes::StorePages(store), None)?;
+
+                            // The pages first, durably, then the keyframe
+                            // naming them.
+                            store.sync()?;
+                            crate::keyframes::save(&dir, &kf)?;
+                        }
                         machine.run(None, &mut recorder)?
                     }
                     stopped => stopped,
@@ -1375,7 +1447,10 @@ impl Run {
         if let Some(e) = recorder.error {
             return Err(e.context("writing the trace"));
         }
-        recorder.trace.finish()?.sync_all()?;
+        let trace = recorder.trace.finish()?;
+        if rewind_store::durable() {
+            trace.sync_all()?;
+        }
 
         // How the machine stopped, with the thread a run computing in user
         // space stopped in, read from the VM's kernel while the machine is
@@ -1439,6 +1514,7 @@ impl Run {
         let original = self.trace()?;
         let (tmp, file) = ReplayTrace::create(&self.dir)?;
         let mut recorder = Recorder {
+            init_marks: Default::default(),
             trace: TraceWriter::new(file),
             echo: Echo::Quiet,
             progress: ProgressLine::new(Instant::now()),
@@ -1527,6 +1603,7 @@ impl Run {
             store: RestoreStore::Own,
             handoff: None,
             created: None,
+            at_exit: None,
         };
         Run::execute_manifest(home, manifest, &StartFrom::Parent, how)
     }
@@ -1857,6 +1934,7 @@ impl Run {
         };
         let (tmp, file) = ReplayTrace::create(&self.dir)?;
         let mut recorder = Recorder {
+            init_marks: Default::default(),
             trace: TraceWriter::new(file),
             echo: Echo::Quiet,
             progress: ProgressLine::new(Instant::now()),
@@ -2599,6 +2677,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_config_refuses_a_layer_changed_since_the_run_was_recorded() {
+        // A run names its store layers by path, and a layer is the user's
+        // file, outside the home. A machine built for the run reads the
+        // layer the run was recorded with, or none: the spec's layer is
+        // hashed as a recording does, its config builds, and once the
+        // file is written over in place the config is refused, naming the
+        // layer.
+        let dir = std::env::temp_dir().join(format!("rewind-layer-check-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let initrd = dir.join("initrd");
+        fs::write(&initrd, b"initramfs").unwrap();
+        let layer = dir.join("base.erofs");
+        fs::write(&layer, b"the layer the run was recorded with").unwrap();
+
+        let mut spec = spec();
+        spec.initrd = initrd;
+        spec.job.layers = 1;
+        spec.layers = vec![rewind_trace::manifest::Layer {
+            path: layer.clone(),
+            hash: crate::image::hash_file(&layer).unwrap(),
+        }];
+        spec.config().unwrap();
+
+        fs::write(&layer, b"another layer, rebuilt in place").unwrap();
+        let refused = format!("{:#}", spec.config().unwrap_err());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.contains(&layer.display().to_string()), "{refused}");
+        assert!(
+            refused.contains("changed since the run was recorded"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn a_guest_that_powered_off_stopped_cleanly() {
         // A guest that powered off is the clean stop the CLI and the app
         // recognize; a machine that never stopped has no stop to record.
@@ -3019,6 +3131,7 @@ pub(crate) mod tests {
             kernel_debug: None,
             image: None,
             image_hash: None,
+            layers: Vec::new(),
             mem_mib: 1024,
             cores: DEFAULT_CORES,
             seed: 0,
@@ -3050,6 +3163,8 @@ pub(crate) mod tests {
                 outputs: Vec::new(),
                 output: rewind_init::Output::Plain,
                 sandbox: rewind_init::Sandbox::Shared,
+                layers: 0,
+                boot: None,
                 net: None,
                 disk_mount: None,
             },
@@ -3185,27 +3300,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn runs_without_a_stall_max_keep_their_ids() {
-        // The ids of an unperturbed run, a fork and a fork of a fork,
-        // pinned as they were before a spec could carry a longest stall:
-        // a spec that leaves the default serializes, and so hashes, to the
-        // same bytes it always did.
-        let fork = spec().fork(4855, 10);
-        let fork_of_fork = fork.fork(6000, 3);
-        assert_eq!(spec().id(), "9501ba2bef8ad19c");
-        assert_eq!(fork.id(), "bce6e984a58c78bc");
-        assert_eq!(fork_of_fork.id(), "687617f510a03fa4");
-    }
-
-    #[test]
-    fn a_spec_without_a_stall_max_writes_back_unchanged() {
+    fn a_spec_at_the_default_stall_max_writes_back_unchanged() {
         // A spec at the default longest stall, a fork's included, writes
-        // no stall_max_ns, reads back as itself and writes back as the
-        // same bytes.
+        // its stall_max_ns like any other field, reads back as itself and
+        // writes back as the same bytes.
         let fork = spec().fork(4855, 10).fork(6000, 3);
         for s in [spec(), fork] {
             let bytes = serde_json::to_vec_pretty(&s).unwrap();
-            assert!(!String::from_utf8_lossy(&bytes).contains("stall_max"));
+            assert!(String::from_utf8_lossy(&bytes).contains("stall_max_ns"));
             let read: Spec = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(read, s);
             assert_eq!(serde_json::to_vec_pretty(&read).unwrap(), bytes);
@@ -3729,6 +3831,7 @@ pub(crate) mod tests {
                     store: RestoreStore::Own,
                     handoff: None,
                     created: None,
+                    at_exit: None,
                 },
             );
             assert!(fork.is_err());
@@ -3798,6 +3901,7 @@ pub(crate) mod tests {
                     store,
                     handoff: None,
                     created: None,
+                    at_exit: None,
                 },
             )
         };

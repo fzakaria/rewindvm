@@ -104,6 +104,19 @@ impl Keyframe {
     pub fn set_nested_state(&mut self, nested_state: Option<Vec<u8>>) {
         self.cpu.nested_state = nested_state;
     }
+
+    /// Whether the guest's last exit said nothing is runnable with no timer
+    /// armed. Stored out-of-band in format 4+ keyframes so historical
+    /// v1/v2/v3 keyframes and `.ckf` envelopes remain byte-for-byte decodable.
+    pub fn monitor_idle(&self) -> bool {
+        self.devices.idle
+    }
+
+    /// Sets the monitor's idle flag after decoding a versioned keyframe
+    /// envelope.
+    pub fn set_monitor_idle(&mut self, idle: bool) {
+        self.devices.idle = idle;
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -137,6 +150,12 @@ pub(crate) struct DeviceState {
     /// so historical keyframes remain byte-for-byte decodable.
     #[serde(skip)]
     pub(crate) virtio: crate::virtio_mmio::VirtioDevicesSnapshot,
+    /// Whether the guest's last exit said nothing is runnable with no
+    /// timer armed. A keyframe taken right at that exit restores a machine
+    /// that stops there as stalled, as the recording did. Stored out-of-band
+    /// in format 4+ keyframes so historical keyframes remain decodable.
+    #[serde(skip)]
+    pub(crate) idle: bool,
 }
 
 /// XSTATE_BV, the XSAVE header's bitmap of the parts the area holds: the
@@ -490,6 +509,7 @@ impl Machine {
                     .as_ref()
                     .map(crate::virtio_rng::VirtioRng::snapshot),
             },
+            idle: self.dev.idle,
         };
         Ok((self.cpu_state()?, irqchips, devices))
     }
@@ -801,7 +821,6 @@ impl Machine {
         }
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
-        self.dev.idle = false;
         self.dev.net_rx_pending = false;
         self.dev.monitor_dirty_pages.clear();
         self.dev.record_buffer.clear();
@@ -811,6 +830,7 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.inspect = false;
+        self.dev.idle = d.idle;
         self.dev.input_sent = false;
         self.dev.timer_armed_at = None;
         self.work = None;

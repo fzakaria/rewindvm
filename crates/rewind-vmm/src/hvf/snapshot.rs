@@ -82,6 +82,18 @@ impl Keyframe {
     pub fn set_nested_state(&mut self, nested_state: Option<Vec<u8>>) {
         self.devices.nested_state = nested_state;
     }
+
+    /// Whether the guest's last exit said nothing is runnable with no timer
+    /// armed. Stored out-of-band in format 4+ keyframes.
+    pub fn monitor_idle(&self) -> bool {
+        self.devices.idle
+    }
+
+    /// Sets the monitor's idle flag after decoding a versioned keyframe
+    /// envelope.
+    pub fn set_monitor_idle(&mut self, idle: bool) {
+        self.devices.idle = idle;
+    }
 }
 
 /// Complete architectural ARM64 vCPU state captured from HVF.
@@ -122,6 +134,10 @@ pub(crate) struct DeviceState {
     /// for cross-platform envelope codec parity).
     #[serde(skip)]
     pub(crate) nested_state: Option<Vec<u8>>,
+    /// Whether the guest's last exit said nothing is runnable with no timer
+    /// armed. Stored out-of-band in format 4+ keyframes.
+    #[serde(skip)]
+    pub(crate) idle: bool,
 }
 
 #[cfg(not(test))]
@@ -464,6 +480,7 @@ impl Machine {
                     .map(crate::virtio_rng::VirtioRng::snapshot),
             },
             nested_state: None,
+            idle: self.dev.idle,
         };
         let irqchips = if self.vm.gic_enabled() {
             vec![self.vm.capture_gic_state()?]
@@ -730,7 +747,7 @@ impl Machine {
         self.dev.epoch = d.epoch;
         self.dev.step = d.step;
         self.dev.stop = None;
-        self.dev.idle = false;
+        self.dev.idle = d.idle;
         self.dev.net_rx_pending = false;
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;

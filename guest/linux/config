@@ -108,8 +108,36 @@ CONFIG_PREEMPT_LAZY=y
 # not change between boots, and costs host time on every one.
 # CONFIG_DEBUG_WX is not set
 
+# kexec_file_load would replace the guest kernel. x86_64_defconfig
+# leaves it out. The line says so here, so that a fragment merged over
+# this config (nix/kernel.nix) cannot turn it on. /dev/mem is off
+# further down, and a fragment cannot bring it back either.
+# CONFIG_KEXEC_FILE is not set
+
 # Everything built in, so the initramfs carries only the init.
 # CONFIG_MODULES is not set
+
+# No way for a root process to reach past the guest kernel: ioperm and
+# iopl would let it write the monitor's ports, and so records of its own
+# making into the trace, /dev/port the same, and kexec would replace the
+# guest kernel. A derivation with rewindBoot runs its builder as root.
+# Nothing in the guest's user space needs any of them.
+# CONFIG_X86_IOPL_IOPERM is not set
+# CONFIG_DEVPORT is not set
+# CONFIG_KEXEC is not set
+
+# No way for a root process to reach what KVM serves past the monitor,
+# either. Through the msr device a process reads the time stamp counter's
+# MSR, which KVM answers from the host's counter, and writes the MSR that
+# turns on KVM's paravirtual clock, after which KVM writes host time into
+# a page of the guest's memory. Through /dev/mem a process maps the local
+# APIC's registers and arms the APIC's timer, which KVM runs on host
+# time: the count the process reads back differs from run to run, and so
+# does the instruction the timer's interrupt arrives at. Every job of
+# `rewind run` is root. Nothing in the guest's user space needs either
+# device.
+# CONFIG_X86_MSR is not set
+# CONFIG_DEVMEM is not set
 
 # Watchdogs and pollers wake on host-independent timers here, but they
 # still cost exits and do nothing useful in a guest this simple.
@@ -159,10 +187,12 @@ CONFIG_GDB_SCRIPTS=y
 # NixOS tests with containers: the test driver runs each container with
 # systemd-nspawn in a network namespace of its own, joined to a bridge per
 # VLAN by a veth pair, and links the bridge to the VMs' VDE switch through
-# a TAP device.
+# a TAP device. Some tests also make dummy links with
+# `ip link add ... type dummy`.
 CONFIG_VETH=y
 CONFIG_BRIDGE=y
 CONFIG_TUN=y
+CONFIG_DUMMY=y
 
 # User namespaces: init runs a build that asks for uid-range in one of
 # its own, as nix-daemon does, and a systemd unit with `PrivateUsers=` in
@@ -197,3 +227,37 @@ CONFIG_IP_NF_MATCH_RPFILTER=y
 CONFIG_IP_NF_TARGET_REJECT=y
 CONFIG_IP6_NF_MATCH_RPFILTER=y
 CONFIG_IP6_NF_TARGET_REJECT=y
+
+# Docker in such a container, or on a system that rewindBoot boots. Its
+# default bridge network writes the nat table through `iptables-nft`,
+# which needs the nat chain type of NFT_NAT: without it, `dockerd` cannot
+# make the network and does not start. The MASQUERADE rule of the network
+# uses the xtables target that x86_64_defconfig already has. The DNAT
+# rule of a published port, as `docker run -p` makes, uses the xtables
+# NAT targets of NETFILTER_XT_NAT. NFT_MASQ is masquerade in nf_tables'
+# own rules, as `nft` writes them. With br_netfilter, `dockerd` sets
+# `net.bridge.bridge-nf-call-iptables`, so that traffic between
+# containers on one bridge passes the firewall.
+CONFIG_NFT_NAT=y
+CONFIG_NFT_MASQ=y
+CONFIG_NETFILTER_XT_NAT=y
+CONFIG_BRIDGE_NETFILTER=y
+
+# runc and crun with cgroup v2 control the device access of a container
+# with a BPF program of type BPF_CGROUP_DEVICE, which they load as root of
+# the VM. Without the `bpf()` system call, runc fails with ENOSYS from
+# `bpf_prog_query`, and without cgroup programs with EINVAL.
+CONFIG_BPF_SYSCALL=y
+CONFIG_CGROUP_BPF=y
+# The programs run in the interpreter, and only root of the VM loads
+# them. Without the JIT, the kinds of program that need it, such as
+# struct_ops and the BPF LSM, do not exist. Other users, root of a user
+# namespace among them, cannot load any.
+# CONFIG_BPF_JIT is not set
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+
+# Tools that NixOS tests use. bpftrace attaches to the system call trace
+# events of FTRACE_SYSCALLS. envfs is a FUSE file system; Rewind's init
+# leaves /dev/fuse to root.
+CONFIG_FTRACE_SYSCALLS=y
+CONFIG_FUSE_FS=y
