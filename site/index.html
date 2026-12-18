@@ -1067,8 +1067,10 @@ programs.rewind.amdBranchCounterWorkaround = <span class="kw">true</span>;</code
             once.
           </li>
           <li>
-            A loop that spins without a system call is never interrupted. Locks, sleeps and I/O are
-            fine.
+            By default, a thread spinning on a lock can keep the CPU forever. With an exact branch
+            counter,
+            <a href="counter-time.html#preempting-a-computing-thread"><code>--preempt</code></a>
+            lets the timer interrupt the loop in user space.
           </li>
           <li>
             A run made on an AMD machine replays on other AMD machines from Zen 2 on, and not on

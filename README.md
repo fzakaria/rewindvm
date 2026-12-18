@@ -316,6 +316,11 @@ filesystem, become a read-only erofs image mapped into the VM's memory.
 Keyframes of the VM's memory go into a content-addressed page store, so seeking
 to any step restores the nearest keyframe and runs forward.
 
+By default, a thread spinning on a lock can keep the CPU while the thread
+that would release it waits. With an exact branch counter,
+[`--preempt`](docs/pmu.md#preempting-a-computing-thread) lets the timer
+interrupt the loop at the same branch on every run.
+
 A GNU hello build from nixpkgs runs at close to native speed in the VM, and its
 output is bit for bit the one Nix builds on the host.
 [Design](docs/design.md) has the details and the limits.

@@ -70,8 +70,13 @@ results x86 leaves to the CPU (the flags `MUL` leaves undefined, `BSF` and
 `BSR` of zero, `RCPPS` and `RSQRTPS`), and `/proc/cpuinfo`. Those probes and a
 GNU hello build, recorded with `--cpu v3-compat` on a Ryzen 7 7840U (Zen 4,
 Linux 7.1) and replayed on an EPYC 7763 (Zen 3, Linux 6.18, other microcode),
-replay with the machine identical at every keyframe. Intel hosts, APICv or
-AVIC, and hybrid Intel parts have not been tried this way.
+replay with the machine identical at every keyframe. We have yet to run
+that cross-host test on Intel or with APICv or AVIC.
+
+On a [hybrid Intel host](notes/2026-12-17-fixed-preemption-results.md#hybrid-intel-cores)
+with APICv enabled, we recorded 96 handoffs on a performance core with
+`--preempt`. During replay we moved the vCPU between core types.
+The whole machine matched at all seven keyframes.
 
 ### Steps and virtual time
 
@@ -1779,7 +1784,8 @@ trace.
   of `GOMAXPROCS`, so an explicit `GOMAXPROCS=4` can trigger the same
   hang even with `--cores 1`. With `--preempt`, the
   [Go HTTP/2 reproducer](notes/2026-12-17-live-preemption.md#the-original-hang)
-  passed with GC enabled on both AMD hosts. Without an exact counter,
+  passed with GC enabled on both AMD hosts and a Core Ultra X9 388H.
+  Without an exact counter,
   try `GOMAXPROCS=1` or, if the heap fits in `--mem`, `GOGC=off`.
   With one P, changing the schedule alone did not change goroutine order
   in the Go tests we tried.
