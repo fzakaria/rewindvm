@@ -949,20 +949,30 @@ impl Drop for ExecutingLock {
     }
 }
 
-/// Takes `dir`'s executing lock. Refused while another execution of the same
-/// run holds it.
+/// A status check in [`executing`] briefly holds a shared lock. Wait
+/// for the reader before reporting another execution of the same run.
+const LOCK_PATIENCE: Duration = Duration::from_millis(250);
+const LOCK_RETRY: Duration = Duration::from_millis(1);
+
+/// Takes `dir`'s executing lock. Refused if the lock stays busy.
 pub(crate) fn lock_executing(dir: &Path) -> Result<ExecutingLock> {
     let path = dir.join(EXECUTING_LOCK);
     let file =
         rewind_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(ExecutingLock(file)),
-        Err(fs::TryLockError::WouldBlock) => bail!(
-            "run {} is executing in another process",
-            dir.file_name().unwrap_or_default().to_string_lossy()
-        ),
-        Err(fs::TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("locking {}", path.display()))
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(ExecutingLock(file)),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_PATIENCE => {
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(fs::TryLockError::WouldBlock) => bail!(
+                "run {} is executing in another process",
+                dir.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
         }
     }
 }
@@ -3202,6 +3212,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn taking_the_executing_lock_waits_for_a_status_check() {
+        // Hold the same shared lock as executing() for a short time.
+        // An execution starting meanwhile must wait for the reader.
+        const CHECK_TIME: Duration = Duration::from_millis(10);
+        let dir = runs_dir("status-check");
+        let reader = rewind_store::open_lock(&dir.join(EXECUTING_LOCK)).unwrap();
+        reader.try_lock_shared().unwrap();
+
+        let checking = std::thread::spawn(move || {
+            std::thread::sleep(CHECK_TIME);
+            reader.unlock().unwrap();
+        });
+        let result = lock_executing(&dir);
+        checking.join().unwrap();
+        drop(result.unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_duplicate_does_not_keep_the_executing_lock_held() {
+        // Keep a duplicate open as a child would before exec. A fresh
+        // file must take the lock on the first try after the guard drops.
+        let dir = runs_dir("duplicate-lock");
+        let held = lock_executing(&dir).unwrap();
+        let duplicate = held.0.try_clone().unwrap();
+        let next = rewind_store::open_lock(&dir.join(EXECUTING_LOCK)).unwrap();
+
+        drop(held);
+        next.try_lock().unwrap();
+        drop(duplicate);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_run_is_executing_while_its_lock_is_held() {
         // The lock an execution takes marks the run as executing until it
         // is dropped, as it is when the process dies; a second execution
@@ -3217,12 +3261,7 @@ pub(crate) mod tests {
         assert!(lock_executing(&dir).is_err());
         drop(held);
 
-        // A program another test started may hold a copy of the lock until
-        // it execs, so the run stops executing soon after the drop rather
-        // than at once (see `crate::settle`).
-        crate::settle::settle("the run to stop executing", || {
-            (!executing(&dir)).then_some(())
-        });
+        assert!(!executing(&dir));
         fs::remove_dir_all(&dir).unwrap();
     }
 
