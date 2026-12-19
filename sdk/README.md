@@ -77,6 +77,7 @@ the site's name, and an active site fires on a quarter of its calls, or on
 | -------- | --------------------------- | ------------------------------------------------------- |
 | C, C++   | `REWIND_PROBE("id")`        | `REWIND_BUGGIFY("id")`, `REWIND_BUGGIFY_WITH_PROB("id", p)` |
 | Rust     | `rewind_sdk::probe!("id")`  | `rewind_sdk::buggify!("id")`, `buggify!("id", p)`       |
+| Go       | `rewind.Probe("id")`        | `rewind.Buggify("id")`, `rewind.BuggifyWithProb("id", p)` |
 | Python   | `rewind.guest.probe("id")`  | `rewind.guest.buggify("id", p=None)`                    |
 
 C and Rust also keep each site's kind and name in the binary's
@@ -103,6 +104,20 @@ Without the linker script only the section's whole pages are mapped, and
 has a counter of its own: edge `i` of a module counts at index `i` of the
 module's run, and the binary's pc-table names it. The counter space holds
 about four million edges.
+
+For Go services (both `CGO_ENABLED=0` and `CGO_ENABLED=1`), build with
+`go build -cover -covermode=atomic -coverpkg=./...` (so every package in
+the module is instrumented alongside `main`) and add a single blank import
+to `main`:
+
+```go
+import _ "github.com/fzakaria/rewindvm/sdk/go/autocov"
+```
+
+`autocov` calls `rewind.StartCoverage(25 * time.Millisecond)` at startup,
+reading Go's live basic-block counters via `runtime/coverage.WriteCounters`
+and writing them straight into `/dev/rewind-cov` with no VM exits. Outside
+Rewind or without `-cover -covermode=atomic`, it is a no-op.
 
 ## The region's layout
 

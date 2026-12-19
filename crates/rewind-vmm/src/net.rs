@@ -429,8 +429,9 @@ pub enum FaultAction {
 pub trait FaultHooks {
     type Error;
 
-    /// Crashes `node`'s VM before the switch records `node` as crashed.
-    fn on_crash(&mut self, node: usize) -> Result<(), Self::Error>;
+    /// Crashes `node`'s VM before the switch records `node` as crashed,
+    /// optionally returning a per-crash disk power-loss breakdown.
+    fn on_crash(&mut self, node: usize) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error>;
 
     /// Restarts crashed `node`'s VM at `at_ns` with the switch's effective
     /// `buggify` settings, returning its new monotonic `boot_count`.
@@ -458,8 +459,8 @@ struct NoopFaultHooks;
 impl FaultHooks for NoopFaultHooks {
     type Error = std::convert::Infallible;
 
-    fn on_crash(&mut self, _node: usize) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_crash(&mut self, _node: usize) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error> {
+        Ok(None)
     }
 
     fn on_restart(
@@ -2098,7 +2099,7 @@ impl NetSwitch {
             }
             FaultKind::Crash { node } => {
                 if *node < self.config.node_count && !self.crashed.contains(node) {
-                    hooks.on_crash(*node)?;
+                    let power_loss = hooks.on_crash(*node)?;
                     self.crashed.insert(*node);
                     self.paused.remove(node);
                     self.control.drop_node(*node);
@@ -2107,6 +2108,17 @@ impl NetSwitch {
                         ns: at_ns,
                         node: *node,
                     });
+                    if let Some(pl) = power_loss
+                        && pl.has_effect()
+                    {
+                        events.push(NetEvent::DiskPowerLoss {
+                            ns: at_ns,
+                            node: *node,
+                            dirty_dropped: pl.dirty_dropped,
+                            partial_flushed: pl.partial_flushed,
+                            torn_sectors: pl.torn_sectors,
+                        });
+                    }
                 }
             }
             FaultKind::Restart { node } => {
@@ -2766,6 +2778,13 @@ mod tests {
                 ns: 17_000_000,
                 enabled: true,
             },
+            NetEvent::DiskPowerLoss {
+                ns: 18_000_000,
+                node: 0,
+                dirty_dropped: 12,
+                partial_flushed: 4,
+                torn_sectors: 2,
+            },
         ];
 
         let mut writer = NetLogWriter::new(Vec::new());
@@ -2937,11 +2956,11 @@ mod tests {
         impl FaultHooks for MockVm {
             type Error = &'static str;
 
-            fn on_crash(&mut self, _node: usize) -> Result<(), Self::Error> {
+            fn on_crash(&mut self, _node: usize) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error> {
                 assert!(self.alive, "crash hook must run on a live VM");
                 self.alive = false;
                 self.log.push(("crash", false));
-                Ok(())
+                Ok(None)
             }
 
             fn on_restart(
@@ -3041,9 +3060,9 @@ mod tests {
         impl FaultHooks for FlakyVm {
             type Error = &'static str;
 
-            fn on_crash(&mut self, _node: usize) -> Result<(), Self::Error> {
+            fn on_crash(&mut self, _node: usize) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error> {
                 self.alive = false;
-                Ok(())
+                Ok(None)
             }
 
             fn on_restart(
@@ -3360,9 +3379,9 @@ mod tests {
         }
         impl FaultHooks for RecordingHooks {
             type Error = &'static str;
-            fn on_crash(&mut self, node: usize) -> Result<(), Self::Error> {
+            fn on_crash(&mut self, node: usize) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error> {
                 self.log.push(format!("crash:{node}"));
-                Ok(())
+                Ok(None)
             }
             fn on_restart(
                 &mut self,

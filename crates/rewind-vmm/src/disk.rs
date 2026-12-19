@@ -126,6 +126,22 @@ pub struct DiskOptions {
     pub spill_dir: Option<PathBuf>,
 }
 
+/// Per-crash breakdown returned by [`VirtualDisk::on_power_loss_detail`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerLossOutcome {
+    pub dirty_dropped: u64,
+    pub partial_flushed: u64,
+    pub torn_sectors: u64,
+}
+
+impl PowerLossOutcome {
+    /// Returns `true` if any volatile sector was dropped, partially flushed,
+    /// or torn by this power-loss event.
+    pub fn has_effect(self) -> bool {
+        self.dirty_dropped > 0 || self.partial_flushed > 0 || self.torn_sectors > 0
+    }
+}
+
 /// Runtime counters for a node's paravirtual disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskStats {
@@ -2126,6 +2142,12 @@ impl VirtualDisk {
     /// error if host backing storage fails while staging torn/partial-flush
     /// crash persistence (preserving pre-crash state untouched for retry, #1215).
     pub fn on_power_loss(&mut self) -> Result<u64> {
+        Ok(self.on_power_loss_detail()?.dirty_dropped)
+    }
+
+    /// Simulates sudden power loss on the volatile write cache, returning the
+    /// exact per-crash breakdown of dropped, partially flushed, and torn sectors.
+    pub fn on_power_loss_detail(&mut self) -> Result<PowerLossOutcome> {
         let torn_ppm = self.faults.torn_write_on_crash_ppm.min(1_000_000);
         let partial_ppm = self.faults.partial_flush_on_crash_ppm.min(1_000_000);
         let total_dirty = self.dirty_sector_count;
@@ -2141,7 +2163,11 @@ impl VirtualDisk {
             }
             self.stats.dirty_dropped_on_crash += total_dirty;
             self.stats.power_losses += 1;
-            return Ok(total_dirty);
+            return Ok(PowerLossOutcome {
+                dirty_dropped: total_dirty,
+                partial_flushed: 0,
+                torn_sectors: 0,
+            });
         }
 
         // Stage all host backing reads and replacement slot writes BEFORE
@@ -2264,7 +2290,11 @@ impl VirtualDisk {
         self.stats.partial_flushed_on_crash += total_partial;
         self.stats.dirty_dropped_on_crash += dropped;
         self.stats.power_losses += 1;
-        Ok(dropped)
+        Ok(PowerLossOutcome {
+            dirty_dropped: dropped,
+            partial_flushed: total_partial,
+            torn_sectors: total_torn,
+        })
     }
 
     /// Injects byte-level corruption directly into durable storage at `offset`,

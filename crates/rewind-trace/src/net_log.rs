@@ -32,6 +32,7 @@ const TAG_CLOCK_STEP: u8 = 14;
 const TAG_CLOCK_DRIFT: u8 = 15;
 const TAG_NEMESIS_TOGGLED: u8 = 16;
 const TAG_BUGGIFY_TOGGLED: u8 = 17;
+const TAG_DISK_POWER_LOSS: u8 = 18;
 
 /// Direction for node-level network clogging (`FaultKind::ClogNode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +154,13 @@ pub enum NetEvent {
         ns: u64,
         enabled: bool,
     },
+    DiskPowerLoss {
+        ns: u64,
+        node: usize,
+        dirty_dropped: u64,
+        partial_flushed: u64,
+        torn_sectors: u64,
+    },
 }
 
 impl NetEvent {
@@ -175,7 +183,8 @@ impl NetEvent {
             | NetEvent::ClockStep { ns, .. }
             | NetEvent::ClockDrift { ns, .. }
             | NetEvent::NemesisToggled { ns, .. }
-            | NetEvent::BuggifyToggled { ns, .. } => ns,
+            | NetEvent::BuggifyToggled { ns, .. }
+            | NetEvent::DiskPowerLoss { ns, .. } => ns,
         }
     }
 
@@ -460,6 +469,20 @@ fn encode_event_body(ev: &NetEvent, prev_ns: &mut u64, out: &mut Vec<u8>) {
             put_varint(out, zigzag_encode(delta));
             out.push(u8::from(*enabled));
         }
+        NetEvent::DiskPowerLoss {
+            node,
+            dirty_dropped,
+            partial_flushed,
+            torn_sectors,
+            ..
+        } => {
+            out.push(TAG_DISK_POWER_LOSS);
+            put_varint(out, zigzag_encode(delta));
+            put_varint(out, *node as u64);
+            put_varint(out, *dirty_dropped);
+            put_varint(out, *partial_flushed);
+            put_varint(out, *torn_sectors);
+        }
     }
 }
 
@@ -614,6 +637,13 @@ fn decode_event_body(mut s: &[u8], prev_ns: &mut u64) -> io::Result<NetEvent> {
         TAG_BUGGIFY_TOGGLED => NetEvent::BuggifyToggled {
             ns,
             enabled: get_u8(&mut s)? != 0,
+        },
+        TAG_DISK_POWER_LOSS => NetEvent::DiskPowerLoss {
+            ns,
+            node: get_varint(&mut s)? as usize,
+            dirty_dropped: get_varint(&mut s)?,
+            partial_flushed: get_varint(&mut s)?,
+            torn_sectors: get_varint(&mut s)?,
         },
         other => {
             return Err(io::Error::new(

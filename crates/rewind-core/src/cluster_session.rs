@@ -313,7 +313,8 @@ fn is_meaningful_net_progress(event: &NetEvent) -> bool {
         | NetEvent::ClockStep { .. }
         | NetEvent::ClockDrift { .. }
         | NetEvent::NemesisToggled { .. }
-        | NetEvent::BuggifyToggled { .. } => true,
+        | NetEvent::BuggifyToggled { .. }
+        | NetEvent::DiskPowerLoss { .. } => true,
     }
 }
 

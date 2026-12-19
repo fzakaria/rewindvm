@@ -1072,7 +1072,7 @@ enum WorkerResp {
     ResultBool(Result<bool>),
     #[cfg(not(target_os = "macos"))]
     Machine(Option<Box<(Machine, BTreeMap<u64, DiskCheckpoint>)>>),
-    Crashed(Result<u64>),
+    Crashed(Result<(u64, Option<crate::disk::PowerLossOutcome>)>),
 }
 
 /// Dedicated OS thread owning one cluster node's [`Machine`] for its entire
@@ -1893,13 +1893,15 @@ fn worker_loop(
                 WorkerResp::Machine(taken)
             }
             WorkerReq::Crash => {
-                let res = (|| -> Result<u64> {
-                    if let Some(d) = &disk {
+                let res = (|| -> Result<(u64, Option<crate::disk::PowerLossOutcome>)> {
+                    let power_loss = if let Some(d) = &disk {
                         let mut g = d
                             .lock()
                             .map_err(|_| anyhow!("virtual disk lock poisoned during crash"))?;
-                        g.on_power_loss()?;
-                    }
+                        Some(g.on_power_loss_detail()?)
+                    } else {
+                        None
+                    };
                     if let Ok(mut g) = shared_intr.lock() {
                         g.set_interrupter(None);
                     }
@@ -1913,7 +1915,7 @@ fn worker_loop(
                         }
                         None => 0,
                     };
-                    Ok(steps)
+                    Ok((steps, power_loss))
                 })();
                 WorkerResp::Crashed(res)
             }
@@ -2151,7 +2153,7 @@ mod proc_worker {
         Unit,
         ResultUnit(std::result::Result<(), String>),
         ResultBool(std::result::Result<bool, String>),
-        Crashed(std::result::Result<u64, String>),
+        Crashed(std::result::Result<(u64, Option<crate::disk::PowerLossOutcome>), String>),
     }
 
     const FRAME_MAGIC: [u8; 4] = *b"RWW1";
@@ -3357,13 +3359,15 @@ mod proc_worker {
                     WireResp::RamHash(h)
                 }
                 WireReq::Crash => {
-                    let res = (|| -> Result<u64> {
-                        if let Some(d) = &disk {
+                    let res = (|| -> Result<(u64, Option<crate::disk::PowerLossOutcome>)> {
+                        let power_loss = if let Some(d) = &disk {
                             let mut g = d
                                 .lock()
                                 .map_err(|_| anyhow!("virtual disk lock poisoned during crash"))?;
-                            g.on_power_loss()?;
-                        }
+                            Some(g.on_power_loss_detail()?)
+                        } else {
+                            None
+                        };
                         if let Ok(mut g) = shared_intr.lock() {
                             g.set_interrupter(None);
                         }
@@ -3382,7 +3386,7 @@ mod proc_worker {
                         } else {
                             0
                         };
-                        Ok(steps)
+                        Ok((steps, power_loss))
                     })();
                     WireResp::Crashed(res.map_err(|e| format!("{e:#}")))
                 }
@@ -3431,10 +3435,10 @@ mod proc_worker {
         #[test]
         fn write_and_read_frame_roundtrip() {
             let mut buf = Vec::new();
-            write_frame(&mut buf, &WireResp::Crashed(Ok(42))).unwrap();
+            write_frame(&mut buf, &WireResp::Crashed(Ok((42, None)))).unwrap();
             let mut slice = buf.as_slice();
             match read_frame::<_, WireResp>(&mut slice).unwrap() {
-                Some(WireResp::Crashed(Ok(42))) => {}
+                Some(WireResp::Crashed(Ok((42, None)))) => {}
                 _ => panic!("unexpected frame variant"),
             }
         }
@@ -3959,17 +3963,19 @@ impl LiveNode {
         }
     }
 
-    fn crash(&mut self) -> Result<()> {
+    fn crash(&mut self) -> Result<Option<crate::disk::PowerLossOutcome>> {
         let next_carry = self.coverage()?.map(Box::new);
-        let steps = match &mut self.backend {
+        let (steps, power_loss) = match &mut self.backend {
             NodeBackend::Local(opt) => {
-                if let Some(d) = &self.disk {
+                let power_loss = if let Some(d) = &self.disk {
                     let mut g = d
                         .lock()
                         .map_err(|_| anyhow!("virtual disk lock poisoned on {}", self.cfg.name))?;
-                    g.on_power_loss()?;
-                }
-                match opt.take() {
+                    Some(g.on_power_loss_detail()?)
+                } else {
+                    None
+                };
+                let steps = match opt.take() {
                     Some(m) => {
                         let s = m.step();
                         if m.has_checkpoints() {
@@ -3978,7 +3984,8 @@ impl LiveNode {
                         s
                     }
                     None => 0,
-                }
+                };
+                (steps, power_loss)
             }
             NodeBackend::Worker(w) => {
                 w.send(WorkerReq::Crash)?;
@@ -3995,7 +4002,7 @@ impl LiveNode {
         self.paused = false;
         self.pending_rx.clear();
         self.pending_vsock_responses.clear();
-        Ok(())
+        Ok(power_loss)
     }
 
     /// The node's coverage region's bytes, None when it has no live VM or
@@ -4899,11 +4906,11 @@ struct ClusterFaultHooks<'a> {
 impl FaultHooks for ClusterFaultHooks<'_> {
     type Error = anyhow::Error;
 
-    fn on_crash(&mut self, idx: usize) -> Result<()> {
+    fn on_crash(&mut self, idx: usize) -> Result<Option<crate::disk::PowerLossOutcome>> {
         if let Some(node) = self.nodes.get_mut(idx) {
-            node.crash()?;
+            return node.crash();
         }
-        Ok(())
+        Ok(None)
     }
 
     fn on_restart(&mut self, at_ns: u64, idx: usize, buggify: BuggifyConfig) -> Result<u32> {

@@ -53,6 +53,8 @@ pub(crate) enum ClusterAction {
     Show(ClusterShowArgs),
     /// Show the deterministic network packet & fault timeline of a cluster run.
     Net(ClusterNetArgs),
+    /// Show captured stdout/stderr logs for a node in a recorded cluster run.
+    Logs(ClusterLogsArgs),
     /// Reconstruct a full Ethernet `.pcap` capture (for Wireshark/tshark) by replaying a cluster run.
     Pcap(ClusterPcapArgs),
     /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, `.bmp`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
@@ -440,6 +442,27 @@ pub(crate) struct ClusterVideoArgs {
 }
 
 #[derive(clap::Args)]
+pub(crate) struct ClusterLogsArgs {
+    /// Cluster run id, prefix, name, or `@N`.
+    pub(crate) cluster: String,
+    /// Node name inside the cluster run (omit to print all nodes with prefixes).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) node: Option<String>,
+    /// Show only the last N lines per node.
+    #[arg(long, value_name = "N")]
+    pub(crate) tail: Option<usize>,
+    /// Skip the first N lines per node (0-based line offset).
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub(crate) since: usize,
+    /// Stop reading output at this node step.
+    #[arg(long, value_name = "STEP")]
+    pub(crate) step: Option<u64>,
+    /// Print JSON output on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(clap::Args)]
 pub(crate) struct ClusterFramesArgs {
     /// Cluster run id, prefix, name, or `@N`.
     pub(crate) cluster: String,
@@ -560,6 +583,7 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
         ClusterAction::Ls(a) => cmd_ls(home, a),
         ClusterAction::Show(a) => cmd_show(home, a),
         ClusterAction::Net(a) => cmd_net(home, a),
+        ClusterAction::Logs(a) => cmd_logs(home, a),
         ClusterAction::Pcap(a) => cmd_pcap(home, a),
         ClusterAction::Video(a) => cmd_video(home, a),
         ClusterAction::Frames(a) => cmd_frames(home, a),
@@ -1612,6 +1636,75 @@ fn cmd_net(home: &Home, args: ClusterNetArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_logs(home: &Home, args: ClusterLogsArgs) -> Result<ExitCode> {
+    let run = ClusterRun::find(home, &args.cluster)?;
+    let target_nodes: Vec<String> = match &args.node {
+        Some(name) => vec![name.clone()],
+        None => run.manifest.nodes.iter().map(|n| n.name.clone()).collect(),
+    };
+    let multi = target_nodes.len() > 1;
+    if args.json {
+        let mut out = serde_json::Map::new();
+        for name in &target_nodes {
+            let node_run = run.node_run(name)?;
+            let mut lines = Vec::new();
+            node_run.output_lines(args.step, &mut |line| {
+                lines.push(line.text.to_string());
+            })?;
+            let next_offset = lines.len();
+            let start = args.since.min(next_offset);
+            let mut slice = lines[start..].to_vec();
+            if let Some(t) = args.tail
+                && slice.len() > t
+            {
+                slice = slice[slice.len() - t..].to_vec();
+            }
+            if !multi {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "node": name,
+                        "lines": slice,
+                        "next_offset": next_offset,
+                    }))?
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            out.insert(
+                name.clone(),
+                serde_json::json!({
+                    "lines": slice,
+                    "next_offset": next_offset,
+                }),
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    for name in &target_nodes {
+        let node_run = run.node_run(name)?;
+        let mut lines = Vec::new();
+        node_run.output_lines(args.step, &mut |line| {
+            lines.push(line.text.to_string());
+        })?;
+        let start = args.since.min(lines.len());
+        let mut slice = &lines[start..];
+        if let Some(t) = args.tail
+            && slice.len() > t
+        {
+            slice = &slice[slice.len() - t..];
+        }
+        for line in slice {
+            if multi {
+                println!("[{name}] {line}");
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_pcap(home: &Home, args: ClusterPcapArgs) -> Result<ExitCode> {
     rewind_vmm::kvm::open()?;
     let run = ClusterRun::find(home, &args.cluster)?;
@@ -1850,7 +1943,8 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::ClockStep { ns, .. }
         | NetEvent::ClockDrift { ns, .. }
         | NetEvent::NemesisToggled { ns, .. }
-        | NetEvent::BuggifyToggled { ns, .. } => *ns,
+        | NetEvent::BuggifyToggled { ns, .. }
+        | NetEvent::DiskPowerLoss { ns, .. } => *ns,
     }
 }
 
@@ -1869,7 +1963,8 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         | NetEvent::NodePause { node: n, .. }
         | NetEvent::NodeResume { node: n, .. }
         | NetEvent::ClockStep { node: n, .. }
-        | NetEvent::ClockDrift { node: n, .. } => *n == node,
+        | NetEvent::ClockDrift { node: n, .. }
+        | NetEvent::DiskPowerLoss { node: n, .. } => *n == node,
         NetEvent::Partition { .. }
         | NetEvent::Heal { .. }
         | NetEvent::NemesisToggled { .. }

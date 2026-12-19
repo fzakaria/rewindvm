@@ -3072,7 +3072,8 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::ClockStep { ns, .. }
         | NetEvent::ClockDrift { ns, .. }
         | NetEvent::NemesisToggled { ns, .. }
-        | NetEvent::BuggifyToggled { ns, .. } => *ns,
+        | NetEvent::BuggifyToggled { ns, .. }
+        | NetEvent::DiskPowerLoss { ns, .. } => *ns,
     }
 }
 
@@ -3091,7 +3092,8 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         | NetEvent::NodePause { node: n, .. }
         | NetEvent::NodeResume { node: n, .. }
         | NetEvent::ClockStep { node: n, .. }
-        | NetEvent::ClockDrift { node: n, .. } => *n == node,
+        | NetEvent::ClockDrift { node: n, .. }
+        | NetEvent::DiskPowerLoss { node: n, .. } => *n == node,
         NetEvent::Partition { .. }
         | NetEvent::Heal { .. }
         | NetEvent::NemesisToggled { .. }

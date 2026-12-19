@@ -5025,6 +5025,20 @@ fn fingerprint_net_event(event: &NetEvent) -> u64 {
             h = fnv_u64(h, *ns);
             h = fnv_u64(h, u64::from(*enabled));
         }
+        NetEvent::DiskPowerLoss {
+            ns,
+            node,
+            dirty_dropped,
+            partial_flushed,
+            torn_sectors,
+        } => {
+            h = fnv_u64(h, 18);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+            h = fnv_u64(h, *dirty_dropped);
+            h = fnv_u64(h, *partial_flushed);
+            h = fnv_u64(h, *torn_sectors);
+        }
     }
     h
 }
@@ -5119,6 +5133,18 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
         } => (format!("clock_drift node{node} ({drift_ppm}ppm)"), None),
         NetEvent::NemesisToggled { enabled, .. } => (format!("nemesis={enabled}"), None),
         NetEvent::BuggifyToggled { enabled, .. } => (format!("buggify={enabled}"), None),
+        NetEvent::DiskPowerLoss {
+            node,
+            dirty_dropped,
+            partial_flushed,
+            torn_sectors,
+            ..
+        } => (
+            format!(
+                "disk_power_loss node{node} (dropped={dirty_dropped}, partial_flushed={partial_flushed}, torn={torn_sectors})"
+            ),
+            None,
+        ),
     }
 }
 
@@ -6249,6 +6275,20 @@ pub fn format_net_event(event: &NetEvent, names: &[String]) -> String {
             "{:>10.3}ms  BUGGIFY  {}",
             *ns as f64 / 1_000_000.0,
             if *enabled { "enabled" } else { "disabled" },
+        ),
+        NetEvent::DiskPowerLoss {
+            ns,
+            node,
+            dirty_dropped,
+            partial_flushed,
+            torn_sectors,
+        } => format!(
+            "{:>10.3}ms  DISKLOSS {}  dropped={} partial_flushed={} torn_sectors={}",
+            *ns as f64 / 1_000_000.0,
+            name(*node),
+            dirty_dropped,
+            partial_flushed,
+            torn_sectors,
         ),
     }
 }
