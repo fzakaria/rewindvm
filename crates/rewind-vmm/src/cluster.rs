@@ -184,6 +184,10 @@ pub struct QuiescentState {
     pub next_timer_ns: Option<u64>,
 }
 
+/// Per-probe watched node hit counts (`per_node[probe_i] = [(node_idx, hits)]`)
+/// paired with cluster-wide legacy HTTP `/probe/` counts (`legacy[probe_i]`).
+pub type ProbeHitsByNode = (Vec<Vec<(usize, u64)>>, Vec<u64>);
+
 /// Receives per-node trace records and cluster-wide network/fault events.
 pub trait ClusterObserver {
     /// Called right before delivering a node's slice trace records and serial
@@ -224,6 +228,28 @@ pub trait ClusterObserver {
     /// host-side varint encoding while keeping guest RAM bit-for-bit identical.
     fn wants_trace_records(&self) -> bool {
         true
+    }
+    /// Optional probe names to watch after each committed cluster round.
+    /// Returns `(probe_names, optional_node_indices)`. When `Some`,
+    /// `Cluster::run` reads only those probe hit counts from guest coverage
+    /// regions and legacy HTTP `/probe/` and notifies [`Self::on_probe_hits`]
+    /// on every round without adding guest exits or perturbing scheduling.
+    fn watched_probes(&self) -> Option<(&[String], Option<&[usize]>)> {
+        None
+    }
+    /// Called after each committed cluster round when [`Self::watched_probes`]
+    /// returns `Some`, with per-watched-node total hit counts (live region +
+    /// carried pre-crash coverage) and cluster-wide legacy HTTP `/probe/`
+    /// counts in probe-name order. Return `true` to pause at this exact slice
+    /// boundary.
+    fn on_probe_hits(
+        &mut self,
+        _cluster_ns: u64,
+        _cluster_step: u64,
+        _per_node: &[Vec<(usize, u64)>],
+        _legacy: &[u64],
+    ) -> bool {
+        false
     }
 }
 
@@ -382,6 +408,7 @@ struct SliceReply {
     tx_frames: Vec<(u64, Vec<u8>)>,
     vsock_requests: Vec<(u64, u64, Vec<u8>)>,
     vsock_closed: Vec<u64>,
+    probe_hits: Vec<u64>,
 }
 
 type EncodersPair = (
@@ -905,6 +932,7 @@ enum WorkerReq {
         step_base: u64,
         allow_idle_skip: bool,
         wants_trace_records: bool,
+        watch_probe_hashes: Vec<u64>,
     },
     DeliverRx {
         frame: Vec<u8>,
@@ -1358,6 +1386,7 @@ fn worker_loop(
                 step_base,
                 allow_idle_skip,
                 wants_trace_records,
+                watch_probe_hashes,
             } => {
                 let res = match machine.as_mut() {
                     Some(m) => {
@@ -1392,6 +1421,7 @@ fn worker_loop(
                             let vsock_requests = m.take_vsock_requests();
                             let vsock_closed = m.take_vsock_closed_conns();
                             let meta = NodeMeta::from_machine(m);
+                            let probe_hits = m.probe_hits_by_hash(&watch_probe_hashes);
                             Ok(SliceReply {
                                 outcome,
                                 meta,
@@ -1399,6 +1429,7 @@ fn worker_loop(
                                 tx_frames,
                                 vsock_requests,
                                 vsock_closed,
+                                probe_hits,
                             })
                         })
                     }
@@ -1991,6 +2022,7 @@ mod proc_worker {
             step_base: u64,
             allow_idle_skip: bool,
             wants_trace_records: bool,
+            watch_probe_hashes: Vec<u64>,
         },
         DeliverRx {
             frame: Vec<u8>,
@@ -2366,6 +2398,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
+                    watch_probe_hashes,
                 } => WireReq::RunSlice {
                     slice_id,
                     horizon_local,
@@ -2374,6 +2407,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
+                    watch_probe_hashes,
                 },
                 WorkerReq::DeliverRx { frame } => WireReq::DeliverRx { frame },
                 WorkerReq::DeliverVsock { conn_id, resp } => {
@@ -2797,6 +2831,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
+                    watch_probe_hashes,
                 } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => {
@@ -2831,6 +2866,7 @@ mod proc_worker {
                                 let vsock_requests = m.take_vsock_requests();
                                 let vsock_closed = m.take_vsock_closed_conns();
                                 let meta = NodeMeta::from_machine(m);
+                                let probe_hits = m.probe_hits_by_hash(&watch_probe_hashes);
                                 Ok(SliceReply {
                                     outcome,
                                     meta,
@@ -2838,6 +2874,7 @@ mod proc_worker {
                                     tx_frames,
                                     vsock_requests,
                                     vsock_closed,
+                                    probe_hits,
                                 })
                             })
                         }
@@ -8263,6 +8300,60 @@ impl Cluster {
         Ok(probes)
     }
 
+    fn node_live_probe_hits_by_hash(&self, idx: usize, hashes: &[u64]) -> Result<Vec<u64>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let node = &self.nodes[idx];
+        match &node.backend {
+            NodeBackend::Local(Some(m)) => Ok(m.probe_hits_by_hash(hashes)),
+            NodeBackend::Local(None) => Ok(vec![0; hashes.len()]),
+            NodeBackend::Worker(_) => {
+                let Some(region) = node.read_coverage_region()? else {
+                    return Ok(vec![0; hashes.len()]);
+                };
+                Ok(hashes
+                    .iter()
+                    .map(|&h| crate::coverage::probe_hits_in_region_by_hash(&region, h))
+                    .collect())
+            }
+        }
+    }
+
+    /// Reads current hit counts for `names` across `nodes` (or all nodes when
+    /// `None`), returning `(per_node, legacy)` where `per_node[probe_i]` holds
+    /// `(node_idx, total_hits)` for each watched node (combining live coverage
+    /// region and carried pre-crash coverage) and `legacy[probe_i]` holds the
+    /// cluster-wide legacy HTTP `/probe/` count.
+    pub fn probe_hits_by_node(
+        &self,
+        names: &[String],
+        nodes: Option<&[usize]>,
+    ) -> Result<ProbeHitsByNode> {
+        let hashes: Vec<u64> = names
+            .iter()
+            .map(|n| crate::coverage::name_hash(n.as_bytes()))
+            .collect();
+        let watched: Vec<usize> = match nodes {
+            Some(list) => list.to_vec(),
+            None => (0..self.nodes.len()).collect(),
+        };
+        let mut per_node = vec![Vec::with_capacity(watched.len()); names.len()];
+        for idx in watched {
+            let live = self.node_live_probe_hits_by_hash(idx, &hashes)?;
+            let carry = self.nodes[idx].coverage_carry.as_deref();
+            for (p, &h) in hashes.iter().enumerate() {
+                let carry_hits = carry.map_or(0, |c| c.probe_hits_by_hash(h));
+                per_node[p].push((idx, live[p].saturating_add(carry_hits)));
+            }
+        }
+        let legacy: Vec<u64> = names
+            .iter()
+            .map(|name| self.switch.legacy_probes().get(name).copied().unwrap_or(0))
+            .collect();
+        Ok((per_node, legacy))
+    }
+
     /// Resets every drawn BUGGIFY site back to `STATE_UNDRAWN` so a new branch
     /// draws fresh active/inactive states under its own seed.
     fn reset_buggify_sites(&mut self) -> Result<()> {
@@ -8697,6 +8788,52 @@ impl Cluster {
         let mut net_events = Vec::new();
         let n = self.nodes.len();
         let wants_trace_records = obs.wants_trace_records();
+
+        struct ProbeWatchState {
+            names: Vec<String>,
+            hashes: Vec<u64>,
+            watched_nodes: Vec<usize>,
+            is_watched: Vec<bool>,
+            live_hits: Vec<Vec<u64>>,
+            vm_gens: Vec<u64>,
+        }
+        let mut probe_watch = if let Some((names, nodes)) = obs.watched_probes()
+            && !names.is_empty()
+        {
+            let names = names.to_vec();
+            let hashes: Vec<u64> = names
+                .iter()
+                .map(|name| crate::coverage::name_hash(name.as_bytes()))
+                .collect();
+            let watched_nodes: Vec<usize> = match nodes {
+                Some(list) => list.to_vec(),
+                None => (0..n).collect(),
+            };
+            let mut is_watched = vec![false; n];
+            for &idx in &watched_nodes {
+                if idx < n {
+                    is_watched[idx] = true;
+                }
+            }
+            let mut live_hits = vec![Vec::new(); n];
+            let mut vm_gens = vec![0u64; n];
+            for &idx in &watched_nodes {
+                if idx < n {
+                    live_hits[idx] = self.node_live_probe_hits_by_hash(idx, &hashes)?;
+                    vm_gens[idx] = self.nodes[idx].vm_gen;
+                }
+            }
+            Some(ProbeWatchState {
+                names,
+                hashes,
+                watched_nodes,
+                is_watched,
+                live_hits,
+                vm_gens,
+            })
+        } else {
+            None
+        };
 
         // Start a single watchdog thread for the entire `Cluster::run()` call
         // instead of spawning and joining a new OS thread on every local node
@@ -9140,8 +9277,16 @@ impl Cluster {
                 }
             }
             let deadline_expired = run_watchdog.as_ref().map(|wd| wd.expired.as_ref());
-            let replies =
-                self.execute_batch(&batch, deadline, deadline_expired, wants_trace_records)?;
+            let watch_ref = probe_watch
+                .as_ref()
+                .map(|pw| (pw.hashes.as_slice(), pw.is_watched.as_slice()));
+            let replies = self.execute_batch(
+                &batch,
+                deadline,
+                deadline_expired,
+                wants_trace_records,
+                watch_ref,
+            )?;
 
             // Record whether any node hit a wall-clock deadline or external
             // SIGTERM interrupt. Commit every worker reply first so no drained
@@ -9217,6 +9362,14 @@ impl Cluster {
                     self.nodes[idx].exited = true;
                     self.nodes[idx].last_stop = Some(stop);
                 }
+
+                if let Some(pw) = probe_watch.as_mut()
+                    && pw.is_watched[idx]
+                    && reply.probe_hits.len() == pw.hashes.len()
+                {
+                    pw.live_hits[idx] = reply.probe_hits;
+                    pw.vm_gens[idx] = self.nodes[idx].vm_gen;
+                }
             }
 
             // Sort collected TX frames canonically by `(tx_cluster_ns, src, seq)`
@@ -9245,6 +9398,33 @@ impl Cluster {
             self.advance_cluster_ns_after_round();
             if made_progress {
                 self.cluster_step += 1;
+            }
+
+            if let Some(pw) = probe_watch.as_mut() {
+                let mut per_node = vec![Vec::with_capacity(pw.watched_nodes.len()); pw.names.len()];
+                for &idx in &pw.watched_nodes {
+                    if idx >= n {
+                        continue;
+                    }
+                    if self.nodes[idx].vm_gen != pw.vm_gens[idx] {
+                        pw.live_hits[idx].fill(0);
+                        pw.vm_gens[idx] = self.nodes[idx].vm_gen;
+                    }
+                    let carry = self.nodes[idx].coverage_carry.as_deref();
+                    for (p, &h) in pw.hashes.iter().enumerate() {
+                        let live = pw.live_hits[idx].get(p).copied().unwrap_or(0);
+                        let carry_hits = carry.map_or(0, |c| c.probe_hits_by_hash(h));
+                        per_node[p].push((idx, live.saturating_add(carry_hits)));
+                    }
+                }
+                let legacy: Vec<u64> = pw
+                    .names
+                    .iter()
+                    .map(|name| self.switch.legacy_probes().get(name).copied().unwrap_or(0))
+                    .collect();
+                if obs.on_probe_hits(self.cluster_ns, self.cluster_step, &per_node, &legacy) {
+                    return Ok(self.outcome(ClusterStop::Paused));
+                }
             }
 
             if any_interrupted {
@@ -9277,6 +9457,7 @@ impl Cluster {
         allow_idle_skip: bool,
         deadline_expired: Option<&std::sync::atomic::AtomicBool>,
         wants_trace_records: bool,
+        watch_probe_hashes: &[u64],
     ) -> Result<SliceReply> {
         let mut buf = BufferingObserver {
             step_base,
@@ -9296,6 +9477,7 @@ impl Cluster {
         let vsock_requests = m.take_vsock_requests();
         let vsock_closed = m.take_vsock_closed_conns();
         let meta = NodeMeta::from_machine(m);
+        let probe_hits = m.probe_hits_by_hash(watch_probe_hashes);
         Ok(SliceReply {
             outcome,
             meta,
@@ -9303,6 +9485,7 @@ impl Cluster {
             tx_frames,
             vsock_requests,
             vsock_closed,
+            probe_hits,
         })
     }
 
@@ -9312,8 +9495,17 @@ impl Cluster {
         deadline: Option<Instant>,
         deadline_expired: Option<&std::sync::atomic::AtomicBool>,
         wants_trace_records: bool,
+        probe_watch: Option<(&[u64], &[bool])>,
     ) -> Result<Vec<(usize, SliceReply)>> {
         let mut results: HashMap<usize, SliceReply> = HashMap::with_capacity(batch.len());
+        let hashes_for = |idx: usize| -> &[u64] {
+            match probe_watch {
+                Some((hashes, is_watched)) if is_watched.get(idx).copied().unwrap_or(false) => {
+                    hashes
+                }
+                _ => &[],
+            }
+        };
 
         if self.config.parallel {
             // Dispatch all worker-backed nodes concurrently first.
@@ -9330,6 +9522,7 @@ impl Cluster {
                         step_base,
                         allow_idle_skip,
                         wants_trace_records,
+                        watch_probe_hashes: hashes_for(idx).to_vec(),
                     })?;
                     dispatched_workers.push((idx, slice_id));
                 }
@@ -9351,6 +9544,7 @@ impl Cluster {
                         allow_idle_skip,
                         deadline_expired,
                         wants_trace_records,
+                        hashes_for(idx),
                     )?;
                     results.insert(idx, reply);
                 }
@@ -9458,6 +9652,7 @@ impl Cluster {
                             allow_idle_skip,
                             deadline_expired,
                             wants_trace_records,
+                            hashes_for(idx),
                         )?
                     }
                     NodeBackend::Worker(w) => {
@@ -9470,6 +9665,7 @@ impl Cluster {
                             step_base,
                             allow_idle_skip,
                             wants_trace_records,
+                            watch_probe_hashes: hashes_for(idx).to_vec(),
                         })?;
                         let resp = if let Some(d) = deadline {
                             let rem = d.saturating_duration_since(Instant::now());

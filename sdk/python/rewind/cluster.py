@@ -35,6 +35,7 @@ from .types import (
     DeadlockError,
     DiskFaults,
     Nemesis,
+    ProbeEvent,
     SignalEvent,
 )
 
@@ -763,6 +764,69 @@ class Cluster:
             suffix = f" ({'; '.join(extras)})" if extras else ""
             raise AssertionError(
                 f"timed out waiting for signal {wanted!r} at {at_ms:.1f}ms{suffix}"
+            )
+        return None
+
+    async def wait_probe(
+        self,
+        name: Optional[str] = None,
+        *,
+        names: Optional[Sequence[str]] = None,
+        node: Optional[str] = None,
+        nodes: Optional[Sequence[str]] = None,
+        min_hits: Optional[int] = None,
+        timeout_ms: Optional[int] = 10_000,
+        from_start: bool = False,
+        wall_timeout_ms: Optional[int] = None,
+        detect_deadlock: bool = True,
+        check: bool = True,
+    ) -> Optional[ProbeEvent]:
+        """Waits for a zero-exit ``/dev/rewind-cov`` (or legacy HTTP ``/probe/``)
+        probe to reach its hit threshold and pauses on that exact slice boundary.
+
+        When ``min_hits`` is ``None`` and ``from_start`` is ``False``, waits for
+        the next hit (``current_hits + 1``); when ``from_start`` is ``True``,
+        returns immediately if the probe was already hit (``>= 1``). When
+        ``min_hits`` is given, waits until total hits across the watched nodes
+        reach at least ``min_hits``.
+        """
+        req = cluster_pb2.WaitProbeRequest(
+            from_start=bool(from_start),
+            detect_deadlock=bool(detect_deadlock),
+        )
+        if name is not None:
+            req.name = name
+        if names is not None:
+            req.names.extend(names)
+        if node is not None:
+            req.node = node
+        if nodes is not None:
+            req.nodes.extend(nodes)
+        if min_hits is not None:
+            req.min_hits = int(min_hits)
+        if timeout_ms is not None:
+            req.timeout_ms = int(timeout_ms)
+        if wall_timeout_ms is not None:
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(lambda s: s.WaitProbe(req))
+        res = json.loads(resp.json)
+        if res.get("matched") and res.get("probe") is not None:
+            return ProbeEvent.from_dict(res["probe"])
+        if check:
+            if res.get("deadlock") is not None:
+                raise DeadlockError(res["deadlock"])
+            wanted = list(names) if names is not None else ([name] if name else [])
+            at_ms = int(res["cluster_ns"]) / 1_000_000.0
+            extras: List[str] = []
+            bars = res.get("waiting_barriers") or []
+            if bars:
+                extras.append(
+                    "parked barriers: "
+                    + ", ".join(f"{b['node']}:{b['name']}" for b in bars)
+                )
+            suffix = f" ({'; '.join(extras)})" if extras else ""
+            raise AssertionError(
+                f"timed out waiting for probe {wanted!r} at {at_ms:.1f}ms{suffix}"
             )
         return None
 

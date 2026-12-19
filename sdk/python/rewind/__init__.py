@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         DeadlockError,
         DiskFaults,
         Nemesis,
+        ProbeEvent,
         SignalEvent,
     )
 
@@ -63,6 +64,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DeadlockError": (".types", "DeadlockError"),
     "DiskFaults": (".types", "DiskFaults"),
     "Nemesis": (".types", "Nemesis"),
+    "ProbeEvent": (".types", "ProbeEvent"),
     "SignalEvent": (".types", "SignalEvent"),
     "ABS_X": (".hid", "ABS_X"),
     "ABS_Y": (".hid", "ABS_Y"),
@@ -103,6 +105,7 @@ __all__ = [
     "LocalTcpProxy",
     "Nemesis",
     "NodeHandle",
+    "ProbeEvent",
     "SignalEvent",
     "TunnelReader",
     "TunnelWriter",

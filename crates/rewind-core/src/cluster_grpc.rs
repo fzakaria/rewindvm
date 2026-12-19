@@ -748,6 +748,7 @@ enum WorkerOp {
     Status,
     Advance(AdvanceRequest),
     WaitSignal(WaitSignalRequest),
+    WaitProbe(WaitProbeRequest),
     Release(ReleaseRequest),
     Signals(SignalsRequest),
     WaitExit(WaitExitRequest),
@@ -1198,6 +1199,31 @@ fn handle_worker_op(
                 names.as_deref(),
                 nodes.as_deref(),
                 p.barrier,
+                timeout_ns,
+                p.from_start,
+                wall,
+                p.detect_deadlock,
+            )?;
+            Ok(WorkerResp::Json(serde_json::to_string(&res)?))
+        }
+        WorkerOp::WaitProbe(p) => {
+            let names: Vec<String> = if !p.names.is_empty() {
+                p.names
+            } else {
+                p.name.into_iter().collect()
+            };
+            let nodes: Option<Vec<String>> = if !p.nodes.is_empty() {
+                Some(p.nodes)
+            } else {
+                p.node.map(|n| vec![n])
+            };
+            let timeout_ns = p.timeout_ms.map(|m| m.saturating_mul(1_000_000));
+            let wall = p.wall_timeout_ms.map(Duration::from_millis);
+            let s = require_session(session)?;
+            let res = s.wait_probe_with_deadlock(
+                &names,
+                nodes.as_deref(),
+                p.min_hits,
                 timeout_ns,
                 p.from_start,
                 wall,
@@ -2321,6 +2347,13 @@ impl ClusterService for ClusterGrpcService {
         req: Request<WaitSignalRequest>,
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::WaitSignal(req.into_inner())).await
+    }
+
+    async fn wait_probe(
+        &self,
+        req: Request<WaitProbeRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::WaitProbe(req.into_inner())).await
     }
 
     async fn release(

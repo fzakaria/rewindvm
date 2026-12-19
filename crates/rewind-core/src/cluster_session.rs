@@ -455,6 +455,172 @@ impl ClusterObserver for WaitSignalObserver<'_> {
     }
 }
 
+/// Evaluates whether any watched probe has reached its hit threshold and
+/// constructs a canonical [`ProbeHit`] when matched.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe match evaluation takes watch configuration and round hit counts"
+)]
+fn evaluate_probe_match(
+    node_names: &[String],
+    names: &[String],
+    targets: &[u64],
+    baseline_per_node: &[Vec<(usize, u64)>],
+    include_legacy: bool,
+    cluster_ns: u64,
+    cluster_step: u64,
+    per_node: &[Vec<(usize, u64)>],
+    legacy: &[u64],
+) -> Option<ProbeHit> {
+    for p in 0..names.len() {
+        let node_sum: u64 = per_node[p]
+            .iter()
+            .fold(0u64, |acc, &(_, h)| acc.saturating_add(h));
+        let total = if include_legacy {
+            node_sum.saturating_add(legacy.get(p).copied().unwrap_or(0))
+        } else {
+            node_sum
+        };
+        if total < targets[p] {
+            continue;
+        }
+        let mut node_hits = BTreeMap::new();
+        let mut increased_node: Option<usize> = None;
+        let mut first_nonzero_node: Option<usize> = None;
+        for (slot, &(idx, hits)) in per_node[p].iter().enumerate() {
+            if hits > 0 {
+                let name = node_names
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("node-{idx}"));
+                node_hits.insert(name, hits);
+                if first_nonzero_node.is_none() {
+                    first_nonzero_node = Some(idx);
+                }
+            }
+            let prev = baseline_per_node
+                .get(p)
+                .and_then(|v| v.get(slot))
+                .map_or(0, |&(_, h)| h);
+            if hits > prev && increased_node.is_none() {
+                increased_node = Some(idx);
+            }
+        }
+        let node = increased_node.or(first_nonzero_node).map(|idx| {
+            node_names
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("node-{idx}"))
+        });
+        return Some(ProbeHit {
+            name: names[p].clone(),
+            node,
+            hits: total,
+            node_hits,
+            cluster_ns,
+            cluster_step,
+        });
+    }
+    None
+}
+
+/// Observer wrapper that stops on the exact slice boundary where a watched
+/// `/dev/rewind-cov` (or legacy HTTP `/probe/`) probe reaches its hit threshold.
+struct WaitProbeObserver<'a> {
+    rec: &'a mut SessionRecorder,
+    node_names: &'a [String],
+    names: &'a [String],
+    nodes: Option<&'a [usize]>,
+    include_legacy: bool,
+    targets: &'a [u64],
+    baseline_per_node: &'a [Vec<(usize, u64)>],
+    last_totals: Vec<u64>,
+    matched: Option<ProbeHit>,
+    deadlock: &'a mut DeadlockTracker,
+    last_ns: u64,
+}
+
+impl ClusterObserver for WaitProbeObserver<'_> {
+    fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+        self.rec.record_event(node, step, record);
+        self.deadlock.note_progress(self.last_ns);
+    }
+
+    fn node_serial(&mut self, node: usize, _step: u64, byte: u8) {
+        self.rec.record_serial(node, byte);
+    }
+
+    fn net_event(&mut self, event: &NetEvent) {
+        self.rec.record_net(event);
+        if is_meaningful_net_progress(event) {
+            self.deadlock.note_progress(self.last_ns);
+        }
+    }
+
+    fn control_signal(&mut self, signal: &ControlSignal) {
+        self.last_ns = self.last_ns.max(signal.ns);
+        self.rec.record_signal(signal);
+        self.deadlock.note_progress(signal.ns);
+    }
+
+    fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
+        self.last_ns = self.last_ns.max(cluster_ns);
+        if self.matched.is_some() {
+            return true;
+        }
+        self.deadlock.check_quiescent(cluster_ns, state)
+    }
+
+    fn watched_probes(&self) -> Option<(&[String], Option<&[usize]>)> {
+        Some((self.names, self.nodes))
+    }
+
+    fn on_probe_hits(
+        &mut self,
+        cluster_ns: u64,
+        cluster_step: u64,
+        per_node: &[Vec<(usize, u64)>],
+        legacy: &[u64],
+    ) -> bool {
+        self.last_ns = self.last_ns.max(cluster_ns);
+        for p in 0..self.names.len() {
+            let node_sum: u64 = per_node[p]
+                .iter()
+                .fold(0u64, |acc, &(_, h)| acc.saturating_add(h));
+            let total = if self.include_legacy {
+                node_sum.saturating_add(legacy.get(p).copied().unwrap_or(0))
+            } else {
+                node_sum
+            };
+            if total > self.last_totals[p] {
+                self.last_totals[p] = total;
+                self.deadlock.note_progress(cluster_ns);
+            }
+        }
+        if self.matched.is_none()
+            && let Some(hit) = evaluate_probe_match(
+                self.node_names,
+                self.names,
+                self.targets,
+                self.baseline_per_node,
+                self.include_legacy,
+                cluster_ns,
+                cluster_step,
+                per_node,
+                legacy,
+            )
+        {
+            self.matched = Some(hit);
+            return true;
+        }
+        false
+    }
+
+    fn stop(&self) -> bool {
+        self.matched.is_some() || self.deadlock.detected.is_some()
+    }
+}
+
 /// Observer wrapper that stops as soon as `target_node` exits or deadlocks.
 struct WaitExitObserver<'a> {
     rec: &'a mut SessionRecorder,
@@ -1285,6 +1451,33 @@ pub struct SessionSignal {
 pub struct WaitSignalResult {
     pub matched: bool,
     pub signal: Option<SessionSignal>,
+    pub cluster_ns: u64,
+    pub cluster_step: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadlock: Option<DeadlockInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_barriers: Vec<ParkedBarrier>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unconsumed_signals: Vec<SessionSignal>,
+}
+
+/// Matched probe hit returned by [`ClusterSession::wait_probe`].
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProbeHit {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    pub hits: u64,
+    pub node_hits: BTreeMap<String, u64>,
+    pub cluster_ns: u64,
+    pub cluster_step: u64,
+}
+
+/// Result of [`ClusterSession::wait_probe`].
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WaitProbeResult {
+    pub matched: bool,
+    pub probe: Option<ProbeHit>,
     pub cluster_ns: u64,
     pub cluster_step: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2525,6 +2718,251 @@ impl ClusterSession {
         Ok(WaitSignalResult {
             matched: false,
             signal: None,
+            cluster_ns: self.cluster.cluster_ns(),
+            cluster_step: self.cluster.cluster_step(),
+            deadlock,
+            waiting_barriers,
+            unconsumed_signals,
+        })
+    }
+
+    /// Waits until any zero-exit `/dev/rewind-cov` (or legacy HTTP `/probe/`)
+    /// probe in `names` reaches its hit threshold, stopping on the exact
+    /// cluster slice boundary so callers can inject deterministic faults aimed
+    /// at that execution point.
+    ///
+    /// When `min_hits` is `None`:
+    /// - if `from_start` is `false`, waits for the next hit (`current_hits + 1`);
+    /// - if `from_start` is `true`, returns immediately if already hit (`>= 1`).
+    ///
+    /// When `min_hits` is `Some(k)`, waits until total hits across `nodes`
+    /// (or cluster-wide when `nodes` is `None`) reach `>= k`.
+    pub fn wait_probe(
+        &mut self,
+        names: &[String],
+        nodes: Option<&[String]>,
+        min_hits: Option<u64>,
+        timeout_ns: Option<u64>,
+        from_start: bool,
+        wall_timeout: Option<Duration>,
+    ) -> Result<WaitProbeResult> {
+        self.wait_probe_with_deadlock(
+            names,
+            nodes,
+            min_hits,
+            timeout_ns,
+            from_start,
+            wall_timeout,
+            true,
+        )
+    }
+
+    /// Like [`ClusterSession::wait_probe`], with configurable deadlock detection.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "wait_probe filter and timeout parameters"
+    )]
+    pub fn wait_probe_with_deadlock(
+        &mut self,
+        names: &[String],
+        nodes: Option<&[String]>,
+        min_hits: Option<u64>,
+        timeout_ns: Option<u64>,
+        from_start: bool,
+        wall_timeout: Option<Duration>,
+        detect_deadlock: bool,
+    ) -> Result<WaitProbeResult> {
+        if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+            bail!("wait_probe requires at least one non-empty probe name");
+        }
+        if min_hits == Some(0) {
+            bail!("wait_probe min_hits must be >= 1");
+        }
+        let node_indices = match nodes {
+            Some(list) if !list.is_empty() => {
+                let mut out = Vec::with_capacity(list.len());
+                for n in list {
+                    out.push(self.node_index(n)?);
+                }
+                Some(out)
+            }
+            _ => None,
+        };
+        let include_legacy = node_indices.is_none();
+
+        let (baseline_per_node, baseline_legacy) =
+            self.cluster
+                .probe_hits_by_node(names, node_indices.as_deref())?;
+        let mut initial_totals = Vec::with_capacity(names.len());
+        let mut targets = Vec::with_capacity(names.len());
+        for p in 0..names.len() {
+            let node_sum: u64 = baseline_per_node[p]
+                .iter()
+                .fold(0u64, |acc, &(_, h)| acc.saturating_add(h));
+            let total = if include_legacy {
+                node_sum.saturating_add(baseline_legacy[p])
+            } else {
+                node_sum
+            };
+            initial_totals.push(total);
+            let target = match min_hits {
+                Some(k) => k,
+                None if from_start => 1,
+                None => total.saturating_add(1),
+            };
+            targets.push(target);
+        }
+
+        if let Some(hit) = evaluate_probe_match(
+            &self.node_names,
+            names,
+            &targets,
+            &baseline_per_node,
+            include_legacy,
+            self.cluster.cluster_ns(),
+            self.cluster.cluster_step(),
+            &baseline_per_node,
+            &baseline_legacy,
+        ) {
+            return Ok(WaitProbeResult {
+                matched: true,
+                probe: Some(hit),
+                cluster_ns: self.cluster.cluster_ns(),
+                cluster_step: self.cluster.cluster_step(),
+                deadlock: None,
+                waiting_barriers: Vec::new(),
+                unconsumed_signals: Vec::new(),
+            });
+        }
+
+        let watched_nodes = node_indices
+            .clone()
+            .unwrap_or_else(|| (0..self.node_names.len()).collect());
+        let waiting_desc = format!("waiting for probe {names:?}");
+
+        let mut tracker = DeadlockTracker {
+            enabled: detect_deadlock,
+            target_nodes: watched_nodes,
+            driver_nodes: self.driver_node_indices(),
+            last_progress_ns: self.cluster.cluster_ns(),
+            quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
+            waiting_desc: waiting_desc.clone(),
+            detected: None,
+        };
+
+        if detect_deadlock
+            && !self.cluster.has_in_flight_network()
+            && !self.cluster.has_pending_faults()
+        {
+            let q = self.cluster.quiescent_state(None);
+            let all_live_targets_idle = tracker
+                .target_nodes
+                .iter()
+                .filter(|i| q.live_nodes.contains(i))
+                .all(|&i| self.cluster.node_is_idle(i));
+            if all_live_targets_idle && tracker.check_quiescent(self.cluster.cluster_ns(), &q) {
+                let (kind, msg) = tracker.detected.take().expect("deadlock set");
+                let info = self.build_deadlock_info(kind, msg);
+                return Ok(WaitProbeResult {
+                    matched: false,
+                    probe: None,
+                    cluster_ns: self.cluster.cluster_ns(),
+                    cluster_step: self.cluster.cluster_step(),
+                    waiting_barriers: info.waiting_barriers.clone(),
+                    unconsumed_signals: info.unconsumed_signals.clone(),
+                    deadlock: Some(info),
+                });
+            }
+        }
+
+        let target_ns = timeout_ns.map(|d| self.cluster.cluster_ns().saturating_add(d));
+        let deadline = wall_timeout.map(|d| Instant::now() + d);
+
+        let mut stalled = false;
+        let mut last_totals = initial_totals;
+        let matched = loop {
+            let chunk_target = match (target_ns, self.keyframes_mode) {
+                (Some(t), Keyframes::Take) => Some(t.min(self.next_kf_ns)),
+                (Some(t), Keyframes::Skip | Keyframes::AtExit) => Some(t),
+                (None, Keyframes::Take) => Some(self.next_kf_ns),
+                (None, Keyframes::Skip | Keyframes::AtExit) => None,
+            };
+            let start_ns = self.cluster.cluster_ns();
+            let mut obs = WaitProbeObserver {
+                rec: &mut self.recorder,
+                node_names: &self.node_names,
+                names,
+                nodes: node_indices.as_deref(),
+                include_legacy,
+                targets: &targets,
+                baseline_per_node: &baseline_per_node,
+                last_totals,
+                matched: None,
+                deadlock: &mut tracker,
+                last_ns: start_ns,
+            };
+            let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
+            let found = obs.matched.take();
+            last_totals = obs.last_totals;
+            self.last_stop = out.stop;
+            if let Some(hit) = found {
+                break Some(hit);
+            }
+            if tracker.detected.is_some() {
+                break None;
+            }
+            if out.stop == ClusterStop::Stalled {
+                stalled = true;
+                break None;
+            }
+            if out.stop != ClusterStop::Paused {
+                break None;
+            }
+            self.maybe_capture_periodic_keyframe()?;
+            if let Some(t) = target_ns
+                && self.cluster.cluster_ns() >= t
+            {
+                break None;
+            }
+        };
+
+        if let Some(hit) = matched {
+            return Ok(WaitProbeResult {
+                matched: true,
+                probe: Some(hit),
+                cluster_ns: self.cluster.cluster_ns(),
+                cluster_step: self.cluster.cluster_step(),
+                deadlock: None,
+                waiting_barriers: Vec::new(),
+                unconsumed_signals: Vec::new(),
+            });
+        }
+
+        let deadlock = if !detect_deadlock {
+            None
+        } else if let Some((kind, msg)) = tracker.detected.take() {
+            Some(self.build_deadlock_info(kind, msg))
+        } else if stalled {
+            Some(self.build_deadlock_info(
+                "stalled",
+                format!(
+                    "deadlock {waiting_desc}: all live nodes idle with no timers, packets, or faults"
+                ),
+            ))
+        } else {
+            None
+        };
+
+        let waiting_barriers = deadlock
+            .as_ref()
+            .map_or_else(|| self.waiting_barriers(), |d| d.waiting_barriers.clone());
+        let unconsumed_signals = deadlock
+            .as_ref()
+            .map_or_else(|| self.unconsumed_signals(), |d| d.unconsumed_signals.clone());
+
+        Ok(WaitProbeResult {
+            matched: false,
+            probe: None,
             cluster_ns: self.cluster.cluster_ns(),
             cluster_step: self.cluster.cluster_step(),
             deadlock,
@@ -4884,5 +5322,83 @@ mod saved_snapshot_tests {
         assert!(decode_saved_snapshot_live_assets(&trailing).is_err());
         assert!(parse_and_validate_saved_snapshot(&bytes[..bytes.len() - 1]).is_err());
         assert!(decode_saved_snapshot_live_assets(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn evaluate_probe_match_handles_node_attribution_legacy_and_thresholds() {
+        let node_names = vec!["n0".to_string(), "n1".to_string()];
+        let names = vec!["wal.flush".to_string(), "raft.commit".to_string()];
+        let baseline = vec![vec![(0, 1), (1, 0)], vec![(0, 0), (1, 0)]];
+        let targets = vec![2, 1];
+
+        // Below threshold -> None.
+        assert!(
+            evaluate_probe_match(
+                &node_names,
+                &names,
+                &targets,
+                &baseline,
+                true,
+                100,
+                5,
+                &baseline,
+                &[0, 0],
+            )
+            .is_none()
+        );
+
+        // Node n1 increments wal.flush from 0 -> 1 (total 2 >= target 2) -> attributes n1.
+        let cur = vec![vec![(0, 1), (1, 1)], vec![(0, 0), (1, 0)]];
+        let hit = evaluate_probe_match(
+            &node_names,
+            &names,
+            &targets,
+            &baseline,
+            true,
+            200,
+            6,
+            &cur,
+            &[0, 0],
+        )
+        .expect("should match wal.flush");
+        assert_eq!(hit.name, "wal.flush");
+        assert_eq!(hit.node.as_deref(), Some("n1"));
+        assert_eq!(hit.hits, 2);
+        assert_eq!(hit.node_hits.get("n0"), Some(&1));
+        assert_eq!(hit.node_hits.get("n1"), Some(&1));
+        assert_eq!(hit.cluster_ns, 200);
+        assert_eq!(hit.cluster_step, 6);
+
+        // Legacy HTTP /probe/ counts only when include_legacy is true.
+        assert!(
+            evaluate_probe_match(
+                &node_names,
+                &names,
+                &targets,
+                &baseline,
+                false,
+                300,
+                7,
+                &baseline,
+                &[0, 1],
+            )
+            .is_none()
+        );
+        let legacy_hit = evaluate_probe_match(
+            &node_names,
+            &names,
+            &targets,
+            &baseline,
+            true,
+            300,
+            7,
+            &baseline,
+            &[0, 1],
+        )
+        .expect("should match legacy raft.commit");
+        assert_eq!(legacy_hit.name, "raft.commit");
+        assert_eq!(legacy_hit.node, None);
+        assert_eq!(legacy_hit.hits, 1);
+        assert!(legacy_hit.node_hits.is_empty());
     }
 }

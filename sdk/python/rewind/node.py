@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .types import DiskFaults, SignalEvent
+from .types import DiskFaults, ProbeEvent, SignalEvent
 
 if TYPE_CHECKING:
     from .cluster import Cluster
@@ -52,6 +52,31 @@ class NodeHandle:
             names=names,
             node=self.name,
             barrier=barrier,
+            timeout_ms=timeout_ms,
+            from_start=from_start,
+            wall_timeout_ms=wall_timeout_ms,
+            detect_deadlock=detect_deadlock,
+            check=check,
+        )
+
+    async def wait_probe(
+        self,
+        name: Optional[str] = None,
+        *,
+        names: Optional[Sequence[str]] = None,
+        min_hits: Optional[int] = None,
+        timeout_ms: Optional[int] = 10_000,
+        from_start: bool = False,
+        wall_timeout_ms: Optional[int] = None,
+        detect_deadlock: bool = True,
+        check: bool = True,
+    ) -> Optional[ProbeEvent]:
+        """Waits for this node to reach a ``/dev/rewind-cov`` probe hit threshold."""
+        return await self._cluster.wait_probe(
+            name,
+            names=names,
+            node=self.name,
+            min_hits=min_hits,
             timeout_ms=timeout_ms,
             from_start=from_start,
             wall_timeout_ms=wall_timeout_ms,

@@ -43,6 +43,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def WaitProbe(self, stream: 'grpclib.server.Stream[cluster_pb2.WaitProbeRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def Release(self, stream: 'grpclib.server.Stream[cluster_pb2.ReleaseRequest, cluster_pb2.ReleaseResponse]') -> None:
         pass
 
@@ -292,6 +296,12 @@ class ClusterServiceBase(abc.ABC):
                 self.WaitSignal,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 cluster_pb2.WaitSignalRequest,
+                cluster_pb2.JsonResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/WaitProbe': grpclib.const.Handler(
+                self.WaitProbe,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.WaitProbeRequest,
                 cluster_pb2.JsonResponse,
             ),
             '/rewind.cluster.v1.ClusterService/Release': grpclib.const.Handler(
@@ -652,6 +662,12 @@ class ClusterServiceStub:
             channel,
             '/rewind.cluster.v1.ClusterService/WaitSignal',
             cluster_pb2.WaitSignalRequest,
+            cluster_pb2.JsonResponse,
+        )
+        self.WaitProbe = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/WaitProbe',
+            cluster_pb2.WaitProbeRequest,
             cluster_pb2.JsonResponse,
         )
         self.Release = grpclib.client.UnaryUnaryMethod(

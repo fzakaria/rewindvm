@@ -997,6 +997,14 @@ impl Coverage {
             .collect()
     }
 
+    /// Hit count for the probe site with [`name_hash`] `hash`, or `0` if not hit.
+    pub fn probe_hits_by_hash(&self, hash: u64) -> u64 {
+        self.sites
+            .get(&hash)
+            .filter(|s| s.kind & KIND_PROBE != 0)
+            .map_or(0, |s| s.hits)
+    }
+
     /// The continuous max-probes recorded, by name, with their peak values.
     pub fn max_probes(&self) -> BTreeMap<String, u64> {
         self.sites
@@ -1036,6 +1044,25 @@ pub fn site_offset(region: &[u8], hash: u64) -> Option<usize> {
         }
     }
     None
+}
+
+/// Hit count for the probe site with [`name_hash`] `hash` in raw coverage
+/// `region`, or `0` when the region is uninitialized or the probe has not been
+/// hit.
+pub fn probe_hits_in_region_by_hash(region: &[u8], hash: u64) -> u64 {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return 0;
+    }
+    let Some(off) = site_offset(region, hash) else {
+        return 0;
+    };
+    if region[off + SITE_KIND] & KIND_PROBE == 0 {
+        return 0;
+    }
+    u64_at(region, off + SITE_HITS)
 }
 
 /// Offsets of the `SITE_STATE` bytes in `region` for every BUGGIFY site that
@@ -1279,6 +1306,29 @@ impl crate::Machine {
             ram.get(off..off.checked_add(len)?)
         });
         Ok(f(region, syscalls))
+    }
+
+    /// Reads hit counts for probes identified by [`name_hash`] straight from
+    /// guest RAM without copying the coverage region or reading syscall tables.
+    pub fn probe_hits_by_hash(&self, hashes: &[u64]) -> Vec<u64> {
+        if hashes.is_empty() {
+            return Vec::new();
+        }
+        let Some(info) = self.dev.cov_region else {
+            return vec![0; hashes.len()];
+        };
+        let ram = self.dev.ram.as_slice();
+        let Some(region) = info.addr.checked_sub(crate::RAM_BASE).and_then(|off| {
+            let off = off as usize;
+            let len = (info.size as usize).min(CONTROL_LEN);
+            ram.get(off..off.checked_add(len)?)
+        }) else {
+            return vec![0; hashes.len()];
+        };
+        hashes
+            .iter()
+            .map(|&h| probe_hits_in_region_by_hash(region, h))
+            .collect()
     }
 
     /// The machine's coverage, parsed from its coverage region and guest
@@ -1952,5 +2002,38 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn probe_hits_in_region_by_hash_reads_exact_probe_hits() {
+        let mut region = vec![0u8; CONTROL_LEN];
+        let hash = name_hash(b"wal.before_fsync");
+        assert_eq!(probe_hits_in_region_by_hash(&region, hash), 0);
+
+        // Initialize valid header.
+        region[HDR_MAGIC..HDR_MAGIC + 4].copy_from_slice(&MAGIC.to_le_bytes());
+        region[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&VERSION.to_le_bytes());
+        assert_eq!(probe_hits_in_region_by_hash(&region, hash), 0);
+
+        // Insert a BUGGIFY-only site (without KIND_PROBE) and verify it returns 0.
+        let bug_hash = name_hash(b"buggify.only");
+        let bug_off = SITES_OFFSET + first_site(bug_hash) * SITE_SIZE;
+        region[bug_off + SITE_HASH..bug_off + SITE_HASH + 8]
+            .copy_from_slice(&bug_hash.to_le_bytes());
+        region[bug_off + SITE_KIND] = KIND_BUGGIFY;
+        region[bug_off + SITE_HITS..bug_off + SITE_HITS + 8].copy_from_slice(&9u64.to_le_bytes());
+        assert_eq!(probe_hits_in_region_by_hash(&region, bug_hash), 0);
+
+        // Insert a probe site with 7 hits.
+        let off = SITES_OFFSET + first_site(hash) * SITE_SIZE;
+        region[off + SITE_HASH..off + SITE_HASH + 8].copy_from_slice(&hash.to_le_bytes());
+        region[off + SITE_KIND] = KIND_PROBE;
+        region[off + SITE_HITS..off + SITE_HITS + 8].copy_from_slice(&7u64.to_le_bytes());
+        assert_eq!(probe_hits_in_region_by_hash(&region, hash), 7);
+
+        let parsed = Coverage::parse(&region).expect("valid region");
+        assert_eq!(parsed.probe_hits_by_hash(hash), 7);
+        assert_eq!(parsed.probe_hits_by_hash(bug_hash), 0);
+        assert_eq!(probe_hits_in_region_by_hash(&region[..64], hash), 0);
     }
 }

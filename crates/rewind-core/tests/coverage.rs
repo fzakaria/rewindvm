@@ -1797,3 +1797,153 @@ fn syscall_coverage_replay_matches_whole_machine_state() {
     );
     assert!(replayed.keyframes_compared >= 1);
 }
+
+#[test]
+fn wait_probe_aims_fault_injection_across_reboot_and_replays_deterministically() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("wait-probe-root");
+    build_program(
+        &root.0,
+        &std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        &[],
+    );
+    let home_dir = TempDir::new("wait-probe-home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+
+    let s = spec(&root.0, &["phases"]);
+    let opts = ClusterRunOptions {
+        seed: 7,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = rewind_core::cluster_session::ClusterSession::start(
+        Home::at(home_dir.0.join("home")).expect("making a home"),
+        &guest,
+        &s,
+        Path::new("."),
+        &opts,
+    )
+    .expect("start cluster session");
+
+    // Adversarial inputs fail cleanly and leave the live session usable.
+    assert!(
+        session
+            .wait_probe(&[], None, None, Some(1_000_000_000), false, None)
+            .is_err()
+    );
+    assert!(
+        session
+            .wait_probe(
+                &["phase-a".into()],
+                None,
+                Some(0),
+                Some(1_000_000_000),
+                false,
+                None
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .wait_probe(
+                &["phase-a".into()],
+                Some(&["no-such-node".into()]),
+                None,
+                Some(1_000_000_000),
+                false,
+                None
+            )
+            .is_err()
+    );
+
+    // Wait for zero-exit /dev/rewind-cov probe "phase-a" on n1: must pause
+    // on the exact slice where phase-a hits 1, before phase-b and phase-c fire.
+    let first = session
+        .wait_probe(
+            &["phase-a".into()],
+            Some(&["n1".into()]),
+            None,
+            Some(5_000_000_000),
+            false,
+            None,
+        )
+        .expect("wait_probe phase-a");
+    assert!(first.matched, "phase-a must match: {first:?}");
+    let hit1 = first.probe.expect("probe hit");
+    assert_eq!(hit1.name, "phase-a");
+    assert_eq!(hit1.node.as_deref(), Some("n1"));
+    assert_eq!(hit1.hits, 1);
+    assert_eq!(hit1.node_hits.get("n1"), Some(&1));
+    let probes_at_a = session.probes().expect("probes at phase-a");
+    assert_eq!(probes_at_a.get("phase-a"), Some(&1));
+    assert_eq!(
+        probes_at_a.get("phase-b"),
+        None,
+        "wait_probe must stop at phase-a before phase-b fires: {probes_at_a:?}"
+    );
+
+    // `from_start=true` returns immediately at the same coordinate.
+    let immediate = session
+        .wait_probe(
+            &["phase-a".into()],
+            Some(&["n1".into()]),
+            None,
+            Some(1_000_000_000),
+            true,
+            None,
+        )
+        .expect("wait_probe from_start");
+    assert!(immediate.matched);
+    assert_eq!(immediate.cluster_ns, first.cluster_ns);
+    assert_eq!(immediate.cluster_step, first.cluster_step);
+
+    // Aim a deterministic crash + restart right at phase-a, then wait for the
+    // NEXT hit of phase-a (hits == 2 across coverage_carry + rebooted live RAM).
+    session.crash("n1").expect("crash n1 at phase-a");
+    session.restart("n1").expect("restart n1");
+    let second = session
+        .wait_probe(
+            &["phase-a".into()],
+            Some(&["n1".into()]),
+            None,
+            Some(5_000_000_000),
+            false,
+            None,
+        )
+        .expect("wait_probe phase-a after restart");
+    assert!(second.matched, "phase-a must match after restart: {second:?}");
+    let hit2 = second.probe.expect("second probe hit");
+    assert_eq!(hit2.name, "phase-a");
+    assert_eq!(hit2.node.as_deref(), Some("n1"));
+    assert_eq!(hit2.hits, 2);
+
+    // Now wait for phase-c to complete and verify deterministic standalone replay.
+    let third = session
+        .wait_probe(
+            &["phase-c".into()],
+            None,
+            Some(1),
+            Some(5_000_000_000),
+            false,
+            None,
+        )
+        .expect("wait_probe phase-c");
+    assert!(third.matched, "phase-c must match: {third:?}");
+    let hit3 = third.probe.expect("phase-c hit");
+    assert_eq!(hit3.name, "phase-c");
+    assert_eq!(hit3.hits, 1);
+
+    let run = session.finish(None, None).expect("finish session");
+    let replayed = run
+        .replay(&home, CompareMachine::Every)
+        .expect("replay aimed-fault session");
+    assert!(
+        replayed.identical,
+        "aimed-fault wait_probe session must replay bit-for-bit: {replayed:?}"
+    );
+}

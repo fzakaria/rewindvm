@@ -158,3 +158,32 @@ class SignalEvent:
             barrier=bool(d.get("barrier", False)),
             conn_id=int(d["conn_id"]) if d.get("conn_id") is not None else None,
         )
+
+
+@dataclass
+class ProbeEvent:
+    """One probe hit threshold match returned by :meth:`Cluster.wait_probe`."""
+
+    name: str
+    hits: int
+    cluster_ns: int
+    cluster_step: int
+    node: Optional[str] = None
+    node_hits: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def ms(self) -> float:
+        return self.cluster_ns / 1_000_000.0
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ProbeEvent":
+        return cls(
+            name=str(d["name"]),
+            hits=int(d["hits"]),
+            cluster_ns=int(d["cluster_ns"]),
+            cluster_step=int(d["cluster_step"]),
+            node=str(d["node"]) if d.get("node") is not None else None,
+            node_hits={
+                str(k): int(v) for k, v in (d.get("node_hits") or {}).items()
+            },
+        )
