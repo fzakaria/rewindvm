@@ -4976,6 +4976,16 @@ impl Cluster {
         self.switch.config()
     }
 
+    /// Enables or disables recording of concrete faults fired by nemesis ticks.
+    pub fn set_record_nemesis_faults(&mut self, enabled: bool) {
+        self.switch.set_record_nemesis_faults(enabled);
+    }
+
+    /// Drains concrete `(at_ns, FaultKind)` faults recorded from nemesis ticks.
+    pub fn take_recorded_nemesis_faults(&mut self) -> Vec<(u64, FaultKind)> {
+        self.switch.take_recorded_nemesis_faults()
+    }
+
     /// Monotonic VM-instance generation of each node (bumped on every reboot or
     /// full restore, never reset on rewind).
     pub fn node_vm_gens(&self) -> Vec<u64> {

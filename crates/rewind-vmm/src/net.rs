@@ -771,6 +771,11 @@ pub struct NetSwitch {
     /// fault topology mutates or a query falls outside `[valid_from_ns, valid_until_ns)`
     /// (#1566, #1580).
     cached_topo: Option<(u64, u64, u64)>,
+    /// Opt-in trace buffer capturing exact `(at_ns, FaultKind)` actions fired
+    /// by stochastic nemesis ticks (used to materialize nemesis lineages for
+    /// delta-debugging minimization; never persisted in snapshots).
+    record_nemesis_faults: bool,
+    recorded_nemesis_faults: Vec<(u64, FaultKind)>,
 }
 
 const PURPOSE_DROP: u64 = 1;
@@ -888,6 +893,8 @@ impl NetSwitch {
             host_rx: Vec::new(),
             coverage: None,
             cached_topo: None,
+            record_nemesis_faults: false,
+            recorded_nemesis_faults: Vec::new(),
         }
     }
 
@@ -946,7 +953,22 @@ impl NetSwitch {
             host_rx: Vec::new(),
             coverage: None,
             cached_topo: None,
+            record_nemesis_faults: false,
+            recorded_nemesis_faults: Vec::new(),
         }
+    }
+
+    /// Enables or disables recording of concrete faults fired by nemesis ticks,
+    /// clearing any previously buffered nemesis faults.
+    pub fn set_record_nemesis_faults(&mut self, enabled: bool) {
+        self.record_nemesis_faults = enabled;
+        self.recorded_nemesis_faults.clear();
+    }
+
+    /// Drains and returns all concrete `(at_ns, FaultKind)` faults recorded from
+    /// nemesis ticks since [`Self::set_record_nemesis_faults(true)`].
+    pub fn take_recorded_nemesis_faults(&mut self) -> Vec<(u64, FaultKind)> {
+        std::mem::take(&mut self.recorded_nemesis_faults)
     }
 
     /// Reconfigures the switch after rewinding to a checkpoint to explore a new
@@ -2219,6 +2241,21 @@ impl NetSwitch {
         Ok(())
     }
 
+    fn apply_nemesis_fault<H: FaultHooks>(
+        &mut self,
+        at_ns: u64,
+        kind: FaultKind,
+        events: &mut Vec<NetEvent>,
+        actions: &mut Vec<FaultAction>,
+        hooks: &mut H,
+    ) -> Result<(), H::Error> {
+        self.apply_fault(at_ns, &kind, events, actions, hooks)?;
+        if self.record_nemesis_faults {
+            self.recorded_nemesis_faults.push((at_ns, kind));
+        }
+        Ok(())
+    }
+
     fn run_nemesis_tick<H: FaultHooks>(
         &mut self,
         at_ns: u64,
@@ -2241,9 +2278,9 @@ impl NetSwitch {
                     let others: Vec<usize> = (0..self.config.node_count)
                         .filter(|&i| i != victim)
                         .collect();
-                    self.apply_fault(
+                    self.apply_nemesis_fault(
                         at_ns,
-                        &FaultKind::Partition {
+                        FaultKind::Partition {
                             groups: vec![vec![victim], others],
                         },
                         events,
@@ -2283,9 +2320,9 @@ impl NetSwitch {
                             // One-way drop: peers -> victim blocked, victim -> peers open.
                             peers.into_iter().map(|p| (p, victim)).collect()
                         };
-                    self.apply_fault(
+                    self.apply_nemesis_fault(
                         at_ns,
-                        &FaultKind::AsymmetricPartition { blocked },
+                        FaultKind::AsymmetricPartition { blocked },
                         events,
                         actions,
                         hooks,
@@ -2296,7 +2333,7 @@ impl NetSwitch {
             let draw =
                 (nemesis_draw(seed, at_ns, NEMESIS_HEAL_ROLL) % u64::from(PPM_SCALE)) as u32;
             if draw < nem.heal_prob_ppm {
-                self.apply_fault(at_ns, &FaultKind::Heal, events, actions, hooks)?;
+                self.apply_nemesis_fault(at_ns, FaultKind::Heal, events, actions, hooks)?;
             }
         }
 
@@ -2322,9 +2359,9 @@ impl NetSwitch {
                     let pick = crashed_eligible[(nemesis_draw(seed, at_ns, NEMESIS_RESTART_PICK)
                         as usize)
                         % crashed_eligible.len()];
-                    self.apply_fault(
+                    self.apply_nemesis_fault(
                         at_ns,
-                        &FaultKind::Restart { node: pick },
+                        FaultKind::Restart { node: pick },
                         events,
                         actions,
                         hooks,
@@ -2343,9 +2380,9 @@ impl NetSwitch {
                     let pick = live_eligible[(nemesis_draw(seed, at_ns, NEMESIS_CRASH_PICK)
                         as usize)
                         % live_eligible.len()];
-                    self.apply_fault(
+                    self.apply_nemesis_fault(
                         at_ns,
-                        &FaultKind::Crash { node: pick },
+                        FaultKind::Crash { node: pick },
                         events,
                         actions,
                         hooks,
@@ -2363,9 +2400,9 @@ impl NetSwitch {
                         % live_eligible.len()];
                     let ticks = 1 + (nemesis_draw(seed, at_ns, NEMESIS_CLOG_DUR) % 4);
                     let until_ns = at_ns.saturating_add(nem.tick_ns.max(1).saturating_mul(ticks));
-                    self.apply_fault(
+                    self.apply_nemesis_fault(
                         at_ns,
-                        &FaultKind::ClogNode {
+                        FaultKind::ClogNode {
                             node: pick,
                             until_ns,
                             mode: ClogMode::All,
@@ -2396,9 +2433,9 @@ impl NetSwitch {
                         let pick = paused_eligible[(nemesis_draw(seed, at_ns, NEMESIS_RESUME_PICK)
                             as usize)
                             % paused_eligible.len()];
-                        self.apply_fault(
+                        self.apply_nemesis_fault(
                             at_ns,
-                            &FaultKind::Resume { node: pick },
+                            FaultKind::Resume { node: pick },
                             events,
                             actions,
                             hooks,
@@ -2418,9 +2455,9 @@ impl NetSwitch {
                             let pick = unpaused_live[(nemesis_draw(seed, at_ns, NEMESIS_PAUSE_PICK)
                                 as usize)
                                 % unpaused_live.len()];
-                            self.apply_fault(
+                            self.apply_nemesis_fault(
                                 at_ns,
-                                &FaultKind::Pause { node: pick },
+                                FaultKind::Pause { node: pick },
                                 events,
                                 actions,
                                 hooks,
@@ -2445,9 +2482,9 @@ impl NetSwitch {
                     };
                     let delta_ns =
                         1 + (nemesis_draw(seed, at_ns, NEMESIS_CLOCK_STEP_DELTA) % max_step);
-                    self.apply_fault(
+                    self.apply_nemesis_fault(
                         at_ns,
-                        &FaultKind::StepClock {
+                        FaultKind::StepClock {
                             node: pick,
                             delta_ns,
                         },
@@ -2474,9 +2511,9 @@ impl NetSwitch {
                     let span = u64::from(max_drift) * 2 + 1;
                     let raw = (nemesis_draw(seed, at_ns, NEMESIS_CLOCK_DRIFT_PPM) % span) as i64;
                     let drift_ppm = (raw - i64::from(max_drift)) as i32;
-                    self.apply_fault(
+                    self.apply_nemesis_fault(
                         at_ns,
-                        &FaultKind::SetClockDrift {
+                        FaultKind::SetClockDrift {
                             node: pick,
                             drift_ppm,
                         },
@@ -3533,5 +3570,45 @@ mod tests {
             .collect();
         assert!(!drifts.is_empty(), "expected SetClockDrift actions");
         assert!(ev.iter().any(|e| matches!(e, NetEvent::ClockDrift { .. })));
+    }
+
+    #[test]
+    fn record_nemesis_faults_captures_exact_faults_and_clears_on_take() {
+        let cfg = NetSwitchConfig {
+            node_count: 3,
+            seed: 11,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                partition_prob_ppm: 1_000_000,
+                clock_step_prob_ppm: 1_000_000,
+                max_clock_step_ns: 5_000_000,
+                eligible_nodes: vec![0, 1],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut ev = Vec::new();
+        let mut actions = Vec::new();
+        let mut noop = NoopFaultHooks;
+
+        // Disabled by default: nothing recorded.
+        sw.fire_due_timed_faults_with(10_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("first tick");
+        assert!(sw.take_recorded_nemesis_faults().is_empty());
+
+        // Enabled: captures exact concrete FaultKinds with timestamps.
+        sw.set_record_nemesis_faults(true);
+        sw.fire_due_timed_faults_with(20_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("second tick");
+        let captured = sw.take_recorded_nemesis_faults();
+        assert!(
+            captured
+                .iter()
+                .any(|(ns, k)| *ns == 20_000_000 && matches!(k, FaultKind::StepClock { .. })),
+            "expected StepClock at 20ms, got {captured:?}"
+        );
+        // Draining clears the buffer.
+        assert!(sw.take_recorded_nemesis_faults().is_empty());
     }
 }

@@ -106,6 +106,40 @@ impl BranchFault {
             },
         }
     }
+
+    pub fn from_fault_kind(kind: &FaultKind) -> Option<Self> {
+        match kind {
+            FaultKind::Partition { groups } => Some(BranchFault::Partition {
+                groups: groups.clone(),
+            }),
+            FaultKind::AsymmetricPartition { blocked } => Some(BranchFault::AsymmetricPartition {
+                blocked: blocked.clone(),
+            }),
+            FaultKind::Heal => Some(BranchFault::Heal),
+            FaultKind::Pause { node } => Some(BranchFault::Pause { node: *node }),
+            FaultKind::Resume { node } => Some(BranchFault::Resume { node: *node }),
+            FaultKind::ClogNode {
+                node,
+                until_ns,
+                mode: ClogMode::All,
+            } => Some(BranchFault::ClogNode {
+                node: *node,
+                until_ns: *until_ns,
+            }),
+            FaultKind::UnclogAll => Some(BranchFault::UnclogAll),
+            FaultKind::Crash { node } => Some(BranchFault::Crash { node: *node }),
+            FaultKind::Restart { node } => Some(BranchFault::Restart { node: *node }),
+            FaultKind::StepClock { node, delta_ns } => Some(BranchFault::StepClock {
+                node: *node,
+                delta_ns: *delta_ns,
+            }),
+            FaultKind::SetClockDrift { node, drift_ppm } => Some(BranchFault::SetClockDrift {
+                node: *node,
+                drift_ppm: *drift_ppm,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// One step of a run's lineage: from cluster virtual time `from_ns` on, the
@@ -452,6 +486,9 @@ struct RunTrace {
     edges: Vec<(u16, u64, u32)>,
     /// Network and fault events observed at `ns >= actual_fork_ns`.
     net_events: Vec<TracedNetEvent>,
+    /// Concrete faults fired by stochastic nemesis ticks at `ns >= actual_fork_ns`.
+    #[serde(default)]
+    nemesis_faults: Vec<(u64, BranchFault)>,
     /// Console/serial lines emitted after `actual_fork_ns`.
     console_lines: Vec<TracedLogLine>,
     /// Whether any node reported dropped probe events or full site tables (#1576).
@@ -1415,13 +1452,15 @@ fn select_best_fork(
 }
 
 fn build_run_trace(
-    cluster: &Cluster,
+    cluster: &mut Cluster,
     reached_fork_boundary: bool,
     actual_fork_ns: u64,
     baseline_probe_counts: &[usize],
     observer: &mut InMemoryJudgeObserver,
 ) -> Result<RunTrace> {
     let captured = observer.take_trace().unwrap_or_default();
+    let raw_nemesis = cluster.take_recorded_nemesis_faults();
+    cluster.set_record_nemesis_faults(false);
     if !reached_fork_boundary {
         return Ok(RunTrace {
             reached_fork_boundary: false,
@@ -1429,6 +1468,7 @@ fn build_run_trace(
             probes: Vec::new(),
             edges: Vec::new(),
             net_events: Vec::new(),
+            nemesis_faults: Vec::new(),
             console_lines: Vec::new(),
             probes_truncated: false,
             edges_truncated: false,
@@ -1436,6 +1476,11 @@ fn build_run_trace(
             log_truncated: false,
         });
     }
+    let nemesis_faults: Vec<(u64, BranchFault)> = raw_nemesis
+        .into_iter()
+        .filter(|(ns, _)| *ns >= actual_fork_ns)
+        .filter_map(|(ns, kind)| BranchFault::from_fault_kind(&kind).map(|bf| (ns, bf)))
+        .collect();
     let coverage = cluster.coverage()?;
     let mut probes: Vec<(u64, u16, String, u8)> = Vec::new();
     let mut edges: Vec<(u16, u64, u32)> = Vec::new();
@@ -1487,6 +1532,7 @@ fn build_run_trace(
         probes,
         edges,
         net_events: captured.net_events,
+        nemesis_faults,
         console_lines: captured.console_lines,
         probes_truncated,
         edges_truncated,
@@ -1595,6 +1641,7 @@ impl WarmCluster {
             sancov_seen,
         );
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
+        self.cluster.set_record_nemesis_faults(false);
         let mut trace_enabled = false;
         let mut actual_fork_ns = capture_trace_from_ns.unwrap_or(0);
         let mut baseline_probe_counts: Vec<usize> = Vec::new();
@@ -1612,6 +1659,7 @@ impl WarmCluster {
                 .map(|c| c.map_or(0, |cov| cov.events.len()))
                 .collect();
             cluster.clear_edge_counters_for_trace()?;
+            cluster.set_record_nemesis_faults(true);
             observer.enable_trace(now_ns);
             *trace_enabled = true;
             Ok(())
@@ -1761,7 +1809,7 @@ impl WarmCluster {
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
         let trace = match capture_trace_from_ns {
             Some(_) => Some(build_run_trace(
-                &self.cluster,
+                &mut self.cluster,
                 trace_enabled,
                 actual_fork_ns,
                 &baseline_probe_counts,
@@ -5652,9 +5700,51 @@ impl ExplorePool {
         max_trials: usize,
     ) -> MinimizeSummary {
         let root_ns = self.root_ns();
-        minimize_lineage_with(root_ns, fail, max_trials, &mut |batch| {
+        let mut summary = minimize_lineage_with(root_ns, fail, max_trials, &mut |batch| {
             self.run_lineages(batch, template, wall_timeout)
-        })
+        });
+        if summary.error.is_none()
+            && summary.trials < max_trials
+            && let Some(first_nem_ns) = summary
+                .outcome
+                .lineage
+                .iter()
+                .find(|s| s.nemesis)
+                .map(|s| s.from_ns)
+        {
+            match self.run_traced_lineage(
+                &summary.outcome.lineage,
+                first_nem_ns,
+                template,
+                wall_timeout,
+            ) {
+                Ok(Ok(traced)) => {
+                    let nemesis_faults = traced
+                        .trace
+                        .map(|t| t.nemesis_faults)
+                        .unwrap_or_default();
+                    summary = try_materialize_and_minimize_nemesis(
+                        root_ns,
+                        fail,
+                        summary,
+                        &nemesis_faults,
+                        max_trials,
+                        &mut |batch| self.run_lineages(batch, template, wall_timeout),
+                    );
+                }
+                Ok(Err(run_err)) => {
+                    summary.error_trials += 1;
+                    summary.incomplete = true;
+                    summary.error = Some(run_err);
+                }
+                Err(err) => {
+                    summary.error_trials += 1;
+                    summary.incomplete = true;
+                    summary.error = Some(err.to_string());
+                }
+            }
+        }
+        summary
     }
 
     /// Finds the closest passing parent/counterfactual/sibling for `fail`,
@@ -5799,6 +5889,11 @@ pub struct MinimizedFailure {
     pub minimized_steps: usize,
     pub original_mutations: usize,
     pub minimized_mutations: usize,
+    /// Number of concrete nemesis-fired faults materialized into explicit
+    /// `faults`/`delayed_faults` before delta-debugging (0 if nemesis was not
+    /// materialized).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub nemesis_materialized_faults: usize,
     pub trials: usize,
     /// Candidate replays during minimization that ended with a worker error
     /// rather than a clean pass/fail verdict.
@@ -5967,6 +6062,10 @@ impl MinimizedReproducer {
 }
 
 fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -6164,14 +6263,164 @@ struct BatchEval {
 #[derive(Clone, Debug)]
 struct MinimizeSummary {
     outcome: BranchOutcome,
+    nemesis_materialized_faults: usize,
     trials: usize,
     error_trials: usize,
     incomplete: bool,
     error: Option<String>,
 }
 
-/// Single authority for exact failure equivalence during minimization and
+/// Replaces every `nemesis: true` step in `lineage` with `nemesis: false` and
+/// explicit `faults` / `delayed_faults` drawn from the exact concrete faults
+/// that stochastic nemesis ticks fired during the failing run.
+fn materialize_nemesis_lineage(
+    lineage: &[LineageStep],
+    nemesis_faults: &[(u64, BranchFault)],
+) -> Option<(Vec<LineageStep>, usize)> {
+    if !lineage.iter().any(|s| s.nemesis) || nemesis_faults.is_empty() {
+        return None;
+    }
+    let mut out = lineage.to_vec();
+    let mut injected = 0usize;
+    for i in 0..out.len() {
+        if !out[i].nemesis {
+            continue;
+        }
+        let start_ns = out[i].from_ns;
+        let end_ns = out.get(i + 1).map_or(u64::MAX, |s| s.from_ns);
+        out[i].nemesis = false;
+        for (at_ns, fault) in nemesis_faults {
+            if *at_ns < start_ns || *at_ns >= end_ns {
+                continue;
+            }
+            if *at_ns == start_ns {
+                out[i].faults.push(fault.clone());
+            } else {
+                out[i]
+                    .delayed_faults
+                    .push((*at_ns - start_ns, fault.clone()));
+            }
+            injected += 1;
+        }
+        out[i].delayed_faults.sort_by_key(|(delay, _)| *delay);
+    }
+    if injected == 0 {
+        return None;
+    }
+    Some((out, injected))
+}
+
+/// Attempts to replace an opaque `nemesis: true` failing lineage with the exact
+/// concrete faults fired by nemesis ticks, verifies reproduction, and runs a
+/// second minimization pass (using `ddmin` chunk splitting) over the remaining
+/// trial budget to isolate the minimal concrete fault subset.
+fn try_materialize_and_minimize_nemesis(
+    root_ns: u64,
+    fail: &BranchOutcome,
+    mut summary: MinimizeSummary,
+    nemesis_faults: &[(u64, BranchFault)],
+    max_trials: usize,
+    eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
+) -> MinimizeSummary {
+    let Some((materialized, injected)) =
+        materialize_nemesis_lineage(&summary.outcome.lineage, nemesis_faults)
+    else {
+        return summary;
+    };
+    if summary.trials >= max_trials {
+        summary.incomplete = true;
+        return summary;
+    }
+    let batch = eval_batch(std::slice::from_ref(&materialized));
+    if let Some(err) = batch.transport_error {
+        summary.error_trials += 1;
+        summary.incomplete = true;
+        summary.error = Some(err);
+        return summary;
+    }
+    let Some(mut mat_out) = batch.outcomes.into_iter().next().flatten() else {
+        return summary;
+    };
+    summary.trials += 1;
+    if mat_out.error.is_some() {
+        summary.error_trials += 1;
+        summary.incomplete = true;
+        return summary;
+    }
+    if !outcome_matches_failure(&mat_out, fail) {
+        // Keep the verified pre-materialization reduction untouched.
+        return summary;
+    }
+    mat_out.lineage = materialized;
+    mat_out.depth = mat_out.lineage.len().saturating_sub(1);
+    let remaining = max_trials.saturating_sub(summary.trials);
+    let second = minimize_lineage_with(root_ns, &mat_out, remaining, eval_batch);
+    MinimizeSummary {
+        outcome: second.outcome,
+        nemesis_materialized_faults: injected,
+        trials: summary.trials + second.trials,
+        error_trials: summary.error_trials + second.error_trials,
+        incomplete: summary.incomplete || second.incomplete,
+        error: second.error.or(summary.error),
+    }
+}
+
+/// Strips volatile per-run step numbers (`step <N>: `) and dynamic SDK
+/// assertion detail suffixes (`always "<id>" failed: <msg>` /
+/// `unreachable "<id>" reached: <msg>`) from a formatted failure reason so
+/// minimization (`ddmin`) and failure-signature deduplication treat the same
+/// violated invariant on the same node as equivalent even when removing
+/// irrelevant earlier faults shifts the failing guest step or detail text.
+fn canonicalize_failure_reason(reason: &str) -> String {
+    let (prefix, body) = if reason.starts_with("node ")
+        && let Some(idx) = reason.find(": ")
+    {
+        (&reason[..idx + 2], &reason[idx + 2..])
+    } else {
+        ("", reason)
+    };
+    let normalized_parts: Vec<&str> = body
+        .split("; ")
+        .map(|part| {
+            let without_step = if let Some(rest) = part.strip_prefix("step ")
+                && let Some(colon) = rest.find(": ")
+                && colon > 0
+                && rest[..colon].bytes().all(|b| b.is_ascii_digit())
+            {
+                &rest[colon + 2..]
+            } else {
+                part
+            };
+            if let Some(after_prefix) = without_step.strip_prefix("always \"")
+                && let Some(end) = after_prefix.find("\" failed")
+            {
+                &without_step[.."always \"".len() + end + "\" failed".len()]
+            } else if let Some(after_prefix) = without_step.strip_prefix("unreachable \"")
+                && let Some(end) = after_prefix.find("\" reached")
+            {
+                &without_step[.."unreachable \"".len() + end + "\" reached".len()]
+            } else {
+                without_step
+            }
+        })
+        .collect();
+    format!("{prefix}{}", normalized_parts.join("; "))
+}
+
+fn canonicalize_failure_reasons(reasons: &[String]) -> Vec<String> {
+    reasons
+        .iter()
+        .map(|r| canonicalize_failure_reason(r))
+        .collect()
+}
+
+/// Single authority for failure equivalence during minimization and
 /// divergence diffing.
+///
+/// Compares canonicalized failure reasons (stripping volatile guest `step N:`
+/// offsets and dynamic SDK assertion detail suffixes) so removing an irrelevant
+/// earlier fault that shifts the failing step number still counts as
+/// reproducing the same failure.
 ///
 /// When `target.budget_cutoff` is set, the original trial observed real guest
 /// failures (e.g. failed assertions) before the global search `time_budget`
@@ -6185,15 +6434,21 @@ fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) ->
     if target.budget_cutoff {
         return reasons_match_budget_cutoff(&candidate.failure_reasons, &target.failure_reasons);
     }
-    candidate.stop == target.stop && candidate.failure_reasons == target.failure_reasons
+    candidate.stop == target.stop
+        && canonicalize_failure_reasons(&candidate.failure_reasons)
+            == canonicalize_failure_reasons(&target.failure_reasons)
 }
 
 fn reasons_match_budget_cutoff(candidate_reasons: &[String], target_reasons: &[String]) -> bool {
-    let cand_guest: Vec<&String> = candidate_reasons
+    let cand_guest: Vec<String> = candidate_reasons
         .iter()
         .filter(|r| r.as_str() != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON)
+        .map(|r| canonicalize_failure_reason(r))
         .collect();
-    !cand_guest.is_empty() && target_reasons.iter().all(|t| cand_guest.contains(&t))
+    !cand_guest.is_empty()
+        && target_reasons
+            .iter()
+            .all(|t| cand_guest.contains(&canonicalize_failure_reason(t)))
 }
 
 fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
@@ -6227,6 +6482,7 @@ fn minimize_lineage_with(
     if best.is_empty() {
         return MinimizeSummary {
             outcome: best_outcome,
+            nemesis_materialized_faults: 0,
             trials: 0,
             error_trials: 0,
             incomplete: false,
@@ -6236,6 +6492,7 @@ fn minimize_lineage_with(
     if max_trials == 0 {
         return MinimizeSummary {
             outcome: best_outcome,
+            nemesis_materialized_faults: 0,
             trials: 0,
             error_trials: 0,
             incomplete: true,
@@ -6247,40 +6504,29 @@ fn minimize_lineage_with(
     let mut budget_exhausted = false;
     let mut transport_error: Option<String> = None;
 
-    let mut run_candidates = |cands: Vec<Vec<LineageStep>>,
-                              best: &mut Vec<LineageStep>,
-                              best_outcome: &mut BranchOutcome,
-                              trials: &mut usize,
-                              error_trials: &mut usize,
-                              budget_exhausted: &mut bool,
-                              transport_error: &mut Option<String>|
-     -> bool {
-        if transport_error.is_some() {
-            return false;
-        }
-        let mut all_unique: Vec<Vec<LineageStep>> = Vec::new();
-        for c in cands {
-            if c == *best || all_unique.contains(&c) {
-                continue;
-            }
-            all_unique.push(c);
-        }
-        if all_unique.is_empty() {
-            return false;
+    let mut eval_winners = |cands: Vec<Vec<LineageStep>>,
+                            trials: &mut usize,
+                            error_trials: &mut usize,
+                            budget_exhausted: &mut bool,
+                            transport_error: &mut Option<String>|
+     -> Vec<(usize, Vec<LineageStep>, BranchOutcome)> {
+        if transport_error.is_some() || cands.is_empty() {
+            return Vec::new();
         }
         let budget = max_trials.saturating_sub(*trials);
         if budget == 0 {
             *budget_exhausted = true;
-            return false;
+            return Vec::new();
         }
-        if all_unique.len() > budget {
+        let mut to_run = cands;
+        if to_run.len() > budget {
             *budget_exhausted = true;
-            all_unique.truncate(budget);
+            to_run.truncate(budget);
         }
-        let batch = eval_batch(&all_unique);
+        let batch = eval_batch(&to_run);
         let mut completed = 0usize;
-        let mut picked: Option<(Vec<LineageStep>, BranchOutcome)> = None;
-        for (cand, maybe_out) in all_unique.into_iter().zip(batch.outcomes) {
+        let mut winners = Vec::new();
+        for (orig_idx, (cand, maybe_out)) in to_run.into_iter().zip(batch.outcomes).enumerate() {
             let Some(mut out) = maybe_out else {
                 continue;
             };
@@ -6294,43 +6540,64 @@ fn minimize_lineage_with(
             }
             out.lineage = cand.clone();
             out.depth = cand.len().saturating_sub(1);
-            let cand_score = (
-                cand.len(),
-                lineage_mutation_count(&cand),
-                cand.first().map_or(root_ns, |s| s.from_ns),
-            );
-            let better = match &picked {
-                None => true,
-                Some((cur, _)) => {
-                    cand_score
-                        < (
-                            cur.len(),
-                            lineage_mutation_count(cur),
-                            cur.first().map_or(root_ns, |s| s.from_ns),
-                        )
-                }
-            };
-            if better {
-                picked = Some((cand, out));
-            }
+            winners.push((orig_idx, cand, out));
         }
         *trials += completed;
-        if let Some((cand, out)) = picked {
-            *best = cand;
-            *best_outcome = out;
-            if let Some(err) = batch.transport_error {
-                *error_trials += 1;
-                *transport_error = Some(err);
-                return false;
-            }
-            return true;
-        }
         if let Some(err) = batch.transport_error {
             *error_trials += 1;
             *transport_error = Some(err);
         }
+        winners
+    };
+
+    let dedup_cands = |cands: Vec<Vec<LineageStep>>, best: &[LineageStep]| -> Vec<Vec<LineageStep>> {
+        let mut all_unique: Vec<Vec<LineageStep>> = Vec::new();
+        for c in cands {
+            if c.as_slice() == best || all_unique.contains(&c) {
+                continue;
+            }
+            all_unique.push(c);
+        }
+        all_unique
+    };
+
+    let accept_best = |winners: Vec<(usize, Vec<LineageStep>, BranchOutcome)>,
+                       best: &mut Vec<LineageStep>,
+                       best_outcome: &mut BranchOutcome,
+                       transport_error: &Option<String>|
+     -> bool {
+        let picked = winners.into_iter().min_by_key(|(_, cand, _)| {
+            (
+                cand.len(),
+                lineage_mutation_count(cand),
+                cand.first().map_or(root_ns, |s| s.from_ns),
+            )
+        });
+        if let Some((_, cand, out)) = picked {
+            *best = cand;
+            *best_outcome = out;
+            return transport_error.is_none();
+        }
         false
     };
+
+    macro_rules! run_candidates {
+        ($cands:expr) => {{
+            if transport_error.is_some() {
+                false
+            } else {
+                let unique = dedup_cands($cands, &best);
+                let winners = eval_winners(
+                    unique,
+                    &mut trials,
+                    &mut error_trials,
+                    &mut budget_exhausted,
+                    &mut transport_error,
+                );
+                accept_best(winners, &mut best, &mut best_outcome, &transport_error)
+            }
+        }};
+    }
 
     // Fixpoint outer loop so simplifying a surviving step revisits step
     // deletion and earlier passes until convergence or budget cap (#1595).
@@ -6361,15 +6628,7 @@ fn minimize_lineage_with(
                     cands.push(reduced);
                 }
             }
-            if !run_candidates(
-                cands,
-                &mut best,
-                &mut best_outcome,
-                &mut trials,
-                &mut error_trials,
-                &mut budget_exhausted,
-                &mut transport_error,
-            ) {
+            if !run_candidates!(cands) {
                 break;
             }
         }
@@ -6403,16 +6662,98 @@ fn minimize_lineage_with(
                     cands.push(c);
                 }
             }
-            if !run_candidates(
-                cands,
-                &mut best,
-                &mut best_outcome,
-                &mut trials,
-                &mut error_trials,
-                &mut budget_exhausted,
-                &mut transport_error,
-            ) {
+            if !run_candidates!(cands) {
                 break;
+            }
+        }
+
+        // Pass 2a-ddmin: Zeller binary chunk delta-debugging for long
+        // `delayed_faults` vectors (e.g. materialized nemesis traces with
+        // 10..50 faults). Runs chunks first, then complements; when multiple
+        // complements pass in one parallel batch, combines their removals in a
+        // single union trial so shrinking N faults to a coupled k-fault trigger
+        // takes O(k log N) trials.
+        for i in 0..best.len() {
+            let mut gran = 2usize;
+            while transport_error.is_none()
+                && i < best.len()
+                && best[i].delayed_faults.len() >= 4
+                && gran <= best[i].delayed_faults.len()
+            {
+                let len = best[i].delayed_faults.len();
+                let ranges: Vec<(usize, usize)> = (0..gran)
+                    .map(|k| (k * len / gran, (k + 1) * len / gran))
+                    .filter(|(lo, hi)| hi > lo && hi - lo < len)
+                    .collect();
+                if ranges.is_empty() {
+                    break;
+                }
+                // 1. Try keeping each chunk alone (fast halving).
+                let chunk_cands: Vec<Vec<LineageStep>> = ranges
+                    .iter()
+                    .map(|&(lo, hi)| {
+                        let mut c = best.clone();
+                        c[i].delayed_faults = best[i].delayed_faults[lo..hi].to_vec();
+                        c
+                    })
+                    .collect();
+                if run_candidates!(chunk_cands) {
+                    gran = 2;
+                    continue;
+                }
+                if budget_exhausted || transport_error.is_some() {
+                    break;
+                }
+                // 2. For gran > 2, try deleting each chunk (complements handle
+                // coupled multi-fault triggers like Crash + Restart).
+                if gran > 2 {
+                    let comp_cands: Vec<Vec<LineageStep>> = ranges
+                        .iter()
+                        .map(|&(lo, hi)| {
+                            let mut c = best.clone();
+                            c[i].delayed_faults.drain(lo..hi);
+                            c
+                        })
+                        .collect();
+                    let winners = eval_winners(
+                        comp_cands,
+                        &mut trials,
+                        &mut error_trials,
+                        &mut budget_exhausted,
+                        &mut transport_error,
+                    );
+                    if !winners.is_empty() {
+                        let removable: Vec<(usize, usize)> =
+                            winners.iter().map(|(idx, _, _)| ranges[*idx]).collect();
+                        let single_pick = winners
+                            .into_iter()
+                            .min_by_key(|(_, cand, _)| cand[i].delayed_faults.len());
+                        let mut union_accepted = false;
+                        if removable.len() > 1 && transport_error.is_none() {
+                            let mut union_cand = best.clone();
+                            union_cand[i].delayed_faults = best[i]
+                                .delayed_faults
+                                .iter()
+                                .enumerate()
+                                .filter(|(idx, _)| {
+                                    !removable.iter().any(|&(lo, hi)| *idx >= lo && *idx < hi)
+                                })
+                                .map(|(_, item)| item.clone())
+                                .collect();
+                            union_accepted = run_candidates!(vec![union_cand]);
+                        }
+                        if !union_accepted && let Some((_, cand, out)) = single_pick {
+                            best = cand;
+                            best_outcome = out;
+                        }
+                        gran = gran.saturating_sub(removable.len()).max(2);
+                        continue;
+                    }
+                }
+                if gran >= len {
+                    break;
+                }
+                gran = gran.saturating_mul(2).min(len);
             }
         }
 
@@ -6442,15 +6783,7 @@ fn minimize_lineage_with(
                     }
                 }
             }
-            if !run_candidates(
-                cands,
-                &mut best,
-                &mut best_outcome,
-                &mut trials,
-                &mut error_trials,
-                &mut budget_exhausted,
-                &mut transport_error,
-            ) {
+            if !run_candidates!(cands) {
                 break;
             }
         }
@@ -6474,15 +6807,7 @@ fn minimize_lineage_with(
                     cands.push(c);
                 }
             }
-            if !run_candidates(
-                cands,
-                &mut best,
-                &mut best_outcome,
-                &mut trials,
-                &mut error_trials,
-                &mut budget_exhausted,
-                &mut transport_error,
-            ) {
+            if !run_candidates!(cands) {
                 break;
             }
         }
@@ -6494,15 +6819,7 @@ fn minimize_lineage_with(
         {
             let mut c = best.clone();
             c[0].from_ns = root_ns;
-            let _ = run_candidates(
-                vec![c],
-                &mut best,
-                &mut best_outcome,
-                &mut trials,
-                &mut error_trials,
-                &mut budget_exhausted,
-                &mut transport_error,
-            );
+            let _ = run_candidates!(vec![c]);
         }
 
         if best == round_start || best.is_empty() || transport_error.is_some() || trials >= max_trials
@@ -6515,6 +6832,7 @@ fn minimize_lineage_with(
     best_outcome.depth = best.len().saturating_sub(1);
     MinimizeSummary {
         outcome: best_outcome,
+        nemesis_materialized_faults: 0,
         trials,
         error_trials,
         incomplete: error_trials > 0 || budget_exhausted || transport_error.is_some(),
@@ -7134,6 +7452,70 @@ pub struct ExploreSpecOptions {
     pub sites_from: Vec<PathBuf>,
 }
 
+/// Maximum number of distinct failure signatures recorded to disk when
+/// `--record-failure` is combined with `--all`.
+const MAX_RECORDED_FAILURE_GROUPS: usize = 16;
+
+/// Canonical failure signature used to deduplicate failing exploration branches.
+/// Strips volatile guest step numbers and dynamic SDK assertion detail suffixes
+/// so runs violating the same invariant group together.
+pub fn failure_signature(outcome: &BranchOutcome) -> String {
+    let stop = format!("{:?}", outcome.stop);
+    if outcome.failure_reasons.is_empty() {
+        stop
+    } else {
+        let norm = canonicalize_failure_reasons(&outcome.failure_reasons);
+        format!("{stop}: {}", norm.join("; "))
+    }
+}
+
+/// Summary of one distinct failure signature observed during exploration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureGroup {
+    pub signature: String,
+    pub count: usize,
+    pub first_seed: u64,
+    pub first_schedule: u64,
+    pub first_depth: usize,
+    pub first_cluster_ns: u64,
+    pub failure_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_run_id: Option<String>,
+}
+
+/// Deduplicates failing outcomes by [`failure_signature`] in first-seen order,
+/// returning each group alongside its first representative [`BranchOutcome`].
+fn group_failures(outcomes: &[BranchOutcome]) -> Vec<(FailureGroup, BranchOutcome)> {
+    let mut index_by_sig: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<(FailureGroup, BranchOutcome)> = Vec::new();
+    for o in outcomes {
+        if !o.failed() {
+            continue;
+        }
+        let sig = failure_signature(o);
+        if let Some(&idx) = index_by_sig.get(&sig) {
+            groups[idx].0.count += 1;
+        } else {
+            let idx = groups.len();
+            index_by_sig.insert(sig.clone(), idx);
+            groups.push((
+                FailureGroup {
+                    signature: sig,
+                    count: 1,
+                    first_seed: o.seed,
+                    first_schedule: o.schedule,
+                    first_depth: o.depth,
+                    first_cluster_ns: o.cluster_ns,
+                    failure_reasons: o.failure_reasons.clone(),
+                    recorded_run_id: None,
+                },
+                o.clone(),
+            ));
+        }
+    }
+    groups
+}
+
 /// Structured result returned by [`explore_cluster_spec`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExploreReport {
@@ -7179,6 +7561,9 @@ pub struct ExploreReport {
     pub unreached_probes: Vec<String>,
     pub sancov: RegionStats,
     pub avg_rewind_ms: f64,
+    /// Mean wall execution time per branch in milliseconds.
+    #[serde(default)]
+    pub avg_branch_ms: f64,
     pub first_failure: Option<BranchOutcome>,
     /// Milliseconds into the search the first failure ended.
     pub first_failure_ms: Option<u64>,
@@ -7186,6 +7571,11 @@ pub struct ExploreReport {
     /// failing branch (populated when `--minimize` / `minimize=True` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimized_failure: Option<MinimizedFailure>,
+    /// Distinct failure signatures observed across failing branches, in
+    /// first-seen order. When `--record-failure` is enabled, up to 16 distinct
+    /// signatures each receive a recorded cluster run ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_groups: Vec<FailureGroup>,
     /// Runs Rewind failed to make, and the first of them, with its lineage.
     pub errors: usize,
     pub first_error: Option<BranchOutcome>,
@@ -7505,6 +7895,7 @@ pub fn explore_cluster_spec(
                 minimized_steps: min_outcome.lineage.len(),
                 original_mutations: orig_mutations,
                 minimized_mutations: lineage_mutation_count(&min_outcome.lineage),
+                nemesis_materialized_faults: min_summary.nemesis_materialized_faults,
                 trials: min_summary.trials,
                 error_trials: min_summary.error_trials,
                 incomplete: min_summary.incomplete,
@@ -7532,23 +7923,37 @@ pub fn explore_cluster_spec(
     } else {
         0.0
     };
+    let avg_branch_ms = if total_branches > 0 {
+        found.outcomes.iter().map(|o| o.wall_ms).sum::<u64>() as f64 / total_branches as f64
+    } else {
+        0.0
+    };
     let branches_per_sec = if elapsed.as_secs_f64() > 0.0 {
         total_branches as f64 / elapsed.as_secs_f64()
     } else {
         0.0
     };
 
-    // Replay the exact failing lineage (preferring the minimized lineage when
-    // `--minimize` ran) from the baseline warm prefix `[0, root_until_ns]`
-    // through every `LineageStep` via `ClusterSession`, publishing
-    // `recorded_run_id` only when the recorded failure matches (#1424).
-    let failure_to_record = minimized_failure
-        .as_ref()
-        .map(|m| &m.outcome)
-        .or(first_failure.as_ref());
-    let recorded_run_id = if opts.record_failure {
-        match failure_to_record {
-            Some(fail) => record_failing_lineage(
+    // Deduplicate failing outcomes by signature in first-seen order. When
+    // `--record-failure` is enabled, record one representative cluster (with
+    // keyframes) per distinct signature, preferring the minimized lineage for
+    // the first signature (#1424).
+    let mut grouped = group_failures(&found.outcomes);
+    if opts.record_failure {
+        for (idx, (group, rep)) in grouped
+            .iter_mut()
+            .take(MAX_RECORDED_FAILURE_GROUPS)
+            .enumerate()
+        {
+            let target = if idx == 0 {
+                minimized_failure
+                    .as_ref()
+                    .map(|m| &m.outcome)
+                    .unwrap_or(rep)
+            } else {
+                rep
+            };
+            group.recorded_run_id = record_failing_lineage(
                 home,
                 &template,
                 &branch_template,
@@ -7556,13 +7961,14 @@ pub fn explore_cluster_spec(
                 root_until_ns,
                 opts.quiesce_ms,
                 opts.wall_timeout,
-                fail,
-            )?,
-            None => None,
+                target,
+            )?;
         }
-    } else {
-        None
-    };
+    }
+    let failure_groups: Vec<FailureGroup> = grouped.into_iter().map(|(g, _)| g).collect();
+    let recorded_run_id = failure_groups
+        .first()
+        .and_then(|g| g.recorded_run_id.clone());
 
     Ok(ExploreReport {
         name: spec.name.clone(),
@@ -7592,9 +7998,11 @@ pub fn explore_cluster_spec(
         syscalls_dropped: found.syscalls_dropped,
         sancov: found.sancov,
         avg_rewind_ms,
+        avg_branch_ms,
         first_failure_ms: first_failure.as_ref().map(|f| f.at_ms),
         first_failure,
         minimized_failure,
+        failure_groups,
         errors,
         first_error,
         recorded_run_id,
@@ -7740,6 +8148,7 @@ mod tests {
             actual_fork_ns: 10_000_000,
             probes: vec![(10_000_000, 0, "p".into(), 1)],
             edges: vec![(0, 1, 2)],
+            nemesis_faults: Vec::new(),
             net_events: vec![
                 TracedNetEvent {
                     ns: 10_000_000,
@@ -9981,6 +10390,7 @@ mod tests {
                 (140_000_000, 0, "commit-ok".into(), 1),
             ],
             edges: vec![(0, 1, 10), (0, 1, 11)],
+            nemesis_faults: Vec::new(),
             net_events: vec![
                 TracedNetEvent {
                     ns: 105_000_000,
@@ -10024,6 +10434,7 @@ mod tests {
                 (131_000_000, 1, "election-started".into(), 1),
             ],
             edges: vec![(0, 1, 10), (1, 1, 42)],
+            nemesis_faults: Vec::new(),
             net_events: vec![
                 TracedNetEvent {
                     ns: 105_000_000,
@@ -10192,6 +10603,7 @@ mod tests {
             probes: Vec::new(),
             edges: Vec::new(),
             net_events: Vec::new(),
+            nemesis_faults: Vec::new(),
             console_lines: Vec::new(),
             probes_truncated: false,
             edges_truncated: false,
@@ -11189,5 +11601,351 @@ mod tests {
         assert!(!json.contains("max_clock_drift_ppm"), "{json}");
         let roundtrip: NemesisConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(roundtrip, cfg);
+    }
+
+    #[test]
+    fn nemesis_materialization_and_ddmin_shrinks_large_fault_trace_to_minimal_pair() {
+        let root_ns = 100_000_000u64;
+        let orig_step = LineageStep {
+            from_ns: root_ns,
+            seed: 5,
+            schedule: 7,
+            buggify: false,
+            nemesis: true,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        };
+        let fail = BranchOutcome {
+            seed: 5,
+            schedule: 7,
+            passed: false,
+            stop: ClusterStop::Completed,
+            cluster_ns: 2_000_000_000,
+            cluster_step: 100,
+            wall_ms: 10,
+            rewind_us: 500,
+            pages_rewritten: 0,
+            failure_reasons: vec!["node drv: exit status 1".into()],
+            depth: 0,
+            lineage: vec![orig_step.clone()],
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 10,
+            budget_cutoff: false,
+            error: None,
+        };
+
+        // 24 nemesis-fired faults; ONLY the coupled pair Crash(0) @ +600ms and
+        // Restart(0) @ +900ms reproduces the failure.
+        let mut nemesis_faults: Vec<(u64, BranchFault)> = Vec::new();
+        for k in 1u64..=24 {
+            let at_ns = root_ns + k * 50_000_000;
+            let f = match k {
+                12 => BranchFault::Crash { node: 0 },
+                18 => BranchFault::Restart { node: 0 },
+                n if n % 3 == 0 => BranchFault::Heal,
+                n if n % 2 == 0 => BranchFault::StepClock {
+                    node: 1,
+                    delta_ns: 10_000_000,
+                },
+                _ => BranchFault::Partition {
+                    groups: vec![vec![1], vec![0, 2]],
+                },
+            };
+            nemesis_faults.push((at_ns, f));
+        }
+
+        let eval = |cand: &[LineageStep]| -> BranchOutcome {
+            let has_nem = cand.iter().any(|s| s.nemesis);
+            let has_crash = cand.iter().any(|s| {
+                s.delayed_faults
+                    .iter()
+                    .any(|(d, f)| *d == 600_000_000 && *f == BranchFault::Crash { node: 0 })
+            });
+            let has_restart = cand.iter().any(|s| {
+                s.delayed_faults
+                    .iter()
+                    .any(|(d, f)| *d == 900_000_000 && *f == BranchFault::Restart { node: 0 })
+            });
+            let failed = has_nem || (has_crash && has_restart);
+            BranchOutcome {
+                passed: !failed,
+                failure_reasons: if failed {
+                    fail.failure_reasons.clone()
+                } else {
+                    Vec::new()
+                },
+                lineage: cand.to_vec(),
+                ..fail.clone()
+            }
+        };
+
+        let first = minimize_lineage_with(root_ns, &fail, MAX_MINIMIZE_TRIALS, &mut |batch| {
+            BatchEval {
+                outcomes: batch.iter().map(|c| Some(eval(c))).collect(),
+                transport_error: None,
+            }
+        });
+        assert!(first.outcome.lineage[0].nemesis);
+
+        let final_sum = try_materialize_and_minimize_nemesis(
+            root_ns,
+            &fail,
+            first,
+            &nemesis_faults,
+            MAX_MINIMIZE_TRIALS,
+            &mut |batch| BatchEval {
+                outcomes: batch.iter().map(|c| Some(eval(c))).collect(),
+                transport_error: None,
+            },
+        );
+        assert_eq!(final_sum.nemesis_materialized_faults, 24);
+        assert!(!final_sum.incomplete, "ddmin must finish within budget: {final_sum:?}");
+        assert_eq!(final_sum.outcome.lineage.len(), 1);
+        let step = &final_sum.outcome.lineage[0];
+        assert!(!step.nemesis, "minimized step must disable nemesis");
+        assert!(step.faults.is_empty());
+        assert_eq!(
+            step.delayed_faults,
+            vec![
+                (600_000_000, BranchFault::Crash { node: 0 }),
+                (900_000_000, BranchFault::Restart { node: 0 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn nemesis_materialization_preserves_verified_reduction_on_mismatch() {
+        let root_ns = 50_000_000u64;
+        let orig = LineageStep {
+            from_ns: root_ns,
+            seed: 1,
+            schedule: 2,
+            buggify: false,
+            nemesis: true,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        };
+        let fail = BranchOutcome {
+            seed: 1,
+            schedule: 2,
+            passed: false,
+            stop: ClusterStop::Completed,
+            cluster_ns: 500_000_000,
+            cluster_step: 50,
+            wall_ms: 5,
+            rewind_us: 100,
+            pages_rewritten: 0,
+            failure_reasons: vec!["node drv: exit status 2".into()],
+            depth: 0,
+            lineage: vec![orig.clone()],
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 5,
+            budget_cutoff: false,
+            error: None,
+        };
+        let pre = MinimizeSummary {
+            outcome: fail.clone(),
+            nemesis_materialized_faults: 0,
+            trials: 2,
+            error_trials: 0,
+            incomplete: false,
+            error: None,
+        };
+        // Materialized replay passes (does not reproduce the failure).
+        let after = try_materialize_and_minimize_nemesis(
+            root_ns,
+            &fail,
+            pre,
+            &[(100_000_000, BranchFault::Heal)],
+            MAX_MINIMIZE_TRIALS,
+            &mut |batch| BatchEval {
+                outcomes: batch
+                    .iter()
+                    .map(|c| {
+                        Some(BranchOutcome {
+                            passed: true,
+                            failure_reasons: Vec::new(),
+                            lineage: c.clone(),
+                            ..fail.clone()
+                        })
+                    })
+                    .collect(),
+                transport_error: None,
+            },
+        );
+        assert_eq!(after.nemesis_materialized_faults, 0);
+        assert_eq!(after.outcome.lineage, vec![orig]);
+        assert_eq!(after.trials, 3);
+    }
+
+    #[test]
+    fn group_failures_deduplicates_by_signature_in_first_seen_order() {
+        let mk = |seed: u64, passed: bool, reasons: Vec<&str>, error: Option<&str>| BranchOutcome {
+            seed,
+            schedule: seed,
+            passed,
+            stop: ClusterStop::Completed,
+            cluster_ns: seed * 1_000_000,
+            cluster_step: seed,
+            wall_ms: 10,
+            rewind_us: 100,
+            pages_rewritten: 0,
+            failure_reasons: reasons.into_iter().map(String::from).collect(),
+            depth: 1,
+            lineage: Vec::new(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 10,
+            budget_cutoff: false,
+            error: error.map(String::from),
+        };
+        let outcomes = vec![
+            mk(1, true, vec![], None),
+            mk(2, false, vec!["node drv: exit status 1"], None),
+            mk(3, false, vec!["node n0: crash"], None),
+            mk(4, false, vec!["node drv: exit status 1"], None),
+            mk(5, false, vec![], Some("worker transport error")),
+            mk(6, false, vec!["node n0: crash"], None),
+            mk(7, false, vec!["node drv: exit status 1"], None),
+        ];
+        let groups = group_failures(&outcomes);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0.count, 3);
+        assert_eq!(groups[0].0.first_seed, 2);
+        assert_eq!(groups[0].0.signature, "Completed: node drv: exit status 1");
+        assert_eq!(groups[1].0.count, 2);
+        assert_eq!(groups[1].0.first_seed, 3);
+        assert_eq!(groups[1].0.signature, "Completed: node n0: crash");
+    }
+
+    #[test]
+    fn canonicalize_failure_reason_allows_ddmin_and_dedup_across_shifted_assertion_steps() {
+        let root_ns = 100_000_000u64;
+        let mut faults = Vec::new();
+        for k in 1u64..=16 {
+            let f = if k == 9 {
+                BranchFault::Crash { node: 0 }
+            } else {
+                BranchFault::Heal
+            };
+            faults.push((k * 50_000_000, f));
+        }
+        let step = LineageStep {
+            from_ns: root_ns,
+            seed: 47,
+            schedule: 5,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: faults,
+        };
+        let fail = BranchOutcome {
+            seed: 47,
+            schedule: 5,
+            passed: false,
+            stop: ClusterStop::Completed,
+            cluster_ns: 2_000_000_000,
+            cluster_step: 100,
+            wall_ms: 10,
+            rewind_us: 100,
+            pages_rewritten: 0,
+            failure_reasons: vec![
+                "node driver: step 23441: always \"post_quiesce_durable_write\" failed: canary via n1: timeout".into(),
+                "node driver: exited with code 1".into(),
+            ],
+            depth: 0,
+            lineage: vec![step],
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 10,
+            budget_cutoff: false,
+            error: None,
+        };
+
+        // Every time irrelevant faults are deleted, the failing step number and
+        // dynamic detail text shift, yet the same assertion still fails as long
+        // as Crash(0) @ 450ms remains. If Crash(0) is dropped, a DIFFERENT
+        // assertion fails (which ddmin must reject).
+        let summary = minimize_lineage_with(root_ns, &fail, MAX_MINIMIZE_TRIALS, &mut |batch| {
+            let outcomes = batch
+                .iter()
+                .map(|cand| {
+                    let count: usize = cand.iter().map(|s| s.delayed_faults.len()).sum();
+                    let has_crash = cand.iter().any(|s| {
+                        s.delayed_faults
+                            .iter()
+                            .any(|(_, f)| *f == BranchFault::Crash { node: 0 })
+                    });
+                    let shifted_step = 20_000 + count * 100;
+                    let reasons = if has_crash {
+                        vec![
+                            format!(
+                                "node driver: step {shifted_step}: always \"post_quiesce_durable_write\" failed: canary via n2: count={count}"
+                            ),
+                            "node driver: exited with code 1".into(),
+                        ]
+                    } else {
+                        vec![
+                            format!(
+                                "node driver: step {shifted_step}: always \"different_invariant\" failed: unrelated"
+                            ),
+                            "node driver: exited with code 1".into(),
+                        ]
+                    };
+                    Some(BranchOutcome {
+                        passed: false,
+                        failure_reasons: reasons,
+                        lineage: cand.clone(),
+                        ..fail.clone()
+                    })
+                })
+                .collect();
+            BatchEval {
+                outcomes,
+                transport_error: None,
+            }
+        });
+        assert!(!summary.incomplete, "{summary:?}");
+        assert_eq!(summary.outcome.lineage.len(), 1);
+        assert_eq!(
+            summary.outcome.lineage[0].delayed_faults,
+            vec![(450_000_000, BranchFault::Crash { node: 0 })]
+        );
+
+        // Deduplication groups shifted steps & detail text under one signature,
+        // while keeping distinct assertion IDs separate.
+        let mut other_step = fail.clone();
+        other_step.seed = 48;
+        other_step.failure_reasons = vec![
+            "node driver: step 19812: always \"post_quiesce_durable_write\" failed: canary via n3: no leader".into(),
+            "node driver: exited with code 1".into(),
+        ];
+        let mut other_inv = fail.clone();
+        other_inv.seed = 49;
+        other_inv.failure_reasons = vec![
+            "node driver: step 19812: unreachable \"split_brain\" reached: term=4".into(),
+            "node driver: exited with code 1".into(),
+        ];
+        let groups = group_failures(&[fail, other_step, other_inv]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0.count, 2);
+        assert_eq!(
+            groups[0].0.signature,
+            "Completed: node driver: always \"post_quiesce_durable_write\" failed; node driver: exited with code 1"
+        );
+        assert_eq!(groups[1].0.count, 1);
+        assert_eq!(
+            groups[1].0.signature,
+            "Completed: node driver: unreachable \"split_brain\" reached; node driver: exited with code 1"
+        );
     }
 }

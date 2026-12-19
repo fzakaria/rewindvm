@@ -1207,10 +1207,11 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             report.name, report.mode, report.workers, report.warm_ms, report.boot_ms
         );
         println!(
-            "  {} branches in {}ms ({:.1} br/s, avg rewind {:.2}ms): {} passed, {} failed",
+            "  {} branches in {}ms ({:.1} br/s, avg branch {:.1}ms, avg rewind {:.2}ms): {} passed, {} failed",
             report.total_branches,
             report.elapsed_ms,
             report.branches_per_sec,
+            report.avg_branch_ms,
             report.avg_rewind_ms,
             report.passed,
             report.failed
@@ -1317,8 +1318,13 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 (false, true) => format!(", {} error trial(s)", min.error_trials),
                 (false, false) => String::new(),
             };
+            let nem_note = if min.nemesis_materialized_faults > 0 {
+                format!(", materialized {} nemesis fault(s)", min.nemesis_materialized_faults)
+            } else {
+                String::new()
+            };
             println!(
-                "  minimized: steps {} -> {}, mutations {} -> {} ({} trials, {}ms{status_note})",
+                "  minimized: steps {} -> {}, mutations {} -> {} ({} trials, {}ms{nem_note}{status_note})",
                 min.original_steps,
                 min.minimized_steps,
                 min.original_mutations,
@@ -1381,6 +1387,17 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                         l.failing.as_deref().unwrap_or("<none>")
                     );
                 }
+            }
+        }
+        if report.failure_groups.len() > 1 {
+            println!("  distinct failure signatures ({}):", report.failure_groups.len());
+            for g in &report.failure_groups {
+                let rec = g
+                    .recorded_run_id
+                    .as_deref()
+                    .map(|id| format!(" [recorded {id}]"))
+                    .unwrap_or_default();
+                println!("    {}x {}{rec}", g.count, g.signature);
             }
         }
         if let Some(ref err) = report.first_error {
