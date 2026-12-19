@@ -510,9 +510,10 @@ message RewindResponse {
 
 message ExploreRequest {
   // JSON-encoded exploration request: either `spec_path` or inline cluster
-  // `nodes`/`network` spec, plus `branches`, `warm_ms`, `warm_cache`, `depth_ms`,
-  // `branch_factor`, `frontier`, `seed`, `jobs`, `nemesis`, `buggify`,
-  // `jitter_ms`/`jitter_us`, `disk_faults`, `all`, `record_failure`, etc.
+  // `nodes`/`network` spec, plus `branches`, `warm_ms`, `warm_until_signal`,
+  // `quiesce_ms`, `warm_cache`, `seed`, `jobs`, `nemesis`, `buggify`,
+  // `jitter_ms`/`jitter_us`, `disk_faults`, `all`, `max_failure_groups`,
+  // `abort_on_systematic_failure`, `record_failure`, `minimize`, etc.
   string params_json = 1;
 }
 

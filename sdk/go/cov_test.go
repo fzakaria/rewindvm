@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime/coverage"
@@ -207,5 +209,33 @@ func TestLiveRuntimeCoverageWriteCountersBridge(t *testing.T) {
 	mods := binary.LittleEndian.Uint32(region[covOffSancovModules : covOffSancovModules+4])
 	if mods != 1 {
 		t.Fatalf("expected sancov_modules=1, got %d", mods)
+	}
+}
+
+func TestSignalHelper(t *testing.T) {
+	// Outside Rewind (/dev/rewind absent), Signal is a no-op.
+	if err := Signal("ready", "payload"); err != nil {
+		t.Fatalf("Signal outside Rewind returned error: %v", err)
+	}
+	var gotPath, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	if err := signalToURL(srv.URL, "cluster-ready", `{"ok":true}`); err != nil {
+		t.Fatalf("signalToURL failed: %v", err)
+	}
+	if gotPath != "/signal/cluster-ready" || gotBody != `{"ok":true}` {
+		t.Fatalf("unexpected signal request: path=%q body=%q", gotPath, gotBody)
+	}
+	if err := signalToURL(srv.URL, "   ", ""); err == nil {
+		t.Fatalf("expected error for blank signal name")
 	}
 }

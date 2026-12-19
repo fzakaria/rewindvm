@@ -518,6 +518,11 @@ enum ExploreReq {
         stop_at_step: Option<u64>,
         slice_ns: u64,
         root_until_ns: u64,
+        /// Optional guest control signal (`http://rewind/signal/<name>`) that
+        /// marks cluster readiness and triggers the warm-root snapshot instead
+        /// of a fixed `--warm-ms` timestamp.
+        #[serde(default)]
+        warm_until_signal: Option<String>,
         /// How SanCov (`Point::Edge`) hit counts are bucketed inside the worker.
         edge_buckets: EdgeBuckets,
         /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
@@ -2064,6 +2069,7 @@ fn seal_config_and_cache_key(
     cache_parent: &Path,
     base_config: &ClusterConfig,
     root_until_ns: u64,
+    warm_until_signal: Option<&str>,
 ) -> Result<(ClusterConfig, String)> {
     let mut sealed = base_config.clone();
     let mut sealed_memo: HashMap<PathBuf, (PathBuf, [u8; 32])> = HashMap::new();
@@ -2112,7 +2118,12 @@ fn seal_config_and_cache_key(
         node_digests.push((kh, ih, dh));
     }
 
-    let key = warm_root_cache_key_with_digests(&sealed, root_until_ns, &node_digests)?;
+    let key = warm_root_cache_key_with_digests(
+        &sealed,
+        root_until_ns,
+        warm_until_signal,
+        &node_digests,
+    )?;
     Ok((sealed, key))
 }
 
@@ -2148,6 +2159,7 @@ fn hash_file_cached(
 fn warm_root_cache_key_with_digests(
     base_config: &ClusterConfig,
     root_until_ns: u64,
+    warm_until_signal: Option<&str>,
     node_digests: &[NodeInputDigests],
 ) -> Result<String> {
     let mut h = blake3::Hasher::new();
@@ -2158,6 +2170,11 @@ fn warm_root_cache_key_with_digests(
     h.update(std::env::consts::ARCH.as_bytes());
     h.update(&[0]);
     h.update(&root_until_ns.to_le_bytes());
+    if let Some(sig) = warm_until_signal {
+        h.update(b"warm-until-signal");
+        h.update(&(sig.len() as u64).to_le_bytes());
+        h.update(sig.as_bytes());
+    }
     h.update(&base_config.slice_ns.to_le_bytes());
     h.update(&bincode::serialize(&base_config.stop_when)?);
     h.update(&bincode::serialize(&base_config.max_virtual_ns)?);
@@ -2207,6 +2224,15 @@ fn warm_root_cache_key_with_digests(
 /// `root_until_ns`.
 #[cfg(test)]
 fn warm_root_cache_key(base_config: &ClusterConfig, root_until_ns: u64) -> Result<String> {
+    warm_root_cache_key_with_signal(base_config, root_until_ns, None)
+}
+
+#[cfg(test)]
+fn warm_root_cache_key_with_signal(
+    base_config: &ClusterConfig,
+    root_until_ns: u64,
+    warm_until_signal: Option<&str>,
+) -> Result<String> {
     let mut file_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::new();
     let mut digests = Vec::with_capacity(base_config.nodes.len());
     for node in &base_config.nodes {
@@ -2221,7 +2247,7 @@ fn warm_root_cache_key(base_config: &ClusterConfig, root_until_ns: u64) -> Resul
         };
         digests.push((kh, ih, dh));
     }
-    warm_root_cache_key_with_digests(base_config, root_until_ns, &digests)
+    warm_root_cache_key_with_digests(base_config, root_until_ns, warm_until_signal, &digests)
 }
 
 fn warm_root_entry_looks_ready(dir: &Path) -> bool {
@@ -2612,6 +2638,7 @@ impl WarmCluster {
     fn boot(
         config: ClusterConfig,
         root_until_ns: u64,
+        warm_until_signal: Option<&str>,
         edge_buckets: EdgeBuckets,
         edge_node_mask: Vec<bool>,
         warm_root: Option<(&Path, &str)>,
@@ -2636,7 +2663,20 @@ impl WarmCluster {
         let boot_started = Instant::now();
         let mut cluster = Cluster::boot(config, DirtyLog::On)?;
         let mut root_observer = InMemoryJudgeObserver::new(node_meta.len());
-        if root_until_ns > 0 {
+        if let Some(sig) = warm_until_signal {
+            root_observer.set_stop_on_signal(Some(sig.to_string()));
+            let cap = (root_until_ns > 0).then_some(root_until_ns);
+            let out = cluster.run(&mut root_observer, cap, None)?;
+            if !root_observer.signal_matched() {
+                bail!(
+                    "the cluster ended ({:?}) at {:.1} ms of virtual time before guest emitted \
+                     warm signal {sig:?}",
+                    out.stop,
+                    out.cluster_ns as f64 / 1e6,
+                );
+            }
+            root_observer.set_stop_on_signal(None);
+        } else if root_until_ns > 0 {
             let out = cluster.run(&mut root_observer, Some(root_until_ns), None)?;
             if out.stop != ClusterStop::Paused {
                 bail!(
@@ -2653,7 +2693,7 @@ impl WarmCluster {
         // clean post-root baseline.
         cluster.enable_switch_coverage();
         cluster.clear_syscall_coverage()?;
-        let always_sample = should_always_sample(root_until_ns, &cluster.coverage()?);
+        let always_sample = should_always_sample(cluster.cluster_ns(), &cluster.coverage()?);
         if let Some((parent, key)) = save_warm_root_target {
             // Best-effort cache publication using the exact immutable inputs
             // sealed by the coordinator before worker spawn (#3022).
@@ -2753,6 +2793,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
         stop_at_step,
         slice_ns,
         root_until_ns,
+        warm_until_signal,
         edge_buckets,
         edge_node_mask,
         warm_root,
@@ -2792,6 +2833,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             WarmCluster::boot(
                 config,
                 root_until_ns,
+                warm_until_signal.as_deref(),
                 edge_buckets,
                 edge_node_mask,
                 None,
@@ -2909,6 +2951,7 @@ impl WorkerHandle {
         exe: &PathBuf,
         base_config: &ClusterConfig,
         root_until_ns: u64,
+        warm_until_signal: Option<String>,
         pin_cpu: Option<usize>,
         edge_buckets: EdgeBuckets,
         edge_node_mask: Vec<bool>,
@@ -2969,6 +3012,7 @@ impl WorkerHandle {
                 stop_at_step: base_config.stop_at_step,
                 slice_ns: base_config.slice_ns,
                 root_until_ns,
+                warm_until_signal,
                 edge_buckets,
                 edge_node_mask,
                 warm_root,
@@ -3131,9 +3175,22 @@ pub struct SearchConfig {
     /// learn when it found what it found (guided mode).
     pub sample_ns: Option<u64>,
     pub stop_on_failure: bool,
+    /// Stop dispatching once this many distinct canonical failure signatures
+    /// have been observed (when `Some(n)` with `n > 0`).
+    pub max_failure_groups: Option<usize>,
+    /// Abort early when a single canonical failure signature dominates the
+    /// initial runs (likely a harness or setup bug rather than a rare bug).
+    pub abort_on_systematic_failure: bool,
     /// Per-run wall-clock limit.
     pub wall_timeout: Option<Duration>,
 }
+
+/// Minimum completed branches before the systematic-failure circuit breaker
+/// can abort a search.
+const SYSTEMATIC_FAILURE_MIN_BRANCHES: usize = 10;
+/// Minimum percentage of completed branches failing with the same canonical
+/// failure signature to trigger systematic-failure abort.
+const SYSTEMATIC_FAILURE_PERCENT: usize = 80;
 
 /// One point of a search's coverage over time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3194,6 +3251,10 @@ pub struct SearchResult {
     pub syscalls_dropped: u64,
     /// The guests' sanitizer stats, from the run with the most modules.
     pub sancov: RegionStats,
+    /// Non-empty when the search stopped early due to the systematic-failure
+    /// circuit breaker (for example, a broken harness failing on every branch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted_reason: Option<String>,
 }
 
 struct Entry {
@@ -3480,6 +3541,9 @@ struct Search<'a> {
     growth: Vec<GrowthPoint>,
     sancov: RegionStats,
     failed: bool,
+    stop_dispatch: bool,
+    failure_sig_counts: HashMap<String, usize>,
+    aborted_reason: Option<String>,
 }
 
 impl<'a> Search<'a> {
@@ -3525,6 +3589,9 @@ impl<'a> Search<'a> {
             growth: Vec::new(),
             sancov: RegionStats::default(),
             failed: false,
+            stop_dispatch: false,
+            failure_sig_counts: HashMap::new(),
+            aborted_reason: None,
         }
     }
 
@@ -3668,6 +3735,7 @@ impl<'a> Search<'a> {
 
     fn out_of_budget(&self) -> bool {
         self.dispatched >= self.cfg.max_branches
+            || self.stop_dispatch
             || (self.failed && self.cfg.stop_on_failure)
             || self
                 .cfg
@@ -4980,6 +5048,34 @@ impl<'a> Search<'a> {
         }
         if outcome.failed() {
             self.failed = true;
+            if !outcome.budget_cutoff {
+                let sig = failure_signature(&outcome);
+                let count = {
+                    let entry = self.failure_sig_counts.entry(sig.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if let Some(max_groups) = self.cfg.max_failure_groups
+                    && max_groups > 0
+                    && self.failure_sig_counts.len() >= max_groups
+                {
+                    self.stop_dispatch = true;
+                }
+                let completed = self.completed_runs as usize;
+                if self.cfg.abort_on_systematic_failure
+                    && completed >= SYSTEMATIC_FAILURE_MIN_BRANCHES
+                    && count.saturating_mul(100)
+                        >= completed.saturating_mul(SYSTEMATIC_FAILURE_PERCENT)
+                {
+                    self.stop_dispatch = true;
+                    self.aborted_reason.get_or_insert_with(|| {
+                        format!(
+                            "systematic failure ({count}/{completed} branches failed with the same \
+                             signature: {sig}); pass --no-abort-systematic to disable"
+                        )
+                    });
+                }
+            }
         }
         self.outcomes.push(outcome.clone());
         outcome
@@ -5039,6 +5135,7 @@ impl<'a> Search<'a> {
             syscall_features,
             syscalls_dropped: self.syscalls_dropped,
             sancov: self.sancov,
+            aborted_reason: self.aborted_reason,
         }
     }
 }
@@ -5121,6 +5218,30 @@ impl ExplorePool {
         edge_node_mask: Vec<bool>,
         warm_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::spawn_with_signal_and_options(
+            base_config,
+            root_until_ns,
+            None,
+            worker_count,
+            edge_buckets,
+            edge_node_mask,
+            warm_cache_dir,
+        )
+    }
+
+    /// Spawns `worker_count` isolated worker processes, optionally warming until
+    /// a guest control signal (`warm_until_signal`) rather than a fixed virtual
+    /// timestamp, and optionally reusing or populating a persistent warm-root
+    /// snapshot cache at `warm_cache_dir`.
+    pub fn spawn_with_signal_and_options(
+        base_config: &ClusterConfig,
+        root_until_ns: u64,
+        warm_until_signal: Option<String>,
+        worker_count: usize,
+        edge_buckets: EdgeBuckets,
+        edge_node_mask: Vec<bool>,
+        warm_cache_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let count = worker_count.max(1);
         let exe = match std::env::var_os("REWIND_EXPLORE_WORKER_BIN") {
             Some(p) if !p.is_empty() => PathBuf::from(p),
@@ -5136,10 +5257,10 @@ impl ExplorePool {
 
         // Share a single warm root across sibling workers (and across
         // invocations when `warm_cache_dir` is provided) whenever
-        // `root_until_ns > 0`. Seal mutable external kernel/image files once
-        // into `<cache_parent>/.inputs/<blake3>` and compute the key from those
-        // exact bytes so publishers and cache-hit restorers always open the
-        // identical immutable files (#3022).
+        // `root_until_ns > 0` or `warm_until_signal` is set. Seal mutable
+        // external kernel/image files once into `<cache_parent>/.inputs/<blake3>`
+        // and compute the key from those exact bytes so publishers and cache-hit
+        // restorers always open the identical immutable files (#3022).
         let mut ephemeral_dir: Option<EphemeralWarmDir> = None;
         let mut effective_config: Option<ClusterConfig> = None;
         let can_key_host_cpu = !base_config
@@ -5147,7 +5268,7 @@ impl ExplorePool {
             .iter()
             .any(|n| n.config.cpu == CpuModel::Host)
             || rewind_vmm::host_cpu_fingerprint().is_ok();
-        let cache_plan = if root_until_ns > 0
+        let cache_plan = if (root_until_ns > 0 || warm_until_signal.is_some())
             && can_key_host_cpu
             && (warm_cache_dir.is_some() || count > 1)
         {
@@ -5164,8 +5285,12 @@ impl ExplorePool {
                 Some((parent, is_persistent)) => {
                     // Propagate input sealing / pinned disk digest mismatch
                     // errors fail-closed rather than silently bypassing (#3034).
-                    let (sealed_cfg, key) =
-                        seal_config_and_cache_key(&parent, base_config, root_until_ns)?;
+                    let (sealed_cfg, key) = seal_config_and_cache_key(
+                        &parent,
+                        base_config,
+                        root_until_ns,
+                        warm_until_signal.as_deref(),
+                    )?;
                     effective_config = Some(sealed_cfg);
                     Some((parent, key, is_persistent))
                 }
@@ -5175,6 +5300,7 @@ impl ExplorePool {
             None
         };
         let worker_config = effective_config.as_ref().unwrap_or(base_config);
+        let warm_sig_ref = warm_until_signal.as_deref();
 
         // Always launch workers (including worker 0) from short-lived scoped
         // threads so `affinity::pin_current_thread` never mutates the
@@ -5191,11 +5317,13 @@ impl ExplorePool {
                                 let mask = edge_node_mask.clone();
                                 let pin = pin_for(wid);
                                 let wr = warm_root.clone();
+                                let ws = warm_sig_ref.map(str::to_string);
                                 s.spawn(move || {
                                     WorkerHandle::spawn_and_init(
                                         exe_ref,
                                         worker_config,
                                         root_until_ns,
+                                        ws,
                                         pin,
                                         edge_buckets,
                                         mask,
@@ -5242,12 +5370,14 @@ impl ExplorePool {
                 let exe_ref = &exe;
                 let mask = edge_node_mask.clone();
                 let pin = pin_for(0);
+                let ws = warm_sig_ref.map(str::to_string);
                 std::thread::scope(|s| {
                     s.spawn(move || {
                         WorkerHandle::spawn_and_init(
                             exe_ref,
                             worker_config,
                             root_until_ns,
+                            ws,
                             pin,
                             edge_buckets,
                             mask,
@@ -5964,6 +6094,8 @@ pub struct MinimizedReproducer {
     pub spec_dir: String,
     pub spec_source: String,
     pub warm_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_until_signal: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub quiesce_ms: u64,
     pub root_ns: u64,
@@ -6223,19 +6355,35 @@ pub fn replay_minimized_reproducer(
             template.base_id().as_str()
         );
     }
-    let root_until_ns = repro.warm_ms.saturating_mul(1_000_000);
     let mut base_cfg =
         template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
-    apply_quiesce_faults(&mut base_cfg, root_until_ns, repro.quiesce_ms)?;
-    let (mut warm, _root_step) =
-        WarmCluster::boot(
-            base_cfg,
-            root_until_ns,
-            EdgeBuckets::default(),
-            Vec::new(),
-            None,
-            None,
-        )?;
+    let (boot_until_ns, quiesce_at_ns) = if repro.warm_until_signal.is_some() {
+        let q = apply_quiesce_faults(&mut base_cfg, 0, repro.quiesce_ms)?;
+        (q.unwrap_or(0), q)
+    } else {
+        let root_until_ns = repro.warm_ms.saturating_mul(1_000_000);
+        let q = apply_quiesce_faults(&mut base_cfg, root_until_ns, repro.quiesce_ms)?;
+        (root_until_ns, q)
+    };
+    let (mut warm, _root_step) = WarmCluster::boot(
+        base_cfg,
+        boot_until_ns,
+        repro.warm_until_signal.as_deref(),
+        EdgeBuckets::default(),
+        Vec::new(),
+        None,
+        None,
+    )?;
+    if let Some(q) = quiesce_at_ns
+        && warm.root_ns >= q
+    {
+        bail!(
+            "warm signal {:?} fired at {}ms, at or after quiesce start {}ms",
+            repro.warm_until_signal.as_deref().unwrap_or(""),
+            warm.root_ns / 1_000_000,
+            q / 1_000_000
+        );
+    }
     let raw_steps: Vec<(u64, String)> = repro
         .lineage
         .iter()
@@ -7404,17 +7552,32 @@ impl SancovFilter {
     }
 }
 
+/// Default number of parallel exploration workers scaled by host CPU count and
+/// cluster node count so multi-VM Go/Rust services do not oversubscribe the
+/// host and trigger synthetic wall-clock timeouts.
+pub fn default_explore_jobs(node_count: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    (cpus / node_count.max(1)).max(1)
+}
+
 /// High-level options for [`explore_cluster_spec`] (shared by CLI
 /// `rewind cluster explore` and gRPC `ClusterService.Explore`).
 #[derive(Clone, Debug)]
 pub struct ExploreSpecOptions {
     pub mode: ExploreMode,
     pub warm_ms: u64,
+    /// Optional guest control signal (`http://rewind/signal/<name>`) that marks
+    /// cluster readiness and triggers the warm-root snapshot instead of a fixed
+    /// `warm_ms` timestamp.
+    pub warm_until_signal: Option<String>,
     /// Optional final quiet/recovery tail (ms) at the end of `max_virtual_ms`
     /// where nemesis faults stop and partitions/clogs/pauses/crashes heal.
     pub quiesce_ms: u64,
     /// Reuse and populate the persistent warm-root snapshot cache under
-    /// `$REWIND_HOME/cache/warm-roots` when `warm_ms > 0`.
+    /// `$REWIND_HOME/cache/warm-roots` when `warm_ms > 0` or
+    /// `warm_until_signal` is set.
     pub warm_cache: bool,
     pub branches: usize,
     /// Stop starting runs after this much wall time.
@@ -7440,6 +7603,12 @@ pub struct ExploreSpecOptions {
     pub link_overrides: Vec<LinkOverride>,
     pub disk_faults: Option<DiskFaultConfig>,
     pub run_all: bool,
+    /// Stop dispatching once this many distinct canonical failure signatures
+    /// have been observed (when `Some(n)` with `n > 0`).
+    pub max_failure_groups: Option<usize>,
+    /// Abort early when >= 80% of initial branches (after at least 10 runs)
+    /// fail with the same canonical failure signature.
+    pub abort_on_systematic_failure: bool,
     pub record_failure: bool,
     /// Minimize the first failing lineage on the warm worker pool and compute
     /// its passing-sibling divergence diff.
@@ -7523,6 +7692,8 @@ pub struct ExploreReport {
     pub mode: String,
     pub workers: usize,
     pub warm_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_until_signal: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub quiesce_ms: u64,
     /// True when workers restored from a pre-existing persistent warm-root
@@ -7579,6 +7750,10 @@ pub struct ExploreReport {
     /// Runs Rewind failed to make, and the first of them, with its lineage.
     pub errors: usize,
     pub first_error: Option<BranchOutcome>,
+    /// Non-empty when exploration stopped early due to the systematic-failure
+    /// circuit breaker (for example, a broken test harness failing every run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted_reason: Option<String>,
     pub recorded_run_id: Option<String>,
     pub growth: Vec<GrowthPoint>,
     pub corpus: Vec<CorpusEntry>,
@@ -7646,12 +7821,18 @@ fn record_failing_lineage(
     branch_template: &BranchConfig,
     seed: u64,
     root_until_ns: u64,
+    warm_until_signal: Option<&str>,
     quiesce_ms: u64,
     wall_timeout: Option<Duration>,
     fail: &BranchOutcome,
 ) -> Result<Option<String>> {
     let mut base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
-    if apply_quiesce_faults(&mut base_prep.cluster_config, root_until_ns, quiesce_ms)?.is_some() {
+    let quiesce_at_ns = if warm_until_signal.is_some() {
+        apply_quiesce_faults(&mut base_prep.cluster_config, 0, quiesce_ms)?
+    } else {
+        apply_quiesce_faults(&mut base_prep.cluster_config, root_until_ns, quiesce_ms)?
+    };
+    if quiesce_at_ns.is_some() {
         base_prep.manifest.network_json = serde_json::to_value(&base_prep.cluster_config.network)?;
     }
     let mut session = crate::cluster_session::ClusterSession::start_prepared(
@@ -7661,7 +7842,24 @@ fn record_failing_lineage(
         false,
     )?;
     let mut stopped = false;
-    if root_until_ns > 0 {
+    if let Some(sig) = warm_until_signal {
+        let names = [sig.to_string()];
+        let wait_res = session.wait_signal_with_deadlock(
+            Some(&names),
+            None,
+            Some(false),
+            quiesce_at_ns,
+            true,
+            None,
+            false,
+        )?;
+        if !wait_res.matched {
+            if !fail.lineage.is_empty() {
+                return Ok(None);
+            }
+            stopped = true;
+        }
+    } else if root_until_ns > 0 {
         session.advance(None, Some(root_until_ns), None)?;
         if session.last_stop() != ClusterStop::Paused {
             if !fail.lineage.is_empty() {
@@ -7710,6 +7908,11 @@ pub fn explore_cluster_spec(
     opts: &ExploreSpecOptions,
     on_outcome: impl FnMut(&BranchOutcome),
 ) -> Result<ExploreReport> {
+    if let Some(sig) = opts.warm_until_signal.as_deref()
+        && sig.trim().is_empty()
+    {
+        bail!("warm_until_signal must not be empty");
+    }
     let run_opts = ClusterRunOptions {
         seed: opts.seed,
         schedule: 0,
@@ -7728,10 +7931,16 @@ pub fn explore_cluster_spec(
     };
     let template =
         PreparedClusterTemplate::prepare(home, guest, spec, spec_dir, spec_source, &run_opts)?;
-    let root_until_ns = opts.warm_ms.saturating_mul(1_000_000);
     let mut base_cfg =
         template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
-    let quiesce_at_ns = apply_quiesce_faults(&mut base_cfg, root_until_ns, opts.quiesce_ms)?;
+    let (boot_until_ns, quiesce_at_ns) = if opts.warm_until_signal.is_some() {
+        let q = apply_quiesce_faults(&mut base_cfg, 0, opts.quiesce_ms)?;
+        (q.unwrap_or(0), q)
+    } else {
+        let root_until_ns = opts.warm_ms.saturating_mul(1_000_000);
+        let q = apply_quiesce_faults(&mut base_cfg, root_until_ns, opts.quiesce_ms)?;
+        (root_until_ns, q)
+    };
     let branch_nemesis: Option<NemesisConfig> = if opts.nemesis_enabled {
         let mut nem_cfg = template.materialize_config(
             opts.seed,
@@ -7764,20 +7973,6 @@ pub fn explore_cluster_spec(
         None
     };
 
-    let branch_template = BranchConfig {
-        seed: opts.seed,
-        schedule: 1,
-        fault_window: root_until_ns..quiesce_at_ns.unwrap_or(u64::MAX),
-        jitter_ns: opts.jitter_ns,
-        nemesis: branch_nemesis,
-        buggify_enabled: opts.buggify_enabled,
-        link_overrides: opts.link_overrides.clone(),
-        disk_faults: opts.disk_faults,
-        force_buggify: Vec::new(),
-        faults: Vec::new(),
-        delayed_faults: Vec::new(),
-    };
-
     let mut known_probes = BTreeSet::new();
     for bin in &opts.sites_from {
         let elf = std::fs::read(bin).with_context(|| format!("reading {}", bin.display()))?;
@@ -7795,9 +7990,10 @@ pub fn explore_cluster_spec(
     let workers = opts.jobs.max(1).min(opts.branches.max(1));
     let _in_use = home.in_use()?;
     let warm_cache_dir = opts.warm_cache.then(|| home.warm_roots());
-    let mut pool = ExplorePool::spawn_with_options(
+    let mut pool = ExplorePool::spawn_with_signal_and_options(
         &base_cfg,
-        root_until_ns,
+        boot_until_ns,
+        opts.warm_until_signal.clone(),
         workers,
         opts.edge_buckets,
         edge_node_mask,
@@ -7805,6 +8001,35 @@ pub fn explore_cluster_spec(
     )?;
     // Keep `_in_use` held while `pool` is alive so `rewind gc` cannot remove
     // sealed `.inputs/` files used if a worker reboots a crashed node (#3022).
+    let actual_root_ns = pool.root_ns();
+    if let Some(q) = quiesce_at_ns
+        && actual_root_ns >= q
+    {
+        bail!(
+            "warm signal {:?} fired at {}ms, at or after quiesce start {}ms",
+            opts.warm_until_signal.as_deref().unwrap_or(""),
+            actual_root_ns / 1_000_000,
+            q / 1_000_000
+        );
+    }
+    let effective_warm_ms = if opts.warm_until_signal.is_some() {
+        actual_root_ns / 1_000_000
+    } else {
+        opts.warm_ms
+    };
+    let branch_template = BranchConfig {
+        seed: opts.seed,
+        schedule: 1,
+        fault_window: actual_root_ns..quiesce_at_ns.unwrap_or(u64::MAX),
+        jitter_ns: opts.jitter_ns,
+        nemesis: branch_nemesis,
+        buggify_enabled: opts.buggify_enabled,
+        link_overrides: opts.link_overrides.clone(),
+        disk_faults: opts.disk_faults,
+        force_buggify: Vec::new(),
+        faults: Vec::new(),
+        delayed_faults: Vec::new(),
+    };
     let warm_cache_hit = pool.warm_cache_hit();
     let boot_ms = pool.avg_boot_ms();
 
@@ -7816,6 +8041,8 @@ pub fn explore_cluster_spec(
         template: branch_template.clone(),
         sample_ns: (opts.sample_ms > 0).then(|| opts.sample_ms.saturating_mul(1_000_000)),
         stop_on_failure: !opts.run_all,
+        max_failure_groups: opts.max_failure_groups,
+        abort_on_systematic_failure: opts.abort_on_systematic_failure,
         wall_timeout: opts.wall_timeout,
     };
     let started = Instant::now();
@@ -7825,7 +8052,8 @@ pub fn explore_cluster_spec(
     let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
     let first_error = found.outcomes.iter().find(|o| o.error.is_some()).cloned();
 
-    let do_minimize = opts.minimize || opts.minimize_out.is_some();
+    let do_minimize =
+        (opts.minimize || opts.minimize_out.is_some()) && found.aborted_reason.is_none();
     let minimized_failure = if do_minimize {
         if let Some(fail) = first_failure.as_ref() {
             let min_started = Instant::now();
@@ -7866,7 +8094,8 @@ pub fn explore_cluster_spec(
                     spec: spec.clone(),
                     spec_dir: canonical_spec_dir.display().to_string(),
                     spec_source: spec_source.to_string(),
-                    warm_ms: opts.warm_ms,
+                    warm_ms: effective_warm_ms,
+                    warm_until_signal: opts.warm_until_signal.clone(),
                     quiesce_ms: opts.quiesce_ms,
                     root_ns: pool.root_ns(),
                     seed: opts.seed,
@@ -7958,7 +8187,8 @@ pub fn explore_cluster_spec(
                 &template,
                 &branch_template,
                 opts.seed,
-                root_until_ns,
+                actual_root_ns,
+                opts.warm_until_signal.as_deref(),
                 opts.quiesce_ms,
                 opts.wall_timeout,
                 target,
@@ -7974,7 +8204,8 @@ pub fn explore_cluster_spec(
         name: spec.name.clone(),
         mode: opts.mode.as_str().to_string(),
         workers,
-        warm_ms: opts.warm_ms,
+        warm_ms: effective_warm_ms,
+        warm_until_signal: opts.warm_until_signal.clone(),
         quiesce_ms: opts.quiesce_ms,
         warm_cache_hit,
         boot_ms,
@@ -8005,6 +8236,7 @@ pub fn explore_cluster_spec(
         failure_groups,
         errors,
         first_error,
+        aborted_reason: found.aborted_reason,
         recorded_run_id,
         growth: found.growth,
         corpus: found.corpus,
@@ -8247,6 +8479,7 @@ mod tests {
                     stop_at_step: None,
                     slice_ns: 1_000,
                     root_until_ns: 500,
+                    warm_until_signal: None,
                     edge_buckets: eb,
                     edge_node_mask: mask.clone(),
                     warm_root: None,
@@ -8279,6 +8512,8 @@ mod tests {
             },
             sample_ns: Some(1_000_000),
             stop_on_failure: true,
+            max_failure_groups: None,
+            abort_on_systematic_failure: false,
             wall_timeout: None,
         }
     }
@@ -8991,6 +9226,8 @@ mod tests {
                 template: BranchConfig::default(),
                 sample_ns: Some(20 * MS),
                 stop_on_failure: true,
+                max_failure_groups: None,
+                abort_on_systematic_failure: false,
                 wall_timeout: None,
             };
             let mut s = Search::new(&cfg, ROOT_NS, WORKERS, 1);
@@ -9416,6 +9653,7 @@ mod tests {
             &base_cfg,
             0,
             None,
+            None,
             EdgeBuckets::default(),
             Vec::new(),
             None,
@@ -9651,6 +9889,7 @@ mod tests {
         let (mut warm, _) = WarmCluster::boot(
             prep.cluster_config,
             50_000_000,
+            None,
             EdgeBuckets::default(),
             Vec::new(),
             None,
@@ -10815,6 +11054,7 @@ mod tests {
             spec_dir: dir.display().to_string(),
             spec_source: "demo.toml".into(),
             warm_ms: 50,
+            warm_until_signal: None,
             quiesce_ms: 0,
             root_ns: 50_000_000,
             seed: 7,
@@ -11947,5 +12187,171 @@ mod tests {
             groups[1].0.signature,
             "Completed: node driver: unreachable \"split_brain\" reached; node driver: exited with code 1"
         );
+    }
+
+    #[test]
+    fn systematic_failure_circuit_breaker_and_max_failure_groups() {
+        let make_fail = |sig: &str, budget_cutoff: bool| {
+            let mut r = result(&[], 1_000);
+            r.outcome.passed = false;
+            r.outcome.failure_reasons = vec![sig.to_string()];
+            r.outcome.budget_cutoff = budget_cutoff;
+            r
+        };
+        let make_pass = || result(&[], 1_000);
+
+        // 1. Systematic failure triggers after 10 runs with >= 80% on one canonical signature.
+        let mut cfg = config(ExploreMode::Flat);
+        cfg.max_branches = 100;
+        cfg.stop_on_failure = false;
+        cfg.abort_on_systematic_failure = true;
+        let mut s = Search::new(&cfg, 0, 1, 1);
+        for i in 0..9 {
+            let job = s.next_job().expect("job before threshold");
+            if i == 0 {
+                s.take(job, make_pass());
+            } else {
+                s.take(
+                    job,
+                    make_fail(
+                        &format!("node driver: step {}: always \"init\" failed: err {i}", 100 + i),
+                        false,
+                    ),
+                );
+            }
+            assert!(s.aborted_reason.is_none(), "must not abort before 10 runs");
+        }
+        // 10th run makes 9/10 (90%) failing with the same canonical signature -> abort.
+        let job = s.next_job().expect("10th job");
+        s.take(
+            job,
+            make_fail("node driver: step 999: always \"init\" failed: err 9", false),
+        );
+        assert!(
+            s.next_job().is_none(),
+            "search must stop dispatching once systematic failure aborts"
+        );
+        let res = s.finish();
+        assert!(
+            res.aborted_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("9/10") && r.contains("always \"init\" failed")),
+            "unexpected aborted_reason: {:?}",
+            res.aborted_reason
+        );
+
+        // 2. Diverse failure signatures below 80% do NOT trigger systematic abort.
+        let mut s_div = Search::new(&cfg, 0, 1, 1);
+        for i in 0..12 {
+            let job = s_div.next_job().expect("diverse job");
+            let sig = if i % 2 == 0 {
+                "node driver: always \"inv_a\" failed"
+            } else {
+                "node driver: always \"inv_b\" failed"
+            };
+            s_div.take(job, make_fail(sig, false));
+        }
+        assert!(s_div.aborted_reason.is_none());
+        assert!(s_div.next_job().is_some());
+
+        // 3. Budget-cutoff failures do NOT count toward systematic abort.
+        let mut s_cut = Search::new(&cfg, 0, 1, 1);
+        for _ in 0..12 {
+            let job = s_cut.next_job().expect("cutoff job");
+            s_cut.take(job, make_fail("node driver: always \"init\" failed", true));
+        }
+        assert!(s_cut.aborted_reason.is_none());
+
+        // 4. max_failure_groups stops dispatch as soon as N distinct signatures appear.
+        let mut cfg_groups = config(ExploreMode::Flat);
+        cfg_groups.max_branches = 100;
+        cfg_groups.stop_on_failure = false;
+        cfg_groups.max_failure_groups = Some(2);
+        let mut s_grp = Search::new(&cfg_groups, 0, 1, 1);
+        let j1 = s_grp.next_job().unwrap();
+        s_grp.take(j1, make_fail("node driver: step 1: always \"a\" failed: x", false));
+        assert!(s_grp.next_job().is_some());
+        let j2 = s_grp.next_job().unwrap();
+        s_grp.take(j2, make_fail("node driver: step 2: always \"a\" failed: y", false));
+        // Still only 1 distinct canonical signature -> keep dispatching.
+        assert!(s_grp.next_job().is_some());
+        let j3 = s_grp.next_job().unwrap();
+        s_grp.take(j3, make_fail("node driver: step 3: always \"b\" failed: z", false));
+        // Now 2 distinct canonical signatures -> stop dispatching.
+        assert!(s_grp.next_job().is_none());
+        assert!(s_grp.finish().aborted_reason.is_none());
+    }
+
+    #[test]
+    fn default_explore_jobs_scales_with_node_count() {
+        let one = default_explore_jobs(1);
+        let four = default_explore_jobs(4);
+        assert!(one >= 1);
+        assert!(four >= 1);
+        assert!(four <= one);
+        assert_eq!(default_explore_jobs(0), one);
+    }
+
+    #[test]
+    fn warm_root_cache_key_distinguishes_warm_until_signal() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-warm-signal-key-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kpath = dir.join("vmlinux");
+        std::fs::write(&kpath, b"fake-kernel").unwrap();
+        let cfg = ClusterConfig {
+            nodes: vec![ClusterNodeConfig {
+                name: "n0".into(),
+                role: NodeRole::Driver,
+                clock_skew_ns: 0,
+                clock_drift_ppm: 0,
+                base_seed: 0,
+                config: rewind_vmm::Config {
+                    kernel: kpath,
+                    initrd: Vec::new(),
+                    image: None,
+                    layers: Vec::new(),
+                    mem_bytes: 64 * 1024 * 1024,
+                    cmdline: String::new(),
+                    seed: [0u8; 32],
+                    epoch: 1_700_000_000,
+                    quantum: 5_000,
+                    schedule: rewind_trace::schedule::Schedule::default(),
+                    cpu: CpuModel::V3,
+                    clock: ClockSource::Exits,
+                    preemption: rewind_vmm::Preemption::AtExits,
+                    extras: rewind_vmm::Extras::Absent,
+                    net: None,
+                    fb: None,
+                    disk_mib: None,
+                    disk_image: None,
+                    disk_image_hash: None,
+                    disk_dir: None,
+                    disk_attached: false,
+                    nested_kvm: false,
+                    coverage: false,
+                    virtio_devices: true,
+                    virtio_devices_v2: true,
+                    fast_cluster_exits: true,
+                },
+            }],
+            network: NetSwitchConfig::default(),
+            stop_when: StopWhen::All,
+            max_virtual_ns: Some(1_000_000_000),
+            stop_at_step: None,
+            slice_ns: 1_000_000,
+            parallel: false,
+        };
+        let k_fixed = warm_root_cache_key(&cfg, 50_000_000).unwrap();
+        let k_none = warm_root_cache_key_with_signal(&cfg, 50_000_000, None).unwrap();
+        let k_ready = warm_root_cache_key_with_signal(&cfg, 50_000_000, Some("ready")).unwrap();
+        let k_init = warm_root_cache_key_with_signal(&cfg, 50_000_000, Some("init")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(k_fixed, k_none);
+        assert_ne!(k_fixed, k_ready);
+        assert_ne!(k_ready, k_init);
     }
 }

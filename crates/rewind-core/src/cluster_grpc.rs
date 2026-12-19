@@ -982,6 +982,7 @@ struct ExploreParams {
     sancov_nodes: Option<Vec<String>>,
     #[serde(default = "default_explore_warm_ms")]
     warm_ms: u64,
+    warm_until_signal: Option<String>,
     #[serde(default)]
     quiesce_ms: u64,
     #[serde(default = "default_true")]
@@ -1001,6 +1002,9 @@ struct ExploreParams {
     disk_faults: Option<DiskFaultConfig>,
     #[serde(default)]
     all: bool,
+    max_failure_groups: Option<usize>,
+    #[serde(default = "default_true")]
+    abort_on_systematic_failure: bool,
     #[serde(default)]
     record_failure: bool,
     #[serde(default)]
@@ -2164,9 +2168,7 @@ fn handle_worker_op(
                 let src = serde_json::to_string(&spec)?;
                 (spec, defaults.workdir.clone(), src)
             };
-            let default_jobs = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1);
+            let default_jobs = crate::explore::default_explore_jobs(spec_file.nodes.len());
             let jobs = params.jobs.unwrap_or(default_jobs).max(1);
             let jitter_ns = params
                 .jitter_us
@@ -2179,6 +2181,7 @@ fn handle_worker_op(
             let opts = ExploreSpecOptions {
                 mode: params.mode,
                 warm_ms: params.warm_ms,
+                warm_until_signal: params.warm_until_signal,
                 quiesce_ms: params.quiesce_ms,
                 warm_cache: params.warm_cache,
                 branches: params.branches.max(1),
@@ -2200,6 +2203,8 @@ fn handle_worker_op(
                 link_overrides: params.link_overrides,
                 disk_faults: params.disk_faults.filter(DiskFaultConfig::is_active),
                 run_all: params.all,
+                max_failure_groups: params.max_failure_groups,
+                abort_on_systematic_failure: params.abort_on_systematic_failure,
                 record_failure: params.record_failure,
                 minimize: params.minimize,
                 minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),

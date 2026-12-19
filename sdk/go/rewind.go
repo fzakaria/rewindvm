@@ -17,10 +17,14 @@ package rewind
 
 import (
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -126,6 +130,35 @@ func Point() {
 	if f := dev(); f != nil {
 		_, _ = f.Write(nil)
 	}
+}
+
+// Signal sends a deterministic control signal to `http://rewind/signal/<name>`
+// inside a Rewind cluster VM (for example to trigger `--warm-until-signal` or
+// wake `Cluster.wait_signal`). Outside Rewind (when `/dev/rewind` is absent),
+// it is a no-op and returns nil.
+func Signal(name string, payload string) error {
+	if dev() == nil {
+		return nil
+	}
+	return signalToURL("http://rewind", name, payload)
+}
+
+func signalToURL(baseURL, name, payload string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("rewind.Signal: signal name must not be empty")
+	}
+	target := strings.TrimRight(baseURL, "/") + "/signal/" + url.PathEscape(name)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Post(target, "text/plain; charset=utf-8", strings.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("rewind.Signal(%q): HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
 }
 
 // TestBegin says a test named name, which may have spaces, starts.

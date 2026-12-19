@@ -234,8 +234,12 @@ pub(crate) struct ClusterExploreArgs {
     #[arg(long = "sancov-node", value_name = "NODE")]
     pub(crate) sancov_node: Vec<String>,
     /// Virtual-time root checkpoint before branching (ms).
-    #[arg(long = "warm-ms", default_value_t = 50)]
+    #[arg(long = "warm-ms", default_value_t = 50, conflicts_with = "warm_until_signal")]
     pub(crate) warm_ms: u64,
+    /// Boot the warm root until a guest emits `http://rewind/signal/<NAME>`
+    /// instead of stopping at a fixed `--warm-ms` timestamp.
+    #[arg(long = "warm-until-signal", value_name = "NAME")]
+    pub(crate) warm_until_signal: Option<String>,
     /// Optional final quiet/recovery window (ms) at the end of `max_virtual_ms`
     /// where nemesis faults stop and partitions/clogs/pauses/crashes are healed.
     #[arg(long = "quiesce-ms", default_value_t = 0)]
@@ -253,7 +257,7 @@ pub(crate) struct ClusterExploreArgs {
     /// Base RNG seed for deterministic branch generation.
     #[arg(long, default_value_t = 0)]
     pub(crate) seed: u64,
-    /// Number of parallel warm OS worker processes (defaults to host CPU count).
+    /// Number of parallel warm OS worker processes (defaults to `host_cpus / node_count`).
     #[arg(long, short)]
     pub(crate) jobs: Option<usize>,
     /// Enable schedule-driven nemesis across branches.
@@ -292,6 +296,15 @@ pub(crate) struct ClusterExploreArgs {
     /// Evaluate all branches instead of stopping at the first failure.
     #[arg(long)]
     pub(crate) all: bool,
+    /// Stop dispatching new branches once this many distinct canonical failure
+    /// signatures have been observed.
+    #[arg(long = "max-failure-groups", value_name = "N")]
+    pub(crate) max_failure_groups: Option<usize>,
+    /// Disable the systematic-failure circuit breaker (by default exploration
+    /// aborts early if >= 80% of the first 10+ branches fail with the same
+    /// signature).
+    #[arg(long = "no-abort-systematic")]
+    pub(crate) no_abort_systematic: bool,
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
@@ -1134,10 +1147,23 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     let spec_source = std::fs::read_to_string(&args.spec)
         .with_context(|| format!("reading {}", args.spec.display()))?;
 
-    let default_jobs = std::thread::available_parallelism()
+    let host_cpus = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
+    let default_jobs = rewind_core::explore::default_explore_jobs(spec_file.nodes.len());
     let jobs = args.jobs.unwrap_or(default_jobs).max(1);
+    if !args.json
+        && args.jobs.is_some()
+        && jobs.saturating_mul(spec_file.nodes.len().max(1)) > host_cpus.saturating_mul(2)
+    {
+        eprintln!(
+            "warning: -j {jobs} with {} nodes/cluster ({} active vCPUs on {} host CPUs) \
+             oversubscribes the host and may cause wall-clock timeouts; consider -j {default_jobs}",
+            spec_file.nodes.len(),
+            jobs.saturating_mul(spec_file.nodes.len()),
+            host_cpus,
+        );
+    }
     let jitter_ns = args
         .jitter_us
         .map(|u| u.saturating_mul(1_000))
@@ -1164,6 +1190,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     let opts = ExploreSpecOptions {
         mode: args.mode,
         warm_ms: args.warm_ms,
+        warm_until_signal: args.warm_until_signal.clone(),
         quiesce_ms: args.quiesce_ms,
         warm_cache: !args.no_warm_cache,
         branches: args.branches.max(1),
@@ -1185,6 +1212,8 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         link_overrides: Vec::new(),
         disk_faults,
         run_all: args.all,
+        max_failure_groups: args.max_failure_groups,
+        abort_on_systematic_failure: !args.no_abort_systematic,
         record_failure: args.record_failure,
         minimize: args.minimize,
         minimize_out: args.minimize_out.clone(),
@@ -1221,15 +1250,22 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        let warm_str = match &report.warm_until_signal {
+            Some(sig) => format!("warm signal {sig:?} ({}ms)", report.warm_ms),
+            None => format!("warm {}ms", report.warm_ms),
+        };
         let quiesce_str = if report.quiesce_ms > 0 {
             format!(", quiesce {}ms", report.quiesce_ms)
         } else {
             String::new()
         };
         println!(
-            "cluster explore {} ({} mode, {} workers, warm {}ms{quiesce_str}, avg boot {:.0}ms):",
-            report.name, report.mode, report.workers, report.warm_ms, report.boot_ms
+            "cluster explore {} ({} mode, {} workers, {warm_str}{quiesce_str}, avg boot {:.0}ms):",
+            report.name, report.mode, report.workers, report.boot_ms
         );
+        if let Some(reason) = &report.aborted_reason {
+            println!("  aborted: {reason}");
+        }
         println!(
             "  {} branches in {}ms ({:.1} br/s, avg branch {:.1}ms, avg rewind {:.2}ms): {} passed, {} failed",
             report.total_branches,

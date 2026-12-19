@@ -5171,6 +5171,10 @@ pub(crate) struct InMemoryJudgeObserver {
     init_marks: Vec<rewind_trace::InitMarks>,
     node_slice_ns: Vec<u64>,
     trace: Option<DivergenceTraceCapture>,
+    /// Optional non-barrier guest signal name (`http://rewind/signal/<name>`)
+    /// that stops the warm-root boot immediately at the matching round.
+    stop_on_signal: Option<String>,
+    signal_matched: bool,
 }
 
 impl InMemoryJudgeObserver {
@@ -5182,6 +5186,8 @@ impl InMemoryJudgeObserver {
             init_marks: vec![rewind_trace::InitMarks::default(); nodes],
             node_slice_ns: vec![0; nodes],
             trace: None,
+            stop_on_signal: None,
+            signal_matched: false,
         }
     }
 
@@ -5199,7 +5205,18 @@ impl InMemoryJudgeObserver {
             init_marks: vec![rewind_trace::InitMarks::default(); nodes],
             node_slice_ns,
             trace: None,
+            stop_on_signal: None,
+            signal_matched: false,
         }
+    }
+
+    pub(crate) fn set_stop_on_signal(&mut self, name: Option<String>) {
+        self.stop_on_signal = name;
+        self.signal_matched = false;
+    }
+
+    pub(crate) fn signal_matched(&self) -> bool {
+        self.signal_matched
     }
 
     pub(crate) fn node_slice_ns(&self) -> &[u64] {
@@ -5228,6 +5245,18 @@ impl InMemoryJudgeObserver {
 impl ClusterObserver for InMemoryJudgeObserver {
     fn wants_trace_records(&self) -> bool {
         false
+    }
+
+    fn control_signal(&mut self, signal: &rewind_vmm::control::ControlSignal) {
+        if !signal.barrier
+            && self.stop_on_signal.as_deref() == Some(signal.name.as_str())
+        {
+            self.signal_matched = true;
+        }
+    }
+
+    fn stop(&self) -> bool {
+        self.signal_matched
     }
 
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {

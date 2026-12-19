@@ -2004,6 +2004,7 @@ class Cluster:
         sancov: str = "all",
         sancov_nodes: Optional[Sequence[str]] = None,
         warm_ms: int = 50,
+        warm_until_signal: Optional[str] = None,
         quiesce_ms: int = 0,
         warm_cache: bool = True,
         seed: Optional[int] = None,
@@ -2018,6 +2019,8 @@ class Cluster:
         jitter_us: Optional[int] = None,
         disk_faults: Optional[Union[DiskFaults, Dict[str, Any]]] = None,
         all: bool = False,
+        max_failure_groups: Optional[int] = None,
+        abort_on_systematic_failure: bool = True,
         record_failure: bool = False,
         minimize: bool = False,
         minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
@@ -2078,9 +2081,14 @@ class Cluster:
             "nemesis_enabled": bool(nemesis),
             "buggify": bool(buggify),
             "all": bool(all),
+            "abort_on_systematic_failure": bool(abort_on_systematic_failure),
             "record_failure": bool(record_failure),
             "minimize": bool(minimize),
         }
+        if warm_until_signal is not None:
+            params["warm_until_signal"] = str(warm_until_signal)
+        if max_failure_groups is not None:
+            params["max_failure_groups"] = int(max_failure_groups)
         if spec_path is not None:
             params["spec_path"] = self._host_path(spec_path)
         else:
