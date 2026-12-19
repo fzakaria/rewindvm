@@ -222,6 +222,12 @@ pub trait ClusterObserver {
     fn node_step_limit(&self, _node: usize) -> Option<u64> {
         None
     }
+    /// Optional cluster step at which `Cluster::run` must pause cleanly at a
+    /// round boundary (used by `ClusterRun::replay` to align with recorded
+    /// cluster keyframes).
+    fn cluster_step_limit(&self) -> Option<u64> {
+        None
+    }
     /// Whether this observer consumes full trace batches (`REWIND_EV_IO`,
     /// `REWIND_EV_SWITCH` batches, and non-mark/non-console events). Returning
     /// `false` lets the monitor clear `rewind_shared.io_head`/`io_lost` without
@@ -8881,6 +8887,9 @@ impl Cluster {
 
         loop {
             if obs.stop()
+                || obs
+                    .cluster_step_limit()
+                    .is_some_and(|limit| self.cluster_step >= limit)
                 || (0..n).any(|i| {
                     obs.node_step_limit(i)
                         .is_some_and(|limit| self.nodes[i].total_steps() >= limit)

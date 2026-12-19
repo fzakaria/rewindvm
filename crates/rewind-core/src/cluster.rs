@@ -641,14 +641,27 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
     }
 }
 
+/// Restores each node keyframe's skipped `monitor_idle` flag from the
+/// authoritative `ClusterNodeKeyframe::idle` field stored in every `.ckf` and
+/// saved cluster snapshot version.
+pub(crate) fn hydrate_node_monitor_idle(ckf: &mut ClusterKeyframe) {
+    for node in &mut ckf.nodes {
+        if let Some(kf) = node.keyframe.as_mut() {
+            kf.set_monitor_idle(node.idle);
+        }
+    }
+}
+
 fn decode_keyframe_inner(
     bytes: &[u8],
     store: Option<&mut Store>,
 ) -> Result<ClusterKeyframe> {
-    match parse_keyframe_file(bytes)? {
-        DecodedKeyframeFile::Current(ckf) => Ok(*ckf),
-        DecodedKeyframeFile::LegacyV3(legacy) => convert_v3_keyframe(*legacy, store),
-    }
+    let mut ckf = match parse_keyframe_file(bytes)? {
+        DecodedKeyframeFile::Current(ckf) => *ckf,
+        DecodedKeyframeFile::LegacyV3(legacy) => convert_v3_keyframe(*legacy, store)?,
+    };
+    hydrate_node_monitor_idle(&mut ckf);
+    Ok(ckf)
 }
 
 /// Legacy v3 `DiskStats` layout (without `backing_file_bytes`) for decoding
@@ -3448,7 +3461,12 @@ impl ClusterRun {
         }
         let expected_net = self.net_events()?;
 
-        let dirty_log = if compare == CompareMachine::Never {
+        let recorded_keyframes = if compare == CompareMachine::Never {
+            Vec::new()
+        } else {
+            load_cluster_keyframes(home, &self.dir, &self.manifest)?
+        };
+        let dirty_log = if compare == CompareMachine::Never || recorded_keyframes.is_empty() {
             DirtyLog::Off
         } else {
             DirtyLog::On
@@ -3458,8 +3476,124 @@ impl ClusterRun {
         let mut observer = ReplayObserver {
             actual_nodes: vec![Vec::new(); node_count],
             actual_net: Vec::new(),
+            cluster_step_limit: None,
         };
-        let _outcome = cluster.run(&mut observer, None, None)?;
+
+        let mut keyframes_compared = 0usize;
+        let mut machine_diff: Option<String> = None;
+
+        if !recorded_keyframes.is_empty() {
+            let node_names: Vec<String> = self
+                .manifest
+                .nodes
+                .iter()
+                .map(|n| n.name.clone())
+                .collect();
+            let ram_pages = manifest_node_ram_pages(&self.manifest)?;
+            let mut recorded_mem: Vec<crate::keyframes::Memory> = ram_pages
+                .iter()
+                .map(|&p| crate::keyframes::Memory::new(p))
+                .collect();
+            let mut replayed_mem: Vec<crate::keyframes::Memory> = ram_pages
+                .iter()
+                .map(|&p| crate::keyframes::Memory::new(p))
+                .collect();
+            let mut recorded_boots: Vec<u32> = vec![0; node_count];
+            let mut replayed_boots: Vec<u32> = vec![0; node_count];
+            let mut last_ckf_step: Option<u64> = None;
+            let mut node_kf_parents: Vec<Option<u64>> = vec![None; node_count];
+            let mut node_kf_boots: Vec<u32> = vec![1; node_count];
+
+            let last_idx = recorded_keyframes.len() - 1;
+            let mut cluster_ended = false;
+
+            for (kf_idx, ckf) in recorded_keyframes.iter().enumerate() {
+                // Always advance recorded RAM hashes through the keyframe chain
+                // so `CompareMachine::Last` compares full reconstructed memory.
+                apply_cluster_keyframe_memory(
+                    &mut recorded_mem,
+                    &mut recorded_boots,
+                    &ram_pages,
+                    ckf,
+                )?;
+                let should_compare = match compare {
+                    CompareMachine::Every => true,
+                    CompareMachine::Last => kf_idx == last_idx,
+                    CompareMachine::Never => false,
+                };
+                if !should_compare || machine_diff.is_some() {
+                    continue;
+                }
+
+                let stop = advance_cluster_to(
+                    &mut cluster,
+                    &mut observer,
+                    ckf.cluster_ns,
+                    ckf.cluster_step,
+                )?;
+                if stop != ClusterStop::Paused {
+                    cluster_ended = true;
+                }
+
+                if cluster.cluster_step() != ckf.cluster_step
+                    || cluster.cluster_ns() != ckf.cluster_ns
+                {
+                    machine_diff = Some(format!(
+                        "keyframe {} at (step={}, ns={}): replay reached (step={}, ns={}, stop={:?})",
+                        kf_idx,
+                        ckf.cluster_step,
+                        ckf.cluster_ns,
+                        cluster.cluster_step(),
+                        cluster.cluster_ns(),
+                        stop,
+                    ));
+                    continue;
+                }
+
+                let (parent_step, parents) = match compare {
+                    CompareMachine::Every => (
+                        last_ckf_step,
+                        compute_node_parents(&cluster, &node_kf_parents, &node_kf_boots),
+                    ),
+                    CompareMachine::Last => (None, vec![None; node_count]),
+                    CompareMachine::Never => unreachable!(),
+                };
+                let mut hash_pages = crate::state::HashPages;
+                let actual = cluster.keyframe(&mut hash_pages, parent_step, &parents)?;
+                apply_cluster_keyframe_memory(
+                    &mut replayed_mem,
+                    &mut replayed_boots,
+                    &ram_pages,
+                    &actual,
+                )?;
+                if compare == CompareMachine::Every {
+                    last_ckf_step = Some(actual.cluster_step);
+                    for (i, nk) in actual.nodes.iter().enumerate() {
+                        if let Some(kf) = &nk.keyframe {
+                            node_kf_parents[i] = Some(kf.step);
+                            node_kf_boots[i] = nk.boot_count;
+                        } else {
+                            node_kf_parents[i] = None;
+                        }
+                    }
+                }
+                keyframes_compared += 1;
+                if let Some(diff) = compare_cluster_keyframe(
+                    &node_names,
+                    ckf,
+                    &actual,
+                    &recorded_mem,
+                    &replayed_mem,
+                )? {
+                    machine_diff = Some(diff);
+                }
+            }
+            if !cluster_ended {
+                let _outcome = cluster.run(&mut observer, None, None)?;
+            }
+        } else {
+            let _outcome = cluster.run(&mut observer, None, None)?;
+        }
 
         let mut node_diffs = Vec::new();
         for (idx, n) in self.manifest.nodes.iter().enumerate() {
@@ -3503,25 +3637,6 @@ impl ClusterRun {
         } else {
             None
         };
-
-        // Optional machine-state comparison at the final cluster keyframe.
-        let mut keyframes_compared = 0;
-        let mut machine_diff = None;
-        if compare != CompareMachine::Never
-            && let Some(last_ckf) = load_cluster_keyframes(home, &self.dir, &self.manifest)?.pop()
-        {
-            let _store = Store::open(&home.store())?;
-            if last_ckf.cluster_step == cluster.cluster_step()
-                && last_ckf.cluster_ns == cluster.cluster_ns()
-            {
-                let snap = cluster.switch_snapshot();
-                if snap != last_ckf.switch {
-                    machine_diff = Some("virtual switch state differs at final keyframe".into());
-                } else {
-                    keyframes_compared = 1;
-                }
-            }
-        }
 
         let identical = node_diffs.is_empty() && net_diff.is_none() && machine_diff.is_none();
         Ok(ClusterReplayed {
@@ -4178,6 +4293,7 @@ pub struct ClusterReplayed {
 struct ReplayObserver {
     actual_nodes: Vec<Vec<(u64, Vec<u8>)>>,
     actual_net: Vec<NetEvent>,
+    cluster_step_limit: Option<u64>,
 }
 
 impl ClusterObserver for ReplayObserver {
@@ -4188,6 +4304,217 @@ impl ClusterObserver for ReplayObserver {
     fn net_event(&mut self, event: &NetEvent) {
         self.actual_net.push(event.clone());
     }
+
+    fn cluster_step_limit(&self) -> Option<u64> {
+        self.cluster_step_limit
+    }
+}
+
+/// Advances `cluster` deterministically to `(target_ns, target_step)` without
+/// altering slice boundaries, stopping as soon as both coordinates are reached
+/// or the cluster finishes.
+fn advance_cluster_to(
+    cluster: &mut Cluster,
+    observer: &mut ReplayObserver,
+    target_ns: u64,
+    target_step: u64,
+) -> Result<ClusterStop> {
+    loop {
+        if cluster.cluster_ns() >= target_ns && cluster.cluster_step() >= target_step {
+            return Ok(ClusterStop::Paused);
+        }
+        let prev = (cluster.cluster_ns(), cluster.cluster_step());
+        let until = if cluster.cluster_ns() < target_ns {
+            observer.cluster_step_limit = None;
+            Some(target_ns)
+        } else {
+            observer.cluster_step_limit = Some(target_step);
+            None
+        };
+        let out = cluster.run(observer, until, None)?;
+        observer.cluster_step_limit = None;
+        if out.stop != ClusterStop::Paused {
+            return Ok(out.stop);
+        }
+        if (cluster.cluster_ns(), cluster.cluster_step()) == prev {
+            return Ok(ClusterStop::Paused);
+        }
+    }
+}
+
+/// Updates per-node reconstructed RAM page hash maps from `ckf`, resetting a
+/// node's memory map whenever its `boot_count` changes, it is crashed, or its
+/// VM keyframe is a full snapshot (`parent.is_none()`).
+fn apply_cluster_keyframe_memory(
+    memories: &mut [crate::keyframes::Memory],
+    boots: &mut [u32],
+    ram_pages: &[usize],
+    ckf: &ClusterKeyframe,
+) -> Result<()> {
+    for (i, nk) in ckf.nodes.iter().enumerate() {
+        if i >= memories.len() {
+            break;
+        }
+        match &nk.keyframe {
+            Some(kf) => {
+                if boots[i] != nk.boot_count || kf.parent.is_none() {
+                    memories[i] = crate::keyframes::Memory::new(ram_pages[i]);
+                    boots[i] = nk.boot_count;
+                }
+                memories[i].apply(kf.parent, &kf.pages)?;
+            }
+            None => {
+                memories[i] = crate::keyframes::Memory::new(ram_pages[i]);
+                boots[i] = nk.boot_count;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compares a recorded [`ClusterKeyframe`] against a replayed one: virtual
+/// switch state, per-node metadata, virtual disk snapshots, CPU/device state,
+/// and full reconstructed guest RAM page hashes.
+fn compare_cluster_keyframe(
+    node_names: &[String],
+    recorded: &ClusterKeyframe,
+    actual: &ClusterKeyframe,
+    recorded_mem: &[crate::keyframes::Memory],
+    actual_mem: &[crate::keyframes::Memory],
+) -> Result<Option<String>> {
+    let at = format!("step={} ns={}", recorded.cluster_step, recorded.cluster_ns);
+    if recorded.cluster_step != actual.cluster_step || recorded.cluster_ns != actual.cluster_ns {
+        return Ok(Some(format!(
+            "cluster keyframe coordinate mismatch at {at}: replayed step={} ns={}",
+            actual.cluster_step, actual.cluster_ns
+        )));
+    }
+    if recorded.switch != actual.switch {
+        return Ok(Some(format!(
+            "virtual switch state differs at keyframe ({at})"
+        )));
+    }
+    if recorded.switch_config.is_some() && recorded.switch_config != actual.switch_config {
+        return Ok(Some(format!(
+            "virtual switch config differs at keyframe ({at})"
+        )));
+    }
+    if !recorded.node_schedules.is_empty() && recorded.node_schedules != actual.node_schedules {
+        return Ok(Some(format!(
+            "cluster node schedules differ at keyframe ({at})"
+        )));
+    }
+    if !recorded.node_base_seeds.is_empty() && recorded.node_base_seeds != actual.node_base_seeds {
+        return Ok(Some(format!(
+            "cluster node base seeds differ at keyframe ({at})"
+        )));
+    }
+    if !recorded.dynamic_faults.is_empty() && recorded.dynamic_faults != actual.dynamic_faults {
+        return Ok(Some(format!(
+            "cluster dynamic faults differ at keyframe ({at})"
+        )));
+    }
+    if recorded.nodes.len() != actual.nodes.len() {
+        return Ok(Some(format!(
+            "cluster node count differs at keyframe ({at}): recorded {}, replayed {}",
+            recorded.nodes.len(),
+            actual.nodes.len()
+        )));
+    }
+    for (idx, (rec, act)) in recorded.nodes.iter().zip(actual.nodes.iter()).enumerate() {
+        let name = node_names
+            .get(idx)
+            .map_or("<unknown>", String::as_str);
+        if rec.boot_count != act.boot_count
+            || rec.step_base != act.step_base
+            || rec.idle != act.idle
+            || rec.net_rx_pending != act.net_rx_pending
+            || rec.cluster_ns != act.cluster_ns
+            || rec.boot_cluster_ns != act.boot_cluster_ns
+            || rec.local_base_ns != act.local_base_ns
+            || rec.exited != act.exited
+            || rec.paused != act.paused
+            || rec.clock_drift_ppm != act.clock_drift_ppm
+            || rec.pending_rx != act.pending_rx
+            || rec.pending_vsock_responses != act.pending_vsock_responses
+            || rec.coverage_carry != act.coverage_carry
+        {
+            return Ok(Some(format!(
+                "node {name} metadata differs at keyframe ({at}): \
+                 recorded (boot={} step_base={} ns={} idle={} exited={} paused={}), \
+                 replayed (boot={} step_base={} ns={} idle={} exited={} paused={})",
+                rec.boot_count,
+                rec.step_base,
+                rec.cluster_ns,
+                rec.idle,
+                rec.exited,
+                rec.paused,
+                act.boot_count,
+                act.step_base,
+                act.cluster_ns,
+                act.idle,
+                act.exited,
+                act.paused,
+            )));
+        }
+        if rec.disk != act.disk {
+            return Ok(Some(format!(
+                "node {name} virtual disk snapshot differs at keyframe ({at})"
+            )));
+        }
+        match (&rec.keyframe, &act.keyframe) {
+            (None, None) => {}
+            (Some(_), None) => {
+                return Ok(Some(format!(
+                    "node {name} was live in recorded keyframe ({at}) but crashed in replay"
+                )));
+            }
+            (None, Some(_)) => {
+                return Ok(Some(format!(
+                    "node {name} was crashed in recorded keyframe ({at}) but live in replay"
+                )));
+            }
+            (Some(rk), Some(ak)) => {
+                if rk.step != ak.step {
+                    return Ok(Some(format!(
+                        "node {name} VM step differs at keyframe ({at}): recorded {}, replayed {}",
+                        rk.step, ak.step
+                    )));
+                }
+                let state_diffs = rk.state_differences(ak)?;
+                if !state_diffs.is_empty() {
+                    let summary: Vec<String> = state_diffs
+                        .iter()
+                        .take(4)
+                        .map(|d| format!("{} (recorded {}, replayed {})", d.name, d.left, d.right))
+                        .collect();
+                    return Ok(Some(format!(
+                        "node {name} machine state differs at keyframe ({at}): {}{}",
+                        summary.join(", "),
+                        if state_diffs.len() > 4 {
+                            format!(" (+{} more)", state_diffs.len() - 4)
+                        } else {
+                            String::new()
+                        }
+                    )));
+                }
+                let page_diffs = recorded_mem[idx].differing(&actual_mem[idx]);
+                if !page_diffs.is_empty() {
+                    let sample: Vec<String> = page_diffs
+                        .iter()
+                        .take(4)
+                        .map(|(page, _, _)| format!("{page:#x}"))
+                        .collect();
+                    return Ok(Some(format!(
+                        "node {name} guest RAM differs at keyframe ({at}): {} page(s) (first: {})",
+                        page_diffs.len(),
+                        sample.join(", ")
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 struct SeekNodeObserver {
@@ -7529,5 +7856,187 @@ mod keyframe_file_tests {
         assert!(!read_dir.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_cluster_keyframe_catches_ram_disk_metadata_switch_and_reboot_diffs() {
+        use rewind_vmm::cluster::ClusterNodeKeyframe;
+        use rewind_vmm::disk::{DiskFaultConfig, DiskSnapshot, DiskStats};
+        use rewind_vmm::net::{NetSwitch, NetSwitchConfig};
+        use rewind_vmm::snapshot::Keyframe;
+
+        let ram_pages = vec![64usize, 64usize];
+        let names = vec!["n0".to_string(), "n1".to_string()];
+
+        let make_node = |step: u64,
+                         parent: Option<u64>,
+                         boot_count: u32,
+                         pages: Vec<(u32, [u8; 32])>,
+                         disk_hash: Option<[u8; 32]>| {
+            let mut kf = Keyframe::blank_for_test();
+            kf.step = step;
+            kf.parent = parent;
+            kf.pages = pages;
+            ClusterNodeKeyframe {
+                keyframe: Some(kf),
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 1000,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count,
+                step_base: 0,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: None,
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: disk_hash.map(|h| DiskSnapshot {
+                    capacity_bytes: 4096,
+                    base_image: None,
+                    base_image_hash: None,
+                    committed_hashes: vec![(0, h)],
+                    dirty_hashes: Vec::new(),
+                    stats: DiskStats::default(),
+                    faults: DiskFaultConfig::default(),
+                    rng_state: 42,
+                }),
+                pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
+                coverage_carry: None,
+            }
+        };
+
+        let switch_state = NetSwitch::new(NetSwitchConfig::default()).snapshot();
+        let h_a = [0xaa; 32];
+        let h_b = [0xbb; 32];
+        let h_c = [0xcc; 32];
+
+        // 1. Identical base + delta chain across both nodes passes cleanly.
+        let rec_kf0 = ClusterKeyframe {
+            cluster_step: 10,
+            cluster_ns: 500_000,
+            parent: None,
+            switch: switch_state.clone(),
+            nodes: vec![
+                make_node(5, None, 1, vec![(1, h_a), (2, h_b)], Some(h_a)),
+                make_node(3, None, 1, vec![(4, h_b)], None),
+            ],
+            switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
+        };
+        let rec_kf1 = ClusterKeyframe {
+            cluster_step: 20,
+            cluster_ns: 1_000_000,
+            parent: Some(10),
+            switch: switch_state.clone(),
+            nodes: vec![
+                make_node(12, Some(5), 1, vec![(2, h_c)], Some(h_b)),
+                // Node 1 rebooted (boot_count=2) with a fresh full keyframe.
+                make_node(1, None, 2, vec![(7, h_a)], None),
+            ],
+            switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
+        };
+
+        let mut rec_mem = vec![crate::keyframes::Memory::new(64), crate::keyframes::Memory::new(64)];
+        let mut act_mem = vec![crate::keyframes::Memory::new(64), crate::keyframes::Memory::new(64)];
+        let mut rec_boots = vec![0u32; 2];
+        let mut act_boots = vec![0u32; 2];
+
+        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &rec_kf0).unwrap();
+        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &rec_kf0).unwrap();
+        assert_eq!(
+            compare_cluster_keyframe(&names, &rec_kf0, &rec_kf0, &rec_mem, &act_mem).unwrap(),
+            None
+        );
+
+        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &rec_kf1).unwrap();
+        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &rec_kf1).unwrap();
+        assert_eq!(
+            compare_cluster_keyframe(&names, &rec_kf1, &rec_kf1, &rec_mem, &act_mem).unwrap(),
+            None
+        );
+
+        // 2. Negative control: 1-page RAM hash difference on node 0 must fail.
+        let mut bad_ram_mem = vec![crate::keyframes::Memory::new(64), crate::keyframes::Memory::new(64)];
+        let mut bad_ram_boots = vec![0u32; 2];
+        let mut bad_ram_kf = rec_kf1.clone();
+        bad_ram_kf.nodes[0].keyframe.as_mut().unwrap().pages = vec![(2, h_a)];
+        apply_cluster_keyframe_memory(&mut bad_ram_mem, &mut bad_ram_boots, &ram_pages, &rec_kf0)
+            .unwrap();
+        apply_cluster_keyframe_memory(
+            &mut bad_ram_mem,
+            &mut bad_ram_boots,
+            &ram_pages,
+            &bad_ram_kf,
+        )
+        .unwrap();
+        let ram_diff =
+            compare_cluster_keyframe(&names, &rec_kf1, &bad_ram_kf, &rec_mem, &bad_ram_mem)
+                .unwrap()
+                .expect("RAM diff must be detected");
+        assert!(ram_diff.contains("node n0 guest RAM differs"), "{ram_diff}");
+
+        // 3. Negative control: virtual disk block hash difference on node 0 must fail.
+        let mut bad_disk_kf = rec_kf1.clone();
+        bad_disk_kf.nodes[0].disk.as_mut().unwrap().committed_hashes = vec![(0, h_c)];
+        let disk_diff =
+            compare_cluster_keyframe(&names, &rec_kf1, &bad_disk_kf, &rec_mem, &act_mem)
+                .unwrap()
+                .expect("disk diff must be detected");
+        assert!(
+            disk_diff.contains("node n0 virtual disk snapshot differs"),
+            "{disk_diff}"
+        );
+
+        // 4. Negative control: live vs crashed node mismatch must fail.
+        let mut bad_crashed_kf = rec_kf1.clone();
+        bad_crashed_kf.nodes[1].keyframe = None;
+        let crash_diff =
+            compare_cluster_keyframe(&names, &rec_kf1, &bad_crashed_kf, &rec_mem, &act_mem)
+                .unwrap()
+                .expect("crashed mismatch must be detected");
+        assert!(crash_diff.contains("crashed in replay"), "{crash_diff}");
+
+        // 5. Negative control: node VM step difference must fail.
+        let mut bad_step_kf = rec_kf1.clone();
+        bad_step_kf.nodes[0].keyframe.as_mut().unwrap().step = 13;
+        let step_diff =
+            compare_cluster_keyframe(&names, &rec_kf1, &bad_step_kf, &rec_mem, &act_mem)
+                .unwrap()
+                .expect("VM step diff must be detected");
+        assert!(step_diff.contains("node n0 VM step differs"), "{step_diff}");
+
+        // 6. Negative control: node metadata (paused) difference must fail.
+        let mut bad_meta_kf = rec_kf1.clone();
+        bad_meta_kf.nodes[1].paused = true;
+        let meta_diff =
+            compare_cluster_keyframe(&names, &rec_kf1, &bad_meta_kf, &rec_mem, &act_mem)
+                .unwrap()
+                .expect("metadata diff must be detected");
+        assert!(meta_diff.contains("node n1 metadata differs"), "{meta_diff}");
+
+        // 7. Negative control: switch state difference must fail.
+        let mut bad_switch_kf = rec_kf1.clone();
+        bad_switch_kf.switch.crashed.insert(0);
+        let sw_diff =
+            compare_cluster_keyframe(&names, &rec_kf1, &bad_switch_kf, &rec_mem, &act_mem)
+                .unwrap()
+                .expect("switch diff must be detected");
+        assert!(sw_diff.contains("virtual switch state differs"), "{sw_diff}");
+
+        // 8. Negative control: coordinate mismatch must fail.
+        let mut bad_coord_kf = rec_kf1.clone();
+        bad_coord_kf.cluster_step += 1;
+        let coord_diff =
+            compare_cluster_keyframe(&names, &rec_kf1, &bad_coord_kf, &rec_mem, &act_mem)
+                .unwrap()
+                .expect("coordinate diff must be detected");
+        assert!(coord_diff.contains("coordinate mismatch"), "{coord_diff}");
     }
 }

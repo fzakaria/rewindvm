@@ -93,6 +93,27 @@ impl Keyframe {
         self.devices.virtio = virtio;
     }
 
+    /// Returns a zeroed keyframe whose architecture-specific CPU state blobs
+    /// have valid sizes for `state_differences` in unit tests.
+    #[doc(hidden)]
+    pub fn blank_for_test() -> Keyframe {
+        Keyframe {
+            cpu: CpuState {
+                regs: pod(&kvm_regs::default()),
+                sregs: pod(&kvm_sregs::default()),
+                xsave: pod(&kvm_xsave::default()),
+                xcrs: pod(&kvm_xcrs::default()),
+                lapic: pod(&kvm_lapic_state::default()),
+                msrs: Vec::new(),
+                events: pod(&kvm_vcpu_events::default()),
+                debugregs: pod(&kvm_debugregs::default()),
+                mp_state: pod(&kvm_mp_state::default()),
+                nested_state: None,
+            },
+            ..Keyframe::default()
+        }
+    }
+
     /// Out-of-band x86_64 KVM nested state (`kvm_nested_state`) serialized in
     /// versioned envelopes when `nested_kvm` is enabled.
     pub fn nested_state(&self) -> Option<&[u8]> {

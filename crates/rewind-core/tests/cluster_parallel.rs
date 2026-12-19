@@ -239,10 +239,10 @@ fn parallel_vs_sequential_bit_for_bit_equivalence() {
         );
         assert_runs_bit_for_bit_equal(&run_seq, &run_par);
 
-        // Standalone replay must match bit-for-bit.
+        // Standalone replay must match bit-for-bit across both Every and Last.
         let replayed = run_par
             .replay(&tmp_par.home, CompareMachine::Every)
-            .expect("replay par");
+            .expect("replay par every");
         assert!(
             replayed.identical,
             "replay diverged under {clock:?}: nodes={:?} net={:?} machine={:?}",
@@ -250,6 +250,78 @@ fn parallel_vs_sequential_bit_for_bit_equivalence() {
         );
         assert!(replayed.net_events > 0);
         assert!(replayed.keyframes_compared >= 1);
+
+        let replayed_last = run_par
+            .replay(&tmp_par.home, CompareMachine::Last)
+            .expect("replay par last");
+        assert!(
+            replayed_last.identical,
+            "replay(Last) diverged under {clock:?}: nodes={:?} net={:?} machine={:?}",
+            replayed_last.node_diffs, replayed_last.net_diff, replayed_last.machine_diff
+        );
+        assert_eq!(replayed_last.keyframes_compared, 1);
+
+        // Negative control: corrupt 1 guest RAM page hash in the final recorded
+        // `.ckf` file and verify both CompareMachine::Every and CompareMachine::Last
+        // catch the divergence rather than silently passing.
+        let kf_dir = run_par.dir.join("keyframes");
+        let mut ckf_files: Vec<PathBuf> = fs::read_dir(&kf_dir)
+            .expect("read keyframes dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "ckf"))
+            .collect();
+        ckf_files.sort();
+        let last_ckf_path = ckf_files.pop().expect("at least one .ckf");
+        let orig_bytes = fs::read(&last_ckf_path).expect("read .ckf");
+        let mut mutated = rewind_core::cluster::decode_keyframe(&orig_bytes).expect("decode .ckf");
+        let target_kf = mutated
+            .nodes
+            .iter_mut()
+            .find_map(|n| n.keyframe.as_mut())
+            .expect("at least one live node keyframe");
+        if let Some((_, hash)) = target_kf.pages.first_mut() {
+            hash[0] ^= 0xff;
+        } else {
+            target_kf.pages.push((0, [0xfe; 32]));
+        }
+        fs::write(
+            &last_ckf_path,
+            rewind_core::cluster::encode_keyframe(&mutated).expect("encode mutated .ckf"),
+        )
+        .expect("write mutated .ckf");
+
+        let neg_every = run_par
+            .replay(&tmp_par.home, CompareMachine::Every)
+            .expect("negative-control replay every");
+        assert!(
+            !neg_every.identical,
+            "CompareMachine::Every must fail when a node RAM page hash is mutated"
+        );
+        assert!(
+            neg_every
+                .machine_diff
+                .as_deref()
+                .is_some_and(|d| d.contains("guest RAM differs")),
+            "expected guest RAM diff under Every, got {:?}",
+            neg_every.machine_diff
+        );
+
+        let neg_last = run_par
+            .replay(&tmp_par.home, CompareMachine::Last)
+            .expect("negative-control replay last");
+        assert!(
+            !neg_last.identical,
+            "CompareMachine::Last must fail when a node RAM page hash is mutated"
+        );
+        assert!(
+            neg_last
+                .machine_diff
+                .as_deref()
+                .is_some_and(|d| d.contains("guest RAM differs")),
+            "expected guest RAM diff under Last, got {:?}",
+            neg_last.machine_diff
+        );
+        fs::write(&last_ckf_path, &orig_bytes).expect("restore .ckf");
     }
 }
 

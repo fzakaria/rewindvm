@@ -83,6 +83,13 @@ impl Keyframe {
         self.devices.virtio = virtio;
     }
 
+    /// Returns a zeroed keyframe whose architecture-specific CPU state is valid
+    /// for `state_differences` in unit tests.
+    #[doc(hidden)]
+    pub fn blank_for_test() -> Keyframe {
+        Keyframe::default()
+    }
+
     /// Out-of-band x86_64 KVM nested state (unused on ARM64 KVM; kept for
     /// cross-platform envelope codec parity).
     pub fn nested_state(&self) -> Option<&[u8]> {

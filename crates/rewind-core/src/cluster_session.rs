@@ -1305,7 +1305,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
 
 fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSavedSnapshot> {
     let validated = parse_and_validate_saved_snapshot(bytes)?;
-    let keyframes = match validated.keyframes {
+    let mut keyframes = match validated.keyframes {
         DecodedSavedKeyframes::Current(kfs) => kfs,
         DecodedSavedKeyframes::LegacyV3(legacy) => {
             let mut kfs = Vec::with_capacity(legacy.len());
@@ -1315,6 +1315,9 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
             kfs
         }
     };
+    for ckf in &mut keyframes {
+        crate::cluster::hydrate_node_monitor_idle(ckf);
+    }
     Ok(DecodedSavedSnapshot {
         manifest: validated.manifest,
         keyframes,
