@@ -39,10 +39,15 @@ class Nemesis:
     max_crashed: int = 1
     clog_prob_ppm: int = 0
     pause_prob_ppm: int = 0
+    asymmetric_partition_prob_ppm: int = 0
+    clock_step_prob_ppm: int = 0
+    max_clock_step_ms: int = 0
+    clock_drift_prob_ppm: int = 0
+    max_clock_drift_ppm: int = 0
     protect_nodes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "tick_ms": self.tick_ms,
             "partition_prob_ppm": self.partition_prob_ppm,
             "heal_prob_ppm": self.heal_prob_ppm,
@@ -53,6 +58,17 @@ class Nemesis:
             "pause_prob_ppm": self.pause_prob_ppm,
             "protect_nodes": list(self.protect_nodes),
         }
+        if self.asymmetric_partition_prob_ppm:
+            d["asymmetric_partition_prob_ppm"] = int(self.asymmetric_partition_prob_ppm)
+        if self.clock_step_prob_ppm:
+            d["clock_step_prob_ppm"] = int(self.clock_step_prob_ppm)
+        if self.max_clock_step_ms:
+            d["max_clock_step_ms"] = int(self.max_clock_step_ms)
+        if self.clock_drift_prob_ppm:
+            d["clock_drift_prob_ppm"] = int(self.clock_drift_prob_ppm)
+        if self.max_clock_drift_ppm:
+            d["max_clock_drift_ppm"] = int(self.max_clock_drift_ppm)
+        return d
 
 
 @dataclass

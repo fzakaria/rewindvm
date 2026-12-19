@@ -1473,8 +1473,7 @@ fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen()
         restart_prob_ppm: 300_000,
         max_crashed: 1,
         eligible_nodes: vec![0],
-        clog_prob_ppm: 0,
-        pause_prob_ppm: 0,
+        ..rewind_vmm::net::NemesisConfig::default()
     };
     let expected_cfg = {
         let mut session = ClusterSession::start(

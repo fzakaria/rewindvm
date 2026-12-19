@@ -1504,6 +1504,11 @@ impl PreparedClusterTemplate {
                 eligible_nodes,
                 clog_prob_ppm: n.clog_prob_ppm,
                 pause_prob_ppm: n.pause_prob_ppm,
+                asymmetric_partition_prob_ppm: n.asymmetric_partition_prob_ppm,
+                clock_step_prob_ppm: n.clock_step_prob_ppm,
+                max_clock_step_ns: n.max_clock_step_ms.saturating_mul(1_000_000),
+                clock_drift_prob_ppm: n.clock_drift_prob_ppm,
+                max_clock_drift_ppm: n.max_clock_drift_ppm,
             })
         } else {
             None
@@ -1516,8 +1521,7 @@ impl PreparedClusterTemplate {
             restart_prob_ppm: 300_000,
             max_crashed: 1,
             eligible_nodes: eligible_service_nodes,
-            clog_prob_ppm: 0,
-            pause_prob_ppm: 0,
+            ..NemesisConfig::default()
         };
 
         Ok(Self {
@@ -2052,6 +2056,11 @@ pub fn prepare_cluster(
                 eligible_nodes,
                 clog_prob_ppm: n.clog_prob_ppm,
                 pause_prob_ppm: n.pause_prob_ppm,
+                asymmetric_partition_prob_ppm: n.asymmetric_partition_prob_ppm,
+                clock_step_prob_ppm: n.clock_step_prob_ppm,
+                max_clock_step_ns: n.max_clock_step_ms.saturating_mul(1_000_000),
+                clock_drift_prob_ppm: n.clock_drift_prob_ppm,
+                max_clock_drift_ppm: n.max_clock_drift_ppm,
             })
         } else {
             None
@@ -2066,8 +2075,7 @@ pub fn prepare_cluster(
             restart_prob_ppm: 300_000,
             max_crashed: 1,
             eligible_nodes: eligible_service_nodes,
-            clog_prob_ppm: 0,
-            pause_prob_ppm: 0,
+            ..NemesisConfig::default()
         })
     } else {
         None
@@ -6626,8 +6634,7 @@ mod keyframe_file_tests {
                 restart_prob_ppm: 300_000,
                 max_crashed: 1,
                 eligible_nodes: vec![0],
-                clog_prob_ppm: 0,
-                pause_prob_ppm: 0,
+                ..NemesisConfig::default()
             }),
             buggify_enabled: true,
             ..NetSwitchConfig::default()

@@ -234,6 +234,10 @@ pub(crate) struct ClusterExploreArgs {
     /// Virtual-time root checkpoint before branching (ms).
     #[arg(long = "warm-ms", default_value_t = 50)]
     pub(crate) warm_ms: u64,
+    /// Optional final quiet/recovery window (ms) at the end of `max_virtual_ms`
+    /// where nemesis faults stop and partitions/clogs/pauses/crashes are healed.
+    #[arg(long = "quiesce-ms", default_value_t = 0)]
+    pub(crate) quiesce_ms: u64,
     /// Disable reading and writing the persistent warm-root snapshot cache
     /// under `$REWIND_HOME/cache/warm-roots` (still shares a single warm boot
     /// across parallel workers within this invocation).
@@ -1136,6 +1140,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     let opts = ExploreSpecOptions {
         mode: args.mode,
         warm_ms: args.warm_ms,
+        quiesce_ms: args.quiesce_ms,
         warm_cache: !args.no_warm_cache,
         branches: args.branches.max(1),
         time_budget: args.time_budget.map(Duration::from_secs),
@@ -1192,8 +1197,13 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        let quiesce_str = if report.quiesce_ms > 0 {
+            format!(", quiesce {}ms", report.quiesce_ms)
+        } else {
+            String::new()
+        };
         println!(
-            "cluster explore {} ({} mode, {} workers, warm {}ms, avg boot {:.0}ms):",
+            "cluster explore {} ({} mode, {} workers, warm {}ms{quiesce_str}, avg boot {:.0}ms):",
             report.name, report.mode, report.workers, report.warm_ms, report.boot_ms
         );
         println!(

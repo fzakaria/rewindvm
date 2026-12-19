@@ -5062,8 +5062,7 @@ mod saved_snapshot_tests {
                 restart_prob_ppm: 250_000,
                 max_crashed: 1,
                 eligible_nodes: vec![0],
-                clog_prob_ppm: 0,
-                pause_prob_ppm: 0,
+                ..rewind_vmm::net::NemesisConfig::default()
             }),
             buggify_enabled: true,
             ..NetSwitchConfig::default()

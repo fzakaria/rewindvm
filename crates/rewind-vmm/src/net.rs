@@ -262,8 +262,23 @@ fn default_true() -> bool {
     true
 }
 
+/// Default max forward clock step when `clock_step_prob_ppm > 0` and
+/// `max_clock_step_ns == 0` (500 ms).
+pub const DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS: u64 = 500_000_000;
+/// Default max absolute clock drift when `clock_drift_prob_ppm > 0` and
+/// `max_clock_drift_ppm == 0` (2,000 ppm).
+pub const DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM: u32 = 2_000;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Schedule-seed-driven nemesis configuration for `rewind cluster check`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NemesisConfig {
     /// Virtual time between nemesis evaluation ticks.
     pub tick_ns: u64,
@@ -287,6 +302,26 @@ pub struct NemesisConfig {
     /// paused node).
     #[serde(default)]
     pub pause_prob_ppm: u32,
+    /// Probability (ppm) on a tick (when no partition is active) to inject a
+    /// one-way asymmetric or bridge partition across eligible nodes.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub asymmetric_partition_prob_ppm: u32,
+    /// Probability (ppm) on a tick to inject a forward clock jump on an
+    /// eligible live node (`FaultKind::StepClock`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub clock_step_prob_ppm: u32,
+    /// Upper bound in nanoseconds for nemesis clock steps (`0` uses
+    /// [`DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS`]).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_clock_step_ns: u64,
+    /// Probability (ppm) on a tick to change an eligible live node's clock
+    /// drift (`FaultKind::SetClockDrift`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub clock_drift_prob_ppm: u32,
+    /// Upper bound in ppm for nemesis clock drift magnitude (`0` uses
+    /// [`DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM`]).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_clock_drift_ppm: u32,
 }
 
 /// Static configuration of the virtual L2 switch.
@@ -757,6 +792,15 @@ const NEMESIS_PAUSE_ROLL: u64 = 11;
 const NEMESIS_PAUSE_PICK: u64 = 12;
 const NEMESIS_RESUME_ROLL: u64 = 13;
 const NEMESIS_RESUME_PICK: u64 = 14;
+const NEMESIS_ASYM_PART_ROLL: u64 = 15;
+const NEMESIS_ASYM_PART_VICTIM: u64 = 16;
+const NEMESIS_ASYM_PART_SHAPE: u64 = 17;
+const NEMESIS_CLOCK_STEP_ROLL: u64 = 18;
+const NEMESIS_CLOCK_STEP_PICK: u64 = 19;
+const NEMESIS_CLOCK_STEP_DELTA: u64 = 20;
+const NEMESIS_CLOCK_DRIFT_ROLL: u64 = 21;
+const NEMESIS_CLOCK_DRIFT_PICK: u64 = 22;
+const NEMESIS_CLOCK_DRIFT_PPM: u64 = 23;
 
 fn mix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -2184,8 +2228,9 @@ impl NetSwitch {
         hooks: &mut H,
     ) -> Result<(), H::Error> {
         let seed = self.config.seed;
-        // Partition or heal
+        // Partition (symmetric or asymmetric) or heal
         if self.blocked.is_empty() {
+            let mut partitioned = false;
             if nem.partition_prob_ppm > 0 && self.config.node_count >= 2 {
                 let draw = (nemesis_draw(seed, at_ns, NEMESIS_PART_ROLL) % u64::from(PPM_SCALE))
                     as u32;
@@ -2201,6 +2246,46 @@ impl NetSwitch {
                         &FaultKind::Partition {
                             groups: vec![vec![victim], others],
                         },
+                        events,
+                        actions,
+                        hooks,
+                    )?;
+                    partitioned = true;
+                }
+            }
+            if !partitioned
+                && nem.asymmetric_partition_prob_ppm > 0
+                && nem.eligible_nodes.len() >= 2
+            {
+                let draw = (nemesis_draw(seed, at_ns, NEMESIS_ASYM_PART_ROLL)
+                    % u64::from(PPM_SCALE)) as u32;
+                if draw < nem.asymmetric_partition_prob_ppm {
+                    let v_idx = (nemesis_draw(seed, at_ns, NEMESIS_ASYM_PART_VICTIM) as usize)
+                        % nem.eligible_nodes.len();
+                    let victim = nem.eligible_nodes[v_idx];
+                    let peers: Vec<usize> = nem
+                        .eligible_nodes
+                        .iter()
+                        .copied()
+                        .filter(|&n| n != victim)
+                        .collect();
+                    let shape = nemesis_draw(seed, at_ns, NEMESIS_ASYM_PART_SHAPE);
+                    let blocked: Vec<(usize, usize)> =
+                        if peers.len() >= 2 && shape.is_multiple_of(3) {
+                            // Bridge partition: block one pair while leaving a third
+                            // node able to talk to both sides.
+                            let peer = peers[((shape / 3) as usize) % peers.len()];
+                            vec![(victim, peer), (peer, victim)]
+                        } else if shape.is_multiple_of(2) {
+                            // One-way drop: victim -> peers blocked, peers -> victim open.
+                            peers.into_iter().map(|p| (victim, p)).collect()
+                        } else {
+                            // One-way drop: peers -> victim blocked, victim -> peers open.
+                            peers.into_iter().map(|p| (p, victim)).collect()
+                        };
+                    self.apply_fault(
+                        at_ns,
+                        &FaultKind::AsymmetricPartition { blocked },
                         events,
                         actions,
                         hooks,
@@ -2342,6 +2427,63 @@ impl NetSwitch {
                             )?;
                         }
                     }
+                }
+            }
+
+            // Inject a forward clock jump on an eligible live node.
+            if nem.clock_step_prob_ppm > 0 && !live_eligible.is_empty() {
+                let draw = (nemesis_draw(seed, at_ns, NEMESIS_CLOCK_STEP_ROLL)
+                    % u64::from(PPM_SCALE)) as u32;
+                if draw < nem.clock_step_prob_ppm {
+                    let pick = live_eligible[(nemesis_draw(seed, at_ns, NEMESIS_CLOCK_STEP_PICK)
+                        as usize)
+                        % live_eligible.len()];
+                    let max_step = if nem.max_clock_step_ns == 0 {
+                        DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS
+                    } else {
+                        nem.max_clock_step_ns
+                    };
+                    let delta_ns =
+                        1 + (nemesis_draw(seed, at_ns, NEMESIS_CLOCK_STEP_DELTA) % max_step);
+                    self.apply_fault(
+                        at_ns,
+                        &FaultKind::StepClock {
+                            node: pick,
+                            delta_ns,
+                        },
+                        events,
+                        actions,
+                        hooks,
+                    )?;
+                }
+            }
+
+            // Adjust clock drift rate on an eligible live node.
+            if nem.clock_drift_prob_ppm > 0 && !live_eligible.is_empty() {
+                let draw = (nemesis_draw(seed, at_ns, NEMESIS_CLOCK_DRIFT_ROLL)
+                    % u64::from(PPM_SCALE)) as u32;
+                if draw < nem.clock_drift_prob_ppm {
+                    let pick = live_eligible[(nemesis_draw(seed, at_ns, NEMESIS_CLOCK_DRIFT_PICK)
+                        as usize)
+                        % live_eligible.len()];
+                    let max_drift = if nem.max_clock_drift_ppm == 0 {
+                        DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM
+                    } else {
+                        nem.max_clock_drift_ppm.min(500_000)
+                    };
+                    let span = u64::from(max_drift) * 2 + 1;
+                    let raw = (nemesis_draw(seed, at_ns, NEMESIS_CLOCK_DRIFT_PPM) % span) as i64;
+                    let drift_ppm = (raw - i64::from(max_drift)) as i32;
+                    self.apply_fault(
+                        at_ns,
+                        &FaultKind::SetClockDrift {
+                            node: pick,
+                            drift_ppm,
+                        },
+                        events,
+                        actions,
+                        hooks,
+                    )?;
                 }
             }
         }
@@ -2728,8 +2870,7 @@ mod tests {
                 restart_prob_ppm: 0,
                 max_crashed: 0,
                 eligible_nodes: vec![0, 1],
-                clog_prob_ppm: 0,
-                pause_prob_ppm: 0,
+                ..NemesisConfig::default()
             }),
             ..NetSwitchConfig::default()
         };
@@ -2945,8 +3086,7 @@ mod tests {
                 restart_prob_ppm: 0,
                 max_crashed: 1,
                 eligible_nodes: vec![0, 1, 2],
-                clog_prob_ppm: 0,
-                pause_prob_ppm: 0,
+                ..NemesisConfig::default()
             }),
             ..NetSwitchConfig::default()
         };
@@ -3295,5 +3435,103 @@ mod tests {
         assert_eq!(prefix_actions, vec![(500, FaultAction::Pause(0))]);
         assert!(sw_prefix.is_paused(0));
         assert_eq!(sw_prefix.next_timed_fault_ns(), Some(500));
+    }
+
+    #[test]
+    fn nemesis_tick_triggers_asymmetric_partition_clock_step_and_drift() {
+        // 1. Asymmetric partition only (partition_prob_ppm = 0).
+        let asym_cfg = NetSwitchConfig {
+            node_count: 4,
+            seed: 7,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                asymmetric_partition_prob_ppm: 1_000_000,
+                eligible_nodes: vec![0, 1, 2],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(asym_cfg);
+        let mut ev = Vec::new();
+        let mut actions = Vec::new();
+        let mut noop = NoopFaultHooks;
+        sw.fire_due_timed_faults_with(20_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("asymmetric nemesis tick");
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                NetEvent::Partition {
+                    blocked_pairs,
+                    asymmetric: true,
+                    ..
+                } if *blocked_pairs > 0
+            )),
+            "expected asymmetric NetEvent::Partition, got {ev:?}"
+        );
+        // Protected node 3 must never be blocked.
+        for a in 0..4 {
+            assert!(!sw.is_blocked(a, 3));
+            assert!(!sw.is_blocked(3, a));
+        }
+
+        // 2. Clock step only: emits positive StepClock within max_clock_step_ns.
+        let step_cfg = NetSwitchConfig {
+            node_count: 4,
+            seed: 7,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                clock_step_prob_ppm: 1_000_000,
+                max_clock_step_ns: 25_000_000,
+                eligible_nodes: vec![0, 1, 2],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(step_cfg);
+        ev.clear();
+        actions.clear();
+        sw.fire_due_timed_faults_with(20_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("clock step nemesis tick");
+        assert!(
+            actions.iter().any(|(_, a)| matches!(
+                a,
+                FaultAction::StepClock(node, delta_ns)
+                if [0, 1, 2].contains(node) && *delta_ns >= 1 && *delta_ns <= 25_000_000
+            )),
+            "expected bounded StepClock action, got {actions:?}"
+        );
+        assert!(ev.iter().any(|e| matches!(e, NetEvent::ClockStep { .. })));
+
+        // 3. Clock drift only: emits SetClockDrift within [-max_clock_drift_ppm, +max_clock_drift_ppm].
+        let drift_cfg = NetSwitchConfig {
+            node_count: 4,
+            seed: 7,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                clock_drift_prob_ppm: 1_000_000,
+                max_clock_drift_ppm: 1_500,
+                eligible_nodes: vec![0, 1, 2],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(drift_cfg);
+        ev.clear();
+        actions.clear();
+        sw.fire_due_timed_faults_with(50_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("clock drift nemesis tick");
+        let drifts: Vec<i32> = actions
+            .iter()
+            .filter_map(|(_, a)| match *a {
+                FaultAction::SetClockDrift(node, drift_ppm) => {
+                    assert!([0, 1, 2].contains(&node));
+                    assert!((-1_500..=1_500).contains(&drift_ppm));
+                    Some(drift_ppm)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!drifts.is_empty(), "expected SetClockDrift actions");
+        assert!(ev.iter().any(|e| matches!(e, NetEvent::ClockDrift { .. })));
     }
 }

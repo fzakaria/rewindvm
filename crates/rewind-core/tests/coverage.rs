@@ -1412,6 +1412,7 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         spec_dir: dir.0.display().to_string(),
         spec_source,
         warm_ms: 10,
+        quiesce_ms: 0,
         root_ns: 10_000_000,
         seed: 1,
         epoch: manifest.epoch,

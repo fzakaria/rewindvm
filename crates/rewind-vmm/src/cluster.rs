@@ -10516,6 +10516,7 @@ mod tests {
             eligible_nodes: vec![0],
             clog_prob_ppm: 10_000,
             pause_prob_ppm: 20_000,
+            ..NemesisConfig::default()
         };
         let branch_a = BranchConfig {
             seed: 0xdead_beef,
@@ -11133,6 +11134,7 @@ mod tests {
             eligible_nodes: vec![0],
             clog_prob_ppm: 50_000,
             pause_prob_ppm: 25_000,
+            ..NemesisConfig::default()
         };
         let branch = BranchConfig {
             seed: 0xcafe_babe,

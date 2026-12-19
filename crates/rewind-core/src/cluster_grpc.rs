@@ -982,6 +982,8 @@ struct ExploreParams {
     sancov_nodes: Option<Vec<String>>,
     #[serde(default = "default_explore_warm_ms")]
     warm_ms: u64,
+    #[serde(default)]
+    quiesce_ms: u64,
     #[serde(default = "default_true")]
     warm_cache: bool,
     #[serde(default)]
@@ -2177,6 +2179,7 @@ fn handle_worker_op(
             let opts = ExploreSpecOptions {
                 mode: params.mode,
                 warm_ms: params.warm_ms,
+                quiesce_ms: params.quiesce_ms,
                 warm_cache: params.warm_cache,
                 branches: params.branches.max(1),
                 time_budget: params.time_budget_ms.map(Duration::from_millis),

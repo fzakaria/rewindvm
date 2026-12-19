@@ -71,6 +71,9 @@ pub enum BranchFault {
     ClogNode { node: usize, until_ns: u64 },
     UnclogAll,
     Crash { node: usize },
+    Restart { node: usize },
+    StepClock { node: usize, delta_ns: u64 },
+    SetClockDrift { node: usize, drift_ppm: i32 },
 }
 
 impl BranchFault {
@@ -92,6 +95,15 @@ impl BranchFault {
             },
             BranchFault::UnclogAll => FaultKind::UnclogAll,
             BranchFault::Crash { node } => FaultKind::Crash { node: *node },
+            BranchFault::Restart { node } => FaultKind::Restart { node: *node },
+            BranchFault::StepClock { node, delta_ns } => FaultKind::StepClock {
+                node: *node,
+                delta_ns: *delta_ns,
+            },
+            BranchFault::SetClockDrift { node, drift_ppm } => FaultKind::SetClockDrift {
+                node: *node,
+                drift_ppm: *drift_ppm,
+            },
         }
     }
 }
@@ -3325,6 +3337,8 @@ enum MutOp {
     Pause,
     Clog,
     Crash,
+    ClockStep,
+    ClockDrift,
     FlipBuggify,
 }
 
@@ -4110,7 +4124,9 @@ impl<'a> Search<'a> {
             && let Some(nem) = &self.cfg.template.nemesis
             && !nem.eligible_nodes.is_empty()
         {
-            if nem.partition_prob_ppm > 0 && nem.eligible_nodes.len() >= 2 {
+            if (nem.partition_prob_ppm > 0 || nem.asymmetric_partition_prob_ppm > 0)
+                && nem.eligible_nodes.len() >= 2
+            {
                 ops.push(MutOp::Isolate);
             }
             if nem.heal_prob_ppm > 0 || nem.pause_prob_ppm > 0 || nem.clog_prob_ppm > 0 {
@@ -4124,6 +4140,12 @@ impl<'a> Search<'a> {
             }
             if nem.crash_prob_ppm > 0 && nem.max_crashed > 0 {
                 ops.push(MutOp::Crash);
+            }
+            if nem.clock_step_prob_ppm > 0 {
+                ops.push(MutOp::ClockStep);
+            }
+            if nem.clock_drift_prob_ppm > 0 {
+                ops.push(MutOp::ClockDrift);
             }
         }
         if buggify_on {
@@ -4219,11 +4241,18 @@ impl<'a> Search<'a> {
             .last()
             .cloned()
             .expect("a corpus entry has a lineage");
-        if at <= last.from_ns {
+        let fault_end = self.cfg.template.fault_window.end;
+        let max_step_at = if fault_end < u64::MAX {
+            fault_end.saturating_sub(1).max(last.from_ns)
+        } else {
+            u64::MAX
+        };
+        let clamped_at = at.min(max_step_at);
+        if clamped_at <= last.from_ns {
             // A sibling: the parent's last step again, reseeded.
             lineage.pop();
         }
-        let step_at = at.max(last.from_ns);
+        let step_at = clamped_at.max(last.from_ns);
         let mut step = self.fresh_step(step_at);
         step.buggify = self.cfg.template.buggify_enabled;
         step.nemesis = last.nemesis;
@@ -4285,11 +4314,20 @@ impl<'a> Search<'a> {
                     let victim = self.pick_fault_victim(eligible, focus_node);
                     let peers: Vec<usize> =
                         eligible.iter().copied().filter(|&n| n != victim).collect();
+                    let asymmetric_only =
+                        nem.partition_prob_ppm == 0 && nem.asymmetric_partition_prob_ppm > 0;
                     // Keep the MOpt operator space compact by folding partition
                     // shapes under `Isolate`: 40% symmetric isolate, 30%
                     // asymmetric/bridge partition, 30% timed 2-step sequence
-                    // (`Isolate -> Heal` or `Isolate -> Swap`).
-                    match self.next_u64() % 10 {
+                    // (`Isolate -> Heal` or `Isolate -> Swap`). When only
+                    // `asymmetric_partition_prob_ppm` is enabled, emit only
+                    // asymmetric/bridge partitions.
+                    let shape_roll = if asymmetric_only {
+                        5
+                    } else {
+                        self.next_u64() % 10
+                    };
+                    match shape_roll {
                         0..=3 => {
                             let groups = self.isolate_groups(eligible, total_nodes, victim);
                             step.faults.push(BranchFault::Partition { groups });
@@ -4312,26 +4350,28 @@ impl<'a> Search<'a> {
                             let ticks =
                                 DELAY_TICKS[(self.next_u64() % DELAY_TICKS.len() as u64) as usize];
                             let delay_ns = nem.tick_ns.max(1).saturating_mul(ticks);
-                            if nem.heal_prob_ppm > 0 && self.chance(2) {
-                                step.delayed_faults.push((delay_ns, BranchFault::Heal));
-                                if nem.pause_prob_ppm > 0 {
-                                    for &n in eligible {
-                                        step.delayed_faults
-                                            .push((delay_ns, BranchFault::Resume { node: n }));
+                            if step_at.saturating_add(delay_ns) < fault_end {
+                                if nem.heal_prob_ppm > 0 && self.chance(2) {
+                                    step.delayed_faults.push((delay_ns, BranchFault::Heal));
+                                    if nem.pause_prob_ppm > 0 {
+                                        for &n in eligible {
+                                            step.delayed_faults
+                                                .push((delay_ns, BranchFault::Resume { node: n }));
+                                        }
                                     }
+                                } else {
+                                    let next_victim =
+                                        peers[(self.next_u64() % peers.len() as u64) as usize];
+                                    let next_groups =
+                                        self.isolate_groups(eligible, total_nodes, next_victim);
+                                    step.delayed_faults.push((delay_ns, BranchFault::Heal));
+                                    step.delayed_faults.push((
+                                        delay_ns,
+                                        BranchFault::Partition {
+                                            groups: next_groups,
+                                        },
+                                    ));
                                 }
-                            } else {
-                                let next_victim =
-                                    peers[(self.next_u64() % peers.len() as u64) as usize];
-                                let next_groups =
-                                    self.isolate_groups(eligible, total_nodes, next_victim);
-                                step.delayed_faults.push((delay_ns, BranchFault::Heal));
-                                step.delayed_faults.push((
-                                    delay_ns,
-                                    BranchFault::Partition {
-                                        groups: next_groups,
-                                    },
-                                ));
                             }
                         }
                     }
@@ -4363,14 +4403,18 @@ impl<'a> Search<'a> {
                         let ticks =
                             DELAY_TICKS[(self.next_u64() % DELAY_TICKS.len() as u64) as usize];
                         let delay_ns = nem.tick_ns.max(1).saturating_mul(ticks);
-                        step.delayed_faults
-                            .push((delay_ns, BranchFault::Resume { node: victim }));
+                        if step_at.saturating_add(delay_ns) < fault_end {
+                            step.delayed_faults
+                                .push((delay_ns, BranchFault::Resume { node: victim }));
+                        }
                     }
                 }
                 MutOp::Clog if !eligible.is_empty() => {
                     let victim = self.pick_fault_victim(eligible, focus_node);
                     let ticks = 1 + (self.next_u64() % 4);
-                    let until_ns = step_at.saturating_add(nem.tick_ns.max(1).saturating_mul(ticks));
+                    let until_ns = step_at
+                        .saturating_add(nem.tick_ns.max(1).saturating_mul(ticks))
+                        .min(fault_end);
                     step.faults.push(BranchFault::ClogNode {
                         node: victim,
                         until_ns,
@@ -4379,6 +4423,33 @@ impl<'a> Search<'a> {
                 MutOp::Crash if !eligible.is_empty() => {
                     let victim = self.pick_fault_victim(eligible, focus_node);
                     step.faults.push(BranchFault::Crash { node: victim });
+                }
+                MutOp::ClockStep if !eligible.is_empty() => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    let max_step = if nem.max_clock_step_ns == 0 {
+                        rewind_vmm::net::DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS
+                    } else {
+                        nem.max_clock_step_ns
+                    };
+                    let delta_ns = 1 + (self.next_u64() % max_step);
+                    step.faults.push(BranchFault::StepClock {
+                        node: victim,
+                        delta_ns,
+                    });
+                }
+                MutOp::ClockDrift if !eligible.is_empty() => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    let max_drift = if nem.max_clock_drift_ppm == 0 {
+                        rewind_vmm::net::DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM
+                    } else {
+                        nem.max_clock_drift_ppm.min(500_000)
+                    };
+                    let span = u64::from(max_drift) * 2 + 1;
+                    let drift_ppm = ((self.next_u64() % span) as i64 - i64::from(max_drift)) as i32;
+                    step.faults.push(BranchFault::SetClockDrift {
+                        node: victim,
+                        drift_ppm,
+                    });
                 }
                 _ => {}
             }
@@ -5798,6 +5869,8 @@ pub struct MinimizedReproducer {
     pub spec_dir: String,
     pub spec_source: String,
     pub warm_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub quiesce_ms: u64,
     pub root_ns: u64,
     pub seed: u64,
     /// Exact resolved guest boot epoch (seconds since Unix epoch) used to
@@ -5891,6 +5964,62 @@ impl MinimizedReproducer {
         repro.validate()?;
         Ok(repro)
     }
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Configures a deterministic final quiet/recovery tail of `quiesce_ms` at the
+/// end of `cfg.max_virtual_ns`: returns `Some(quiesce_at_ns)` (to set as
+/// `fault_window.end`) and appends explicit heal, unclog, resume, restart, and
+/// baseline clock-drift restoration faults at `quiesce_at_ns`.
+fn apply_quiesce_faults(
+    cfg: &mut ClusterConfig,
+    root_until_ns: u64,
+    quiesce_ms: u64,
+) -> Result<Option<u64>> {
+    if quiesce_ms == 0 {
+        return Ok(None);
+    }
+    let Some(max_ns) = cfg.max_virtual_ns else {
+        bail!("quiesce_ms ({quiesce_ms}ms) requires max_virtual_ms to be set on the cluster");
+    };
+    let quiesce_ns = quiesce_ms.saturating_mul(1_000_000);
+    if max_ns <= root_until_ns.saturating_add(quiesce_ns) {
+        bail!(
+            "quiesce_ms ({quiesce_ms}ms) + warm_ms ({}ms) must be less than max_virtual_ms ({}ms)",
+            root_until_ns / 1_000_000,
+            max_ns / 1_000_000
+        );
+    }
+    let quiesce_at_ns = max_ns - quiesce_ns;
+    let push = |faults: &mut Vec<rewind_vmm::net::ScheduledFault>, kind: FaultKind| {
+        faults.push(rewind_vmm::net::ScheduledFault {
+            at_ns: quiesce_at_ns,
+            at_step: None,
+            kind,
+        });
+    };
+    push(&mut cfg.network.faults, FaultKind::SetNemesis { enabled: false });
+    push(&mut cfg.network.faults, FaultKind::Heal);
+    push(&mut cfg.network.faults, FaultKind::UnclogAll);
+    for (idx, node) in cfg.nodes.iter().enumerate() {
+        if node.role == NodeRole::Driver {
+            continue;
+        }
+        push(&mut cfg.network.faults, FaultKind::Resume { node: idx });
+        push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetClockDrift {
+                node: idx,
+                drift_ppm: node.clock_drift_ppm,
+            },
+        );
+    }
+    cfg.network.faults.sort_by_key(|f| f.at_ns);
+    Ok(Some(quiesce_at_ns))
 }
 
 /// Replays a standalone [`MinimizedReproducer`] from its embedded cluster
@@ -5996,7 +6125,9 @@ pub fn replay_minimized_reproducer(
         );
     }
     let root_until_ns = repro.warm_ms.saturating_mul(1_000_000);
-    let base_cfg = template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
+    let mut base_cfg =
+        template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
+    apply_quiesce_faults(&mut base_cfg, root_until_ns, repro.quiesce_ms)?;
     let (mut warm, _root_step) =
         WarmCluster::boot(
             base_cfg,
@@ -6961,6 +7092,9 @@ impl SancovFilter {
 pub struct ExploreSpecOptions {
     pub mode: ExploreMode,
     pub warm_ms: u64,
+    /// Optional final quiet/recovery tail (ms) at the end of `max_virtual_ms`
+    /// where nemesis faults stop and partitions/clogs/pauses/crashes heal.
+    pub quiesce_ms: u64,
     /// Reuse and populate the persistent warm-root snapshot cache under
     /// `$REWIND_HOME/cache/warm-roots` when `warm_ms > 0`.
     pub warm_cache: bool,
@@ -7007,6 +7141,8 @@ pub struct ExploreReport {
     pub mode: String,
     pub workers: usize,
     pub warm_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub quiesce_ms: u64,
     /// True when workers restored from a pre-existing persistent warm-root
     /// cache entry under `$REWIND_HOME/cache/warm-roots`.
     #[serde(default)]
@@ -7110,16 +7246,24 @@ fn recorded_matches_failure_with_stop(
 /// lineages, forced BUGGIFY sites, and disk faults) via [`ClusterSession`],
 /// publishing the recorded run ID only when the recorded failure matches the
 /// explored failure (#1424).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper threading explicit replay/quiesce parameters"
+)]
 fn record_failing_lineage(
     home: &Home,
     template: &PreparedClusterTemplate,
     branch_template: &BranchConfig,
     seed: u64,
     root_until_ns: u64,
+    quiesce_ms: u64,
     wall_timeout: Option<Duration>,
     fail: &BranchOutcome,
 ) -> Result<Option<String>> {
-    let base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
+    let mut base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
+    if apply_quiesce_faults(&mut base_prep.cluster_config, root_until_ns, quiesce_ms)?.is_some() {
+        base_prep.manifest.network_json = serde_json::to_value(&base_prep.cluster_config.network)?;
+    }
     let mut session = crate::cluster_session::ClusterSession::start_prepared(
         home.clone(),
         base_prep,
@@ -7195,7 +7339,9 @@ pub fn explore_cluster_spec(
     let template =
         PreparedClusterTemplate::prepare(home, guest, spec, spec_dir, spec_source, &run_opts)?;
     let root_until_ns = opts.warm_ms.saturating_mul(1_000_000);
-    let base_cfg = template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
+    let mut base_cfg =
+        template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
+    let quiesce_at_ns = apply_quiesce_faults(&mut base_cfg, root_until_ns, opts.quiesce_ms)?;
     let branch_nemesis: Option<NemesisConfig> = if opts.nemesis_enabled {
         let mut nem_cfg = template.materialize_config(
             opts.seed,
@@ -7221,8 +7367,7 @@ pub fn explore_cluster_spec(
                 restart_prob_ppm: 300_000,
                 max_crashed: 1,
                 eligible_nodes,
-                clog_prob_ppm: 0,
-                pause_prob_ppm: 0,
+                ..NemesisConfig::default()
             })
         })
     } else {
@@ -7232,7 +7377,7 @@ pub fn explore_cluster_spec(
     let branch_template = BranchConfig {
         seed: opts.seed,
         schedule: 1,
-        fault_window: root_until_ns..u64::MAX,
+        fault_window: root_until_ns..quiesce_at_ns.unwrap_or(u64::MAX),
         jitter_ns: opts.jitter_ns,
         nemesis: branch_nemesis,
         buggify_enabled: opts.buggify_enabled,
@@ -7332,6 +7477,7 @@ pub fn explore_cluster_spec(
                     spec_dir: canonical_spec_dir.display().to_string(),
                     spec_source: spec_source.to_string(),
                     warm_ms: opts.warm_ms,
+                    quiesce_ms: opts.quiesce_ms,
                     root_ns: pool.root_ns(),
                     seed: opts.seed,
                     epoch: template.base_manifest().epoch,
@@ -7408,6 +7554,7 @@ pub fn explore_cluster_spec(
                 &branch_template,
                 opts.seed,
                 root_until_ns,
+                opts.quiesce_ms,
                 opts.wall_timeout,
                 fail,
             )?,
@@ -7422,6 +7569,7 @@ pub fn explore_cluster_spec(
         mode: opts.mode.as_str().to_string(),
         workers,
         warm_ms: opts.warm_ms,
+        quiesce_ms: opts.quiesce_ms,
         warm_cache_hit,
         boot_ms,
         elapsed_ms: elapsed.as_millis() as u64,
@@ -7843,6 +7991,7 @@ mod tests {
             eligible_nodes: vec![0, 1, 2],
             clog_prob_ppm: 0,
             pause_prob_ppm: 20_000,
+            ..NemesisConfig::default()
         });
         let mut s = Search::new(&cfg, 50, 1, 4);
         let first = s.next_job().expect("root");
@@ -7890,10 +8039,14 @@ mod tests {
                         }
                         assert!([0, 1, 2].contains(node), "protected node {node}");
                     }
-                    BranchFault::Crash { .. } => panic!("crash_prob_ppm is 0"),
+                    BranchFault::Crash { .. } | BranchFault::Restart { .. } => {
+                        panic!("crash_prob_ppm is 0")
+                    }
                     BranchFault::ClogNode { .. } | BranchFault::UnclogAll => {
                         panic!("clog_prob_ppm is 0")
                     }
+                    BranchFault::StepClock { .. } => panic!("clock_step_prob_ppm is 0"),
+                    BranchFault::SetClockDrift { .. } => panic!("clock_drift_prob_ppm is 0"),
                 }
             }
             // Credit `MutOp::Isolate` with wins to verify MOpt adaptation.
@@ -8777,8 +8930,7 @@ mod tests {
                 restart_prob_ppm: 300_000,
                 max_crashed: 1,
                 eligible_nodes: vec![0],
-                clog_prob_ppm: 0,
-                pause_prob_ppm: 0,
+                ..NemesisConfig::default()
             }),
             buggify_enabled: true,
             link_overrides: vec![LinkOverride {
@@ -10251,6 +10403,7 @@ mod tests {
             spec_dir: dir.display().to_string(),
             spec_source: "demo.toml".into(),
             warm_ms: 50,
+            quiesce_ms: 0,
             root_ns: 50_000_000,
             seed: 7,
             epoch: 1_700_000_000,
@@ -10830,5 +10983,211 @@ mod tests {
         expect_corrupt("decoding warm-root cluster keyframe", Some(&k_disk));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_mutations_cover_clock_and_asymmetric_only_and_respect_quiesce_window() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 1_000;
+        cfg.template.buggify_enabled = false;
+        cfg.template.fault_window = 50..500;
+        cfg.template.nemesis = Some(NemesisConfig {
+            tick_ns: 40,
+            asymmetric_partition_prob_ppm: 50_000,
+            clock_step_prob_ppm: 50_000,
+            max_clock_step_ns: 25_000_000,
+            clock_drift_prob_ppm: 50_000,
+            max_clock_drift_ppm: 1_500,
+            clog_prob_ppm: 50_000,
+            pause_prob_ppm: 50_000,
+            eligible_nodes: vec![0, 1, 2],
+            ..NemesisConfig::default()
+        });
+        let mut s = Search::new(&cfg, 50, 1, 4);
+        let first = s.next_job().expect("root");
+        // Seed a feature inside the quiesce tail (at 700 > fault_window.end=500).
+        s.take(first, result(&[(feature(1), 700)], 1_000));
+
+        let mut saw_asym = false;
+        let mut saw_step = false;
+        let mut saw_drift = false;
+        for _ in 0..400 {
+            let job = s.next_job().expect("fork");
+            // Lineage step timestamps must stay strictly increasing and < fault_window.end.
+            for win in job.lineage.windows(2) {
+                assert!(
+                    win[0].from_ns < win[1].from_ns,
+                    "lineage from_ns not strictly increasing: {:?}",
+                    job.lineage
+                );
+            }
+            let step = job.lineage.last().expect("step");
+            assert!(
+                step.from_ns < 500,
+                "fork step at {} entered quiesce tail >= 500",
+                step.from_ns
+            );
+            for (delay_ns, _) in &step.delayed_faults {
+                assert!(
+                    step.from_ns.saturating_add(*delay_ns) < 500,
+                    "delayed fault at {}+{} entered quiesce tail >= 500",
+                    step.from_ns,
+                    delay_ns
+                );
+            }
+            for f in &step.faults {
+                match f {
+                    BranchFault::Partition { .. } => {
+                        panic!("symmetric Partition emitted when partition_prob_ppm == 0")
+                    }
+                    BranchFault::AsymmetricPartition { blocked } => {
+                        saw_asym = true;
+                        assert!(!blocked.is_empty());
+                    }
+                    BranchFault::StepClock { node, delta_ns } => {
+                        saw_step = true;
+                        assert!([0, 1, 2].contains(node));
+                        assert!((1..=25_000_000).contains(delta_ns));
+                    }
+                    BranchFault::SetClockDrift { node, drift_ppm } => {
+                        saw_drift = true;
+                        assert!([0, 1, 2].contains(node));
+                        assert!((-1_500..=1_500).contains(drift_ppm));
+                    }
+                    BranchFault::ClogNode { until_ns, .. } => {
+                        assert!(*until_ns <= 500, "clog until_ns {until_ns} exceeded 500");
+                    }
+                    _ => {}
+                }
+            }
+            s.take(job, result(&[(feature(1), 700)], 1_000));
+        }
+        assert!(
+            saw_asym && saw_step && saw_drift,
+            "missing ops: asym={saw_asym} step={saw_step} drift={saw_drift}"
+        );
+    }
+
+    #[test]
+    fn apply_quiesce_faults_validates_window_and_restores_cluster_state() {
+        let make_node = |name: &str, role: NodeRole, drift_ppm: i32| ClusterNodeConfig {
+            name: name.into(),
+            role,
+            config: rewind_vmm::Config {
+                kernel: PathBuf::from("/dev/null"),
+                initrd: Vec::new(),
+                image: None,
+                layers: Vec::new(),
+                mem_bytes: 64 * 1024 * 1024,
+                cmdline: String::new(),
+                seed: [0u8; 32],
+                epoch: 1_700_000_000,
+                quantum: 5_000,
+                schedule: rewind_trace::schedule::Schedule::default(),
+                cpu: CpuModel::Host,
+                clock: ClockSource::Exits,
+                preemption: rewind_vmm::Preemption::AtExits,
+                extras: rewind_vmm::Extras::Absent,
+                net: None,
+                fb: None,
+                disk_mib: None,
+                disk_image: None,
+                disk_image_hash: None,
+                disk_dir: None,
+                disk_attached: false,
+                nested_kvm: false,
+                coverage: false,
+                virtio_devices: true,
+                virtio_devices_v2: true,
+                fast_cluster_exits: true,
+            },
+            clock_skew_ns: 0,
+            clock_drift_ppm: drift_ppm,
+            base_seed: 0,
+        };
+        let mut base = ClusterConfig {
+            nodes: vec![
+                make_node("n0", NodeRole::Service, 150),
+                make_node("n1", NodeRole::Service, -200),
+                make_node("driver", NodeRole::Driver, 0),
+            ],
+            network: NetSwitchConfig::default(),
+            stop_when: StopWhen::All,
+            max_virtual_ns: Some(5_000_000_000),
+            stop_at_step: None,
+            slice_ns: 50_000,
+            parallel: false,
+        };
+
+        // Zero quiesce is a no-op.
+        assert_eq!(apply_quiesce_faults(&mut base, 1_000_000_000, 0).unwrap(), None);
+        assert!(base.network.faults.is_empty());
+
+        // Missing max_virtual_ns is rejected.
+        let mut unbounded = base.clone();
+        unbounded.max_virtual_ns = None;
+        let err = apply_quiesce_faults(&mut unbounded, 1_000_000_000, 1_000).unwrap_err();
+        assert!(err.to_string().contains("max_virtual_ms"), "{err}");
+
+        // warm_ms + quiesce_ms >= max_virtual_ms is rejected.
+        let mut too_long = base.clone();
+        let err = apply_quiesce_faults(&mut too_long, 1_000_000_000, 4_000).unwrap_err();
+        assert!(err.to_string().contains("must be less than max_virtual_ms"), "{err}");
+
+        // Valid quiesce schedules recovery faults at max_virtual_ns - quiesce_ns
+        // for all non-driver nodes while preserving baseline clock drift.
+        let mut valid = base.clone();
+        let quiesce_at = apply_quiesce_faults(&mut valid, 1_000_000_000, 1_500)
+            .unwrap()
+            .expect("quiesce_at_ns");
+        assert_eq!(quiesce_at, 3_500_000_000);
+        let faults: Vec<&FaultKind> = valid
+            .network
+            .faults
+            .iter()
+            .map(|sf| {
+                assert_eq!(sf.at_ns, 3_500_000_000);
+                &sf.kind
+            })
+            .collect();
+        assert_eq!(
+            faults,
+            vec![
+                &FaultKind::SetNemesis { enabled: false },
+                &FaultKind::Heal,
+                &FaultKind::UnclogAll,
+                &FaultKind::Resume { node: 0 },
+                &FaultKind::Restart { node: 0 },
+                &FaultKind::SetClockDrift {
+                    node: 0,
+                    drift_ppm: 150,
+                },
+                &FaultKind::Resume { node: 1 },
+                &FaultKind::Restart { node: 1 },
+                &FaultKind::SetClockDrift {
+                    node: 1,
+                    drift_ppm: -200,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn nemesis_config_json_omits_zero_new_fields_for_legacy_hash_compat() {
+        let cfg = NemesisConfig {
+            tick_ns: 50_000_000,
+            partition_prob_ppm: 100_000,
+            heal_prob_ppm: 200_000,
+            eligible_nodes: vec![0, 1, 2],
+            ..NemesisConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize NemesisConfig");
+        assert!(!json.contains("asymmetric_partition_prob_ppm"), "{json}");
+        assert!(!json.contains("clock_step_prob_ppm"), "{json}");
+        assert!(!json.contains("max_clock_step_ns"), "{json}");
+        assert!(!json.contains("clock_drift_prob_ppm"), "{json}");
+        assert!(!json.contains("max_clock_drift_ppm"), "{json}");
+        let roundtrip: NemesisConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtrip, cfg);
     }
 }

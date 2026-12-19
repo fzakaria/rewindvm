@@ -115,6 +115,14 @@ pub struct FaultSpecFile {
     pub node: Option<String>,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Schedule-driven nemesis settings in a cluster spec file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NemesisSpecFile {
@@ -134,6 +142,16 @@ pub struct NemesisSpecFile {
     pub clog_prob_ppm: u32,
     #[serde(default)]
     pub pause_prob_ppm: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub asymmetric_partition_prob_ppm: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub clock_step_prob_ppm: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_clock_step_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub clock_drift_prob_ppm: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_clock_drift_ppm: u32,
     #[serde(default)]
     pub protect_nodes: Vec<String>,
 }
