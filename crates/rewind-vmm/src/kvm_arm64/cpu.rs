@@ -12,10 +12,10 @@ use kvm_ioctls::{Cap, Kvm, VcpuFd};
 use crate::CpuModel;
 
 /// EL1h mode with D, A, I, F exceptions masked (`booting.rst` contract).
-const PSTATE_EL1H_DAIF_MASKED: u64 = 0x3c5;
+pub(crate) const PSTATE_EL1H_DAIF_MASKED: u64 = 0x3c5;
 
 /// Clean little-endian `SCTLR_EL1` with MMU and caches off and ARMv8 RES1 bits set.
-const SCTLR_EL1_RESET: u64 = 0x30c5_0830;
+pub(crate) const SCTLR_EL1_RESET: u64 = 0x30c5_0830;
 
 /// Constructs a 64-bit `KVM_REG_ARM_CORE` register ID from its 32-bit word
 /// offset inside `struct kvm_regs` (`user_pt_regs` starts at offset 0).
@@ -66,6 +66,7 @@ pub const REG_FPCR: u64 = core_reg_u32(
     (FP_REGS_U32_OFF + std::mem::offset_of!(kvm_bindings::user_fpsimd_state, fpcr) / 4) as u64,
 );
 
+pub const SYS_MDSCR_EL1: u64 = sys_reg(2, 0, 0, 2, 2);
 pub const SYS_SCTLR_EL1: u64 = sys_reg(3, 0, 1, 0, 0);
 pub const SYS_TTBR0_EL1: u64 = sys_reg(3, 0, 2, 0, 0);
 pub const SYS_TTBR1_EL1: u64 = sys_reg(3, 0, 2, 0, 1);

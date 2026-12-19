@@ -1052,6 +1052,58 @@ impl Machine {
         self.apply_state_with_shared(cpu, irqchips, devices, None)
     }
 
+    /// Invalidates all guest Stage-1 TLB entries cached under this VMID by
+    /// running the read-only monitor-private `TLBI` trampoline with MMU off and
+    /// DAIF masked before restoring vCPU registers.
+    fn flush_guest_tlb(&mut self) -> Result<()> {
+        use crate::arm64::layout::{TLBI_EXIT_IPA, TLBI_TRAMPOLINE_IPA};
+        use crate::kvm_arm64::cpu::{
+            PSTATE_EL1H_DAIF_MASKED, REG_PC, REG_PSTATE, REG_X0, SCTLR_EL1_RESET, SYS_MDSCR_EL1,
+            SYS_SCTLR_EL1, set_u64,
+        };
+
+        self.complete_pending_exit()?;
+        let had_debug = self.debugging.is_some()
+            || self.passing_breakpoint
+            || self.watching_step.is_some()
+            || !self.int3s.replaced.is_empty();
+        if had_debug {
+            self.vcpu
+                .set_guest_debug(&kvm_bindings::kvm_guest_debug::default())
+                .context("temporarily clearing ARM64 guest debug before TLB flush")?;
+        }
+        if self.gic.is_none() {
+            self.vm
+                .set_irq_line(self.rewind_irq_line(), false)
+                .context("deasserting ARM64 virtual IRQ line before TLB flush")?;
+        }
+        set_u64(&self.vcpu, SYS_MDSCR_EL1, 0)?;
+        set_u64(&self.vcpu, SYS_SCTLR_EL1, SCTLR_EL1_RESET)?;
+        set_u64(&self.vcpu, REG_PSTATE, PSTATE_EL1H_DAIF_MASKED)?;
+        set_u64(&self.vcpu, REG_PC, TLBI_TRAMPOLINE_IPA)?;
+        set_u64(&self.vcpu, REG_X0, TLBI_EXIT_IPA)?;
+
+        let flush_res = loop {
+            match self.vcpu.run() {
+                Ok(VcpuExit::Intr) => continue,
+                Err(e) if e.errno() == libc::EINTR => continue,
+                Ok(VcpuExit::MmioWrite(addr, _)) if addr == TLBI_EXIT_IPA => {
+                    self.pending_exit = true;
+                    break self.complete_pending_exit();
+                }
+                other => {
+                    break Err(anyhow::anyhow!(
+                        "unexpected ARM64 KVM exit during guest TLB flush: {other:?}"
+                    ));
+                }
+            }
+        };
+        if had_debug {
+            let _ = self.apply_guest_debug();
+        }
+        flush_res
+    }
+
     pub(crate) fn apply_state_with_shared(
         &mut self,
         cpu: &CpuState,
@@ -1060,6 +1112,10 @@ impl Machine {
         validated_shared: Option<crate::checkpoint::ValidatedSharedPage>,
     ) -> Result<()> {
         self.validate_state(cpu, irqchips, devices)?;
+        // Flush stale Stage-1 TLB entries cached under this VMID before
+        // loading restored registers, since `KVM_SET_ONE_REG` does not issue
+        // `TLBI VMALLE1IS`.
+        self.flush_guest_tlb()?;
         for (id, bytes) in &cpu.regs {
             if is_host_timer_reg(*id) {
                 continue;

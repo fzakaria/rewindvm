@@ -50,6 +50,34 @@ pub const VIRTIO_CONSOLE_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 pub const VIRTIO_RNG_MMIO_BASE: u64 = 0x0909_0000;
 pub const VIRTIO_RNG_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 
+/// Monitor-private read-only page holding architectural AArch64 `TLBI`
+/// trampolines executed during in-place restore/rewind to invalidate stale
+/// Stage-1 (and EL2/Stage-2 when `nested_kvm` is active) TLB entries.
+pub const TLBI_TRAMPOLINE_IPA: u64 = 0x090f_0000;
+
+/// Unmapped IPA written by the `TLBI` trampoline to trap straight back to the
+/// VMM once TLB invalidation completes.
+pub const TLBI_EXIT_IPA: u64 = TLBI_TRAMPOLINE_IPA + HOST_PAGE_SIZE as u64;
+
+/// Byte offset of the EL2 (`nested_kvm`) `TLBI` trampoline inside
+/// [`TLBI_TRAMPOLINE_IPA`].
+pub const TLBI_TRAMPOLINE_EL2_OFFSET: u64 = 16;
+
+/// Architectural AArch64 `TLBI` trampolines written to [`TLBI_TRAMPOLINE_IPA`]:
+/// - Offset 0 (EL1): `tlbi vmalle1is; dsb ish; isb; str xzr, [x0]`
+/// - Offset 16 (EL2): `tlbi alle2is; tlbi alle1is; dsb ish; isb; str xzr, [x0]`
+pub const TLBI_TRAMPOLINE_WORDS: [u32; 9] = [
+    0xd508_831f, // tlbi vmalle1is
+    0xd503_3b9f, // dsb ish
+    0xd503_3fdf, // isb
+    0xf900_001f, // str xzr, [x0]
+    0xd50c_831f, // tlbi alle2is
+    0xd50c_839f, // tlbi alle1is
+    0xd503_3b9f, // dsb ish
+    0xd503_3fdf, // isb
+    0xf900_001f, // str xzr, [x0]
+];
+
 /// Guest physical address of the ARM GICv3 distributor (`GICD`) when nested
 /// virtualization / GICv3 is enabled (64 KiB aligned).
 pub const GIC_DIST_BASE: u64 = 0x0800_0000;

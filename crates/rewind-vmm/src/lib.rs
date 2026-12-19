@@ -5346,4 +5346,151 @@ mod machine_tests {
         m.read_physical(zero_at, &mut byte).unwrap();
         assert_eq!(byte, [0]);
     }
+
+    /// Rewinding or restoring a VM in place onto the same vCPU preserves its
+    /// hardware ASID/VPID, and KVM's `KVM_SET_SREGS` skips flushing the guest
+    /// TLB when CR0, CR3, CR4, and EFER are unchanged. A guest that remaps a
+    /// virtual address (both global and non-global) to a new frame, populates
+    /// the TLB, and is then rewound or restored in place back to the old page
+    /// tables must observe the old frame rather than stale TLB translations.
+    /// Needs `/dev/kvm`; without one the test says so and passes.
+    #[test]
+    fn in_place_rewind_and_restore_flush_stale_tlb_entries() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+
+        const PT: u64 = 0x13000;
+        const CODE_GPA: u64 = 0x30000;
+        const VA_GLOBAL: u64 = 0x0020_0000;
+        const VA_NONGLOBAL: u64 = 0x0020_1000;
+        const FRAME_A: u64 = 0x0040_0000;
+        const FRAME_B: u64 = 0x0040_1000;
+        const VAL_A: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+        const VAL_B: u64 = 0xbbbb_bbbb_bbbb_bbbb;
+        const PTE_GLOBAL: u64 = 0x103; // Present | RW | Global
+        const PTE_NONGLOBAL: u64 = 0x003; // Present | RW
+        const CR4_PGE: u64 = 1 << 7;
+
+        let cfg = config(cpu::default_model(&kvm).unwrap());
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+
+        // Identity-map 0..2 MiB with a 2 MiB page, map 2..4 MiB via 4 KiB PT.
+        m.dev.ram_write(PML4, &(PDPT | 0x3).to_le_bytes()).unwrap();
+        m.dev.ram_write(PDPT, &(PD | 0x3).to_le_bytes()).unwrap();
+        m.dev.ram_write(PD, &0x83u64.to_le_bytes()).unwrap();
+        m.dev
+            .ram_write(PD + 8, &(PT | 0x3).to_le_bytes())
+            .unwrap();
+        m.dev
+            .ram_write(PT, &(FRAME_A | PTE_GLOBAL).to_le_bytes())
+            .unwrap();
+        m.dev
+            .ram_write(PT + 8, &(FRAME_A | PTE_NONGLOBAL).to_le_bytes())
+            .unwrap();
+        m.dev.ram_write(FRAME_A, &VAL_A.to_le_bytes()).unwrap();
+        m.dev.ram_write(FRAME_B, &VAL_B.to_le_bytes()).unwrap();
+        for (i, &entry) in cpu::GDT_ENTRIES.iter().enumerate() {
+            m.dev
+                .ram_write(GDT + (i as u64) * 8, &entry.to_le_bytes())
+                .unwrap();
+        }
+
+        // Phase 1 (step 1): prime TLB with FRAME_A, exit on PORT_TIMER.
+        // Phase 2 (step 2): read VA_GLOBAL -> r8, VA_NONGLOBAL -> r9, exit.
+        // Phase 3 (step 3): remap PT[0..2] -> FRAME_B, invlpg both, read -> r10/r11, exit.
+        // Phase 4 (step 4): pure read (no writes, leaves dirty log empty) -> r12/r13, exit.
+        let code: [u8; 42] = [
+            // Phase 1: mov r8,[rdi]; mov r9,[rsi]; out dx,al
+            0x4c, 0x8b, 0x07, 0x4c, 0x8b, 0x0e, 0xee,
+            // Phase 2: mov r8,[rdi]; mov r9,[rsi]; out dx,al
+            0x4c, 0x8b, 0x07, 0x4c, 0x8b, 0x0e, 0xee,
+            // Phase 3: mov [rbx],rcx; mov [rbx+8],rbp; invlpg [rdi]; invlpg [rsi];
+            //          mov r10,[rdi]; mov r11,[rsi]; out dx,al
+            0x48, 0x89, 0x0b, 0x48, 0x89, 0x6b, 0x08, 0x0f, 0x01, 0x3f, 0x0f, 0x01, 0x3e, 0x4c,
+            0x8b, 0x17, 0x4c, 0x8b, 0x1e, 0xee,
+            // Phase 4: mov r12,[rdi]; mov r13,[rsi]; out dx,al
+            0x4c, 0x8b, 0x27, 0x4c, 0x8b, 0x2e, 0xee, 0x90,
+        ];
+        m.dev.ram_write(CODE_GPA, &code).unwrap();
+
+        cpu::setup_sregs(&m.vcpu).unwrap();
+        let mut sregs = m.vcpu.get_sregs().unwrap();
+        sregs.cr4 |= CR4_PGE;
+        m.vcpu.set_sregs(&sregs).unwrap();
+        cpu::setup_fpu(&m.vcpu).unwrap();
+        cpu::setup_msrs(&m.vcpu).unwrap();
+        let regs = kvm_bindings::kvm_regs {
+            rip: CODE_GPA,
+            rflags: 0x2,
+            rax: 0,
+            rdx: u64::from(pv::PORT_TIMER),
+            rdi: VA_GLOBAL,
+            rsi: VA_NONGLOBAL,
+            rbx: PT,
+            rcx: FRAME_B | PTE_GLOBAL,
+            rbp: FRAME_B | PTE_NONGLOBAL,
+            ..Default::default()
+        };
+        m.vcpu.set_regs(&regs).unwrap();
+
+        // Step 1: capture full keyframe kf1 while mapped to FRAME_A, then
+        // restore a fresh VM from kf1 so both in-place checkpoint rewind and
+        // in-place keyframe restore can be exercised on Origin::Restored.
+        assert_eq!(m.run(Some(1), &mut Ignore).unwrap(), Outcome::Paused);
+        let mut pages = PagesInMemory::default();
+        let kf1 = m.keyframe(&mut pages, None).unwrap();
+        drop(m);
+
+        let mut m =
+            Machine::restore(&cfg, std::slice::from_ref(&kf1), &pages, &[], DirtyLog::On).unwrap();
+        let cp1 = m.checkpoint().unwrap();
+
+        // Step 2 baseline: reads FRAME_A.
+        assert_eq!(m.run(Some(2), &mut Ignore).unwrap(), Outcome::Paused);
+        let r2 = m.vcpu.get_regs().unwrap();
+        assert_eq!((r2.r8, r2.r9), (VAL_A, VAL_A));
+
+        // Step 3: guest remaps PT to FRAME_B and invalidates TLB; take cp_mid
+        // to drain the dirty log so step 4 leaves KVM's dirty log empty.
+        assert_eq!(m.run(Some(3), &mut Ignore).unwrap(), Outcome::Paused);
+        let r3 = m.vcpu.get_regs().unwrap();
+        assert_eq!((r3.r10, r3.r11), (VAL_B, VAL_B));
+        let _cp_mid = m.checkpoint().unwrap();
+
+        // Step 4: pure reads refill hardware TLB with FRAME_B with 0 dirty pages.
+        assert_eq!(m.run(Some(4), &mut Ignore).unwrap(), Outcome::Paused);
+        let r4 = m.vcpu.get_regs().unwrap();
+        assert_eq!((r4.r12, r4.r13), (VAL_B, VAL_B));
+
+        // 1. In-place checkpoint rewind from step 4 -> step 1 must flush stale TLB.
+        m.rewind(cp1, &pages).unwrap();
+        assert_eq!(m.run(Some(2), &mut Ignore).unwrap(), Outcome::Paused);
+        let after_rewind = m.vcpu.get_regs().unwrap();
+        assert_eq!(
+            (after_rewind.r8, after_rewind.r9),
+            (VAL_A, VAL_A),
+            "in-place rewind read stale TLB mapping (global={:#x}, non-global={:#x})",
+            after_rewind.r8,
+            after_rewind.r9
+        );
+
+        // Advance back through step 3 and step 4 to repopulate stale TLB with FRAME_B.
+        assert_eq!(m.run(Some(3), &mut Ignore).unwrap(), Outcome::Paused);
+        let _cp_mid2 = m.checkpoint().unwrap();
+        assert_eq!(m.run(Some(4), &mut Ignore).unwrap(), Outcome::Paused);
+
+        // 2. In-place keyframe restore from step 4 -> step 1 must also flush stale TLB.
+        m.restore_in_place(&[&kf1], &pages, &[]).unwrap();
+        assert_eq!(m.run(Some(2), &mut Ignore).unwrap(), Outcome::Paused);
+        let after_restore = m.vcpu.get_regs().unwrap();
+        assert_eq!(
+            (after_restore.r8, after_restore.r9),
+            (VAL_A, VAL_A),
+            "in-place restore read stale TLB mapping (global={:#x}, non-global={:#x})",
+            after_restore.r8,
+            after_restore.r9
+        );
+    }
 }

@@ -716,27 +716,21 @@ impl Machine {
         v.set_mp_state(unpod::<kvm_mp_state>(&c.mp_state)?)?;
         v.set_regs(&unpod::<kvm_regs>(&c.regs)?)?;
         let sregs = unpod::<kvm_sregs>(&c.sregs)?;
-        // Upstream Linux KVM's `svm_leave_nested` switches back to `vmcb01`
-        // and points `vcpu->arch.mmu` at `root_mmu` without calling
-        // `kvm_mmu_reset_context` (unlike Intel's `vmx_leave_nested`). If the
-        // restored L1 state has the same paging-role CR0/CR4/EFER bits as L2,
-        // a single `set_sregs` leaves `vmcb01->control.nested_cr3` stale and
-        // subsequent `KVM_RUN` spins in spurious NPT faults. Toggling CR0.WP
-        // (with CR4.CET cleared for validity) forces `kvm_mmu_reset_context`
-        // before restoring the exact target `sregs`.
-        if self
-            .blank_nested_state
-            .as_ref()
-            .is_some_and(|b| b.format == crate::KVM_STATE_NESTED_FORMAT_SVM)
-        {
-            const X86_CR0_WP: u64 = 1 << 16;
-            const X86_CR4_CET: u64 = 1 << 23;
-            let mut reset_sregs = sregs;
-            reset_sregs.cr4 &= !X86_CR4_CET;
-            reset_sregs.cr0 ^= X86_CR0_WP;
-            reset_sregs.interrupt_bitmap = [0; 4];
-            v.set_sregs(&reset_sregs)?;
-        }
+        // Upstream Linux KVM's `__set_sregs` skips `kvm_mmu_reset_context` and
+        // `KVM_REQ_TLB_FLUSH_GUEST` when CR0, CR3, CR4, and EFER all match the
+        // live vCPU's values. An in-place restore or checkpoint rewind back to
+        // the same CR3 can therefore retain stale guest TLB entries (including
+        // global entries) under the same ASID/VPID, and AMD's `svm_leave_nested`
+        // leaves `vmcb01->control.nested_cr3` stale when L1 and L2 share
+        // paging-role bits. Toggling `CR4.PGE` (with `interrupt_bitmap` cleared
+        // so pending IRQs are not queued twice) guarantees the final `set_sregs`
+        // sees a CR4 transition and unconditionally runs both
+        // `kvm_mmu_reset_context` and `KVM_REQ_TLB_FLUSH_GUEST`.
+        const X86_CR4_PGE: u64 = 1 << 7;
+        let mut reset_sregs = sregs;
+        reset_sregs.cr4 ^= X86_CR4_PGE;
+        reset_sregs.interrupt_bitmap = [0; 4];
+        v.set_sregs(&reset_sregs)?;
         v.set_sregs(&sregs)?;
         // SAFETY: a kvm_xsave read back from this CPU model's KVM.
         unsafe { v.set_xsave(&unpod::<kvm_xsave>(&c.xsave)?)? };

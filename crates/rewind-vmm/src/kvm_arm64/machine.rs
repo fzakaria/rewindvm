@@ -33,6 +33,7 @@ const SLOT_RAM: u32 = 0;
 const SLOT_PMEM: u32 = 1;
 const SLOT_EXTRAS: u32 = 2;
 const SLOT_RAM_TAIL: u32 = 3;
+const SLOT_TLBI_TRAMPOLINE: u32 = 4;
 const SLOT_DAX_BASE: u32 = 8;
 /// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
 const SLOT_LAYERS: u32 = 256;
@@ -258,6 +259,7 @@ pub struct Machine {
     pub(crate) vm: VmFd,
     pub(crate) _kvm: Kvm,
     pub(crate) dev: Devices,
+    pub(crate) _tlbi_trampoline: Mapping,
     pub(crate) pmem: Vec<Mapping>,
     pub(crate) extras: Option<Mapping>,
     pub(crate) config: Config,
@@ -405,6 +407,18 @@ impl Machine {
             )?;
         }
 
+        let mut tlbi_trampoline = Mapping::anonymous(HOST_PAGE_SIZE.max(kvm_host_page_size()))?;
+        for (i, word) in TLBI_TRAMPOLINE_WORDS.iter().enumerate() {
+            tlbi_trampoline.write((i * 4) as u64, &word.to_le_bytes())?;
+        }
+        map_region(
+            &vm,
+            SLOT_TLBI_TRAMPOLINE,
+            TLBI_TRAMPOLINE_IPA,
+            &tlbi_trampoline,
+            KVM_MEM_READONLY,
+        )?;
+
         if config.image.is_none() && !config.layers.is_empty() {
             bail!("store layers need an image");
         }
@@ -544,6 +558,7 @@ impl Machine {
                 fast_cluster_exits: config.fast_cluster_exits,
                 poisoned: None,
             },
+            _tlbi_trampoline: tlbi_trampoline,
             pmem,
             extras,
             config: config.clone(),
@@ -2252,5 +2267,180 @@ mod tests {
         cold.vm.set_irq_line(vsock_spi, false).unwrap();
         assert_eq!(read_level_u32(cold_gic, 32) & (vsock_bit | fs_bit), 0);
         assert_eq!(read_dist_u32(cold_gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
+    }
+
+    /// Rewinding or restoring an ARM64 KVM guest in place reuses the VMID, and
+    /// `KVM_SET_ONE_REG` does not issue `TLBI VMALLE1IS`. When the dirty log is
+    /// empty at rewind time (for example after an intermediate checkpoint and
+    /// pure reads), stale Stage-1 TLB entries must still be flushed before the
+    /// guest resumes.
+    #[test]
+    fn kvm_arm64_in_place_rewind_and_restore_flush_stale_tlb_entries() {
+        const L1_OFF: u64 = 0x10_0000;
+        const L2_OFF: u64 = 0x10_4000;
+        const L3_OFF: u64 = 0x10_8000;
+        const CODE_OFF: u64 = 0x02_0000;
+        const FRAME_A_OFF: u64 = 0x40_0000;
+        const FRAME_B_OFF: u64 = 0x40_4000;
+        const VA_GLOBAL: u64 = RAM_BASE + 0x20_0000;
+        const VA_NONGLOBAL: u64 = RAM_BASE + 0x20_1000;
+        const VAL_A: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+        const VAL_B: u64 = 0xbbbb_bbbb_bbbb_bbbb;
+
+        const MAIR_VAL: u64 = 0x0000_0000_0000_ff00;
+        const TCR_VAL: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (1 << 32);
+        const SCTLR_MMU_ON: u64 = 0x30c5_0830 | (1 << 0) | (1 << 2) | (1 << 12);
+        const PTE_GLOBAL_ATTRS: u64 = (1 << 10) | (3 << 8) | (1 << 2) | 0x3;
+        const PTE_NONGLOBAL_ATTRS: u64 = (1 << 11) | PTE_GLOBAL_ATTRS;
+        const SYS_MAIR_EL1: u64 = cpu::sys_reg(3, 0, 10, 2, 0);
+        const fn xreg_id(n: u64) -> u64 {
+            cpu::core_reg(n * 2)
+        }
+
+        #[derive(Default)]
+        struct TestPages(std::collections::HashMap<[u8; 32], Vec<u8>>);
+        impl crate::snapshot::Pages for TestPages {
+            fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                let mut hashes = Vec::with_capacity(pages.len());
+                for p in pages {
+                    let h: [u8; 32] = blake3::hash(p).into();
+                    self.0.entry(h).or_insert_with(|| p.to_vec());
+                    hashes.push(h);
+                }
+                Ok(hashes)
+            }
+            fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+                let data = self
+                    .0
+                    .get(hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing test page"))?;
+                out.copy_from_slice(data);
+                Ok(())
+            }
+        }
+        struct Noop;
+        impl Observer for Noop {}
+
+        let read_x = |m: &Machine, n: u64| -> u64 {
+            let mut b = [0u8; 8];
+            m.vcpu.get_one_reg(xreg_id(n), &mut b).unwrap();
+            u64::from_le_bytes(b)
+        };
+        let write_reg = |m: &Machine, id: u64, val: u64| {
+            m.vcpu.set_one_reg(id, &val.to_le_bytes()).unwrap();
+        };
+
+        let cfg = test_config();
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+
+        let l1_gpa = RAM_BASE + L1_OFF;
+        let l2_gpa = RAM_BASE + L2_OFF;
+        let l3_gpa = RAM_BASE + L3_OFF;
+        let frame_a_gpa = RAM_BASE + FRAME_A_OFF;
+        let frame_b_gpa = RAM_BASE + FRAME_B_OFF;
+
+        m.dev.ram.write(L1_OFF, &((1u64 << 10) | 0x1).to_le_bytes()).unwrap();
+        m.dev.ram.write(L1_OFF + 8, &(l2_gpa | 0x3).to_le_bytes()).unwrap();
+        let l2_0 = RAM_BASE | (1 << 10) | (3 << 8) | (1 << 2) | 0x1;
+        m.dev.ram.write(L2_OFF, &l2_0.to_le_bytes()).unwrap();
+        m.dev.ram.write(L2_OFF + 8, &(l3_gpa | 0x3).to_le_bytes()).unwrap();
+        m.dev
+            .ram
+            .write(L3_OFF, &(frame_a_gpa | PTE_GLOBAL_ATTRS).to_le_bytes())
+            .unwrap();
+        m.dev
+            .ram
+            .write(
+                L3_OFF + 8,
+                &(frame_a_gpa | PTE_NONGLOBAL_ATTRS).to_le_bytes(),
+            )
+            .unwrap();
+        m.dev.ram.write(FRAME_A_OFF, &VAL_A.to_le_bytes()).unwrap();
+        m.dev.ram.write(FRAME_B_OFF, &VAL_B.to_le_bytes()).unwrap();
+
+        let code: [u32; 18] = [
+            0xf940_0028, // ldr x8, [x1]
+            0xf940_0049, // ldr x9, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+            0xf940_0028, // ldr x8, [x1]
+            0xf940_0049, // ldr x9, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+            0xf900_0065, // str x5, [x3]
+            0xf900_0466, // str x6, [x3, #8]
+            0xd503_3a9f, // dsb ishst
+            0xd508_871f, // tlbi vmalle1
+            0xd503_3b9f, // dsb ish
+            0xd503_3fdf, // isb
+            0xf940_002a, // ldr x10, [x1]
+            0xf940_004b, // ldr x11, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+            0xf940_002c, // ldr x12, [x1]
+            0xf940_004d, // ldr x13, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+        ];
+        for (i, insn) in code.iter().enumerate() {
+            m.dev
+                .ram
+                .write(CODE_OFF + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+
+        cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + CODE_OFF, 0).unwrap();
+        write_reg(&m, SYS_MAIR_EL1, MAIR_VAL);
+        write_reg(&m, cpu::SYS_TCR_EL1, TCR_VAL);
+        write_reg(&m, cpu::SYS_TTBR0_EL1, l1_gpa);
+        write_reg(&m, cpu::SYS_TTBR1_EL1, 0);
+        write_reg(&m, cpu::SYS_SCTLR_EL1, SCTLR_MMU_ON);
+        write_reg(&m, xreg_id(1), VA_GLOBAL);
+        write_reg(&m, xreg_id(2), VA_NONGLOBAL);
+        write_reg(&m, xreg_id(3), l3_gpa);
+        write_reg(&m, xreg_id(4), REWIND_MMIO_BASE);
+        write_reg(&m, xreg_id(5), frame_b_gpa | PTE_GLOBAL_ATTRS);
+        write_reg(&m, xreg_id(6), frame_b_gpa | PTE_NONGLOBAL_ATTRS);
+
+        let _ = m.drain_dirty_log().unwrap();
+
+        assert_eq!(m.run(Some(1), &mut Noop).unwrap(), Outcome::Paused);
+        let mut pages = TestPages::default();
+        let kf1 = m.keyframe(&mut pages, None).unwrap();
+        drop(m);
+
+        let mut m =
+            Machine::restore(&cfg, std::slice::from_ref(&kf1), &pages, &[], DirtyLog::On).unwrap();
+        let cp1 = m.checkpoint().unwrap();
+
+        assert_eq!(m.run(Some(2), &mut Noop).unwrap(), Outcome::Paused);
+        assert_eq!((read_x(&m, 8), read_x(&m, 9)), (VAL_A, VAL_A));
+
+        assert_eq!(m.run(Some(3), &mut Noop).unwrap(), Outcome::Paused);
+        assert_eq!((read_x(&m, 10), read_x(&m, 11)), (VAL_B, VAL_B));
+        let _cp_mid = m.checkpoint().unwrap();
+
+        assert_eq!(m.run(Some(4), &mut Noop).unwrap(), Outcome::Paused);
+        assert_eq!((read_x(&m, 12), read_x(&m, 13)), (VAL_B, VAL_B));
+
+        // 1. In-place checkpoint rewind from step 4 -> step 1 must flush stale TLB.
+        m.rewind(cp1, &pages).unwrap();
+        assert_eq!(m.run(Some(2), &mut Noop).unwrap(), Outcome::Paused);
+        let (g, ng) = (read_x(&m, 8), read_x(&m, 9));
+        assert_eq!(
+            (g, ng),
+            (VAL_A, VAL_A),
+            "ARM64 KVM in-place rewind read stale TLB mapping (global={g:#x}, non-global={ng:#x})"
+        );
+
+        assert_eq!(m.run(Some(3), &mut Noop).unwrap(), Outcome::Paused);
+        let _cp_mid2 = m.checkpoint().unwrap();
+        assert_eq!(m.run(Some(4), &mut Noop).unwrap(), Outcome::Paused);
+
+        // 2. In-place keyframe restore from step 4 -> step 1 must also flush stale TLB.
+        m.restore_in_place(&[&kf1], &pages, &[]).unwrap();
+        assert_eq!(m.run(Some(2), &mut Noop).unwrap(), Outcome::Paused);
+        let (g, ng) = (read_x(&m, 8), read_x(&m, 9));
+        assert_eq!(
+            (g, ng),
+            (VAL_A, VAL_A),
+            "ARM64 KVM in-place restore read stale TLB mapping (global={g:#x}, non-global={ng:#x})"
+        );
     }
 }

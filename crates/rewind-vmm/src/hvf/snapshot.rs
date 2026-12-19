@@ -645,6 +645,64 @@ impl Machine {
         self.apply_state_with_shared(cpu, irqchips, devices, None)
     }
 
+    /// Invalidates all guest Stage-1 (and EL2/Stage-2 when `el2_enabled`) TLB
+    /// entries for this VMID by running the read-only monitor-private `TLBI`
+    /// trampoline with MMU disabled and DAIF masked before restoring registers.
+    fn flush_guest_tlb(&mut self) -> Result<()> {
+        use crate::hvf::cpu::{
+            CPSR_EL1H_DAIF_MASKED, CPSR_EL2H_DAIF_MASKED, HCR_EL2_RW, SCTLR_EL1_RESET,
+            SCTLR_EL2_RESET,
+        };
+        use crate::hvf::layout::{TLBI_EXIT_IPA, TLBI_TRAMPOLINE_EL2_OFFSET, TLBI_TRAMPOLINE_IPA};
+
+        if !self.vm.gic_enabled() {
+            self.vcpu.set_pending_irq(false)?;
+        }
+        self.vcpu.set_vtimer_mask(true)?;
+        self.vcpu.set_sys_reg(sys::HV_SYS_REG_MDSCR_EL1, 0)?;
+        self.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_SCTLR_EL1, SCTLR_EL1_RESET)?;
+        if self.vm.el2_enabled() {
+            self.vcpu
+                .set_sys_reg(sys::HV_SYS_REG_SCTLR_EL2, SCTLR_EL2_RESET)?;
+            self.vcpu.set_sys_reg(sys::HV_SYS_REG_HCR_EL2, HCR_EL2_RW)?;
+            self.vcpu.set_sys_reg(sys::HV_SYS_REG_CPTR_EL2, 0)?;
+            self.vcpu
+                .set_reg(sys::HV_REG_CPSR, CPSR_EL2H_DAIF_MASKED)?;
+            self.vcpu.set_reg(
+                sys::HV_REG_PC,
+                TLBI_TRAMPOLINE_IPA + TLBI_TRAMPOLINE_EL2_OFFSET,
+            )?;
+        } else {
+            self.vcpu
+                .set_reg(sys::HV_REG_CPSR, CPSR_EL1H_DAIF_MASKED)?;
+            self.vcpu.set_reg(sys::HV_REG_PC, TLBI_TRAMPOLINE_IPA)?;
+        }
+        self.vcpu.set_reg(sys::HV_REG_X0, TLBI_EXIT_IPA)?;
+
+        loop {
+            let exit = self.vcpu.run()?;
+            match exit.reason {
+                sys::HV_EXIT_REASON_CANCELED | sys::HV_EXIT_REASON_VTIMER_ACTIVATED => {
+                    self.vcpu.set_vtimer_mask(true)?;
+                }
+                sys::HV_EXIT_REASON_EXCEPTION
+                    if exit.exception.physical_address == TLBI_EXIT_IPA =>
+                {
+                    return Ok(());
+                }
+                other => {
+                    bail!(
+                        "unexpected HVF exit during guest TLB flush: reason={other}, \
+                         syndrome={:#x}, ipa={:#x}",
+                        exit.exception.syndrome,
+                        exit.exception.physical_address
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn apply_state_with_shared(
         &mut self,
         cpu: &CpuState,
@@ -680,6 +738,10 @@ impl Machine {
                 bail!("snapshot contains virtio-fs state but live VM has no coverage region");
             }
         }
+        // Flush stale Stage-1 (and EL2/Stage-2) TLB entries cached under this
+        // VMID before loading restored registers so in-place rewinds cannot hit
+        // mappings from the abandoned timeline.
+        self.flush_guest_tlb()?;
         if self.vm.gic_enabled()
             && let Some(blob) = irqchips.first()
             && !blob.is_empty()

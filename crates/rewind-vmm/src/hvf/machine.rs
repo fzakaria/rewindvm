@@ -70,6 +70,7 @@ pub struct Machine {
     pub(crate) vcpu: HvfVcpu,
     pub(crate) vm: HvfVm,
     pub(crate) dev: Devices,
+    pub(crate) _tlbi_trampoline: Mapping,
     pub(crate) pmem: Vec<Mapping>,
     pub(crate) extras: Option<Mapping>,
     pub(crate) config: Config,
@@ -138,6 +139,21 @@ impl Machine {
         // SAFETY: `ram` outlives `vm` (field drop order), and `ram.host_addr()`,
         // `RAM_BASE`, and `ram.len()` are all 16 KiB aligned.
         unsafe { vm.map(ram.host_addr(), RAM_BASE, ram.len(), ram_flags)? };
+
+        let mut tlbi_trampoline = Mapping::anonymous(HOST_PAGE_SIZE)?;
+        for (i, word) in TLBI_TRAMPOLINE_WORDS.iter().enumerate() {
+            tlbi_trampoline.write((i * 4) as u64, &word.to_le_bytes())?;
+        }
+        // SAFETY: `_tlbi_trampoline` outlives `vm` (field drop order), and
+        // `TLBI_TRAMPOLINE_IPA` and `HOST_PAGE_SIZE` are 16 KiB aligned.
+        unsafe {
+            vm.map(
+                tlbi_trampoline.host_addr(),
+                TLBI_TRAMPOLINE_IPA,
+                tlbi_trampoline.len(),
+                sys::HV_MEMORY_READ | sys::HV_MEMORY_EXEC,
+            )?
+        };
 
         if config.image.is_none() && !config.layers.is_empty() {
             bail!("store layers need an image");
@@ -274,6 +290,7 @@ impl Machine {
                 fast_cluster_exits: config.fast_cluster_exits,
                 poisoned: None,
             },
+            _tlbi_trampoline: tlbi_trampoline,
             pmem,
             extras,
             config: config.clone(),
@@ -2692,5 +2709,200 @@ mod tests {
                 "Interrupter took too long to exit HVF loop: {elapsed:?}"
             );
         }
+    }
+
+    /// Rewinding or restoring an ARM64 HVF guest in place reuses the same VMID
+    /// and vCPU. If the guest remaps a virtual page to a second frame, drains
+    /// dirty tracking, repopulates the Stage-1 TLB with pure reads, and is
+    /// then rewound or restored in place, it must observe the original frame
+    /// rather than stale Stage-1 TLB entries.
+    #[test]
+    fn hvf_in_place_rewind_and_restore_flush_stale_tlb_entries() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+
+        const L1_OFF: u64 = 0x10_0000;
+        const L2_OFF: u64 = 0x10_4000;
+        const L3_OFF: u64 = 0x10_8000;
+        const CODE_OFF: u64 = 0x02_0000;
+        const FRAME_A_OFF: u64 = 0x40_0000;
+        const FRAME_B_OFF: u64 = 0x40_4000;
+        const VA_GLOBAL: u64 = RAM_BASE + 0x20_0000;
+        const VA_NONGLOBAL: u64 = RAM_BASE + 0x20_1000;
+        const VAL_A: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+        const VAL_B: u64 = 0xbbbb_bbbb_bbbb_bbbb;
+
+        // 4 KiB granule, 39-bit VA (T0SZ=25 -> 3 levels L1..L3), 36-bit IPS.
+        const MAIR_VAL: u64 = 0x0000_0000_0000_ff00; // Attr0=Device-nGnRnE, Attr1=Normal WBWA
+        const TCR_VAL: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (1 << 32);
+        const SCTLR_MMU_ON: u64 = 0x30c5_0830 | (1 << 0) | (1 << 2) | (1 << 12);
+        const PTE_GLOBAL_ATTRS: u64 = (1 << 10) | (3 << 8) | (1 << 2) | 0x3;
+        const PTE_NONGLOBAL_ATTRS: u64 = (1 << 11) | PTE_GLOBAL_ATTRS;
+
+        #[derive(Default)]
+        struct TestPages(std::collections::HashMap<[u8; 32], Vec<u8>>);
+        impl crate::snapshot::Pages for TestPages {
+            fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                let mut hashes = Vec::with_capacity(pages.len());
+                for p in pages {
+                    let h: [u8; 32] = blake3::hash(p).into();
+                    self.0.entry(h).or_insert_with(|| p.to_vec());
+                    hashes.push(h);
+                }
+                Ok(hashes)
+            }
+            fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+                let data = self
+                    .0
+                    .get(hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing test page"))?;
+                out.copy_from_slice(data);
+                Ok(())
+            }
+        }
+        struct Noop;
+        impl Observer for Noop {}
+
+        let cfg = test_config();
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+
+        let l1_gpa = RAM_BASE + L1_OFF;
+        let l2_gpa = RAM_BASE + L2_OFF;
+        let l3_gpa = RAM_BASE + L3_OFF;
+        let frame_a_gpa = RAM_BASE + FRAME_A_OFF;
+        let frame_b_gpa = RAM_BASE + FRAME_B_OFF;
+
+        // L1[0]: 1 GiB Device block covering REWIND_MMIO_BASE (0x0900_0000).
+        // L1[1]: table -> L2 covering RAM_BASE (0x4000_0000..0x8000_0000).
+        m.dev.ram.write(L1_OFF, &((1u64 << 10) | 0x1).to_le_bytes()).unwrap();
+        m.dev.ram.write(L1_OFF + 8, &(l2_gpa | 0x3).to_le_bytes()).unwrap();
+        // L2[0]: 2 MiB Normal WBWA identity block covering code + page tables.
+        // L2[1]: table -> L3 covering VA_GLOBAL & VA_NONGLOBAL.
+        let l2_0 = RAM_BASE | (1 << 10) | (3 << 8) | (1 << 2) | 0x1;
+        m.dev.ram.write(L2_OFF, &l2_0.to_le_bytes()).unwrap();
+        m.dev.ram.write(L2_OFF + 8, &(l3_gpa | 0x3).to_le_bytes()).unwrap();
+        // L3[0] & L3[1]: map VA_GLOBAL (nG=0) and VA_NONGLOBAL (nG=1) -> FRAME_A.
+        m.dev
+            .ram
+            .write(L3_OFF, &(frame_a_gpa | PTE_GLOBAL_ATTRS).to_le_bytes())
+            .unwrap();
+        m.dev
+            .ram
+            .write(
+                L3_OFF + 8,
+                &(frame_a_gpa | PTE_NONGLOBAL_ATTRS).to_le_bytes(),
+            )
+            .unwrap();
+        m.dev.ram.write(FRAME_A_OFF, &VAL_A.to_le_bytes()).unwrap();
+        m.dev.ram.write(FRAME_B_OFF, &VAL_B.to_le_bytes()).unwrap();
+
+        let code: [u32; 18] = [
+            // Phase 1 (step 1): prime TLB with FRAME_A, write MMIO_TIMER.
+            0xf940_0028, // ldr x8, [x1]
+            0xf940_0049, // ldr x9, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+            // Phase 2 (step 2): probe read right after cp1/kf1.
+            0xf940_0028, // ldr x8, [x1]
+            0xf940_0049, // ldr x9, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+            // Phase 3 (step 3): remap L3[0..2] -> FRAME_B, tlbi vmalle1, read -> x10/x11.
+            0xf900_0065, // str x5, [x3]
+            0xf900_0466, // str x6, [x3, #8]
+            0xd503_3a9f, // dsb ishst
+            0xd508_871f, // tlbi vmalle1
+            0xd503_3b9f, // dsb ish
+            0xd503_3fdf, // isb
+            0xf940_002a, // ldr x10, [x1]
+            0xf940_004b, // ldr x11, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+            // Phase 4 (step 4): pure reads refill TLB with FRAME_B (0 dirty writes).
+            0xf940_002c, // ldr x12, [x1]
+            0xf940_004d, // ldr x13, [x2]
+            0xf900_089f, // str xzr, [x4, #0x10]
+        ];
+        for (i, insn) in code.iter().enumerate() {
+            m.dev
+                .ram
+                .write(CODE_OFF + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+
+        crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + CODE_OFF, 0).unwrap();
+        m.vcpu.set_sys_reg(sys::HV_SYS_REG_MAIR_EL1, MAIR_VAL).unwrap();
+        m.vcpu.set_sys_reg(sys::HV_SYS_REG_TCR_EL1, TCR_VAL).unwrap();
+        m.vcpu.set_sys_reg(sys::HV_SYS_REG_TTBR0_EL1, l1_gpa).unwrap();
+        m.vcpu.set_sys_reg(sys::HV_SYS_REG_TTBR1_EL1, 0).unwrap();
+        m.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_SCTLR_EL1, SCTLR_MMU_ON)
+            .unwrap();
+        m.vcpu.set_reg(1, VA_GLOBAL).unwrap();
+        m.vcpu.set_reg(2, VA_NONGLOBAL).unwrap();
+        m.vcpu.set_reg(3, l3_gpa).unwrap();
+        m.vcpu.set_reg(4, REWIND_MMIO_BASE).unwrap();
+        m.vcpu.set_reg(5, frame_b_gpa | PTE_GLOBAL_ATTRS).unwrap();
+        m.vcpu.set_reg(6, frame_b_gpa | PTE_NONGLOBAL_ATTRS).unwrap();
+
+        m.dirty.arm_all(&m.vm).unwrap();
+
+        // Step 1: capture full keyframe kf1 while mapped to FRAME_A, then
+        // restore a fresh VM from kf1 so both in-place checkpoint rewind and
+        // in-place keyframe restore can be exercised on Origin::Restored.
+        assert_eq!(m.run(Some(1), &mut Noop).unwrap(), Outcome::Paused);
+        let mut pages = TestPages::default();
+        let kf1 = m.keyframe(&mut pages, None).unwrap();
+        drop(m);
+
+        let mut m =
+            Machine::restore(&cfg, std::slice::from_ref(&kf1), &pages, &[], DirtyLog::On).unwrap();
+        let cp1 = m.checkpoint().unwrap();
+
+        // Step 2 baseline: reads FRAME_A.
+        assert_eq!(m.run(Some(2), &mut Noop).unwrap(), Outcome::Paused);
+        assert_eq!(
+            (m.vcpu.get_reg(8).unwrap(), m.vcpu.get_reg(9).unwrap()),
+            (VAL_A, VAL_A)
+        );
+
+        // Step 3: remap to FRAME_B; take cp_mid to drain dirty tracking.
+        assert_eq!(m.run(Some(3), &mut Noop).unwrap(), Outcome::Paused);
+        assert_eq!(
+            (m.vcpu.get_reg(10).unwrap(), m.vcpu.get_reg(11).unwrap()),
+            (VAL_B, VAL_B)
+        );
+        let _cp_mid = m.checkpoint().unwrap();
+
+        // Step 4: pure reads refill Stage-1 TLB with FRAME_B with 0 dirty writes.
+        assert_eq!(m.run(Some(4), &mut Noop).unwrap(), Outcome::Paused);
+        assert_eq!(
+            (m.vcpu.get_reg(12).unwrap(), m.vcpu.get_reg(13).unwrap()),
+            (VAL_B, VAL_B)
+        );
+
+        // 1. In-place checkpoint rewind from step 4 -> step 1 must flush stale TLB.
+        m.rewind(cp1, &pages).unwrap();
+        assert_eq!(m.run(Some(2), &mut Noop).unwrap(), Outcome::Paused);
+        let (g, ng) = (m.vcpu.get_reg(8).unwrap(), m.vcpu.get_reg(9).unwrap());
+        assert_eq!(
+            (g, ng),
+            (VAL_A, VAL_A),
+            "HVF in-place rewind read stale TLB mapping (global={g:#x}, non-global={ng:#x})"
+        );
+
+        // Advance back through step 3 and step 4 to repopulate stale TLB with FRAME_B.
+        assert_eq!(m.run(Some(3), &mut Noop).unwrap(), Outcome::Paused);
+        let _cp_mid2 = m.checkpoint().unwrap();
+        assert_eq!(m.run(Some(4), &mut Noop).unwrap(), Outcome::Paused);
+
+        // 2. In-place keyframe restore from step 4 -> step 1 must also flush stale TLB.
+        m.restore_in_place(&[&kf1], &pages, &[]).unwrap();
+        assert_eq!(m.run(Some(2), &mut Noop).unwrap(), Outcome::Paused);
+        let (g, ng) = (m.vcpu.get_reg(8).unwrap(), m.vcpu.get_reg(9).unwrap());
+        assert_eq!(
+            (g, ng),
+            (VAL_A, VAL_A),
+            "HVF in-place restore read stale TLB mapping (global={g:#x}, non-global={ng:#x})"
+        );
     }
 }

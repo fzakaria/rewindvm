@@ -8,19 +8,19 @@ use crate::hvf::sys;
 use crate::hvf::{HvfVcpu, max_ipa_bits};
 
 /// EL1h mode with D, A, I, F exceptions masked (`booting.rst` contract).
-const CPSR_EL1H_DAIF_MASKED: u64 = 0x3c5;
+pub(crate) const CPSR_EL1H_DAIF_MASKED: u64 = 0x3c5;
 
 /// EL2h mode with D, A, I, F exceptions masked (for nested virtualization / KVM in L1).
-const CPSR_EL2H_DAIF_MASKED: u64 = 0x3c9;
+pub(crate) const CPSR_EL2H_DAIF_MASKED: u64 = 0x3c9;
 
 /// Clean little-endian `SCTLR_EL1` with MMU and caches off and ARMv8 RES1 bits set.
-const SCTLR_EL1_RESET: u64 = 0x30c5_0830;
+pub(crate) const SCTLR_EL1_RESET: u64 = 0x30c5_0830;
 
 /// Clean little-endian `SCTLR_EL2` with MMU and caches off and ARMv8 RES1 bits set.
-const SCTLR_EL2_RESET: u64 = 0x30c5_0830;
+pub(crate) const SCTLR_EL2_RESET: u64 = 0x30c5_0830;
 
 /// `HCR_EL2.RW` (bit 31): EL1 execution state is AArch64.
-const HCR_EL2_RW: u64 = 1 << 31;
+pub(crate) const HCR_EL2_RW: u64 = 1 << 31;
 
 /// `CNTHCTL_EL2` initial value (`EL1PCTEN | EL1PCEN` = bits 0 and 1) so EL1
 /// accesses to the physical counter/timer work per Linux `booting.rst`.
